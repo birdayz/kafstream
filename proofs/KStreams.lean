@@ -6,4 +6,6 @@ import KStreams.Network
 import KStreams.Aggregate
 import KStreams.Changelog
 import KStreams.Example
+import KStreams.Time
+import KStreams.Join
 import KStreams.Check

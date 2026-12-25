@@ -40,13 +40,18 @@ Stores are found by name, so everything without a name can change freely.
 the application does not start. The error suggests a new name. Changes within a format are up to the user:
 protobuf and JSON both have rules for compatible changes.
 
-**S-9** (open) A new store in a sub-topology that has already processed records only sees records from now on,
-and a warning says so. This is what Kafka Streams does without the warning, and it is rarely what people want.
-Options:
+**S-9** (planned) **Backfill.** A new store in a sub-topology that has already processed records first reads its
+topic from the start, as far as the topic goes back. The other stores go on meanwhile. When it has caught up
+with the task, it becomes a normal store.
 
-- (a) Keep it, with the warning. This is what we build now.
-- (b) **Backfill:** new stores first read the topic from the start on their own, up to the position of the task,
-  then join in. Their output during that time is either sent or not, which the user has to say.
+During the backfill, nothing is sent. At its end, `to(..)` writes the current value of every key once, as if all
+of them had changed. `changes()` and `process` start to send with the first new record.
+
+*Why:* people expect the numbers of a new table to be complete. In Kafka Streams they silently begin with the
+deployment. Results of the past are not sent one by one, because whoever reads the topic would take them for new
+events.
+
+**S-14** (building) Until S-9 is built, a new store only sees records from now on, and a warning says so.
 
 ## Reading from outside
 

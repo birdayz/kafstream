@@ -15,13 +15,25 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [08 Outputs](08-outputs.md) | Topics, Iceberg tables, other systems | partly |
 | [09 Operations](09-operations.md) | Starting, scaling, the command line, the agent skill | partly |
 | [10 Performance](10-performance.md) | Budgets, how we measure, what comes next | partly |
+| [12 Correctness](12-correctness.md) | Proofs, simulation, and what each part has to guarantee | partly |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
+
+## Priorities
+
+1. **Correctness.** Nothing trumps it. State machines are proven before they are built, and the whole system
+   runs in deterministic simulation. See [12](12-correctness.md).
+2. **Performance and developer experience**, side by side.
+
+## Order of work
+
+API, simulation, time and windows, joins, Iceberg outputs, one redo object per instance.
 
 ## Rules
 
 Each rule has an ID that never changes, and a status:
 
 - **done**: built, and the test or proof behind it is named. If there is none, it says `No test:` and why.
+- **unproven**: built and tested, but the proof that [12](12-correctness.md) requires is missing.
 - **building**: specified, and the code is being written.
 - **planned**: specified, no code yet.
 - **open**: not decided. The text says what the options are.
@@ -32,8 +44,9 @@ It cannot tell whether a test really checks its rule, so look at that in reviews
 ## How to change something
 
 1. Change the rule here, or add one. Say why, if it is not obvious.
-2. Write the test, then the code.
-3. Set the status. Spec, test and code go into the same commit.
+2. If it is about a state machine: the model and the proof (V-1).
+3. Write the test, then the code.
+4. Set the status. Spec, test and code go into the same commit.
 
 The reasons are part of the spec, under "Why". Measurements are in [BENCHMARKS.md](../../BENCHMARKS.md), proofs
 in [proofs](../../proofs/README.md).

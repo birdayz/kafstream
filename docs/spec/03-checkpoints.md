@@ -53,7 +53,9 @@ drop committed state. `Task.lean::other_order_loses_state` is the proof,
 **C-8** (planned) All tasks of an instance write their redo records into one object per checkpoint interval. The
 offset metadata of a task names the object and the range in it.
 
-**C-9** (planned) An object is deleted when all tasks in it have applied their changes.
+**C-9** (planned) An object is deleted when all tasks in it have applied its changes durably. A task may have
+moved in the meantime, so what counts is what its database says, not what the instance remembers that wrote the
+object.
 
 **C-10** (planned) Rules C-1 to C-7 hold as before. SlateDB does not protect these objects against an old owner,
 and does not have to: an object counts only if a committed offset names it, and C-6 takes the right to commit

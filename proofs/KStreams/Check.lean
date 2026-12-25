@@ -1,4 +1,6 @@
 import KStreams.Example
+import KStreams.Time
+import KStreams.Join
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -39,5 +41,27 @@ namespace KStreams
 #guard_msgs in #print axioms Example.app_correct
 /-- info: 'KStreams.Example.app_can_finish' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Example.app_can_finish
+/-- info: 'KStreams.Time.not_late_because_of_others' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.not_late_because_of_others
+/-- info: 'KStreams.Time.other_order_makes_records_late' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.other_order_makes_records_late
+/-- info: 'KStreams.Time.time_moves_on' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.time_moves_on
+/-- info: 'KStreams.Time.not_late_because_of_quiet' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.not_late_because_of_quiet
+/-- info: 'KStreams.Time.own_clock_makes_records_late' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Time.own_clock_makes_records_late
+/-- info: 'KStreams.Join.complete' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Join.complete
+/-- info: 'KStreams.Join.mem_pairs' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Join.mem_pairs
+/-- info: 'KStreams.Join.other_lateness_loses_pairs' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Join.other_lateness_loses_pairs
+/-- info: 'KStreams.owner_state' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms owner_state
+/-- info: 'KStreams.output_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms output_correct
+/-- info: 'KStreams.total_of_other_partition' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms total_of_other_partition
 
 end KStreams

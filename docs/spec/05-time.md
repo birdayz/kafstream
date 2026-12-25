@@ -19,17 +19,32 @@ windows, joins and alarms refer to it.
 **T-2** (planned) Each source partition has a time: the highest timestamp of its records so far, but never later
 than the real clock. The time of the task is the lowest of its partitions.
 
-**T-3** (planned) If a task has read a partition to its end, and nothing has arrived for `idle_after` (default
-30 s), the time of that partition follows the real clock, `idle_after` behind it. So windows close in quiet
-times too. With `idle_after: None` it stands still.
+**T-3** (planned) For topics from outside: if a task has read a partition to its end, the time of that partition
+goes to the moment when the task has last **sent a question** to the broker that was answered with "nothing
+new", minus `idle_after` (default 30 s). So windows close in quiet times too. With `idle_after: None` it stands
+still.
 
-**T-4** (planned) A partition of a repartition topic has the lowest time of all tasks that write to that topic.
-It counts from the moment when everything is read that those tasks had written by then. So a record is never
-late only because another partition was faster.
+A record that reaches Kafka at most `idle_after` plus the grace period after its timestamp is therefore never
+late because of this, even if the task hangs or is cut off from the broker. Proven by
+`Time.lean::not_late_because_of_quiet`.
+
+*Why not simply the real clock:* a task that is cut off for ten minutes would skip everything that was written
+meanwhile. `Time.lean::own_clock_makes_records_late` shows it.
+
+**T-4** (planned) For topics that the application writes itself: the time of a partition is the lowest time of
+all tasks that write to the topic. It counts from the moment when everything is read that those tasks had
+written by then. T-3 does not apply, because a topic can be quiet only because a task before it is behind.
+
+So a record that is not late for the task that wrote it is not late for the task that reads it, whatever the
+other tasks do. Proven by `Time.lean::not_late_because_of_others`, `Time.lean::time_moves_on`.
 
 *How:* each task writes its time next to its checkpoint number, into the metadata of its committed offsets. An
-instance reads those of all writing tasks with one request per interval, then the end offsets of its own
-partitions. When a task has reached that offset, the time counts. This costs no extra records.
+instance reads those of all writing tasks with one request per interval. **Then** it asks for the ends of its
+own partitions, including records of transactions that are still running. When a task has read up to there, the
+time counts. This costs no extra records.
+
+*Why this order:* the other way round, a record can be written and committed between the two questions, and the
+time then skips it. `Time.lean::other_order_makes_records_late` shows it.
 
 **T-5** (planned) A task without new input commits its time every `idle_after`, so that the tasks behind it move
 on. That is a small Kafka transaction and no write to object storage.

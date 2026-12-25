@@ -1,10 +1,15 @@
 # Working on kstreams-rs
 
+- **Correctness first.** Nothing trumps it, not even performance or developer experience, which come right after
+  it and side by side.
 - **Specification first.** All design is in [docs/spec](docs/spec/README.md). Before you change behaviour or add
-  something, write or change the rule there, then the test, then the code. All three go into one commit. Do not
-  put design decisions only into code, commit messages or other documents.
-- If something is not specified, ask or propose a rule. Do not decide it silently in code.
-- `python3 dev/check-spec.py` has to pass.
-- Changes of the checkpoint protocol also need the Lean model in `proofs/`, before the code.
+  something, write or change the rule there. Do not put design decisions only into code, commit messages or
+  other documents. If something is not specified, propose a rule. Do not decide it silently in code.
+- **Then the proof.** State machines and protocols get a Lean model and a proof of their invariants before they
+  are built. See [12 Correctness](docs/spec/12-correctness.md), which lists them.
+- **Then the test, then the code.** Spec, proof, test and code go into one commit.
+- Code gets time, randomness, threads and connections only through the simulated world (rule V-10). Never call
+  the clock or start a thread directly.
+- `python3 dev/check-spec.py` and `cd proofs && lake build` have to pass.
 - Changes of the processing path need `dev/bench.sh` before and after (rule P-1).
-- Developer experience is a goal in itself. Read the principles at the start of [02 API](docs/spec/02-api.md).
+- Read the principles at the start of [02 API](docs/spec/02-api.md).

@@ -8,7 +8,7 @@ Checked by `records.rs::kafka_protocol_reads_our_batches`.
 
 *Why:* 12 ns per record instead of about 80 ns.
 
-**K-2** (done) Records of aborted transactions are not returned.
+**K-2** (unproven) Records of aborted transactions are not returned.
 Checked by `records.rs::aborted_transactions_are_hidden`.
 
 **K-3** (done) Data that is malformed or corrupted is an error, never a panic.

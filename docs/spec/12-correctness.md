@@ -1,0 +1,155 @@
+# 12 Correctness
+
+Nothing trumps correctness. A wrong number that looks right is worse than no number, and in a stream processor
+nobody notices it. So we do not rely on being careful:
+
+| | What it shows | What it cannot show |
+|---|---|---|
+| **Proof** (Lean) | The design is right, for any number of tasks, crashes and records | Whether the code follows it |
+| **Simulation** (DST) | The code does the right thing, in as many histories as we can afford, with all kinds of faults | Anything about histories that did not come up |
+| **Real systems** | What we assume about Kafka, S3 and catalogs is true | Rare cases |
+
+Together they also give freedom: whoever changes the engine completely knows within minutes whether it is still
+right.
+
+## Proofs
+
+**V-1** (done) The order is: rule, model and proof, test, code. A state machine without a proof is not merged.
+No test: this is how we work, see `AGENTS.md`.
+
+**V-2** (planned) Every state machine in the table below has a model in `proofs/`, and proofs of what it
+guarantees: in every state that can be reached, for any number of everything. `Check.lean` fails if a proof is
+incomplete.
+
+**V-3** (planned) If a design depends on an order or a condition, the model also shows what goes wrong without
+it. This keeps people from "simplifying" it, and shows that the model can fail at all.
+
+**V-4** (planned) There are no dead ends: from every state that can be reached, the work can be completed.
+
+**V-5** (planned) What proofs assume about other systems is listed below, and tested against the real ones.
+
+*Why Lean and not TLA+:* TLC tries all histories of a small case, with two tasks and three records. Lean proves
+it for all cases, and the data is part of it: that a total is right, not only that a step has happened. One tool
+for all means the proofs build on each other. What TLA+ is good at, finding a mistake in a new idea within
+minutes, is what the simulation does with the real code. A sketch in TLA+ is welcome, but does not replace the
+proof.
+
+### State machines
+
+| State machine | Rules | What is proven | Proof |
+|---|---|---|---|
+| Checkpoint and takeover | C-1 to C-7 | Exactly once; no state is lost; readers see committed state; no dead ends | done |
+| Topology | M-4 to M-8 | Nothing is lost or duplicated between tasks; the result does not depend on timing | done |
+| Aggregation | A-18, A-19 | Totals are right, in the state and in the topic, for both ways to send | done |
+| Cache of the state | S-3 | Entries that were dropped come back with the same value | done |
+| Time of written topics | T-4 | Nobody makes others late; time moves on | done |
+| Time of quiet topics | T-3 | Silence makes nothing late | done |
+| Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
+| Tasks with several sources | M-7, T-6 | Exactly once with several positions; no source waits forever | missing, needed for `merge` |
+| Iceberg sink of today | O-3 to O-5 | Each row once; one row per key; the index matches the table | **missing, the code exists** |
+| Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
+| Windows | W-5 to W-10 | Each window has the records that are not late, closes once, and is final | missing |
+| Alarms | T-8 to T-11 | Each rings once and in order | missing |
+| Table joins | J-3 to J-8 | The result is the function of both sides | missing |
+| Iceberg from all tasks | O-6 to O-13 | One commit decides about everything; tables change together; no file is lost or used twice | missing |
+| One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | missing |
+| Preload while processing | S-5 | No old value overwrites a new one | missing |
+| Backfill | S-9 | The store ends up as if it had always been there | missing |
+| Producer retries | K-8 | No record twice, none out of order | missing |
+| Encoding of keys | A-6 | Different keys have different encodings, in the same order | missing |
+
+### Assumptions
+
+| | About | Assumption |
+|---|---|---|
+| V-A1 | Kafka | Output, offsets and metadata of a transaction are committed together, and only for the newest producer of a transactional ID |
+| V-A2 | Kafka | If committed offsets are visible, the end of each partition, asked for afterwards, is behind all records of that transaction |
+| V-A3 | Kafka | The answer "nothing new" covers everything that was acknowledged before the question was sent |
+| V-A4 | SlateDB | Only the newest writer makes anything durable, and writes become durable in their order |
+| V-A5 | Object storage | What was written can be read right away. "Create if it does not exist" has one winner |
+| V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
+
+## Deterministic simulation
+
+The whole system runs in one process and on one thread: several instances of an application, a Kafka cluster,
+object storage and a catalog. Time is simulated, so an hour takes seconds. Every decision that chance makes
+comes from one seed: which task runs next, how long a request takes, what fails. **The same seed gives the same
+run, step by step.** A bug that comes up once in a million runs can be repeated as often as needed.
+
+### Architecture
+
+**V-10** (planned) Code gets everything that is not a pure function through a **world**: time, randomness, tasks
+and threads, connections and object storage. In production, that is the operating system. `clippy` rejects code
+that takes a shortcut, such as `Instant::now`, `thread::spawn`, or hash maps with a random order.
+
+**V-11** (planned) This costs nothing that can be measured in production. The world is asked per chunk of
+records, never per record.
+
+**V-12** (planned) As much as possible is the real code: our tasks, our Kafka client with the real protocol on
+simulated connections, and SlateDB. Only what is on the other side of a connection is simulated.
+
+**V-13** (planned) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves
+like them where it matters, and V-A1 to V-A3 are tested on the real ones. The same goes for object storage and
+the catalog.
+
+*Why our own simulated Kafka:* there is none that can do transactions, groups and faults inside of a simulation.
+It only needs what our client uses.
+
+### Faults
+
+**V-14** (planned) All of these happen, alone and together:
+
+- Instances crash at any point where they wait, hang for any time and continue, start again, and are joined by
+  others.
+- Requests are slow, get lost, or **succeed although the answer gets lost**. Connections break. Parts of the
+  network cannot reach each other.
+- Brokers elect new leaders, and coordinators move. Transactions time out.
+- Object storage fails, throttles, and is slow for single requests.
+- Clocks of instances differ, and jump.
+- Input is late, out of order, malformed, without keys, or from the future.
+
+### What is checked
+
+**V-15** (planned) The committed output, the state and all tables are what a simple reference computes from the
+same input: one loop, no tasks, no crashes. Time, lateness and closing of windows are checked against the time
+that the tasks have committed.
+
+**V-16** (planned) Invariants are checked during the run, not only at the end: whatever a reader sees at any
+moment is a state that was committed.
+
+**V-17** (planned) When the faults end, everything is processed within a bounded simulated time. So nothing
+hangs.
+
+**V-18** (planned) Tasks record the steps of their protocols, with the names of the Lean model. A checker that
+is compiled from the model accepts every recorded run, or shows the first step that the model does not allow.
+This connects the proofs to the code.
+
+**V-19** (planned) Topologies, data and settings are random too, within what is supported. So combinations come
+up that nobody has thought of, such as a session window behind a join with a cache of three entries.
+
+**V-20** (planned) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6)
+or the wrong question about the end of a partition (T-4). The simulation has to find each of them.
+
+**V-21** (planned) State that older versions have written is part of the repository. The current version
+continues with it. The same for a mix of versions during an update.
+
+### Using it
+
+**V-22** (planned) `cargo test -p simulation` runs 1,000 seeds, in a few minutes. `dev/simulate.sh` goes on
+until it finds something. A failure prints the seed, and the shortest list of faults that still causes it.
+
+**V-23** (planned) Each seed runs twice from time to time, and both runs have to be the same, step by step.
+Otherwise something bypasses the world, and that is a bug too.
+
+**V-24** (planned) Users can do this as well: `kstreams::simulation` runs *their* topology with faults, and
+compares it with `TestDriver`.
+
+### What it does not find
+
+The simulation has one thread. Rust excludes data races in safe code, but not deadlocks between threads or
+mistakes in lock-free code. So we have little of both, and the tests with real processes stay
+(`crates/orders/tests/crash.rs`).
+
+*Does it work with our dependencies?* Yes. SlateDB takes the clock and the seed from outside, and is tested like
+this by its authors. In an experiment, runs with the same seed did the same 764 storage operations at the same
+times, down to the file names, and 18 simulated seconds took about 0.1 s.

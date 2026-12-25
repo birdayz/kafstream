@@ -1,7 +1,7 @@
 # 02 API
 
-The best developer experience of any stream processing library is a goal in itself. These principles decide in
-case of doubt:
+The best developer experience of any stream processing library is a goal in itself. Only correctness comes
+before it. These principles decide in case of doubt:
 
 1. **If you know `Iterator`, you know this.** Same names, same signatures, values are moved.
 2. **Your types, everywhere.** No wrappers, no serializers as arguments, no `Any`.

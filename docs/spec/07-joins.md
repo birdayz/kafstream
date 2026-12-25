@@ -49,8 +49,12 @@ views.join_within(clicks, Duration::from_mins(10), |view, click| ..)
 **J-9** (planned) Every pair with the same key whose times are at most that far apart is joined, once. The
 result has the later time of both, and no headers.
 
-**J-10** (planned) A record is kept until the time of the task is past its own time plus the duration plus the
-grace period (W-5). Older records are late (W-6).
+**J-10** (planned) A record is late if the time of the task is more than the grace period (W-5) past its
+timestamp. Late records are not joined (W-6). Others are kept until the time is past their timestamp plus the
+duration plus the grace period, so no pair is lost. Proven by `Join.lean::complete`, `Join.lean::mem_pairs`.
+
+*Why two limits:* a record that is accepted until it would be forgotten may have partners that are already gone.
+`Join.lean::other_lateness_loses_pairs` shows it.
 
 **J-11** (planned) `left_join_within` and `outer_join_within` also send records without a partner, once, when it
 is certain that none will come.

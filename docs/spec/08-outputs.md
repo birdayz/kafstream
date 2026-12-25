@@ -25,15 +25,15 @@ the source.
 
 A sink of its own reads a topic and writes it to a table. One task per table reads all partitions.
 
-**O-3** (done) Each record of the topic is in the table once. The offsets are a property of the table, set in
-the same commit as the data. So the table itself knows what it has.
+**O-3** (unproven) Each record of the topic is in the table once. The offsets are a property of the table, set
+in the same commit as the data. So the table itself knows what it has.
 Checked by `iceberg.rs::upserts_survive_crashes`.
 
-**O-4** (done) With `upsert()` the table has one row per key. Old rows are removed with deletion vectors (format
-v3), so readers have no extra work.
+**O-4** (unproven) With `upsert()` the table has one row per key. Old rows are removed with deletion vectors
+(format v3), so readers have no extra work.
 Checked by `iceberg.rs::upserts_survive_crashes`.
 
-**O-5** (done) If somebody else changes the table, the sink notices and builds its index of keys again.
+**O-5** (unproven) If somebody else changes the table, the sink notices and builds its index of keys again.
 Checked by `iceberg.rs::upserts_survive_crashes`.
 
 *How:* iceberg-rust 0.11 can read deletion vectors but not commit them. So we write the manifests with the
@@ -49,8 +49,9 @@ The topic in between goes away, and tables become part of the transaction of the
 checkpoint, so they survive a crash.
 
 **O-7** (planned) A complete file is registered in the Kafka transaction of the checkpoint that has its last
-row. Only registered files get into the table. The names of files that were not registered are known, and they
-are deleted.
+row. Only registered files get into the table. Each owner of a task uses names that nobody has used before, so
+an old owner that wakes up cannot overwrite a registered file. The names are part of the checkpoint before the
+upload begins, so files that were never registered can be deleted.
 
 **O-8** (planned) One committer per application publishes the registered files of all tasks, every `interval`
 (default one minute). Its position is a property of the tables, so publishing twice has no effect.
@@ -75,6 +76,9 @@ The lag is visible in the statistics and in `kstreams show`.
 **O-14** (planned) Columns come from the value type: protobuf fields, or the fields of a struct with
 `#[derive(Json)]`. The parts of the key are columns too. Nested and repeated fields become Iceberg structs and
 lists. A new field adds a column, others are never changed or removed.
+
+**O-17** (open) If somebody else changes a table (O-5), the index of all tasks is wrong. The committer notices
+it, but how it tells the tasks, and what happens to files that are already registered, is not specified yet.
 
 **O-15** (planned) Tables can be partitioned by columns or by time.
 

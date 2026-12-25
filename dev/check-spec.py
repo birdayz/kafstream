@@ -12,6 +12,7 @@ for pattern in ("crates/**/*.rs", "proofs/KStreams/*.lean", "crates/**/LICENSE*"
     for path in root.glob(pattern):
         files.setdefault(path.name, []).append(path.read_text())
 
+axioms = files["Check.lean"][0]
 problems, status = [], Counter()
 rules, used, untested = {}, [], []
 for path in sorted((root / "docs/spec").glob("*.md")):
@@ -28,11 +29,11 @@ for path in sorted((root / "docs/spec").glob("*.md")):
             problems.append(f"{path.name}: {name} is used twice")
         rules[name] = state
         status[state] += 1
-        if state not in ("done", "building", "planned", "open"):
+        if state not in ("done", "unproven", "building", "planned", "open"):
             problems.append(f"{path.name}: {name} has the unknown status {state}")
-        checked = re.search(r"Checked by ([^\n]*(?:\n(?!\n)[^\n]*)*)", block)
-        names = re.findall(r"`([^`]+)`", checked[1]) if checked else []
-        if state == "done" and not names:
+        checked = re.findall(r"(?:Checked|Proven) by ([^\n]*(?:\n(?!\n)[^\n]*)*)", block)
+        names = re.findall(r"`([^`]+)`", " ".join(checked))
+        if state in ("done", "unproven") and not names:
             if "\nNo test: " in block:
                 untested.append(name)
             else:
@@ -43,6 +44,8 @@ for path in sorted((root / "docs/spec").glob("*.md")):
             defines = re.compile(rf"\b(?:fn|theorem) {re.escape(item)}\b")
             if not found or item and not any(defines.search(t) for t in found):
                 problems.append(f"{path.name}: {name} names {ref}, which does not exist")
+            elif file.endswith(".lean") and not re.search(rf"print axioms \S*\b{re.escape(item)}\b", axioms):
+                problems.append(f"{path.name}: {name} names {ref}, which is not in Check.lean")
 problems += [f"{file}: {name} does not exist" for file, name in used if name not in rules]
 
 print(", ".join(f"{n} {s}" for s, n in status.most_common()), "rules")
