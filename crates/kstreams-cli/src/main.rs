@@ -11,10 +11,9 @@ use futures::{StreamExt, TryStreamExt};
 use kafka_client::Client;
 use kafka_client::client::LATEST;
 use kstreams::layout::{AppInfo, Layout, SubInfo, open_store};
-use kstreams::state::{self, FIRST_STORE, store_key};
+use kstreams::state::{FIRST_STORE, Reader};
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
 use serde_json::{Map, Value};
-use slatedb::DbReader;
 use slatedb::object_store::ObjectStore;
 
 #[derive(Parser)]
@@ -96,7 +95,7 @@ async fn main() -> Result<()> {
             let partition =
                 kstreams::partition_for(key.as_bytes(), s.sub.partitions as usize) as i32;
             let db = s.reader(partition).await?;
-            let value = db.get(store_key(s.id, key.as_bytes())).await?;
+            let value = db.get(s.id, key.as_bytes()).await?;
             let value =
                 value.with_context(|| format!("no key {key:?} in partition {partition}"))?;
             println!("{}", serde_json::to_string_pretty(&s.decode(&value)?)?);
@@ -170,10 +169,7 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
         let epochs: Vec<Option<u64>> = futures::stream::iter(0..sub.partitions)
             .map(|p| {
                 let (store, path) = (store.clone(), Layout::new(app).task_db(&sub.name, p));
-                async move {
-                    let db = state::open_reader(&path, store).await.ok()?;
-                    state::applied_epoch(&db).await.ok()
-                }
+                async move { Some(Reader::open(&path, store).await.ok()?.epoch()) }
             })
             .buffered(16)
             .collect()
@@ -253,9 +249,9 @@ impl Store {
         })
     }
 
-    async fn reader(&self, partition: i32) -> Result<DbReader> {
+    async fn reader(&self, partition: i32) -> Result<Reader> {
         let path = self.layout.task_db(&self.sub.name, partition);
-        let reader = state::open_reader(&path, self.objects.clone()).await;
+        let reader = Reader::open(&path, self.objects.clone()).await;
         reader.with_context(|| format!("no state for partition {partition} yet"))
     }
 
@@ -318,12 +314,10 @@ impl Store {
         let Ok(db) = self.reader(partition).await else {
             return Ok(Vec::new());
         };
-        let mut it = db
-            .scan_prefix(store_key(self.id, prefix.as_bytes()), ..)
-            .await?;
+        let mut scan = db.scan(self.id, prefix.as_bytes()).await?;
         let mut rows: Vec<Row> = Vec::new();
-        while let Some(kv) = it.next().await? {
-            rows.push((partition, key_text(&kv.key[1..]), self.decode(&kv.value)?));
+        while let Some((key, value)) = scan.next().await? {
+            rows.push((partition, key_text(&key), self.decode(&value)?));
             match top {
                 None if limit > 0 && rows.len() >= limit => break,
                 Some(field) if limit > 0 && rows.len() >= 2 * limit.max(1000) => {

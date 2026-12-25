@@ -54,8 +54,17 @@ impl Test {
 
     fn run(&self, args: &[&str]) -> Command {
         let mut c = self.orders(&["run", "--topic", &self.topic(), "--output", &self.output()]);
-        c.args(["--app", &self.name, "--emit", "every", "--interval", "200"])
-            .args(args);
+        c.args([
+            "--app",
+            &self.name,
+            "--emit",
+            "every",
+            "--interval",
+            "200",
+            "--apply-every",
+            "3",
+        ])
+        .args(args);
         if self.rekey {
             c.arg("--rekey");
         }

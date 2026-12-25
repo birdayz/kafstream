@@ -107,6 +107,9 @@ struct Run {
     /// Checkpoint interval in milliseconds.
     #[arg(long, default_value_t = 1000)]
     interval: u64,
+    /// Checkpoints between two times that the changes are written to the actual keys.
+    #[arg(long, default_value_t = 10)]
+    apply_every: u64,
     /// Entries that each task keeps in memory.
     #[arg(long, default_value_t = 1_000_000)]
     cached: usize,
@@ -325,6 +328,7 @@ fn usage() -> (f64, u64) {
 async fn run(brokers: &str, args: Run) -> Result<()> {
     let mut config = Config::new(brokers);
     config.checkpoint_interval = Duration::from_millis(args.interval);
+    config.apply_every = args.apply_every;
     config.cached_entries = args.cached;
     config.instance_id = args.instance.clone();
     let latency = Latency {
@@ -409,8 +413,8 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
     );
     println!("memory             {rss} MiB peak");
     println!(
-        "state              {} keys written, {} loaded",
-        s.changed_keys, s.loaded
+        "state              {} changes, {} keys written, {} loaded",
+        s.changed_keys, s.applied_keys, s.loaded
     );
     let q = |h: &kstreams::Histogram| {
         format!(

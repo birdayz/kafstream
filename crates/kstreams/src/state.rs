@@ -1,25 +1,29 @@
 //! The database of a task, and how it stays in step with Kafka.
 //!
-//! A checkpoint has three steps:
+//! A checkpoint has two steps:
 //!
 //! 1. [`TaskDb::stage`] writes all changes to the database as one redo record.
 //! 2. The Kafka transaction commits output and input offsets, and the number of the checkpoint.
-//! 3. [`TaskDb::apply`] writes the changes to the actual keys and removes the redo record.
 //!
-//! After a crash, [`TaskDb::recover`] looks at what Kafka has committed. If the redo record belongs to
-//! a committed checkpoint it is applied, otherwise it is dropped. The actual keys only ever contain
-//! committed state, so anyone can read them at any time.
+//! Every few checkpoints, [`TaskDb::apply`] writes the changes to the actual keys and removes the redo
+//! records. A key that changed in each checkpoint is written only once then.
+//!
+//! After a crash, [`TaskDb::recover`] looks at what Kafka has committed. It applies the redo records of
+//! committed checkpoints and drops the others. So the actual keys only ever contain committed state.
+//! A [`Reader`] sees them together with the redo records that are known to be committed.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use slatedb::config::{CompactorOptions, Settings};
+use parking_lot::Mutex;
+use slatedb::config::{CompactorOptions, DbReaderOptions, Settings};
 use slatedb::db_cache::DbCache;
 use slatedb::object_store::ObjectStore;
-use slatedb::{CompactorBuilder, Db, DbReader, DbReaderMode, WriteBatch};
+use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
 use tokio::runtime::Handle;
 
 use crate::Result;
@@ -30,6 +34,7 @@ const META: u8 = 0;
 pub const FIRST_STORE: u8 = 1;
 
 const APPLIED: &[u8] = &[META, b'a'];
+const COMMITTED: &[u8] = &[META, b'c'];
 const REDO: &[u8] = &[META, b'r'];
 const REDO_CHUNK: usize = 1 << 20;
 
@@ -137,8 +142,13 @@ impl FrozenChanges {
         })
     }
 
-    fn chunks(&self) -> u32 {
-        self.buf.len().div_ceil(REDO_CHUNK) as u32
+    fn write(&self, batch: &mut WriteBatch) {
+        for (key, value) in self.iter() {
+            match value {
+                Some(value) => batch.put_bytes(key, value),
+                None => batch.delete(key),
+            }
+        }
     }
 }
 
@@ -153,6 +163,8 @@ pub struct DbOptions {
 #[derive(Clone)]
 pub struct TaskDb {
     db: Db,
+    /// Keys of the redo records that are not applied yet.
+    redo: Arc<Mutex<Vec<Bytes>>>,
 }
 
 impl TaskDb {
@@ -175,78 +187,90 @@ impl TaskDb {
             .with_db_cache(options.block_cache, options.block_cache_id)
             .build()
             .await?;
-        Ok(TaskDb { db })
+        Ok(TaskDb {
+            db,
+            redo: Arc::default(),
+        })
     }
 
     /// Brings the database to the checkpoint that Kafka has committed, 0 for none.
     pub async fn recover(&self, committed: u64) -> Result<Recovered> {
-        let applied = match self.db.get(APPLIED).await? {
-            Some(mut v) if v.len() == 8 => v.get_u64(),
-            Some(_) => bail!("unreadable checkpoint number"),
-            None => 0,
+        let applied = number(self.db.get(APPLIED).await?)?;
+        let mut result = Recovered {
+            applied: 0,
+            dropped: 0,
         };
-        let mut redo = BytesMut::new();
-        let mut keys = Vec::new();
-        let mut it = self.db.scan_prefix(REDO, ..).await?;
-        while let Some(kv) = it.next().await? {
-            if kv.key.slice(REDO.len()..).get_u64() == committed {
-                redo.extend_from_slice(&kv.value);
+        let mut records = read_redo(self.db.scan_prefix(REDO, ..).await?).await?;
+        let uncommitted = records.split_off(&(committed + 1));
+        let mut batch = WriteBatch::new();
+        for (epoch, record) in &records {
+            if *epoch != applied + result.applied + 1 {
+                break;
             }
-            keys.push(kv.key);
+            FrozenChanges::decode(record.data.clone())?.write(&mut batch);
+            result.applied += 1;
         }
-        if applied == committed {
-            if !keys.is_empty() {
-                let mut batch = WriteBatch::new();
-                keys.iter().for_each(|k| batch.delete(k));
-                self.db.write(batch).await?;
-                return Ok(Recovered::Dropped);
-            }
-            return Ok(Recovered::Clean);
-        }
-        if applied + 1 != committed || keys.is_empty() {
+        if applied + result.applied != committed || result.applied < records.len() as u64 {
             bail!(
-                "state is at checkpoint {applied} but Kafka has committed {committed}: one of them \
-                 was changed or deleted from outside"
+                "the state is at checkpoint {} but Kafka has committed {committed}: one of them was \
+                 changed or deleted from outside",
+                applied + result.applied
             );
         }
-        self.apply(committed, &FrozenChanges::decode(redo.freeze())?)
-            .await?;
-        Ok(Recovered::Applied)
+        result.dropped = uncommitted.len() as u64;
+        if result.applied + result.dropped > 0 {
+            batch.put(APPLIED, committed.to_be_bytes());
+            batch.put(COMMITTED, committed.to_be_bytes());
+            for key in records
+                .values()
+                .chain(uncommitted.values())
+                .flat_map(|r| &r.keys)
+            {
+                batch.delete(key);
+            }
+            self.db.write(batch).await?;
+        }
+        Ok(result)
     }
 
-    /// Makes the changes durable without making them visible.
+    /// Makes the changes of a checkpoint durable. All checkpoints before it have to be committed.
     pub async fn stage(&self, epoch: u64, changes: &FrozenChanges) -> Result<()> {
         let mut batch = WriteBatch::new();
-        for i in 0..changes.chunks() {
-            let at = i as usize * REDO_CHUNK;
+        let mut keys = Vec::new();
+        // Without changes there is still an empty record: recovery has to find each checkpoint.
+        for i in 0..changes.buf.len().div_ceil(REDO_CHUNK).max(1) {
+            let at = i * REDO_CHUNK;
             let end = changes.buf.len().min(at + REDO_CHUNK);
-            batch.put_bytes(redo_key(epoch, i), changes.buf.slice(at..end));
+            let key = redo_key(epoch, i as u32);
+            batch.put_bytes(key.clone(), changes.buf.slice(at..end));
+            keys.push(key);
         }
-        if changes.is_empty() {
-            // Recovery has to find the checkpoint even if it only moved offsets.
-            batch.put_bytes(redo_key(epoch, 0), Bytes::new());
-        }
+        batch.put(COMMITTED, (epoch - 1).to_be_bytes());
         self.db.write(batch).await?;
         self.db.flush().await?;
+        self.redo.lock().extend(keys);
         Ok(())
     }
 
-    /// Makes the changes of a committed checkpoint visible. They become durable with the next
-    /// [`stage`](Self::stage) or [`flush`](Self::flush); until then the redo record covers them.
+    /// Writes the changes of all checkpoints up to `epoch` to the actual keys. The checkpoints have to
+    /// be committed. This becomes durable with the next [`stage`](Self::stage); until then the redo
+    /// records cover it.
     pub async fn apply(&self, epoch: u64, changes: &FrozenChanges) -> Result<()> {
         let mut batch = WriteBatch::new();
-        for (key, value) in changes.iter() {
-            match value {
-                Some(value) => batch.put_bytes(key, value),
-                None => batch.delete(key),
-            }
-        }
+        changes.write(&mut batch);
         batch.put(APPLIED, epoch.to_be_bytes());
-        for i in 0..changes.chunks().max(1) {
-            batch.delete(redo_key(epoch, i));
+        batch.put(COMMITTED, epoch.to_be_bytes());
+        for key in std::mem::take(&mut *self.redo.lock()) {
+            batch.delete(key);
         }
         self.db.write(batch).await?;
         Ok(())
+    }
+
+    /// Lets readers know that the last checkpoint is committed. Otherwise the next one does that.
+    pub async fn publish(&self, epoch: u64) -> Result<()> {
+        self.db.put(COMMITTED, epoch.to_be_bytes()).await?;
+        Ok(self.db.flush().await?)
     }
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
@@ -262,27 +286,145 @@ impl TaskDb {
     }
 }
 
+/// Checkpoints that were found at the start.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Recovered {
-    /// The last run ended between two checkpoints.
-    Clean,
-    /// Kafka had committed the last checkpoint, so its changes were applied.
-    Applied,
-    /// Kafka had not committed the last checkpoint, so its changes were dropped.
-    Dropped,
+pub struct Recovered {
+    pub applied: u64,
+    /// Checkpoints that Kafka had not committed.
+    pub dropped: u64,
 }
 
-/// Opens the database of a task for reading. This writes nothing and does not disturb the owner.
-pub async fn open_reader(path: &str, store: Arc<dyn ObjectStore>) -> Result<DbReader> {
-    Ok(DbReader::builder(path, store)
-        .with_reader_mode(DbReaderMode::FollowLatest)
-        .build()
-        .await?)
+fn number(value: Option<Bytes>) -> Result<u64> {
+    match value {
+        None => Ok(0),
+        Some(mut v) if v.len() == 8 => Ok(v.get_u64()),
+        Some(_) => bail!("unreadable checkpoint number"),
+    }
 }
 
-/// The last applied checkpoint.
-pub async fn applied_epoch(reader: &DbReader) -> Result<u64> {
-    Ok(reader.get(APPLIED).await?.map_or(0, |mut v| v.get_u64()))
+#[derive(Default)]
+struct RedoRecord {
+    keys: Vec<Bytes>,
+    data: Bytes,
+}
+
+/// Redo records by checkpoint.
+async fn read_redo(mut it: DbIterator) -> Result<BTreeMap<u64, RedoRecord>> {
+    let mut records: BTreeMap<u64, RedoRecord> = BTreeMap::new();
+    while let Some(kv) = it.next().await? {
+        let epoch = kv.key.slice(REDO.len()..).get_u64();
+        let record = records.entry(epoch).or_default();
+        record.data = match record.data.is_empty() {
+            true => kv.value,
+            false => [&record.data[..], &kv.value].concat().into(),
+        };
+        record.keys.push(kv.key);
+    }
+    Ok(records)
+}
+
+/// Committed state of a task, as of when it was opened. Reading writes nothing to object storage and
+/// does not disturb the owner.
+pub struct Reader {
+    db: DbReader,
+    /// Changes that are not in the actual keys yet.
+    recent: BTreeMap<Bytes, Option<Bytes>>,
+    epoch: u64,
+}
+
+impl Reader {
+    pub async fn open(path: &str, store: Arc<dyn ObjectStore>) -> Result<Self> {
+        let options = DbReaderOptions {
+            // One state for as long as the reader lives.
+            manifest_poll_interval: Duration::from_secs(24 * 3600),
+            checkpoint_lifetime: Duration::from_secs(72 * 3600),
+            ..Default::default()
+        };
+        let db = DbReader::builder(path, store)
+            .with_reader_mode(DbReaderMode::FollowLatest)
+            .with_options(options)
+            .build()
+            .await?;
+        let epoch = number(db.get(COMMITTED).await?)?;
+        let mut recent = BTreeMap::new();
+        for (_, record) in read_redo(db.scan_prefix(REDO, ..).await?)
+            .await?
+            .range(..=epoch)
+        {
+            recent.extend(FrozenChanges::decode(record.data.clone())?.iter());
+        }
+        Ok(Reader { db, recent, epoch })
+    }
+
+    /// The checkpoint that this state belongs to.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub async fn get(&self, store: u8, key: &[u8]) -> Result<Option<Bytes>> {
+        let key = store_key(store, key);
+        match self.recent.get(&key) {
+            Some(value) => Ok(value.clone()),
+            None => Ok(self.db.get(key).await?),
+        }
+    }
+
+    /// All entries of a store whose key starts with `prefix`, in the order of the keys.
+    pub async fn scan(&self, store: u8, prefix: &[u8]) -> Result<Scan<'_>> {
+        let prefix = store_key(store, prefix);
+        let recent = self.recent.range(prefix.clone()..);
+        let mut db = self.db.scan_prefix(prefix.clone(), ..).await?;
+        let next = db.next().await?.map(|kv| (kv.key, kv.value));
+        Ok(Scan {
+            db,
+            next,
+            recent: recent.peekable(),
+            prefix,
+        })
+    }
+}
+
+pub struct Scan<'a> {
+    db: DbIterator,
+    next: Option<(Bytes, Bytes)>,
+    recent: std::iter::Peekable<std::collections::btree_map::Range<'a, Bytes, Option<Bytes>>>,
+    prefix: Bytes,
+}
+
+impl Scan<'_> {
+    pub async fn next(&mut self) -> Result<Option<(Bytes, Bytes)>> {
+        loop {
+            let recent = self
+                .recent
+                .peek()
+                .filter(|(k, _)| k.starts_with(&self.prefix));
+            let (key, value) = match (&self.next, recent) {
+                (None, None) => return Ok(None),
+                (Some((k, _)), Some((r, _))) if k < r => self.advance().await?,
+                (Some(_), None) => self.advance().await?,
+                (next, Some((r, value))) => {
+                    let (same, entry) = (
+                        next.as_ref().is_some_and(|(k, _)| k == *r),
+                        ((*r).clone(), (*value).clone()),
+                    );
+                    self.recent.next();
+                    if same {
+                        self.advance().await?;
+                    }
+                    entry
+                }
+            };
+            if let Some(value) = value {
+                return Ok(Some((key.slice(1..), value)));
+            }
+        }
+    }
+
+    async fn advance(&mut self) -> Result<(Bytes, Option<Bytes>)> {
+        let next = self.db.next().await?.map(|kv| (kv.key, kv.value));
+        let (key, value) = std::mem::replace(&mut self.next, next).context("at the end")?;
+        Ok((key, Some(value)))
+    }
 }
 
 #[cfg(test)]
@@ -317,45 +459,64 @@ mod tests {
         Some(prost::Message::decode(v).unwrap())
     }
 
-    /// Stops at every point of a checkpoint and starts again from what is in the object store.
+    fn recovered(applied: u64, dropped: u64) -> Recovered {
+        Recovered { applied, dropped }
+    }
+
+    /// Stops at every point and starts again from what is in the object store.
     #[tokio::test]
     async fn recovers_from_a_crash_at_any_point() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let db = open(&store).await;
-        assert_eq!(db.recover(0).await.unwrap(), Recovered::Clean);
+        assert_eq!(db.recover(0).await.unwrap(), recovered(0, 0));
         let one = changes(&[("a", Some(1)), ("b", Some(1))]);
         db.stage(1, &one).await.unwrap();
-        assert_eq!(value(&db, "a").await, None); // staged is not visible
 
         // Crash before Kafka committed.
         let db = open(&store).await;
-        assert_eq!(db.recover(0).await.unwrap(), Recovered::Dropped);
+        assert_eq!(db.recover(0).await.unwrap(), recovered(0, 1));
         assert_eq!(value(&db, "a").await, None);
         db.stage(1, &one).await.unwrap();
 
-        // Crash after Kafka committed, before the changes were applied.
+        // Crash after Kafka committed.
         let db = open(&store).await;
-        assert_eq!(db.recover(1).await.unwrap(), Recovered::Applied);
+        assert_eq!(db.recover(1).await.unwrap(), recovered(1, 0));
         assert_eq!(value(&db, "a").await, Some(1));
 
-        // Crash after they were applied, but before that was durable.
-        let two = changes(&[("a", Some(2)), ("b", None)]);
-        db.stage(2, &two).await.unwrap();
-        db.apply(2, &two).await.unwrap();
+        // Several checkpoints that are not applied, the last one not committed.
+        db.stage(2, &changes(&[("a", Some(2)), ("b", None)]))
+            .await
+            .unwrap();
+        db.stage(3, &changes(&[("a", Some(3))])).await.unwrap();
+        db.stage(4, &changes(&[])).await.unwrap();
+        db.stage(5, &changes(&[("a", Some(5))])).await.unwrap();
         let db = open(&store).await;
-        assert_eq!(db.recover(2).await.unwrap(), Recovered::Applied);
+        assert_eq!(db.recover(4).await.unwrap(), recovered(3, 1));
         assert_eq!(
             (value(&db, "a").await, value(&db, "b").await),
-            (Some(2), None)
+            (Some(3), None)
         );
 
-        // Checkpoint without changes, then a clean end.
-        db.stage(3, &changes(&[])).await.unwrap();
+        // Crash after changes were applied, but before that was durable.
+        db.stage(5, &changes(&[("a", Some(6))])).await.unwrap();
+        db.stage(6, &changes(&[("b", Some(6))])).await.unwrap();
+        db.apply(6, &changes(&[("a", Some(6)), ("b", Some(6))]))
+            .await
+            .unwrap();
         let db = open(&store).await;
-        assert_eq!(db.recover(3).await.unwrap(), Recovered::Applied);
+        assert_eq!(db.recover(6).await.unwrap(), recovered(2, 0));
+        assert_eq!(
+            (value(&db, "a").await, value(&db, "b").await),
+            (Some(6), Some(6))
+        );
+
+        // A clean end.
         db.close().await.unwrap();
         let db = open(&store).await;
-        assert_eq!(db.recover(3).await.unwrap(), Recovered::Clean);
+        assert_eq!(db.recover(6).await.unwrap(), recovered(0, 0));
+        // Offsets that were deleted or moved from outside.
+        assert!(db.recover(5).await.is_err());
+        assert!(db.recover(0).await.is_err());
         assert!(db.recover(7).await.is_err());
     }
 
@@ -366,7 +527,7 @@ mod tests {
         old.stage(1, &changes(&[("a", Some(1))])).await.unwrap();
         let new = open(&store).await;
         assert!(old.stage(2, &changes(&[("a", Some(2))])).await.is_err());
-        assert_eq!(new.recover(1).await.unwrap(), Recovered::Applied);
+        assert_eq!(new.recover(1).await.unwrap(), recovered(1, 0));
         assert_eq!(value(&new, "a").await, Some(1));
     }
 
@@ -380,10 +541,62 @@ mod tests {
             .map(|k| (k.as_str(), Some(k.len() as u64)))
             .collect();
         let c = changes(&all);
-        assert!(c.chunks() > 2);
+        assert!(c.buf.len() > 2 * REDO_CHUNK);
         db.stage(1, &c).await.unwrap();
         let db = open(&store).await;
-        assert_eq!(db.recover(1).await.unwrap(), Recovered::Applied);
+        assert_eq!(db.recover(1).await.unwrap(), recovered(1, 0));
         assert_eq!(value(&db, &keys[59_999]).await, Some(34));
+    }
+
+    async fn read(store: &Arc<dyn ObjectStore>) -> (u64, Vec<(String, u64)>) {
+        let reader = Reader::open("db", store.clone()).await.unwrap();
+        let mut scan = reader.scan(FIRST_STORE, b"").await.unwrap();
+        let mut out = Vec::new();
+        while let Some((k, v)) = scan.next().await.unwrap() {
+            assert_eq!(
+                reader.get(FIRST_STORE, &k).await.unwrap().as_ref(),
+                Some(&v)
+            );
+            out.push((
+                String::from_utf8(k.to_vec()).unwrap(),
+                prost::Message::decode(v).unwrap(),
+            ));
+        }
+        (reader.epoch(), out)
+    }
+
+    #[tokio::test]
+    async fn readers_see_committed_state_only() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&store).await;
+        let rows = |r: &[(&str, u64)]| {
+            r.iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect::<Vec<_>>()
+        };
+        let one = changes(&[("a", Some(1)), ("c", Some(1)), ("d", Some(1))]);
+        db.stage(1, &one).await.unwrap();
+        assert_eq!(read(&store).await, (0, vec![]));
+        db.apply(1, &one).await.unwrap();
+        // Checkpoint 2 has rows before, between and after the others, replaces one and deletes one.
+        let two = [
+            ("0", Some(2)),
+            ("b", Some(2)),
+            ("c", None),
+            ("d", Some(2)),
+            ("e", Some(2)),
+        ];
+        db.stage(2, &changes(&two)).await.unwrap();
+        assert_eq!(
+            read(&store).await,
+            (1, rows(&[("a", 1), ("c", 1), ("d", 1)]))
+        );
+        // The next checkpoint tells that this one is committed.
+        db.stage(3, &changes(&[("a", Some(3))])).await.unwrap();
+        let want = rows(&[("0", 2), ("a", 1), ("b", 2), ("d", 2), ("e", 2)]);
+        assert_eq!(read(&store).await, (2, want));
+        db.publish(3).await.unwrap();
+        let want = rows(&[("0", 2), ("a", 3), ("b", 2), ("d", 2), ("e", 2)]);
+        assert_eq!(read(&store).await, (3, want));
     }
 }

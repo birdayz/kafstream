@@ -1,22 +1,31 @@
 //! Typed state, held in memory and written to the task's database at each checkpoint.
 
+use std::hash::BuildHasher;
+
 use bytes::{BufMut, Bytes, BytesMut};
-use indexmap::IndexMap;
+use hashbrown::HashTable;
+use smallvec::SmallVec;
 
 use crate::Result;
 use crate::state::Changes;
 
-/// Position of a key in a [`Store`]. Valid until the end of the current batch.
+/// Position of a key in a [`Store`]. Valid until the end of the current chunk of records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Slot(usize);
+pub struct Slot(u32);
 
 struct Entry<V> {
+    /// Short keys are stored inline, which saves a cache miss per lookup.
+    key: SmallVec<[u8; 16]>,
     value: Option<V>,
     /// Checkpoint that contains the last change.
     epoch: u64,
+    /// Changed since the last checkpoint, and listed in `dirty`.
     dirty: bool,
+    /// Changed since the changes were last applied, and listed in `unapplied`.
+    unapplied: bool,
     /// Used since the eviction last came by.
     used: bool,
+    free: bool,
 }
 
 /// A key-value store. `None` stands for a key that does not exist.
@@ -25,10 +34,14 @@ struct Entry<V> {
 /// keys it needs with [`want`](Self::want), and finds them loaded when it processes the records.
 pub struct Store<V> {
     name: String,
-    entries: IndexMap<Box<[u8]>, Entry<V>, foldhash::fast::RandomState>,
-    wanted: Vec<usize>,
-    dirty: Vec<usize>,
-    /// Entries to keep in memory after a checkpoint.
+    hasher: foldhash::fast::RandomState,
+    index: HashTable<u32>,
+    entries: Vec<Entry<V>>,
+    free: Vec<u32>,
+    wanted: Vec<u32>,
+    dirty: Vec<u32>,
+    unapplied: Vec<u32>,
+    /// Entries to keep in memory.
     capacity: usize,
     hand: usize,
 }
@@ -37,9 +50,13 @@ impl<V: prost::Message + Default> Store<V> {
     pub fn new(name: &str) -> Self {
         Store {
             name: name.to_string(),
-            entries: IndexMap::default(),
+            hasher: Default::default(),
+            index: HashTable::new(),
+            entries: Vec::new(),
+            free: Vec::new(),
             wanted: Vec::new(),
             dirty: Vec::new(),
+            unapplied: Vec::new(),
             capacity: usize::MAX,
             hand: 0,
         }
@@ -48,30 +65,47 @@ impl<V: prost::Message + Default> Store<V> {
     /// Makes sure that the key is loaded before processing starts.
     #[inline]
     pub fn want(&mut self, key: &[u8]) -> Slot {
-        if let Some((i, _, e)) = self.entries.get_full_mut(key) {
-            e.used = true;
+        let hash = self.hasher.hash_one(key);
+        let entries = &mut self.entries;
+        if let Some(&i) = self.index.find(hash, |i| *entries[*i as usize].key == *key) {
+            entries[i as usize].used = true;
             return Slot(i);
         }
         let entry = Entry {
+            key: SmallVec::from_slice(key),
             value: None,
             epoch: 0,
             dirty: false,
+            unapplied: false,
             used: true,
+            free: false,
         };
-        let (i, _) = self.entries.insert_full(key.into(), entry);
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.entries[i as usize] = entry;
+                i
+            }
+            None => {
+                self.entries.push(entry);
+                u32::try_from(self.entries.len() - 1).expect("less than 4 billion entries per task")
+            }
+        };
+        let (entries, hasher) = (&self.entries, &self.hasher);
+        self.index
+            .insert_unique(hash, i, |i| hasher.hash_one(&*entries[*i as usize].key));
         self.wanted.push(i);
         Slot(i)
     }
 
     #[inline]
     pub fn get(&self, slot: Slot) -> Option<&V> {
-        self.entries[slot.0].value.as_ref()
+        self.entries[slot.0 as usize].value.as_ref()
     }
 
     /// Access for changing the value. Setting it to `None` deletes the key.
     #[inline]
     pub fn get_mut(&mut self, slot: Slot) -> &mut Option<V> {
-        let e = &mut self.entries[slot.0];
+        let e = &mut self.entries[slot.0 as usize];
         if !e.dirty {
             e.dirty = true;
             self.dirty.push(slot.0);
@@ -82,11 +116,8 @@ impl<V: prost::Message + Default> Store<V> {
     /// Everything that changed since the last checkpoint.
     pub fn changed(&self) -> impl Iterator<Item = (&[u8], Option<&V>)> {
         self.dirty.iter().map(|i| {
-            let (k, e) = self
-                .entries
-                .get_index(*i)
-                .expect("dirty entries are not evicted");
-            (&**k, e.value.as_ref())
+            let e = &self.entries[*i as usize];
+            (&*e.key, e.value.as_ref())
         })
     }
 }
@@ -98,8 +129,11 @@ pub trait StateStore: Send {
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()>;
-    /// Adds everything that changed to the checkpoint `epoch`.
+    /// Adds everything that changed since the last checkpoint.
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes);
+    /// Adds everything that changed since the last call of this method. Only right after
+    /// `collect_changes`, so that nothing is in there that is not part of a checkpoint.
+    fn collect_unapplied(&mut self, store: u8, changes: &mut Changes);
     /// Drops entries above the capacity, except those that changed after the checkpoint `applied`:
     /// the database does not have them yet. Returns whether it dropped anything.
     fn evict(&mut self, applied: u64) -> bool;
@@ -120,52 +154,67 @@ impl<V: prost::Message + Default> StateStore for Store<V> {
 
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)> {
         let wanted = std::mem::take(&mut self.wanted);
-        let key = |i| Bytes::copy_from_slice(self.entries.get_index(i).expect("just inserted").0);
+        let key = |i: u32| Bytes::copy_from_slice(&self.entries[i as usize].key);
         wanted.into_iter().map(|i| (Slot(i), key(i))).collect()
     }
 
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()> {
-        self.entries[slot.0].value = value.map(V::decode).transpose()?;
+        self.entries[slot.0 as usize].value = value.map(V::decode).transpose()?;
         Ok(())
     }
 
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes) {
         for i in self.dirty.drain(..) {
-            let (key, e) = self
-                .entries
-                .get_index_mut(i)
-                .expect("dirty entries are not evicted");
+            let e = &mut self.entries[i as usize];
             e.dirty = false;
             e.epoch = epoch;
-            changes.push(store, key, e.value.as_ref());
+            if !e.unapplied {
+                e.unapplied = true;
+                self.unapplied.push(i);
+            }
+            changes.push(store, &e.key, e.value.as_ref());
+        }
+    }
+
+    fn collect_unapplied(&mut self, store: u8, changes: &mut Changes) {
+        debug_assert!(self.dirty.is_empty());
+        for i in self.unapplied.drain(..) {
+            let e = &mut self.entries[i as usize];
+            e.unapplied = false;
+            changes.push(store, &e.key, e.value.as_ref());
         }
     }
 
     fn evict(&mut self, applied: u64) -> bool {
-        // Eviction moves entries, which would invalidate the positions in `dirty`.
-        if !self.dirty.is_empty() || !self.wanted.is_empty() {
+        // Nobody holds a slot between two chunks, but keys that wait to be loaded would get lost.
+        if !self.wanted.is_empty() {
             return false;
         }
-        let before = self.entries.len();
+        let before = self.len();
         // Two rounds: the first one may only clear the `used` marks.
-        let mut looks = 2 * before;
-        while self.entries.len() > self.capacity && looks > 0 {
-            looks -= 1;
-            if self.hand >= self.entries.len() {
-                self.hand = 0;
+        for _ in 0..2 * self.entries.len() {
+            if self.len() <= self.capacity {
+                break;
             }
-            let (_, e) = self.entries.get_index_mut(self.hand).expect("in range");
-            if e.epoch > applied || std::mem::take(&mut e.used) {
-                self.hand += 1;
-            } else {
-                self.entries.swap_remove_index(self.hand);
+            self.hand = (self.hand + 1) % self.entries.len();
+            let e = &mut self.entries[self.hand];
+            if e.free || e.dirty || e.unapplied || e.epoch > applied || std::mem::take(&mut e.used)
+            {
+                continue;
             }
+            let hash = self.hasher.hash_one(&*e.key);
+            let i = self.hand as u32;
+            if let Ok(found) = self.index.find_entry(hash, |j| *j == i) {
+                found.remove();
+            }
+            (e.free, e.value, e.key) = (true, None, SmallVec::new());
+            self.free.push(i);
         }
-        self.entries.len() < before
+        self.len() < before
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() - self.free.len()
     }
 }
 
@@ -187,12 +236,26 @@ mod tests {
         c.len()
     }
 
+    fn unapplied(s: &mut Store<u64>) -> usize {
+        let mut c = Changes::default();
+        s.collect_unapplied(1, &mut c);
+        c.len()
+    }
+
+    fn set(s: &mut Store<u64>, key: u8, value: u64) {
+        let slot = s.want(&[key]);
+        s.take_wanted();
+        *s.get_mut(slot) = Some(value);
+    }
+
     #[test]
     fn loads_each_key_once_and_tracks_changes() {
         let mut s = Store::<u64>::new("s");
+        let long = [7; 40];
         let a = s.want(b"a");
-        let b = s.want(b"b");
+        let b = s.want(&long);
         assert_eq!(s.want(b"a"), a);
+        assert_eq!(s.want(&long), b);
         assert_eq!(s.take_wanted().len(), 2);
         s.loaded(a, Some(&prost::Message::encode_to_vec(&7u64)))
             .unwrap();
@@ -202,23 +265,38 @@ mod tests {
         *s.get_mut(a) = Some(9);
         assert_eq!(s.changed().collect::<Vec<_>>(), [(&b"a"[..], Some(&9))]);
         assert_eq!((changed(&mut s, 1), changed(&mut s, 2)), (1, 0));
+        *s.get_mut(a) = Some(10);
+        *s.get_mut(b) = Some(1);
+        assert_eq!(
+            (changed(&mut s, 3), unapplied(&mut s), unapplied(&mut s)),
+            (2, 2, 0)
+        );
     }
 
     #[test]
-    fn keeps_entries_that_the_database_does_not_have() {
+    fn evicts_only_what_the_database_has() {
         let mut s = Store::<u64>::new("s");
         s.set_capacity(2);
-        for i in 0..10u8 {
-            let slot = s.want(&[i]);
-            *s.get_mut(slot) = Some(u64::from(i));
-            s.take_wanted();
-            changed(&mut s, 1 + u64::from(i / 5));
+        for i in 0..5 {
+            set(&mut s, i, 1);
         }
-        assert!(!s.evict(0));
-        assert!(s.evict(1)); // checkpoint 2 has not been applied
+        assert_eq!((changed(&mut s, 1), unapplied(&mut s)), (5, 5));
+        assert!(!s.evict(0)); // not applied yet
+        for i in 5..10 {
+            set(&mut s, i, 2);
+        }
+        // Checkpoint 1 is applied. The keys of checkpoint 2 are still changing, which must not keep the
+        // others in memory.
+        assert!(s.evict(1));
         assert_eq!(s.len(), 5);
-        assert!((5..10u8).all(|i| s.entries.contains_key(&[i][..])));
+        assert_eq!((changed(&mut s, 2), unapplied(&mut s)), (5, 5));
         assert!(s.evict(2));
         assert_eq!(s.len(), 2);
+        // Freed places are used again, and evicted keys are loaded again.
+        for i in 0..5 {
+            s.want(&[i]);
+        }
+        assert!(s.take_wanted().len() >= 3);
+        assert!(s.entries.len() <= 10);
     }
 }

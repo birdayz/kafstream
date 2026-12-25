@@ -20,6 +20,8 @@ use crate::output::Output;
 use crate::state::{Changes, DbOptions, FIRST_STORE, TaskDb};
 use crate::topology::{NewProcessor, Processor, SubTopology};
 
+/// Changes that may be in redo records only. All of them have to be read after a crash.
+const MAX_UNAPPLIED: usize = 64 << 20;
 /// Output that may pile up while a checkpoint is in progress.
 const MAX_WAITING_OUTPUT: usize = 32 << 20;
 
@@ -49,13 +51,17 @@ struct Task {
     output: Output,
     /// `None` while a checkpoint is using it.
     producer: Option<Producer>,
-    checkpoint: Option<JoinHandle<Result<Producer>>>,
+    checkpoint: Option<JoinHandle<CheckpointDone>>,
     /// Number of the last checkpoint that was started.
     epoch: u64,
     /// There are records that no checkpoint covers yet.
     progressed: bool,
-    /// The last checkpoint has been applied, but that is not durable yet.
-    unflushed: bool,
+    /// Readers do not know yet that the last checkpoint is committed.
+    unpublished: bool,
+    /// Number of the last checkpoint that is in the actual keys of the database.
+    applied: u64,
+    /// Bytes in redo records since then.
+    unapplied_bytes: usize,
     /// Everything in the database is also in memory, so a missing key does not exist.
     complete: bool,
     buffers: Vec<Vec<u8>>,
@@ -75,7 +81,7 @@ pub(crate) async fn run(
     let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
     let timeout = cx.config.transaction_timeout;
     let codec = KafkaCompression::Lz4;
-    let producer = Producer::transactional(cx.client.clone(), &txn_id, timeout, codec).await?;
+    let producer = Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
     let parts: Vec<_> = sub
         .sources
         .iter()
@@ -137,7 +143,9 @@ pub(crate) async fn run(
         checkpoint: None,
         epoch,
         progressed: false,
-        unflushed: true,
+        unpublished: false,
+        applied: epoch,
+        unapplied_bytes: 0,
         complete: epoch == 0,
         buffers: Vec::new(),
         cx,
@@ -170,10 +178,10 @@ impl Task {
                 done = wait(&mut self.checkpoint) => self.checkpoint_done(done)?,
                 _ = timer.tick(), if self.checkpoint.is_none() => {
                     if self.progressed {
-                        self.start_checkpoint()?;
-                    } else if self.unflushed {
-                        self.db.flush().await?;
-                        self.unflushed = false;
+                        self.start_checkpoint(false)?;
+                    } else if self.unpublished {
+                        self.db.publish(self.epoch).await?;
+                        self.unpublished = false;
                     }
                 }
                 (source, fetched) = next(&mut self.sources), if room => {
@@ -196,7 +204,7 @@ impl Task {
             self.checkpoint_done(done)?;
         }
         if self.progressed {
-            self.start_checkpoint()?;
+            self.start_checkpoint(true)?;
             let done = wait(&mut self.checkpoint).await;
             self.checkpoint_done(done)?;
         }
@@ -247,7 +255,8 @@ impl Task {
         Ok(())
     }
 
-    fn start_checkpoint(&mut self) -> Result<()> {
+    /// `last` also brings the actual keys of the database up to date.
+    fn start_checkpoint(&mut self, last: bool) -> Result<()> {
         let started = Instant::now();
         self.processor.before_checkpoint(&mut self.output)?;
         self.epoch += 1;
@@ -257,16 +266,26 @@ impl Task {
         for (i, store) in self.processor.stores().into_iter().enumerate() {
             store.collect_changes(epoch, FIRST_STORE + i as u8, &mut changes);
         }
+        self.unapplied_bytes += changes.bytes();
+        let every = self.cx.config.apply_every.max(1);
+        let apply = last || epoch.is_multiple_of(every) || self.unapplied_bytes > MAX_UNAPPLIED;
+        let all = apply.then(|| {
+            self.unapplied_bytes = 0;
+            let mut all = Changes::default();
+            for (i, store) in self.processor.stores().into_iter().enumerate() {
+                store.collect_unapplied(FIRST_STORE + i as u8, &mut all);
+            }
+            all.freeze()
+        });
         let changes = changes.freeze();
         let batches = self.output.take_all();
         let stats = self.cx.stats.clone();
-        stats
-            .output
-            .fetch_add(std::mem::take(&mut self.output.records), Relaxed);
+        let output = std::mem::take(&mut self.output.records);
+        stats.output.fetch_add(output, Relaxed);
         stats.changed_keys.fetch_add(changes.len() as u64, Relaxed);
-        stats
-            .processing_nanos
-            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        let applied = all.as_ref().map_or(0, |a| a.len());
+        stats.applied_keys.fetch_add(applied as u64, Relaxed);
+        stats.processed(0, started.elapsed());
 
         let positions: Vec<_> = self
             .sources
@@ -276,8 +295,8 @@ impl Task {
         let (group, partition) = (self.cx.app_id.clone(), self.id.partition);
         let mut producer = self.producer.take().context("checkpoint already running")?;
         let db = self.db.clone();
-        // In its own tokio task, so that processing continues in the meantime.
-        self.checkpoint = Some(tokio::spawn(async move {
+        // Processing continues in the meantime.
+        self.checkpoint = Some(self.cx.io.spawn(async move {
             let send = async {
                 batches.send(&mut producer).await?;
                 Ok(producer.flush().await?)
@@ -302,25 +321,34 @@ impl Task {
             producer.commit(&group, &offsets).await?;
             failpoint("committed");
             stats.checkpoint.record(started.elapsed());
-            db.apply(epoch, &changes).await?;
-            failpoint("applied");
-            Ok(producer)
+            if let Some(all) = &all {
+                db.apply(epoch, all).await?;
+                failpoint("applied");
+            }
+            Ok((producer, all.is_some()))
         }));
         Ok(())
     }
 
-    fn checkpoint_done(&mut self, producer: Result<Producer>) -> Result<()> {
-        self.producer = Some(producer?);
+    fn checkpoint_done(&mut self, done: CheckpointDone) -> Result<()> {
+        let (producer, applied) = done?;
+        self.producer = Some(producer);
         self.checkpoint = None;
-        self.unflushed = true;
-        for store in self.processor.stores() {
-            if store.evict(self.epoch) {
-                self.complete = false;
+        self.unpublished = true;
+        if applied {
+            self.applied = self.epoch;
+            for store in self.processor.stores() {
+                if store.evict(self.applied) {
+                    self.complete = false;
+                }
             }
         }
         Ok(())
     }
 }
+
+/// The producer comes back, and whether the changes are in the actual keys now.
+type CheckpointDone = Result<(Producer, bool)>;
 
 /// Loads what a store wants from the database.
 async fn load(
@@ -359,7 +387,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-async fn wait(checkpoint: &mut Option<JoinHandle<Result<Producer>>>) -> Result<Producer> {
+async fn wait(checkpoint: &mut Option<JoinHandle<CheckpointDone>>) -> CheckpointDone {
     match checkpoint {
         None => std::future::pending().await,
         Some(handle) => match handle.await {

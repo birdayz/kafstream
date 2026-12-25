@@ -32,6 +32,9 @@ pub struct Config {
     pub brokers: String,
     /// Output becomes visible and input counts as processed once per interval.
     pub checkpoint_interval: Duration,
+    /// Checkpoints between two times that the changes are written to the actual keys of the database.
+    /// More of them mean less work for keys that change often, but more to do after a crash.
+    pub apply_every: u64,
     /// Entries that each store of a task keeps in memory.
     pub cached_entries: usize,
     /// Memory for blocks read from object storage, shared by all tasks.
@@ -52,6 +55,7 @@ impl Config {
         Config {
             brokers: brokers.to_string(),
             checkpoint_interval: Duration::from_secs(1),
+            apply_every: 10,
             cached_entries: 1_000_000,
             block_cache_bytes: 256 << 20,
             parallel_loads: 256,
@@ -82,11 +86,16 @@ pub(crate) struct Shared {
     pub app_id: String,
     pub config: Config,
     pub client: Client,
+    /// The connections of this one run on the `io` runtime.
+    pub io_client: Client,
     pub fetcher: Arc<Fetcher>,
     pub store: Arc<dyn ObjectStore>,
     pub layout: Layout,
     /// Partition counts of all topics in the topology.
     pub partitions: HashMap<String, i32>,
+    /// For checkpoints and heartbeats, which must not wait until user code is done.
+    pub io: Handle,
+    /// For compactions.
     pub background: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_ids: AtomicU64,
@@ -146,7 +155,10 @@ impl App {
             })
             .collect();
 
-        let background = Background::start(2)?;
+        let io = Background::start("kstreams-io", 2)?;
+        let background = Background::start("kstreams-bg", 2)?;
+        let io_client =
+            Client::connect_on(io.handle.clone(), &config.brokers, &topology.app_id).await?;
         let cache = FoyerCacheOptions {
             max_capacity: config.block_cache_bytes,
             ..Default::default()
@@ -155,9 +167,11 @@ impl App {
             app_id: topology.app_id.clone(),
             fetcher: Arc::new(Fetcher::new(client.clone(), config.fetch.clone())),
             client,
+            io_client,
             store,
             layout,
             partitions,
+            io: io.handle.clone(),
             background: background.handle.clone(),
             block_cache: Arc::new(FoyerCache::new_with_opts(cache)),
             block_cache_ids: AtomicU64::new(0),
@@ -177,12 +191,7 @@ impl App {
             assigned,
         };
         let (leave, left) = watch::channel(false);
-        let mut group = tokio::spawn(join_group(
-            shared.clone(),
-            background.handle.clone(),
-            assignor,
-            left,
-        ));
+        let mut group = tokio::spawn(join_group(shared.clone(), assignor, left));
 
         let mut stop = std::pin::pin!(stop);
         let result = loop {
@@ -206,7 +215,6 @@ impl App {
 
 async fn join_group(
     shared: Arc<Shared>,
-    background: Handle,
     assignor: TaskAssignor,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -217,10 +225,8 @@ async fn join_group(
         session_timeout: shared.config.session_timeout,
         rebalance_timeout: shared.config.session_timeout,
     };
-    // Heartbeats have a runtime and connections of their own. User code that hogs all workers must not
-    // cost us the membership.
-    let run = background.spawn(async move {
-        let client = Client::connect(&shared.config.brokers, &shared.app_id).await?;
+    let client = shared.io_client.clone();
+    let run = shared.io.spawn(async move {
         group::run(client, config, assignor, stop.clone()).await;
         if !*stop.borrow() {
             bail!("group membership ended");
@@ -230,17 +236,17 @@ async fn join_group(
     run.await?
 }
 
-/// A small runtime for heartbeats and compactions.
+/// A small runtime next to the one that does the processing.
 struct Background {
     handle: Handle,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Background {
-    fn start(threads: usize) -> Result<Self> {
+    fn start(name: &str, threads: usize) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
-            .thread_name("kstreams-bg")
+            .thread_name(name)
             .enable_all()
             .build()?;
         Ok(Background {
@@ -481,6 +487,7 @@ pub struct Stats {
     pub(crate) output: AtomicU64,
     pub(crate) processing_nanos: AtomicU64,
     pub(crate) changed_keys: AtomicU64,
+    pub(crate) applied_keys: AtomicU64,
     pub(crate) loaded: AtomicU64,
     pub(crate) restarts: AtomicU64,
     /// Until the changes of a checkpoint are durable.
@@ -497,6 +504,7 @@ pub struct StatsSnapshot {
     pub output: u64,
     pub processing: Duration,
     pub changed_keys: u64,
+    pub applied_keys: u64,
     pub loaded: u64,
     pub restarts: u64,
 }
@@ -518,6 +526,7 @@ impl Stats {
             output: self.output.load(Relaxed),
             processing: Duration::from_nanos(self.processing_nanos.load(Relaxed)),
             changed_keys: self.changed_keys.load(Relaxed),
+            applied_keys: self.applied_keys.load(Relaxed),
             loaded: self.loaded.load(Relaxed),
             restarts: self.restarts.load(Relaxed),
         }

@@ -59,6 +59,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
 struct Inner {
     seeds: Vec<String>,
     client_id: String,
+    runtime: tokio::runtime::Handle,
     metadata: Mutex<Metadata>,
     conns: Mutex<HashMap<(String, Lane), Slot>>,
     coordinators: Mutex<HashMap<(Coordinator, String), i32>>,
@@ -76,11 +77,23 @@ pub(crate) fn topic_name(s: &str) -> TopicName {
 }
 
 impl Client {
-    /// `brokers` is a comma-separated list of `host:port`.
+    /// `brokers` is a comma-separated list of `host:port`. The connections run on the current tokio
+    /// runtime.
     pub async fn connect(brokers: &str, client_id: &str) -> Result<Self> {
+        Self::connect_on(tokio::runtime::Handle::current(), brokers, client_id).await
+    }
+
+    /// Like [`connect`](Self::connect), with connections on another runtime. So they are not held up
+    /// when the current one is busy.
+    pub async fn connect_on(
+        runtime: tokio::runtime::Handle,
+        brokers: &str,
+        client_id: &str,
+    ) -> Result<Self> {
         let client = Client(Arc::new(Inner {
             seeds: brokers.split(',').map(|s| s.trim().to_string()).collect(),
             client_id: client_id.to_string(),
+            runtime,
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),
@@ -101,7 +114,15 @@ impl Client {
         if let Some(conn) = slot.as_ref().filter(|c| !c.is_closed()) {
             return Ok(conn.clone());
         }
-        let conn = Arc::new(Conn::connect(addr, &self.0.client_id).await?);
+        let (to, client_id) = (addr.to_string(), self.0.client_id.clone());
+        let connect = async move { Conn::connect(&to, &client_id).await };
+        let conn = self
+            .0
+            .runtime
+            .spawn(connect)
+            .await
+            .map_err(Error::protocol)??;
+        let conn = Arc::new(conn);
         *slot = Some(conn.clone());
         Ok(conn)
     }
