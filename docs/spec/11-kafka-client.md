@@ -15,7 +15,8 @@ Checked by `records.rs::aborted_transactions_are_hidden`.
 Checked by `records.rs::malformed_records_do_not_panic`,
 `records.rs::partial_batch_is_ignored_and_corruption_is_not`.
 
-**K-4** (building) Headers are read and written, and cost nothing if there are none or nobody looks at them.
+**K-4** (done) Headers are read and written, and cost nothing if there are none or nobody looks at them.
+Checked by `records.rs::headers_survive`.
 
 **K-5** (done) Consumer groups use the classic protocol, with our own assignor for tasks.
 Checked by `assign.rs::more_instances_than_tasks`.

@@ -18,18 +18,34 @@ use slatedb::db_cache::DbCache;
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::object_store::ObjectStore;
 use tokio::runtime::Handle;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::Result;
 use crate::assign::assign_tasks;
-use crate::layout::{AppInfo, Layout, SubInfo};
+use crate::layout::{AppInfo, Layout, SubInfo, open_store};
 use crate::task::{self, CustomTask, RESTART_DELAY};
 use crate::topology::{SubTopology, Topology, Work};
 
+/// Settings of an [`App`]. Most of them have good defaults:
+///
+/// ```
+/// use std::time::Duration;
+/// use kstreams::Config;
+///
+/// let config = Config {
+///     checkpoint_interval: Duration::from_millis(200),
+///     ..Config::new("localhost:9092", "s3://bucket/state")
+/// };
+/// ```
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Addresses of some Kafka brokers, separated by commas.
     pub brokers: String,
+    /// Where the state is: `s3://bucket/path`, or `file:///path` for experiments. Credentials and other
+    /// options come from the environment, such as `AWS_ACCESS_KEY_ID` and `AWS_ENDPOINT_URL`.
+    pub state: String,
     /// Output becomes visible and input counts as processed once per interval.
     pub checkpoint_interval: Duration,
     /// Checkpoints between two times that the changes are written to the actual keys of the database.
@@ -54,9 +70,10 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(brokers: &str) -> Self {
+    pub fn new(brokers: impl Into<String>, state: impl Into<String>) -> Self {
         Config {
-            brokers: brokers.to_string(),
+            brokers: brokers.into(),
+            state: state.into(),
             checkpoint_interval: Duration::from_secs(1),
             apply_every: 10,
             cached_entries: 1_000_000,
@@ -69,6 +86,12 @@ impl Config {
             replication: 1,
             fetch: FetchConfig::default(),
         }
+    }
+
+    /// Takes the brokers from `KAFKA_BROKERS` and the location of the state from `KSTREAMS_STATE`.
+    pub fn from_env() -> Result<Self> {
+        let var = |name| std::env::var(name).with_context(|| format!("{name} is not set"));
+        Ok(Config::new(var("KAFKA_BROKERS")?, var("KSTREAMS_STATE")?))
     }
 }
 
@@ -106,48 +129,82 @@ pub(crate) struct Shared {
     pub stats: Arc<Stats>,
 }
 
+/// Runs a [`Topology`]. Start as many instances as you like, on any machines: they share the work, and
+/// take over from each other when one ends.
 pub struct App {
     topology: Topology,
     config: Config,
-    store: Arc<dyn ObjectStore>,
+    store: Option<Arc<dyn ObjectStore>>,
     stats: Arc<Stats>,
 }
 
 impl App {
-    /// State goes to `store`, in a directory with the name of the application.
-    pub fn new(topology: Topology, config: Config, store: Arc<dyn ObjectStore>) -> Self {
+    pub fn new(topology: Topology, config: Config) -> Self {
         App {
             topology,
             config,
-            store,
+            store: None,
             stats: Arc::default(),
         }
+    }
+
+    /// Keeps the state in this object store, instead of the one that [`Config::state`] names.
+    pub fn object_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
     pub fn stats(&self) -> Arc<Stats> {
         self.stats.clone()
     }
 
+    /// Runs until the process is asked to stop, with Ctrl-C or SIGTERM. Then takes a last checkpoint, so
+    /// that others can take over right away.
+    pub async fn run(self) -> Result<()> {
+        // Right now, because without a handler these signals end the process at once.
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        self.run_until(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+        .await
+    }
+
     /// Runs until `stop` completes, then takes a last checkpoint.
-    pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
+    pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
         let App {
             topology,
             config,
             store,
             stats,
         } = self;
-        let client = Client::connect(&config.brokers, &topology.app_id).await?;
-        let partitions = prepare_topics(&client, &topology, config.replication).await?;
-        let layout = Layout::new(&topology.app_id);
-        let subs = topology.subs;
+        // First what can be wrong without looking at anything else.
+        let subs = topology.subs()?;
+        let Topology {
+            app_id,
+            descriptors,
+            ..
+        } = topology;
+        let store = match store {
+            Some(store) => store,
+            None => open_store(&config.state)
+                .with_context(|| format!("cannot use {:?} for the state", config.state))?,
+        };
+        let client = Client::connect(&config.brokers, &app_id).await?;
+        let partitions = prepare_topics(&client, &subs, config.replication).await?;
+        let layout = Layout::new(&app_id);
         let info = AppInfo {
-            app_id: topology.app_id.clone(),
+            app_id: app_id.clone(),
             subs: subs
                 .iter()
                 .map(|s| SubInfo::new(s, task_count(s, &partitions)))
                 .collect(),
+            topics: AppInfo::topics(&subs),
         };
-        layout.save(&*store, &info, topology.descriptors).await?;
+        layout.save(&*store, &info, descriptors).await?;
         let tasks: Vec<TaskId> = info
             .subs
             .iter()
@@ -161,14 +218,13 @@ impl App {
 
         let io = Background::start("kstreams-io", 2)?;
         let background = Background::start("kstreams-bg", 2)?;
-        let io_client =
-            Client::connect_on(io.handle.clone(), &config.brokers, &topology.app_id).await?;
+        let io_client = Client::connect_on(io.handle.clone(), &config.brokers, &app_id).await?;
         let cache = FoyerCacheOptions {
             max_capacity: config.block_cache_bytes,
             ..Default::default()
         };
         let shared = Arc::new(Shared {
-            app_id: topology.app_id.clone(),
+            app_id,
             fetcher: Arc::new(Fetcher::new(client.clone(), config.fetch.clone())),
             client,
             io_client,
@@ -276,33 +332,14 @@ fn task_count(sub: &SubTopology, partitions: &HashMap<String, i32>) -> i32 {
     }
 }
 
-/// A topic has to be written by sub-topologies that come before those that read it. So there are no
-/// cycles, which is what `proofs/KStreams/Network.lean` relies on.
-fn check_order(subs: &[SubTopology]) -> Result<()> {
-    for (i, writer) in subs.iter().enumerate() {
-        for topic in &writer.sinks {
-            if let Some(reader) = subs[..=i].iter().find(|s| s.sources.contains(topic)) {
-                bail!(
-                    "{} writes to {topic}, which {} reads: the topology has a cycle, or its parts are \
-                     not in the order of the data flow",
-                    writer.name,
-                    reader.name
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Checks the source topics and creates the missing sinks.
 async fn prepare_topics(
     client: &Client,
-    topology: &Topology,
+    subs: &[SubTopology],
     replication: i16,
 ) -> Result<HashMap<String, i32>> {
-    check_order(&topology.subs)?;
     let mut partitions: HashMap<String, i32> = HashMap::new();
-    for sub in &topology.subs {
+    for sub in subs {
         ensure!(!sub.sources.is_empty(), "{}: no source topic", sub.name);
         for topic in &sub.sources {
             if !partitions.contains_key(topic) {
@@ -557,32 +594,5 @@ impl Stats {
             preloaded: self.preloaded.load(Relaxed),
             restarts: self.restarts.load(Relaxed),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sub(name: &str, sources: &[&str], sinks: &[&str]) -> SubTopology {
-        let names = |t: &[&str]| t.iter().map(|t| t.to_string()).collect();
-        SubTopology {
-            name: name.into(),
-            sources: names(sources),
-            sinks: names(sinks),
-            stores: Vec::new(),
-            work: Work::Custom(Arc::new(|_| Box::pin(async { Ok(()) }))),
-        }
-    }
-
-    #[test]
-    fn cycles_are_rejected() {
-        let a = sub("a", &["in"], &["x", "y"]);
-        let b = sub("b", &["x"], &["y"]);
-        let c = sub("c", &["x", "y"], &["out"]);
-        assert!(check_order(&[a.clone(), b.clone(), c.clone()]).is_ok());
-        assert!(check_order(&[b, a.clone()]).is_err());
-        assert!(check_order(&[a, sub("d", &["y"], &["in"])]).is_err());
-        assert!(check_order(&[sub("e", &["x"], &["x"])]).is_err());
     }
 }

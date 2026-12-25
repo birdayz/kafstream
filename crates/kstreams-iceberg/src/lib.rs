@@ -39,7 +39,8 @@ use iceberg_catalog_rest::{
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use kafka_client::client::EARLIEST;
 use kafka_client::fetcher::{Fetched, PartitionStream};
-use kstreams::{CustomTask, SubTopology, Work};
+use kstreams::runtime::{CustomTask, SubTopology, Work};
+use kstreams::{Key, Topic, Value};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use prost_reflect::DescriptorPool;
@@ -101,9 +102,11 @@ impl IcebergSink {
     }
 
     /// A sub-topology that writes all records of the topic to the table.
-    pub fn from_topic<V: prost::Name>(
+    ///
+    /// `file_descriptor_set` is what `protoc` or `protox` produce for the message type `V`.
+    pub fn from_topic<K: Key, V: Value + prost::Name>(
         self,
-        topic: &str,
+        topic: Topic<K, V>,
         file_descriptor_set: &[u8],
     ) -> Result<SubTopology> {
         let message = DescriptorPool::decode(file_descriptor_set)?
@@ -114,7 +117,7 @@ impl IcebergSink {
         let sink = Arc::new(self);
         Ok(SubTopology {
             name: format!("iceberg-{}", sink.table),
-            sources: vec![topic.to_string()],
+            sources: vec![topic.name().to_string()],
             sinks: Vec::new(),
             stores: Vec::new(),
             work: Work::Custom(Arc::new(move |task| {

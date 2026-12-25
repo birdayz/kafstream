@@ -48,6 +48,30 @@ For a task, in every state that can be reached (`Task.lean`):
 | `way_forward` | There is no dead end: a new owner can always process the rest |
 | `other_order_loses_state` | Taking the producer before opening the database loses state. We had this bug |
 
+For a task that chooses what comes next, such as one with several sources (`Events.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `exactly_once`, `takeover`, `way_forward` | As above, for any sequence of allowed events. After a crash it may be another one |
+| `exactly_once_sources` | From each source, the first records up to the committed offset are processed, once and in order |
+| `any_source_can_go_on` | No source has to wait for another |
+
+For the stores of a task, when versions of an application come and go (`Stores.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `own_data` | No store ever sees data of another one |
+| `complete_since_added` | A store has all records since it was added |
+| `nothing_lost` | A version that has processed nothing has not destroyed anything |
+
+For rules of the specification that are not built yet:
+
+| Theorem | Meaning |
+|---|---|
+| `Time.lean`: `not_late_because_of_others` | A record does not become late because another partition is faster (T-4) |
+| `Time.lean`: `not_late_because_of_quiet` | A quiet topic makes nothing late, even if the task hangs (T-3) |
+| `Join.lean`: `complete` | A join of streams loses no pair by forgetting old records (J-10) |
+
 For a topology (`Network.lean`):
 
 | Theorem | Meaning |
@@ -88,7 +112,7 @@ And all together for `filter`, `rekey`, `aggregate`, `to` with any number of par
   them is `crates/kstreams/tests/protocol.rs`, which runs the same steps in random order against the real
   database, and the tests that kill instances.
 - That work gets done in time. Proven is that it is always possible, not that it always happens.
-- Tasks with several sources. The model has one per task. Joins do not exist yet.
+- The order in which a task with several sources reads them. Joins do not exist yet.
 - Several aggregations in a row, where the second one uses results of the first. For those, each task
   processes exactly once, but `drained_content` does not say what the final result is.
 - The Iceberg sink, although it uses the same protocol, the assignment of tasks, and the Kafka client.

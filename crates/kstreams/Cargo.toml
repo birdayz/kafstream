@@ -14,6 +14,7 @@ foldhash = "0.2"
 futures = "0.3"
 hashbrown = { version = "0.16", default-features = false }
 kafka-client = { path = "../kafka-client" }
+kstreams-derive = { path = "../kstreams-derive" }
 parking_lot = "0.12"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }

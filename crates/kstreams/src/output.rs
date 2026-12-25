@@ -3,10 +3,9 @@
 use bytes::BytesMut;
 use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
-use kafka_client::records::BatchBuilder;
+use kafka_client::records::{BatchBuilder, HeadersRef};
 
-use crate::Result;
-use crate::store::encode;
+use crate::{Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
 const BATCH_BYTES: usize = 900 << 10;
@@ -44,10 +43,21 @@ impl Output {
 
     /// Sends a record to a sink of the sub-topology, by its index.
     #[inline]
-    pub fn send(&mut self, sink: usize, timestamp: i64, key: &[u8], value: Option<&[u8]>) {
+    pub fn send(
+        &mut self,
+        sink: usize,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
         let Sink { topic, parts } = &mut self.sinks[sink];
-        let p = partition_for(key, parts.len());
-        parts[p].push(timestamp, Some(key), value);
+        let p = match key {
+            Some(key) => partition_for(key, parts.len()),
+            // Without a key, any partition will do.
+            None => self.records as usize % parts.len(),
+        };
+        parts[p].push_with(timestamp, key, value, headers);
         self.records += 1;
         if parts[p].size() >= BATCH_BYTES {
             self.full
@@ -56,19 +66,20 @@ impl Output {
     }
 
     #[inline]
-    pub fn send_message(
+    pub fn send_value(
         &mut self,
         sink: usize,
         timestamp: i64,
-        key: &[u8],
-        value: Option<&impl prost::Message>,
+        key: Option<&[u8]>,
+        value: Option<&impl Value>,
+        headers: HeadersRef<'_>,
     ) {
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
         if let Some(value) = value {
-            encode(&mut buf, value);
+            value.write(&mut buf);
         }
-        self.send(sink, timestamp, key, value.map(|_| &buf[..]));
+        self.send(sink, timestamp, key, value.map(|_| &buf[..]), headers);
         self.scratch = buf;
     }
 
@@ -97,7 +108,7 @@ impl Output {
     }
 }
 
-pub(crate) struct Batches(Vec<(Topic, i32, BatchBuilder)>);
+pub(crate) struct Batches(pub(crate) Vec<(Topic, i32, BatchBuilder)>);
 
 impl Batches {
     /// Sends as many batches as possible per request. A request has one batch per partition at most.
@@ -114,5 +125,24 @@ impl Batches {
             self.0 = later;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_without_a_key_are_spread() {
+        let mut out = Output::new([("t".into(), 4)]);
+        for _ in 0..40 {
+            out.send(0, 0, None, Some(b"x"), HeadersRef::default());
+            out.send(0, 0, Some(b"same"), Some(b"x"), HeadersRef::default());
+        }
+        let batches = out.take_all().0;
+        assert!(batches.len() > 1);
+        let same = partition_for(b"same", 4) as i32;
+        let most = batches.iter().max_by_key(|b| b.2.count()).unwrap();
+        assert_eq!(most.1, same);
     }
 }

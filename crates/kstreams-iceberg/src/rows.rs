@@ -11,7 +11,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-use kstreams::Record;
+use kstreams::runtime::RawRecord as Record;
 use prost_reflect::{Cardinality, EnumDescriptor, Kind, MessageDescriptor};
 
 enum Column {
@@ -393,6 +393,7 @@ mod tests {
             .enumerate()
         {
             let record = Record {
+                headers: Default::default(),
                 offset: offset as i64,
                 timestamp: 1,
                 key: Some(b"k"),
@@ -401,6 +402,7 @@ mod tests {
             rows.push(9, &record).unwrap();
         }
         let cut = Record {
+            headers: Default::default(),
             offset: 3,
             timestamp: 1,
             key: None,

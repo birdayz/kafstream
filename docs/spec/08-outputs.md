@@ -18,8 +18,9 @@ in between, the next owner publishes them. So all outputs agree with each other 
 topics, together with its input offsets.
 Checked by `crash.rs::at_random_with_repartitioning`.
 
-**O-2** (building) Topics that do not exist are created when the application starts, with as many partitions as
-the source.
+**O-2** (done) Topics that do not exist are created when the application starts, with as many partitions as the
+source.
+Checked by `crash.rs::at_random_with_repartitioning`.
 
 ## Iceberg, today
 

@@ -2423,6 +2423,7 @@ dependencies = [
  "futures",
  "hashbrown 0.16.1",
  "kafka-client",
+ "kstreams-derive",
  "parking_lot 0.12.5",
  "prost",
  "serde",
@@ -2449,6 +2450,15 @@ dependencies = [
  "serde_json",
  "slatedb",
  "tokio",
+]
+
+[[package]]
+name = "kstreams-derive"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

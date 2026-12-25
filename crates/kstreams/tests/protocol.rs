@@ -156,7 +156,7 @@ impl World {
                 for k in 0..KEYS {
                     let value = db.get(&store_key(FIRST_STORE, &k.to_be_bytes())).await;
                     if let Some(v) = value.map_err(error)? {
-                        owner.state.insert(k, prost::Message::decode(v).unwrap());
+                        owner.state.insert(k, kstreams::Value::read(&v).unwrap());
                     }
                 }
                 (owner.position, owner.epoch) = (offset, epoch);
@@ -232,7 +232,7 @@ impl World {
         for k in 0..KEYS {
             let value = db.get(&store_key(FIRST_STORE, &k.to_be_bytes())).await;
             if let Some(v) = value.map_err(error)? {
-                state.insert(k, prost::Message::decode(v).unwrap());
+                state.insert(k, kstreams::Value::read(&v).unwrap());
             }
         }
         let (at, want) = (self.kafka.offset, expected(self.kafka.offset));
@@ -273,7 +273,7 @@ impl World {
             .map_err(|e| e.to_string())?;
         while let Some((k, v)) = scan.next().await.map_err(|e| e.to_string())? {
             let key = u64::from_be_bytes(k[..].try_into().unwrap());
-            got.insert(key, prost::Message::decode(v).unwrap());
+            got.insert(key, kstreams::Value::read(&v).unwrap());
         }
         if got != expected(offset) {
             return Err(format!(

@@ -1,0 +1,4 @@
+blocking: medium
+ignore:
+  - "Cargo.lock"
+  - "proofs/lake-manifest.json"

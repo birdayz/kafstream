@@ -8,4 +8,6 @@ import KStreams.Changelog
 import KStreams.Example
 import KStreams.Time
 import KStreams.Join
+import KStreams.Events
+import KStreams.Stores
 import KStreams.Check

@@ -1,12 +1,13 @@
 //! Runs one task: reads its partitions, processes, and takes checkpoints.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use kafka_client::Client;
-use kafka_client::client::EARLIEST;
+use kafka_client::client::{CommittedOffset, EARLIEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, Fetcher, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
@@ -16,7 +17,7 @@ use tokio::task::JoinHandle;
 use crate::Result;
 use crate::app::{Config, Shared, TaskId};
 use crate::output::Output;
-use crate::state::{Changes, DbOptions, FIRST_STORE, TaskDb};
+use crate::state::{Changes, DbOptions, TaskDb};
 use crate::topology::{NewProcessor, Processor, SubTopology};
 
 /// Changes that may be in redo records only. All of them have to be read after a crash.
@@ -24,7 +25,7 @@ const MAX_UNAPPLIED: usize = 64 << 20;
 /// Output that may pile up while a checkpoint is in progress.
 const MAX_WAITING_OUTPUT: usize = 32 << 20;
 
-/// What a [`Work::Custom`](crate::Work::Custom) task gets.
+/// What a [`Work::Custom`](crate::runtime::Work::Custom) task gets.
 pub struct CustomTask {
     cx: Arc<Shared>,
     pub id: TaskId,
@@ -85,6 +86,8 @@ struct Task {
     id: TaskId,
     db: TaskDb,
     processor: Box<dyn Processor>,
+    /// First byte of the database keys of each store.
+    store_ids: Vec<u8>,
     sources: Vec<Source>,
     output: Output,
     /// `None` while a checkpoint is using it.
@@ -144,14 +147,17 @@ async fn run_with(
         .map(|t| (t.as_str(), id.partition))
         .collect();
     let committed = cx.client.committed_offsets(app, &parts).await?;
-    let epoch = match committed.values().next() {
-        None => 0,
-        Some(c) => c
-            .metadata
-            .parse()
-            .context("offsets were not committed by kstreams")?,
-    };
+    let epoch = last_checkpoint(&id.sub, &committed)?;
     let recovered = db.recover(epoch).await?;
+    let stores = db.open_stores(epoch, &sub.stores).await?;
+    if epoch > 0 {
+        for name in &stores.new {
+            tracing::warn!(
+                "{id}: the store {name:?} is new, but the task has already processed records: it only sees \
+                 those from now on"
+            );
+        }
+    }
 
     let mut sources = Vec::new();
     for topic in &sub.sources {
@@ -170,12 +176,13 @@ async fn run_with(
             stream,
         });
     }
-    let mut processor = make();
+    let mut processor = make(id.partition);
+    let store_ids = stores.ids;
     let mut complete = true;
-    for (i, store) in processor.stores().into_iter().enumerate() {
+    for (store, id) in processor.stores().into_iter().zip(&store_ids) {
         store.set_capacity(cx.config.cached_entries);
         if epoch > 0 {
-            let mut entries = db.scan(FIRST_STORE + i as u8).await?;
+            let mut entries = db.scan(*id).await?;
             let mut left = cx.config.preloaded_entries;
             while let Some(kv) = entries.next().await? {
                 if left == 0 || !store.preload(&kv.key[1..], &kv.value)? {
@@ -200,6 +207,7 @@ async fn run_with(
         output: Output::new(sinks),
         db,
         processor,
+        store_ids,
         sources,
         producer: Some(producer),
         checkpoint: None,
@@ -290,7 +298,7 @@ impl Task {
             if r.offset < position {
                 skip += 1;
             } else {
-                self.processor.prefetch(&r)?;
+                self.processor.prefetch(source, &r)?;
             }
         }
         if self.complete {
@@ -300,17 +308,14 @@ impl Task {
                 .for_each(|s| drop(s.take_wanted()));
         } else {
             let parallel = self.cx.config.parallel_loads;
-            for (i, store) in self.processor.stores().into_iter().enumerate() {
-                let loaded = self
-                    .db
-                    .load_wanted(FIRST_STORE + i as u8, store, parallel)
-                    .await?;
+            for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
+                let loaded = self.db.load_wanted(*id, store, parallel).await?;
                 self.cx.stats.loaded.fetch_add(loaded, Relaxed);
             }
         }
         let mut count = 0;
         for r in records.into_iter().flatten().skip(skip) {
-            self.processor.process(&r?, &mut self.output)?;
+            self.processor.process(source, &r?, &mut self.output)?;
             count += 1;
         }
         self.sources[source].position = fetched.next_offset;
@@ -329,8 +334,8 @@ impl Task {
         self.progressed = false;
         let epoch = self.epoch;
         let mut changes = Changes::default();
-        for (i, store) in self.processor.stores().into_iter().enumerate() {
-            store.collect_changes(epoch, FIRST_STORE + i as u8, &mut changes);
+        for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
+            store.collect_changes(epoch, *id, &mut changes);
         }
         self.unapplied_bytes += changes.bytes();
         let every = self.cx.config.apply_every.max(1);
@@ -338,8 +343,8 @@ impl Task {
         let all = apply.then(|| {
             self.unapplied_bytes = 0;
             let mut all = Changes::default();
-            for (i, store) in self.processor.stores().into_iter().enumerate() {
-                store.collect_unapplied(FIRST_STORE + i as u8, &mut all);
+            for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
+                store.collect_unapplied(*id, &mut all);
             }
             all.freeze()
         });
@@ -358,7 +363,11 @@ impl Task {
             .iter()
             .map(|s| (s.topic.clone(), s.position))
             .collect();
-        let (group, partition) = (self.cx.app_id.clone(), self.id.partition);
+        let (group, sub, partition) = (
+            self.cx.app_id.clone(),
+            self.id.sub.clone(),
+            self.id.partition,
+        );
         let mut producer = self.producer.take().context("checkpoint already running")?;
         let db = self.db.clone();
         // Processing continues in the meantime.
@@ -374,7 +383,7 @@ impl Task {
             };
             let ((), ()) = tokio::try_join!(send, stage)?;
             failpoint("staged");
-            let metadata = epoch.to_string();
+            let metadata = metadata(epoch, &sub);
             let offsets: Vec<_> = positions
                 .iter()
                 .map(|(topic, offset)| OffsetCommit {
@@ -411,6 +420,30 @@ impl Task {
         }
         Ok(())
     }
+}
+
+/// What a checkpoint writes next to the offsets.
+fn metadata(epoch: u64, sub: &str) -> String {
+    format!("{epoch} {sub}")
+}
+
+/// Number of the last checkpoint, from the offsets of all sources of a task. A source that was added later, or
+/// was not there for a while, has an older number or none.
+fn last_checkpoint(sub: &str, committed: &HashMap<(String, i32), CommittedOffset>) -> Result<u64> {
+    let mut last = 0;
+    for ((topic, partition), offset) in committed {
+        let parsed =
+            (offset.metadata.split_once(' ')).and_then(|(n, s)| Some((n.parse().ok()?, s)));
+        let (epoch, by): (u64, &str) = parsed.with_context(|| {
+            format!("the offset of {topic}, partition {partition}, was not committed by kstreams")
+        })?;
+        ensure!(
+            by == sub,
+            "{topic}, partition {partition}, was processed by {by:?}, which has checkpoints of its own"
+        );
+        last = last.max(epoch);
+    }
+    Ok(last)
 }
 
 /// The producer comes back, and whether the changes are in the actual keys now.
@@ -459,3 +492,40 @@ pub fn failpoint(name: &str) {
 }
 
 pub(crate) const RESTART_DELAY: Duration = Duration::from_millis(500);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offsets(of: &[(&str, &str)]) -> HashMap<(String, i32), CommittedOffset> {
+        let offset = |metadata: &str| CommittedOffset {
+            offset: 1,
+            metadata: metadata.into(),
+        };
+        (of.iter())
+            .map(|(topic, metadata)| ((topic.to_string(), 0), offset(metadata)))
+            .collect()
+    }
+
+    #[test]
+    fn the_last_checkpoint_does_not_depend_on_the_order_of_topics() {
+        assert_eq!(last_checkpoint("in", &offsets(&[])).unwrap(), 0);
+        // More than one topic, so that a hash map has many orders.
+        let old: Vec<_> = (0..20)
+            .map(|i| (format!("t{i}"), format!("{i} in")))
+            .collect();
+        let old: Vec<_> = old.iter().map(|(t, m)| (&t[..], &m[..])).collect();
+        for _ in 0..20 {
+            assert_eq!(last_checkpoint("in", &offsets(&old)).unwrap(), 19);
+        }
+        assert_eq!(metadata(19, "in"), "19 in");
+    }
+
+    #[test]
+    fn offsets_of_others_are_not_used() {
+        for wrong in ["5 other", "5", "", "x in"] {
+            let offsets = offsets(&[("a", "5 in"), ("b", wrong)]);
+            assert!(last_checkpoint("in", &offsets).is_err(), "{wrong:?}");
+        }
+    }
+}

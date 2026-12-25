@@ -10,6 +10,8 @@
 - **Then the test, then the code.** Spec, proof, test and code go into one commit.
 - Code gets time, randomness, threads and connections only through the simulated world (rule V-10). Never call
   the clock or start a thread directly.
+- **DST first.** Everything has to be testable and reproducible. `bruh review` checks that with the lens in
+  `.bruh/review/dst.md`; read it before you write code that waits for something.
 - `python3 dev/check-spec.py` and `cd proofs && lake build` have to pass.
 - Changes of the processing path need `dev/bench.sh` before and after (rule P-1).
 - Read the principles at the start of [02 API](docs/spec/02-api.md).

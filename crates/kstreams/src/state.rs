@@ -27,8 +27,12 @@ use slatedb::object_store::ObjectStore;
 use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
 use tokio::runtime::Handle;
 
-use crate::Result;
-use crate::store::{StateStore, encode};
+use crate::registry::Registry;
+use crate::store::StateStore;
+use crate::topology::StoreInfo;
+use crate::{Result, Value};
+
+pub use crate::registry::OpenStores;
 
 /// First byte of every key: 0 for the runtime, then one number per store.
 const META: u8 = 0;
@@ -37,6 +41,7 @@ pub const FIRST_STORE: u8 = 1;
 const APPLIED: &[u8] = &[META, b'a'];
 const COMMITTED: &[u8] = &[META, b'c'];
 const REDO: &[u8] = &[META, b'r'];
+const STORES: &[u8] = &[META, b's'];
 const REDO_CHUNK: usize = 1 << 20;
 
 fn redo_key(epoch: u64, chunk: u32) -> Bytes {
@@ -65,7 +70,7 @@ pub struct Changes {
 const ENTRY_HEADER: usize = 8;
 
 impl Changes {
-    pub fn push(&mut self, store: u8, key: &[u8], value: Option<&impl prost::Message>) {
+    pub fn push(&mut self, store: u8, key: &[u8], value: Option<&impl Value>) {
         let at = self.buf.len();
         self.buf.put_u32(1 + key.len() as u32);
         self.buf.put_u32(0);
@@ -73,7 +78,7 @@ impl Changes {
         self.buf.put_slice(key);
         let key = at + ENTRY_HEADER..self.buf.len();
         let value = value.map(|v| {
-            encode(&mut self.buf, v);
+            v.write(&mut self.buf);
             key.end..self.buf.len()
         });
         let len = value.as_ref().map_or(0, |v| v.len() as u32 + 1);
@@ -277,6 +282,18 @@ impl TaskDb {
         Ok(self.db.flush().await?)
     }
 
+    /// Finds the IDs of these stores, and gives new ones to those that are not in the database yet. Fails if
+    /// one of them has missed records (S-18 in `docs/spec`). `epoch` is the last committed checkpoint.
+    pub async fn open_stores(&self, epoch: u64, stores: &[StoreInfo]) -> Result<OpenStores> {
+        let before = registry(self.get(STORES).await?)?;
+        let (now, opened) = before.open(epoch, stores)?;
+        if now != before {
+            // Becomes durable before anything that is written under a new ID.
+            self.db.put(STORES, serde_json::to_vec(&now)?).await?;
+        }
+        Ok(opened)
+    }
+
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.db.get(key).await?)
     }
@@ -351,6 +368,13 @@ pub struct Recovered {
     pub dropped: u64,
 }
 
+fn registry(value: Option<Bytes>) -> Result<Registry> {
+    match value {
+        None => Ok(Registry::default()),
+        Some(json) => serde_json::from_slice(&json).context("cannot read the list of stores"),
+    }
+}
+
 fn number(value: Option<Bytes>) -> Result<u64> {
     match value {
         None => Ok(0),
@@ -387,6 +411,7 @@ pub struct Reader {
     /// Changes that are not in the actual keys yet.
     recent: BTreeMap<Bytes, Option<Bytes>>,
     epoch: u64,
+    stores: Registry,
 }
 
 impl Reader {
@@ -410,12 +435,23 @@ impl Reader {
         {
             recent.extend(FrozenChanges::decode(record.data.clone())?.iter());
         }
-        Ok(Reader { db, recent, epoch })
+        let stores = registry(db.get(STORES).await?)?;
+        Ok(Reader {
+            db,
+            recent,
+            epoch,
+            stores,
+        })
     }
 
     /// The checkpoint that this state belongs to.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The ID of a store, and its types. `None` if this task has not started with it yet.
+    pub fn store(&self, name: &str) -> Option<(u8, &StoreInfo)> {
+        self.stores.find(name)
     }
 
     pub async fn get(&self, store: u8, key: &[u8]) -> Result<Option<Bytes>> {
@@ -486,6 +522,7 @@ impl Scan<'_> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::ensure;
     use slatedb::db_cache::foyer::FoyerCache;
     use slatedb::object_store::memory::InMemory;
 
@@ -513,7 +550,7 @@ mod tests {
             .get(&store_key(FIRST_STORE, key.as_bytes()))
             .await
             .unwrap()?;
-        Some(prost::Message::decode(v).unwrap())
+        Some(crate::Value::read(&v).unwrap())
     }
 
     fn recovered(applied: u64, dropped: u64) -> Recovered {
@@ -637,7 +674,7 @@ mod tests {
             );
             out.push((
                 String::from_utf8(k.to_vec()).unwrap(),
-                prost::Message::decode(v).unwrap(),
+                crate::Value::read(&v).unwrap(),
             ));
         }
         (reader.epoch(), out)
@@ -676,5 +713,103 @@ mod tests {
         db.publish(3).await.unwrap();
         let want = rows(&[("0", 2), ("a", 3), ("b", 2), ("d", 2), ("e", 2)]);
         assert_eq!(read(&store).await, (3, want));
+    }
+
+    /// Versions with different stores take over a task in any order, and end at any point. Each store counts
+    /// the records since it was added, and knows its own name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stores_survive_any_order_of_versions() {
+        for seed in 0..40 {
+            versions(seed)
+                .await
+                .unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+        }
+    }
+
+    async fn versions(seed: u64) -> Result<()> {
+        const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+        let mut random = fastrand::Rng::with_seed(seed);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // What Kafka has committed.
+        let (mut epoch, mut records) = (0, 0u64);
+        // For each store: records when it was added, and what it should have counted by now.
+        let mut want: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for _ in 0..25 {
+            let names: Vec<_> = NAMES.into_iter().filter(|_| random.u8(..4) > 0).collect();
+            let infos: Vec<_> = (names.iter())
+                .map(|n| StoreInfo {
+                    name: n.to_string(),
+                    key: crate::KeySchema::Text,
+                    value: crate::ValueSchema::Text,
+                })
+                .collect();
+            let db = open(&store).await;
+            db.recover(epoch).await?;
+            let gap = |n: &&&str| want.get(**n).is_some_and(|(at, n)| at + n < records);
+            // A store that had everything must not come back with a gap.
+            let lost = names
+                .iter()
+                .filter(gap)
+                .any(|n| want[n].0 == 0 && want[n].1 > 0);
+            let opened = match db.open_stores(epoch, &infos).await {
+                Ok(opened) => opened,
+                Err(_) if lost => continue,
+                Err(e) => return Err(e),
+            };
+            ensure!(!lost, "a store with a gap was opened");
+            for n in names.iter().filter(gap).copied().collect::<Vec<_>>() {
+                want.remove(n);
+            }
+            let mut counts = Vec::new();
+            for (name, id) in names.iter().zip(&opened.ids) {
+                let is_new = opened.new.iter().any(|n| n == name);
+                // If nothing was committed since it was added, that may be lost.
+                let seen = want.get(name).map(|w| w.1);
+                let right = if is_new {
+                    seen.unwrap_or(0) == 0
+                } else {
+                    seen.is_some()
+                };
+                ensure!(right, "{name} is new: {is_new}, but has seen {seen:?}");
+                let (_, want) = *want.entry(name).or_insert((records, 0));
+                let get = async |key: &str| db.get(&store_key(*id, key.as_bytes())).await;
+                let count = (get("count").await?)
+                    .map_or(Ok(0), |v| v.as_ref().try_into().map(u64::from_be_bytes))?;
+                ensure!(count == want, "{name} has {count}, not {want}");
+                let owner = get("name").await?;
+                let right = owner.is_none_or(|o| o == name.as_bytes());
+                ensure!(right, "{name} sees data of another store");
+                counts.push(count);
+            }
+            for _ in 0..random.u8(..4) {
+                let n = random.u64(1..5);
+                let mut changes = Changes::default();
+                for ((name, id), count) in names.iter().zip(&opened.ids).zip(&mut counts) {
+                    *count += n;
+                    changes.push(*id, b"count", Some(&*count));
+                    changes.push(*id, b"name", Some(&name.to_string()));
+                }
+                let changes = changes.freeze();
+                if random.u8(..8) == 0 {
+                    break; // before the stage
+                }
+                db.stage(epoch + 1, &changes).await?;
+                if random.u8(..8) == 0 {
+                    break; // before the commit
+                }
+                (epoch, records) = (epoch + 1, records + n);
+                for name in &names {
+                    want.get_mut(name).expect("it is open").1 += n;
+                }
+                if random.u8(..8) == 0 {
+                    break; // before the apply
+                }
+                db.apply(epoch, &changes).await?;
+            }
+            if random.bool() {
+                db.close().await?;
+            }
+        }
+        Ok(())
     }
 }

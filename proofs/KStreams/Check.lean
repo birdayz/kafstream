@@ -1,6 +1,8 @@
 import KStreams.Example
 import KStreams.Time
 import KStreams.Join
+import KStreams.Events
+import KStreams.Stores
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -63,5 +65,25 @@ namespace KStreams
 #guard_msgs in #print axioms output_correct
 /-- info: 'KStreams.total_of_other_partition' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms total_of_other_partition
+/-- info: 'KStreams.Events.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Events.exactly_once
+/-- info: 'KStreams.Events.takeover' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Events.takeover
+/-- info: 'KStreams.Events.way_forward' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Events.way_forward
+/-- info: 'KStreams.Events.exactly_once_sources' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Events.exactly_once_sources
+/-- info: 'KStreams.Events.any_source_can_go_on' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Events.any_source_can_go_on
+/-- info: 'KStreams.Stores.own_data' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Stores.own_data
+/-- info: 'KStreams.Stores.starts_empty' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Stores.starts_empty
+/-- info: 'KStreams.Stores.complete_since_added' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Stores.complete_since_added
+/-- info: 'KStreams.Stores.global_ids_mix_up_stores' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Stores.global_ids_mix_up_stores
+/-- info: 'KStreams.Stores.nothing_lost' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Stores.nothing_lost
 
 end KStreams

@@ -17,7 +17,8 @@ use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
-use kstreams::{App, Config, Emit, Topology};
+use kstreams::runtime::{RawRecord, partition_for};
+use kstreams::{App, Config, Topic, Topology};
 use kstreams_iceberg::IcebergSink;
 use prost::Message;
 
@@ -137,14 +138,14 @@ struct Iceberg {
 }
 
 impl Iceberg {
-    fn add_to(&self, topology: &mut Topology, topic: &str) -> Result<()> {
+    fn add_to(&self, topology: &Topology, topic: Topic<String, Totals>) -> Result<()> {
         if let Some(table) = &self.iceberg {
             let mut sink = IcebergSink::new(&self.catalog, &self.warehouse, table)
                 .interval(Duration::from_secs(self.iceberg_interval));
             if self.upsert {
                 sink = sink.upsert();
             }
-            topology.add(sink.from_topic::<Totals>(topic, shop::DESCRIPTORS)?);
+            topology.add(sink.from_topic(topic, shop::DESCRIPTORS)?);
         }
         Ok(())
     }
@@ -224,11 +225,10 @@ fn main() -> Result<()> {
                 iceberg,
                 seconds,
             } => {
-                let mut topology = Topology::new(&app);
-                iceberg.add_to(&mut topology, &topic)?;
-                let store = open_store("memory:///")?;
-                let app = App::new(topology, Config::new(&cli.brokers), store);
-                app.run(tokio::time::sleep(Duration::from_secs(seconds)))
+                let topology = Topology::new(&app);
+                iceberg.add_to(&topology, Topic::named(topic))?;
+                let app = App::new(topology, Config::new(&cli.brokers, "memory:///"));
+                app.run_until(tokio::time::sleep(Duration::from_secs(seconds)))
                     .await
             }
             Command::CheckTable { orders, iceberg } => check_table(orders, iceberg).await,
@@ -308,7 +308,7 @@ async fn generate(
                 buf.clear();
                 value.encode(&mut buf)?;
                 let key = value.customer.as_bytes();
-                let p = kstreams::partition_for(key, partitions as usize);
+                let p = partition_for(key, partitions as usize);
                 parts[p].push(now, Some(key), Some(&buf));
                 if parts[p].size() >= batch_bytes {
                     producer.send([(&topic, p as i32, &mut parts[p])]).await?;
@@ -339,30 +339,27 @@ async fn generate(
 }
 
 fn topology(args: &Run) -> Result<Topology> {
-    let mut t = Topology::new(&args.app);
-    t.descriptors(shop::DESCRIPTORS);
+    let t = Topology::new(&args.app).descriptors(shop::DESCRIPTORS);
+    let totals = Topic::named(&args.output);
     let mut orders = t
-        .stream::<Order>(&args.topic)
+        .stream(Topic::<String, Order>::named(&args.topic))
         .filter(|o| o.status() == Status::Paid);
     if args.rekey {
-        orders = orders.rekey("by-customer", |o, key| {
-            key.extend_from_slice(o.customer.as_bytes())
-        });
+        orders = orders.key_by("by-customer", |o| o.customer.clone());
     }
-    let emit = match args.emit {
-        EmitArg::Every => Emit::EveryChange,
-        EmitArg::Checkpoint => Emit::OnCheckpoint,
-    };
-    orders
-        .aggregate("customers", |t: &mut Totals, o: &Order| {
-            t.orders += 1;
-            t.amount_cents += o.amount_cents;
-            t.largest_cents = t.largest_cents.max(o.amount_cents);
-            t.last_order_ms = o.created_ms;
-            t.last_item.clone_from(&o.item);
-        })
-        .to(&args.output, emit);
-    args.iceberg.add_to(&mut t, &args.output)?;
+    let customers = orders.aggregate("customers", |t: &mut Totals, o| {
+        t.orders += 1;
+        t.amount_cents += o.amount_cents;
+        t.largest_cents = t.largest_cents.max(o.amount_cents);
+        t.last_order_ms = o.created_ms;
+        // Moving it would be shorter, but this keeps the memory of the old one.
+        t.last_item.clone_from(&o.item);
+    });
+    match args.emit {
+        EmitArg::Every => customers.changes().to(totals),
+        EmitArg::Checkpoint => customers.to(totals),
+    }
+    args.iceberg.add_to(&t, totals)?;
     Ok(t)
 }
 
@@ -385,7 +382,7 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
     // Before anything else, because without a handler these signals end the process at once.
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut config = Config::new(brokers);
+    let mut config = Config::new(brokers, &args.state);
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.apply_every = args.apply_every;
     config.cached_entries = args.cached;
@@ -396,7 +393,7 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
         read: Duration::from_millis(args.read_latency),
     };
     let (store, requests) = Metered::new(open_store(&args.state)?, latency);
-    let app = App::new(topology(&args)?, config, Arc::new(store));
+    let app = App::new(topology(&args)?, config).object_store(Arc::new(store));
     let stats = app.stats();
     let started = Instant::now();
 
@@ -451,7 +448,7 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
         }
         processed.set(started.elapsed());
     };
-    app.run(stop).await?;
+    app.run_until(stop).await?;
 
     let s = stats.snapshot();
     let secs = processed.get().as_secs_f64();
@@ -533,7 +530,7 @@ async fn caught_up(client: &Client, group: &str, topic: &str) -> Result<()> {
 async fn read_all(
     brokers: &str,
     topic: &str,
-    mut f: impl FnMut(&kstreams::Record<'_>) -> Result<()>,
+    mut f: impl FnMut(&RawRecord<'_>) -> Result<()>,
 ) -> Result<()> {
     let client = Client::connect(brokers, "orders-read").await?;
     let fetcher = Fetcher::new(client.clone(), FetchConfig::default());

@@ -26,7 +26,8 @@ it. This keeps people from "simplifying" it, and shows that the model can fail a
 
 **V-4** (planned) There are no dead ends: from every state that can be reached, the work can be completed.
 
-**V-5** (planned) What proofs assume about other systems is listed below, and tested against the real ones.
+**V-5** (planned) What proofs assume about other systems is listed below, and tested against the real ones. The
+first of these tests is `crates/kstreams/tests/assumptions.rs`, for V-A5.
 
 *Why Lean and not TLA+:* TLC tries all histories of a small case, with two tasks and three records. Lean proves
 it for all cases, and the data is part of it: that a total is right, not only that a step has happened. One tool
@@ -45,9 +46,11 @@ proof.
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
 | Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
-| Tasks with several sources | M-7, T-6 | Exactly once with several positions; no source waits forever | missing, needed for `merge` |
+| Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
+| Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | missing, needed for joins |
 | Iceberg sink of today | O-3 to O-5 | Each row once; one row per key; the index matches the table | **missing, the code exists** |
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
+| Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-5 to W-10 | Each window has the records that are not late, closes once, and is final | missing |
 | Alarms | T-8 to T-11 | Each rings once and in order | missing |
 | Table joins | J-3 to J-8 | The result is the function of both sides | missing |
@@ -66,7 +69,7 @@ proof.
 | V-A2 | Kafka | If committed offsets are visible, the end of each partition, asked for afterwards, is behind all records of that transaction |
 | V-A3 | Kafka | The answer "nothing new" covers everything that was acknowledged before the question was sent |
 | V-A4 | SlateDB | Only the newest writer makes anything durable, and writes become durable in their order |
-| V-A5 | Object storage | What was written can be read right away. "Create if it does not exist" has one winner |
+| V-A5 | Object storage | What was written can be read right away. "Create if it does not exist" has one winner. So has "replace if the content is still the same"; whether it was something else in between cannot be told |
 | V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
 
 ## Deterministic simulation
@@ -143,6 +146,14 @@ Otherwise something bypasses the world, and that is a bug too.
 
 **V-24** (planned) Users can do this as well: `kstreams::simulation` runs *their* topology with faults, and
 compares it with `TestDriver`.
+
+**V-25** (done) Reviews look at every change with the simulation in mind: could it see the change, could it
+repeat it, and what happens if the process dies at each point where it waits? The lens is `.bruh/review/dst.md`,
+and `bruh review` uses it on its own.
+No test: `review.plan` lists it.
+
+**V-26** (building) Until the simulation exists, new code is written for it: `tokio::time` instead of the clock
+of the operating system, no threads of its own, no order that chance decides, and decisions apart from effects.
 
 ### What it does not find
 

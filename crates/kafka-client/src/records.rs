@@ -174,8 +174,145 @@ pub struct Record<'a> {
     pub timestamp: i64,
     pub key: Option<&'a [u8]>,
     pub value: Option<&'a [u8]>,
+    pub headers: HeadersRef<'a>,
 }
 
+/// Headers of a record, as they are in the batch. They are only read when somebody looks at them.
+#[derive(Clone, Copy, Default)]
+pub struct HeadersRef<'a> {
+    /// Number of headers, or `UNREAD` if it is still at the start of the data.
+    count: i64,
+    data: &'a [u8],
+}
+
+const UNREAD: i64 = -1;
+
+impl<'a> HeadersRef<'a> {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 || self.count == UNREAD && matches!(self.data, [] | [0])
+    }
+
+    /// Name and value of each header, in order. Ends early if the data is malformed.
+    pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
+        let (mut count, mut data) = (self.count, self.data);
+        if count == UNREAD {
+            count = varint(&mut data).unwrap_or(0);
+        }
+        (0..count).map_while(move |_| {
+            let name = str::from_utf8(nullable(&mut data)??).ok()?;
+            Some((name, nullable(&mut data)?.unwrap_or_default()))
+        })
+    }
+
+    /// The first header with that name.
+    pub fn get(&self, name: &str) -> Option<&'a [u8]> {
+        self.iter().find(|h| h.0 == name).map(|h| h.1)
+    }
+}
+
+impl PartialEq for HeadersRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for HeadersRef<'_> {}
+
+impl std::fmt::Debug for HeadersRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+        f.debug_map()
+            .entries(self.iter().map(|(n, v)| (n, text(v))))
+            .finish()
+    }
+}
+
+/// Headers of a record that can be changed. Without any, this takes no memory on the heap.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Headers {
+    count: i64,
+    data: Vec<u8>,
+}
+
+impl Headers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The first header with that name.
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.as_ref().get(name)
+    }
+
+    /// The first header with that name, if it is valid UTF-8.
+    pub fn text(&self, name: &str) -> Option<&str> {
+        str::from_utf8(self.get(name)?).ok()
+    }
+
+    /// Sets a header, and removes others with the same name.
+    pub fn insert(&mut self, name: &str, value: impl AsRef<[u8]>) {
+        self.remove(name);
+        self.append(name, value);
+    }
+
+    /// Adds a header. There may be several with the same name.
+    pub fn append(&mut self, name: &str, value: impl AsRef<[u8]>) {
+        let mut buf = BytesMut::new();
+        for field in [name.as_bytes(), value.as_ref()] {
+            put_varint(&mut buf, field.len() as i64);
+            buf.extend_from_slice(field);
+        }
+        self.data.extend_from_slice(&buf);
+        self.count += 1;
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        if self.get(name).is_some() {
+            let old = std::mem::take(self);
+            for (n, v) in old.iter().filter(|h| h.0 != name) {
+                self.append(n, v);
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.as_ref().iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn as_ref(&self) -> HeadersRef<'_> {
+        HeadersRef {
+            count: self.count,
+            data: &self.data,
+        }
+    }
+}
+
+impl std::fmt::Debug for Headers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().fmt(f)
+    }
+}
+
+impl From<HeadersRef<'_>> for Headers {
+    #[inline]
+    fn from(h: HeadersRef<'_>) -> Self {
+        let mut headers = Headers::new();
+        if !h.is_empty() {
+            h.iter()
+                .for_each(|(name, value)| headers.append(name, value));
+        }
+        headers
+    }
+}
 #[derive(Clone)]
 pub struct Records<'a> {
     data: &'a [u8],
@@ -208,11 +345,19 @@ impl<'a> Records<'a> {
         let offset = self.base_offset + varint(&mut r)?;
         let key = nullable(&mut r)?;
         let value = nullable(&mut r)?;
+        // The number of headers is read later, but it has to be there.
+        if r.is_empty() {
+            return None;
+        }
         Some(Record {
             offset,
             timestamp,
             key,
             value,
+            headers: HeadersRef {
+                count: UNREAD,
+                data: r,
+            },
         })
     }
 }
@@ -303,8 +448,18 @@ impl BatchBuilder {
         self.records.len()
     }
 
-    #[inline]
     pub fn push(&mut self, timestamp: i64, key: Option<&[u8]>, value: Option<&[u8]>) {
+        self.push_with(timestamp, key, value, HeadersRef::default());
+    }
+
+    #[inline]
+    pub fn push_with(
+        &mut self,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
         if self.count == 0 {
             self.base_timestamp = timestamp;
             self.max_timestamp = timestamp;
@@ -313,8 +468,10 @@ impl BatchBuilder {
         let ts = timestamp - self.base_timestamp;
         let offset = i64::from(self.count);
         let field = |f: Option<&[u8]>| f.map_or(1, |b| varint_len(b.len() as i64) + b.len());
-        // Attributes and header count take one byte each.
-        let len = 2 + varint_len(ts) + varint_len(offset) + field(key) + field(value);
+        // The attributes take one byte.
+        let count = (headers.count != UNREAD).then_some(headers.count);
+        let headers_len = count.map_or(0, varint_len) + headers.data.len();
+        let len = 1 + varint_len(ts) + varint_len(offset) + field(key) + field(value) + headers_len;
         let buf = &mut self.records;
         put_varint(buf, len as i64);
         buf.put_u8(0);
@@ -329,7 +486,10 @@ impl BatchBuilder {
                 }
             }
         }
-        buf.put_u8(0);
+        if let Some(count) = count {
+            put_varint(buf, count);
+        }
+        buf.extend_from_slice(headers.data);
         self.count += 1;
     }
 
@@ -428,7 +588,8 @@ mod tests {
                         offset: i as i64,
                         timestamp: *ts,
                         key: k.as_deref(),
-                        value: v.as_deref()
+                        value: v.as_deref(),
+                        headers: HeadersRef::default(),
                     }
                 );
             }
@@ -458,6 +619,42 @@ mod tests {
             );
             assert_eq!(r.sequence, 40 + i as i32);
         }
+    }
+
+    #[test]
+    fn headers_survive() {
+        let mut headers = Headers::new();
+        headers.insert("trace", "abc");
+        headers.append("tag", "1");
+        headers.append("tag", [0xff, 0]);
+        headers.insert("trace", "xyz");
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers.text("trace"), Some("xyz"));
+        assert_eq!(
+            (headers.get("tag"), headers.get("no")),
+            (Some(&b"1"[..]), None)
+        );
+        let mut b = BatchBuilder::default();
+        b.push(1, None, Some(b"plain"));
+        b.push_with(2, Some(b"k"), None, headers.as_ref());
+        let data = b.finish(KafkaCompression::None, Stamp::NONE).unwrap();
+        let mut buf = Vec::new();
+        let ours = batches(data.clone()).unwrap();
+        let got: Vec<_> = ours[0]
+            .records(&mut buf)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(got[0].headers.is_empty());
+        assert_eq!(Headers::from(got[1].headers), headers);
+        // An independent decoder sees the same.
+        let set = RecordBatchDecoder::decode(&mut data.clone()).unwrap();
+        assert_eq!(set.records[1].headers.len(), 2); // by name
+        let trace = set.records[1]
+            .headers
+            .iter()
+            .find(|h| h.0.as_str() == "trace");
+        assert_eq!(trace.unwrap().1.as_deref(), Some(&b"xyz"[..]));
     }
 
     #[test]

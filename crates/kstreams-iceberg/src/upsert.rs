@@ -18,8 +18,8 @@ use arrow_array::{BooleanArray, RecordBatch};
 use iceberg::spec::{DataContentType, DataFile};
 use iceberg::table::Table;
 use iceberg::writer::IcebergWriter;
+use kstreams::runtime::{Cache, CustomTask, RawRecord as Record, StateStore, failpoint};
 use kstreams::state::{Changes, FIRST_STORE, TaskDb};
-use kstreams::{CustomTask, Record, StateStore, Store, failpoint};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use roaring::RoaringTreemap;
@@ -68,6 +68,16 @@ struct SnapshotRecord {
     #[prost(int64, tag = "1")]
     id: i64,
 }
+
+macro_rules! named {
+    ($($t:ident),*) => {$(
+        impl prost::Name for $t {
+            const NAME: &'static str = stringify!($t);
+            const PACKAGE: &'static str = "kstreams.iceberg";
+        }
+    )*};
+}
+named!(Location, FileRecord, SnapshotRecord);
 
 /// A data file of the table.
 struct File {
@@ -119,7 +129,7 @@ struct Pending {
 struct Upserts {
     db: TaskDb,
     epoch: u64,
-    index: Store<Location>,
+    index: Cache<Location>,
     files: BTreeMap<u32, File>,
     /// The whole index is in memory, so a missing key does not exist.
     complete: bool,
@@ -235,7 +245,7 @@ impl Upserts {
             .map_or(Ok(0), |p| p.parse())
             .context("checkpoint of the table")?;
         let recovered = db.recover(epoch).await;
-        let mut index = Store::new("index");
+        let mut index = Cache::new();
         index.set_capacity(capacity);
         let files = BTreeMap::new();
         let mut this = Upserts {
@@ -435,6 +445,7 @@ impl Upserts {
             if value.is_some() {
                 let (offset, timestamp) = (*offset, *timestamp);
                 let record = Record {
+                    headers: Default::default(),
                     offset,
                     timestamp,
                     key: Some(key),

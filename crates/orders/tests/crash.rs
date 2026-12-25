@@ -39,7 +39,8 @@ impl Test {
         format!("{}-out", self.name)
     }
 
-    fn generate(&self) -> Child {
+    /// `rate` is in orders per second.
+    fn generate(&self, rate: &str) -> Child {
         self.orders(&["gen", "--topic", &self.topic(), "--partitions", "16"])
             .args([
                 "--records",
@@ -47,7 +48,7 @@ impl Test {
                 "--customers",
                 CUSTOMERS,
                 "--rate",
-                "100000",
+                rate,
             ])
             .spawn()
             .unwrap()
@@ -120,7 +121,8 @@ impl Test {
 #[ignore = "needs the dev stack"]
 fn at_every_step_of_a_checkpoint() {
     let mut t = Test::new("crash-steps", false);
-    let mut generator = t.generate();
+    // Slow, because without new orders there are no checkpoints to crash in.
+    let mut generator = t.generate("20000");
     std::thread::sleep(Duration::from_secs(1));
     let mut crashes = 0;
     for _ in 0..6 {
@@ -143,7 +145,7 @@ fn at_every_step_of_a_checkpoint() {
 
 /// Two instances, one of them gets killed or stopped all the time.
 fn kill_at_random(mut t: Test) {
-    let mut generator = t.generate();
+    let mut generator = t.generate("100000");
     std::thread::sleep(Duration::from_secs(1));
     let mut instances: Vec<Child> = ["a", "b"]
         .iter()

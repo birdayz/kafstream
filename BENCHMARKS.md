@@ -23,6 +23,10 @@ For Kafka Streams this is the best of several settings: parallel GC with 4 threa
 the default GC it needed about 20 us per record. The CPU time of Redpanda and the S3 server is not
 included on either side.
 
+The numbers above are from before the current API, which composes operators freely instead of having hand-written
+ones. It takes about 4% more CPU time and 6% more instructions per record, measured in turns on the same topic
+(10M orders, two runs each).
+
 With 1 processing thread kstreams-rs does 0.42M records/s, with 8 threads 1.9M. More than 4 threads did not
 help on this busy machine.
 
@@ -70,8 +74,8 @@ of that.
 ## Correctness
 
 `crates/orders/tests/crash.rs` ends instances at each step of a checkpoint, kills them at random while two of
-them share the work, and does the same with a repartitioned topology. The last run had 18 crashes, 41 kills
-and 15 clean stops. In the committed output, the order count of each customer has to go 1, 2, 3, ... without
+them share the work, and does the same with a repartitioned topology. The last run had 18 crashes, 28 kills
+and 9 clean stops. In the committed output, the order count of each customer has to go 1, 2, 3, ... without
 a gap or a repetition, for 3M orders per test.
 
 `crates/kstreams/tests/protocol.rs` runs the steps of competing owners in random order against the real

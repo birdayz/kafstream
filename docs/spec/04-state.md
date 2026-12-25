@@ -30,15 +30,59 @@ and what a limit per instance would look like, is not measured yet.
 
 ## Changes between versions
 
-Stores are found by name, so everything without a name can change freely.
+Stores are found by name, so everything without a name can change freely. During an update, instances of the old
+and the new version run at the same time, and tasks move between them.
 
-**S-6** (building) A store keeps its data when other stores of the application are added, removed or reordered.
+**S-6** (done) A store keeps its data when other stores of the application are added, removed or reordered.
+Checked by `registry.rs::stores_keep_their_ids`.
 
-**S-7** (building) A name that was removed and comes back starts empty.
+**S-7** (done) If a version without a store **processes** records of a task, the store has a gap. It is then
+never used again. If the version ends before its first checkpoint, nothing has happened, and the store goes on.
+Proven by `Stores.lean::complete_since_added`, `Stores.lean::starts_empty`, `Stores.lean::nothing_lost`.
+Checked by `registry.rs::a_version_without_a_checkpoint_does_no_harm`,
+`state.rs::stores_survive_any_order_of_versions`.
 
-**S-8** (building) If the key type of a store changes, or the format of its values (protobuf, JSON, number, ..),
-the application does not start. The error suggests a new name. Changes within a format are up to the user:
-protobuf and JSON both have rules for compatible changes.
+**S-18** (done) What happens when a store with a gap comes back depends on what it was before:
+
+- It had **all** records of the task. Then the task does not start, and the error says which checkpoints are
+  missing and suggests a new name. Otherwise totals that were right would silently start again from zero, for
+  example after an update that removed the store is taken back.
+- It was added later, and never had all records. Then it starts again with an empty state and a warning, as in
+  S-14. This happens during a rolling update that adds a store, when tasks move back and forth.
+
+Checked by `registry.rs::a_complete_store_that_missed_records_is_an_error`,
+`registry.rs::a_late_store_that_missed_records_starts_again`, `state.rs::stores_survive_any_order_of_versions`.
+
+*Until S-9 is built:* then both cases become a backfill.
+
+**S-17** (done) No store ever sees data of another one, whatever versions have run in whatever order. Proven by
+`Stores.lean::own_data`.
+Checked by `registry.rs::ids_run_out_without_being_used_twice`,
+`state.rs::stores_survive_any_order_of_versions`.
+
+*How:* the database of a task has a list of its stores. For each it has an ID that is never used again, the
+checkpoint at which the store was added, and the one at which it was left, if the last version did not have it.
+The owner of the task updates the list when it starts.
+
+*Why not one list for the application:* two instances that start at the same time could both assign the same ID,
+and two versions could use different ones for the same store. `Stores.lean::global_ids_mix_up_stores` shows it.
+Only the database of a task has exactly one writer.
+
+**S-8** (done) If the key type of a store changes, or the format of its values (protobuf, JSON, number, ..), the
+task does not start. The error suggests a new name. Changes within a format are up to the user: protobuf and
+JSON both have rules for compatible changes.
+Checked by `registry.rs::other_types_are_rejected`.
+
+**S-15** (done) Topics that were read by different tasks cannot be merged into one task later, nor split again.
+The application then does not start, also while an old version is still running, and says that this needs a new
+application ID. Adding a topic that was never read is fine, as long as the name of the sub-topology stays (M-1).
+Checked by `layout.rs::tasks_cannot_be_merged_or_split`, `layout.rs::one_of_two_versions_wins`,
+`task.rs::offsets_of_others_are_not_used`.
+
+*Why:* the two tasks have different checkpoints and transactional IDs. The new task could neither find out which
+checkpoint counts, nor keep the old one from committing.
+
+**S-16** (planned) The data of stores that are gone is deleted.
 
 **S-9** (planned) **Backfill.** A new store in a sub-topology that has already processed records first reads its
 topic from the start, as far as the topic goes back. The other stores go on meanwhile. When it has caught up
@@ -51,7 +95,8 @@ of them had changed. `changes()` and `process` start to send with the first new 
 deployment. Results of the past are not sent one by one, because whoever reads the topic would take them for new
 events.
 
-**S-14** (building) Until S-9 is built, a new store only sees records from now on, and a warning says so.
+**S-14** (done) Until S-9 is built, a new store only sees records from now on, and a warning says so.
+No test: it is only a warning.
 
 ## Reading from outside
 
@@ -59,8 +104,9 @@ events.
 see the state of the last committed checkpoint, or of the one before.
 Checked by `state.rs::readers_see_committed_state_only`, `Task.lean::reader`.
 
-**S-11** (building) The application saves what is needed to understand its state: key and value types, and
-protobuf descriptors if `Topology::descriptors` has them.
+**S-11** (done) The application saves what is needed to understand its state: key and value types, and protobuf
+descriptors if `Topology::descriptors` has them.
+No test: used with the command line by hand.
 
 **S-12** (planned) `StateReader::open(state, application)` reads state from Rust with the same `Store<K, V>` as
 the topology: `get`, `scan` and `scan_prefix`.

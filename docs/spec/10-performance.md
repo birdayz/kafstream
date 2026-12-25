@@ -21,10 +21,14 @@ CPU per record needs a reason in the commit message.
 
 ## Principles
 
+**P-5** (done) The size of the chunks in which records are processed does not change the result.
+Checked by `graph.rs::the_size_of_chunks_does_not_matter`.
+
 **P-2** (planned) No allocation per record in the runtime. Records are read from the fetch buffer, and output is
 encoded into the batch. What the user's types allocate is up to them. A test counts the allocations.
 
-**P-3** (building) A value that nobody has changed is passed on as it came, without encoding it again.
+**P-3** (done) A value that nobody has changed is passed on as it came, without encoding it again.
+No test: it is only faster, the result is the same.
 
 **P-4** (done) Checkpoints and heartbeats have threads and Kafka connections of their own. So has compaction.
 No test: only seen in benchmarks.

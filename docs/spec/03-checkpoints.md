@@ -8,7 +8,7 @@ in the input, its output, its time and its alarms. This is always on. There is n
 1. **Process.** Output goes into an open Kafka transaction, state changes stay in memory.
 2. **Stage.** All changes are written to the database of the task as one **redo record**, and are durable.
 3. **Commit.** The Kafka transaction with the output and the input offsets. Their metadata has the number of the
-   checkpoint.
+   checkpoint and the name of the sub-topology.
 4. **Apply**, every 10 checkpoints: the changes are written to the actual keys, and the redo records deleted.
 
 **C-1** (done) The Kafka commit alone decides whether a checkpoint counts. After a crash, redo records of

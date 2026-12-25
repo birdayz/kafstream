@@ -37,8 +37,9 @@ the application runs.
 | `reset APP` | Forgets offsets and state, to process everything again | planned |
 | `repartition APP N` | Moves the state to a new number of partitions | planned |
 
-**R-7** (building) Keys and values are shown and parsed by their types. Keys with several parts are written with
-`/` in between.
+**R-7** (done) Keys and values are shown and parsed by their types. Keys with several parts are written with `/`
+in between.
+Checked by `key.rs::tools_can_show_and_parse_keys`.
 
 **R-8** (planned) Every command has `--output json`, with a stable format. Commands that delete something ask
 first, or need `--yes`.

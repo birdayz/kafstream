@@ -1,16 +1,363 @@
-//! Describes what an application does, as a list of sub-topologies.
+//! Describes what an application does, and splits it into sub-topologies.
 
-use std::marker::PhantomData;
+use std::cell::RefCell;
+use std::panic::Location;
 use std::sync::Arc;
 
+use anyhow::bail;
 use futures::future::BoxFuture;
-use kafka_client::records::Record;
-use prost::{Message, Name};
+use kafka_client::records::Record as RawRecord;
+use serde::{Deserialize, Serialize};
 
-use crate::Result;
+use crate::graph::{self, Consumer, Graph, Parts, Policy, Root, SourcePart, StorePart, Tee};
 use crate::output::Output;
-use crate::store::{Slot, StateStore, Store};
+use crate::store::{Cache, StateStore};
+use crate::stream::Stream;
 use crate::task::CustomTask;
+use crate::{Key, KeySchema, Result, Store, Topic, Value, ValueSchema};
+
+/// What an application does. See the [crate documentation](crate) for an example.
+pub struct Topology {
+    pub(crate) app_id: String,
+    pub(crate) descriptors: Vec<u8>,
+    build: RefCell<Build>,
+}
+
+/// What to do with a record that cannot be processed: it does not have the format of its topic, or a
+/// function returned an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OnError {
+    /// The task goes back to its last checkpoint and tries again, until it works. So nothing gets lost, but
+    /// the partition does not move on before the problem is solved. Other partitions do.
+    #[default]
+    Retry,
+    /// Logs a warning and goes on with the next record.
+    Skip,
+    /// Sends the record to this topic, with the reason in the header `kstreams.error`, and goes on.
+    DeadLetters(String),
+}
+
+impl OnError {
+    pub fn dead_letters(topic: impl Into<String>) -> Self {
+        OnError::DeadLetters(topic.into())
+    }
+}
+
+#[derive(Default)]
+struct Build {
+    sources: Vec<SourceDef>,
+    stores: Vec<StoreDef>,
+    sinks: Vec<SinkDef>,
+    custom: Vec<SubTopology>,
+    on_error: OnError,
+    /// What has to be done when all operators are known.
+    complete: Vec<Box<dyn FnOnce() + Send>>,
+    problems: Vec<String>,
+}
+
+struct SourceDef {
+    /// Names the sub-topology.
+    name: String,
+    topic: String,
+    /// Another source that has to be in the same task, or this one.
+    same_as: usize,
+    roots: Vec<Root>,
+    /// For topics that are created by `key_by`.
+    at: Option<&'static Location<'static>>,
+}
+
+struct StoreDef {
+    name: String,
+    sources: Vec<usize>,
+    key: KeySchema,
+    value: ValueSchema,
+    part: StorePart,
+    at: &'static Location<'static>,
+}
+
+struct SinkDef {
+    topic: String,
+    source: usize,
+}
+
+impl Topology {
+    /// The application ID names the consumer group and the location of the state. Two applications with
+    /// the same ID are two instances of one application, and share its work.
+    pub fn new(app_id: impl Into<String>) -> Self {
+        Topology {
+            app_id: app_id.into(),
+            descriptors: Vec::new(),
+            build: RefCell::default(),
+        }
+    }
+
+    /// Reads a topic. It has to exist when the application starts.
+    pub fn stream<K: Key, V: Value>(&self, topic: Topic<K, V>) -> Stream<'_, K, V> {
+        let mut b = self.build.borrow_mut();
+        let known = b.sources.iter().position(|s| s.topic == topic.name());
+        let source = known.unwrap_or_else(|| b.source(topic.name(), topic.name().into(), None));
+        drop(b);
+        self.read(source)
+    }
+
+    /// What to do with records that cannot be processed. The default is [`OnError::Retry`].
+    pub fn on_error(&self, on_error: OnError) -> &Self {
+        self.build.borrow_mut().on_error = on_error;
+        self
+    }
+
+    /// An encoded `FileDescriptorSet` with the protobuf messages in the state. It is saved next to the
+    /// state, so that the `kstreams` command can show it.
+    pub fn descriptors(mut self, file_descriptor_set: &[u8]) -> Self {
+        // Protobuf messages can be merged by appending them.
+        self.descriptors.extend_from_slice(file_descriptor_set);
+        self
+    }
+
+    /// Adds something that is not made of streams, such as the sink in `kstreams-iceberg`.
+    pub fn add(&self, sub: SubTopology) -> &Self {
+        self.build.borrow_mut().custom.push(sub);
+        self
+    }
+
+    pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
+        Stream::new(self, vec![source], move |next: Consumer<V>| {
+            let s = &mut self.build.borrow_mut().sources[source];
+            s.roots.push(graph::root(s.topic.as_str().into(), next));
+        })
+    }
+
+    /// The sink and the source of a topic between two sub-topologies.
+    pub(crate) fn repartition(
+        &self,
+        name: &str,
+        from: usize,
+        at: &'static Location<'static>,
+    ) -> (usize, usize) {
+        let topic = format!("{}-{name}-repartition", self.app_id);
+        let sink = self.sink(&topic, from);
+        let mut b = self.build.borrow_mut();
+        if let Some(SourceDef {
+            at: Some(other), ..
+        }) = b.sources.iter().find(|s| s.topic == topic)
+        {
+            let problem =
+                format!("`key_by` is used twice with the name {name:?}: {other} and {at}");
+            b.problems.push(problem);
+        }
+        (sink, b.source(name, topic, Some(at)))
+    }
+
+    pub(crate) fn sink(&self, topic: &str, source: usize) -> usize {
+        let mut b = self.build.borrow_mut();
+        b.sinks.push(SinkDef {
+            topic: topic.to_string(),
+            source,
+        });
+        b.sinks.len() - 1
+    }
+
+    pub(crate) fn store<K: Key, V: Value>(
+        &self,
+        store: Store<K, V>,
+        sources: &[usize],
+        at: &'static Location<'static>,
+    ) -> usize {
+        let name = store.name();
+        let mut b = self.build.borrow_mut();
+        if let Some(other) = b.stores.iter().find(|s| s.name == name) {
+            let problem = format!("two stores have the name {name:?}: {} and {at}", other.at);
+            b.problems.push(problem);
+        }
+        b.stores.push(StoreDef {
+            name: name.to_string(),
+            sources: sources.to_vec(),
+            key: K::schema(),
+            value: V::schema(),
+            part: StorePart {
+                new: || Box::new(Cache::<V>::new()),
+                flush: graph::flush::<V>,
+                sinks: Vec::new(),
+            },
+            at,
+        });
+        b.stores.len() - 1
+    }
+
+    pub(crate) fn send_on_checkpoint(&self, store: usize, sink: usize) {
+        self.build.borrow_mut().stores[store].part.sinks.push(sink);
+    }
+
+    /// Both sources have to be in the same task.
+    pub(crate) fn same_task(&self, a: usize, b: usize) {
+        let mut build = self.build.borrow_mut();
+        let (a, b) = (build.first(a), build.first(b));
+        build.sources[a.max(b)].same_as = a.min(b);
+    }
+
+    pub(crate) fn tee<V: 'static>(&self, clone: fn(&V) -> V) -> Arc<Tee<V>> {
+        let tee = self.tee_without_clone();
+        tee.clone_with(clone);
+        tee
+    }
+
+    pub(crate) fn tee_without_clone<V: 'static>(&self) -> Arc<Tee<V>> {
+        let tee = Arc::new(Tee::new());
+        let later = tee.clone();
+        let complete = &mut self.build.borrow_mut().complete;
+        complete.push(Box::new(move || later.complete()));
+        tee
+    }
+
+    /// Splits the topology into sub-topologies, in the order of the data flow.
+    pub(crate) fn subs(&self) -> Result<Vec<SubTopology>> {
+        self.build.take().finish()
+    }
+}
+
+impl Build {
+    fn source(
+        &mut self,
+        name: &str,
+        topic: String,
+        at: Option<&'static Location<'static>>,
+    ) -> usize {
+        self.sources.push(SourceDef {
+            name: name.to_string(),
+            topic,
+            same_as: self.sources.len(),
+            roots: Vec::new(),
+            at,
+        });
+        self.sources.len() - 1
+    }
+
+    /// The first source of the same task.
+    fn first(&self, mut source: usize) -> usize {
+        while self.sources[source].same_as != source {
+            source = self.sources[source].same_as;
+        }
+        source
+    }
+
+    fn finish(mut self) -> Result<Vec<SubTopology>> {
+        for complete in std::mem::take(&mut self.complete) {
+            complete();
+        }
+        let mut subs = std::mem::take(&mut self.custom);
+        for first in 0..self.sources.len() {
+            if self.first(first) == first {
+                subs.push(self.sub(first));
+            }
+        }
+        for (i, s) in subs.iter().enumerate() {
+            if subs[..i].iter().any(|other| other.name == s.name) {
+                let problem = format!("two parts of the topology have the name {:?}", s.name);
+                self.problems.push(problem);
+            }
+        }
+        if !self.problems.is_empty() {
+            bail!("the topology is not valid: {}", self.problems.join("; "));
+        }
+        in_order(subs)
+    }
+
+    /// The sub-topology that starts with this source.
+    fn sub(&mut self, first: usize) -> SubTopology {
+        let member = |b: &Build, source: usize| b.first(source) == first;
+        let sources: Vec<_> = (0..self.sources.len())
+            .filter(|s| member(self, *s))
+            .collect();
+        let stores: Vec<_> = (0..self.stores.len())
+            .filter(|s| member(self, self.stores[*s].sources[0]))
+            .collect();
+        let mut sinks: Vec<String> = Vec::new();
+        let mut sink_index = |topic: &str| {
+            sinks.iter().position(|t| t == topic).unwrap_or_else(|| {
+                sinks.push(topic.to_string());
+                sinks.len() - 1
+            })
+        };
+        // Numbers of other sub-topologies are never used.
+        const OTHER: usize = usize::MAX;
+        let sink_at: Vec<_> = (self.sinks.iter())
+            .map(|s| match member(self, s.source) {
+                true => sink_index(&s.topic),
+                false => OTHER,
+            })
+            .collect();
+        let on_error = match &self.on_error {
+            OnError::Retry => Policy::Fail,
+            OnError::Skip => Policy::Skip,
+            OnError::DeadLetters(topic) => Policy::DeadLetters(sink_index(topic)),
+        };
+        let mut store_at = vec![OTHER; self.stores.len()];
+        for (local, global) in stores.iter().enumerate() {
+            store_at[*global] = local;
+        }
+        let parts = Parts {
+            sources: sources
+                .iter()
+                .map(|&s| SourcePart {
+                    topic: self.sources[s].topic.clone(),
+                    roots: std::mem::take(&mut self.sources[s].roots),
+                    stores: (stores.iter())
+                        .filter(|i| self.stores[**i].sources.contains(&s))
+                        .map(|i| store_at[*i])
+                        .collect(),
+                })
+                .collect(),
+            stores: stores
+                .iter()
+                .map(|&s| {
+                    let mut part = self.stores[s].part.clone();
+                    part.sinks.iter_mut().for_each(|s| *s = sink_at[*s]);
+                    part
+                })
+                .collect(),
+            store_at,
+            sink_at,
+            on_error,
+        };
+        let parts = Arc::new(parts);
+        SubTopology {
+            // Not the first one in the code, so that moving code around does not change the name.
+            name: (sources.iter().map(|s| self.sources[*s].name.clone()).min())
+                .expect("at least the first one"),
+            sources: parts.sources.iter().map(|s| s.topic.clone()).collect(),
+            sinks,
+            stores: stores
+                .iter()
+                .map(|&s| StoreInfo {
+                    name: self.stores[s].name.clone(),
+                    key: self.stores[s].key.clone(),
+                    value: self.stores[s].value.clone(),
+                })
+                .collect(),
+            work: Work::Process(Arc::new(move |partition| {
+                Box::new(Graph::new(parts.clone(), partition))
+            })),
+        }
+    }
+}
+
+/// Sorts sub-topologies such that a topic is written by those that come before its readers. So there are no
+/// cycles, which is what `proofs/KStreams/Network.lean` relies on.
+fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
+    let mut out: Vec<SubTopology> = Vec::new();
+    while !subs.is_empty() {
+        let written = |t: &String| subs.iter().any(|s| s.sinks.contains(t));
+        let ready = (subs.iter()).position(|s| !s.sources.iter().any(written));
+        let Some(ready) = ready else {
+            let flow =
+                |s: &SubTopology| format!("{} -> {}", s.sources.join(", "), s.sinks.join(", "));
+            let flows: Vec<_> = subs.iter().map(flow).collect();
+            bail!("the topology has a cycle: {}", flows.join("; "));
+        };
+        out.push(subs.remove(ready));
+    }
+    Ok(out)
+}
 
 /// The work of one task. Each task has its own instance, so there is no need for locks.
 pub trait Processor: Send {
@@ -19,13 +366,14 @@ pub trait Processor: Send {
     }
 
     /// Called for each record of a chunk before `process`, to name the keys it will need with
-    /// [`Store::want`].
-    fn prefetch(&mut self, _record: &Record<'_>) -> Result<()> {
+    /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
+    fn prefetch(&mut self, _source: usize, _record: &RawRecord<'_>) -> Result<()> {
         Ok(())
     }
 
     /// Called for the same records in the same order.
-    fn process(&mut self, record: &Record<'_>, output: &mut Output) -> Result<()>;
+    fn process(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output)
+    -> Result<()>;
 
     /// Called before each checkpoint. Output from here belongs to that checkpoint.
     fn before_checkpoint(&mut self, _output: &mut Output) -> Result<()> {
@@ -33,14 +381,15 @@ pub trait Processor: Send {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreInfo {
     pub name: String,
-    /// Full name of the protobuf message.
-    pub value_type: String,
+    pub key: KeySchema,
+    pub value: ValueSchema,
 }
 
-pub type NewProcessor = Arc<dyn Fn() -> Box<dyn Processor> + Send + Sync>;
+/// Makes the processor for a partition.
+pub type NewProcessor = Arc<dyn Fn(i32) -> Box<dyn Processor> + Send + Sync>;
 pub type NewCustom = Arc<dyn Fn(CustomTask) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 #[derive(Clone)]
@@ -63,244 +412,95 @@ pub struct SubTopology {
     pub work: Work,
 }
 
-pub struct Topology {
-    pub(crate) app_id: String,
-    pub(crate) subs: Vec<SubTopology>,
-    pub(crate) descriptors: Vec<u8>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Topology {
-    /// The application ID names the consumer group and the location of the state.
-    pub fn new(app_id: &str) -> Self {
-        Topology {
-            app_id: app_id.to_string(),
-            subs: Vec::new(),
-            descriptors: Vec::new(),
-        }
-    }
-
-    /// An encoded `FileDescriptorSet` with the message types of the stores. It is saved next to the
-    /// state, so that other tools can read it.
-    pub fn descriptors(&mut self, file_descriptor_set: &[u8]) -> &mut Self {
-        // Protobuf messages can be merged by appending them.
-        self.descriptors.extend_from_slice(file_descriptor_set);
-        self
-    }
-
-    pub fn add(&mut self, sub: SubTopology) -> &mut Self {
-        self.subs.push(sub);
-        self
-    }
-
-    pub fn stream<V: Message + Default>(&mut self, topic: &str) -> Stream<'_, V> {
-        Stream {
-            topology: self,
-            topic: topic.to_string(),
-            filter: None,
-            _value: PhantomData,
-        }
-    }
-}
-
-type Filter<V> = Arc<dyn Fn(&V) -> bool + Send + Sync>;
-
-pub struct Stream<'t, V> {
-    topology: &'t mut Topology,
-    topic: String,
-    filter: Option<Filter<V>>,
-    _value: PhantomData<fn(V)>,
-}
-
-/// When an aggregation sends the new value of a key to its topic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Emit {
-    /// After every input record.
-    EveryChange,
-    /// Once per checkpoint, for each key that changed.
-    OnCheckpoint,
-}
-
-impl<'t, V: Message + Default + 'static> Stream<'t, V> {
-    pub fn filter(mut self, f: impl Fn(&V) -> bool + Send + Sync + 'static) -> Self {
-        self.filter = Some(match self.filter.take() {
-            None => Arc::new(f),
-            Some(first) => Arc::new(move |v| first(v) && f(v)),
-        });
-        self
-    }
-
-    /// Gives each record a new key and moves it to the partition of that key, through a topic of its
-    /// own. The next step runs in a separate sub-topology.
-    pub fn rekey(
-        self,
-        name: &str,
-        key: impl Fn(&V, &mut Vec<u8>) + Send + Sync + 'static,
-    ) -> Stream<'t, V> {
-        let topic = format!("{}-{name}-repartition", self.topology.app_id);
-        let key = Arc::new(key);
-        let filter = self.filter;
-        self.topology.add(SubTopology {
-            name: name.to_string(),
-            sources: vec![self.topic],
-            sinks: vec![topic.clone()],
+    fn sub(name: &str, sources: &[&str], sinks: &[&str]) -> SubTopology {
+        let names = |t: &[&str]| t.iter().map(|t| t.to_string()).collect();
+        SubTopology {
+            name: name.into(),
+            sources: names(sources),
+            sinks: names(sinks),
             stores: Vec::new(),
-            work: Work::Process(Arc::new(move || {
-                Box::new(Rekey {
-                    filter: filter.clone(),
-                    key: key.clone(),
-                    buf: Vec::new(),
-                })
-            })),
-        });
-        Stream {
-            topology: self.topology,
-            topic,
-            filter: None,
-            _value: PhantomData,
+            work: Work::Custom(Arc::new(|_| Box::pin(async { Ok(()) }))),
         }
     }
 
-    /// Keeps one value per key and updates it with each record.
-    pub fn aggregate<A: Message + Default + Name + 'static>(
-        self,
-        name: &str,
-        update: impl Fn(&mut A, &V) + Send + Sync + 'static,
-    ) -> Table<'t, A> {
-        let update = Arc::new(update);
-        let filter = self.filter;
-        let store = name.to_string();
-        let make = move |emit: Option<Emit>| -> Box<dyn Processor> {
-            Box::new(Aggregate {
-                store: Store::<A>::new(&store),
-                slots: Vec::new(),
-                next: 0,
-                filter: filter.clone(),
-                update: update.clone(),
-                emit,
-                timestamp: 0,
+    #[test]
+    fn sorted_by_data_flow_and_cycles_are_rejected() {
+        let a = sub("a", &["in"], &["x", "y"]);
+        let b = sub("b", &["x"], &["y"]);
+        let c = sub("c", &["x", "y"], &["out"]);
+        let sorted = in_order(vec![c, b, a.clone()]).unwrap();
+        let names: Vec<_> = sorted.iter().map(|s| &s.name[..]).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert!(in_order(vec![a, sub("d", &["y"], &["in"])]).is_err());
+        assert!(in_order(vec![sub("e", &["x"], &["x"])]).is_err());
+    }
+
+    const IN: Topic<String, u64> = Topic::new("in");
+    const OTHER: Topic<String, u64> = Topic::new("other");
+    const OUT: Topic<String, u64> = Topic::new("out");
+
+    #[test]
+    fn one_part_per_group_of_sources() {
+        let t = Topology::new("app");
+        let moved = t.stream(OTHER).key_by("moved", |v| v.to_string());
+        t.stream(IN).merge(moved).count("counts").to(OUT);
+        t.stream(IN).map(|v| v + 1).to(OUT);
+        let subs = t.subs().unwrap();
+        let parts: Vec<_> = (subs.iter())
+            .map(|s| {
+                (
+                    &s.name[..],
+                    s.sources.join(" "),
+                    s.sinks.join(" "),
+                    s.stores.len(),
+                )
             })
-        };
-        let make = Arc::new(make);
-        let no_emit = make.clone();
-        self.topology.add(SubTopology {
-            name: name.to_string(),
-            sources: vec![self.topic],
-            sinks: Vec::new(),
-            stores: vec![StoreInfo {
-                name: name.to_string(),
-                value_type: A::full_name(),
-            }],
-            work: Work::Process(Arc::new(move || no_emit(None))),
-        });
-        Table {
-            topology: self.topology,
-            make,
-            _value: PhantomData,
-        }
-    }
-}
-
-pub struct Table<'t, A> {
-    topology: &'t mut Topology,
-    make: Arc<dyn Fn(Option<Emit>) -> Box<dyn Processor> + Send + Sync>,
-    _value: PhantomData<fn(A)>,
-}
-
-impl<A> Table<'_, A> {
-    /// Also writes the changes to a topic.
-    pub fn to(self, topic: &str, emit: Emit) {
-        let sub = self
-            .topology
-            .subs
-            .last_mut()
-            .expect("the aggregation added it");
-        sub.sinks = vec![topic.to_string()];
-        sub.work = Work::Process(Arc::new(move || (self.make)(Some(emit))));
-    }
-}
-
-struct Rekey<V, K> {
-    filter: Option<Filter<V>>,
-    key: Arc<K>,
-    buf: Vec<u8>,
-}
-
-impl<V: Message + Default, K: Fn(&V, &mut Vec<u8>) + Send + Sync> Processor for Rekey<V, K> {
-    fn process(&mut self, record: &Record<'_>, output: &mut Output) -> Result<()> {
-        let Some(bytes) = record.value else {
-            return Ok(());
-        };
-        let value = V::decode(bytes)?;
-        if self.filter.as_ref().is_none_or(|f| f(&value)) {
-            self.buf.clear();
-            (self.key)(&value, &mut self.buf);
-            output.send(0, record.timestamp, &self.buf, Some(bytes));
-        }
-        Ok(())
-    }
-}
-
-struct Aggregate<V, A, U> {
-    store: Store<A>,
-    /// One per record of the current chunk, so that each key is looked up only once.
-    slots: Vec<Slot>,
-    next: usize,
-    filter: Option<Filter<V>>,
-    update: Arc<U>,
-    emit: Option<Emit>,
-    timestamp: i64,
-}
-
-impl<V, A, U> Processor for Aggregate<V, A, U>
-where
-    V: Message + Default,
-    A: Message + Default,
-    U: Fn(&mut A, &V) + Send + Sync,
-{
-    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
-        vec![&mut self.store]
+            .collect();
+        let moved = "app-moved-repartition";
+        assert_eq!(
+            parts,
+            [
+                ("other", "other".into(), moved.to_string(), 0),
+                ("in", format!("{moved} in"), "out".into(), 1),
+            ]
+        );
     }
 
-    fn prefetch(&mut self, record: &Record<'_>) -> Result<()> {
-        if self.next > 0 {
-            self.slots.clear();
-            self.next = 0;
-        }
-        self.slots
-            .push(self.store.want(record.key.unwrap_or_default()));
-        Ok(())
+    #[test]
+    fn merged_streams_share_their_state() {
+        let t = Topology::new("app");
+        t.stream(IN)
+            .merge(t.stream(OTHER))
+            .reduce("sums", |a, b| a + b)
+            .to(OUT);
+        let mut app = crate::testing::TestDriver::new(t);
+        app.send(IN, "k", 1u64);
+        app.send(OTHER, "k", 10u64);
+        app.send(IN, "k", 100u64);
+        assert_eq!(app.received(OUT), [("k".to_string(), 111)]);
     }
 
-    fn process(&mut self, record: &Record<'_>, output: &mut Output) -> Result<()> {
-        let slot = self.slots[self.next];
-        self.next += 1;
-        let Some(bytes) = record.value else {
-            return Ok(());
-        };
-        let value = V::decode(bytes)?;
-        if self.filter.as_ref().is_some_and(|f| !f(&value)) {
-            return Ok(());
-        }
-        self.timestamp = self.timestamp.max(record.timestamp);
-        let state = self.store.get_mut(slot).get_or_insert_default();
-        (self.update)(state, &value);
-        if self.emit == Some(Emit::EveryChange) {
-            output.send_message(
-                0,
-                record.timestamp,
-                record.key.unwrap_or_default(),
-                Some(&*state),
-            );
-        }
-        Ok(())
-    }
-
-    fn before_checkpoint(&mut self, output: &mut Output) -> Result<()> {
-        if self.emit == Some(Emit::OnCheckpoint) {
-            for (key, value) in self.store.changed() {
-                output.send_message(0, self.timestamp, key, value);
-            }
-        }
-        Ok(())
+    #[test]
+    fn problems_are_reported_with_their_place() {
+        let t = Topology::new("app");
+        t.stream(IN).count("same");
+        t.stream(OTHER).count("same");
+        let error = t.subs().err().unwrap().to_string();
+        assert!(error.contains("\"same\""), "{error}");
+        assert_eq!(error.matches("topology.rs:").count(), 2, "{error}");
+        let t = Topology::new("app");
+        t.stream(IN).key_by("same", |v| *v).for_each(|_| {});
+        t.stream(OTHER).key_by("same", |v| *v).for_each(|_| {});
+        let error = t.subs().err().unwrap().to_string();
+        assert!(error.contains("`key_by` is used twice"), "{error}");
+        assert_eq!(error.matches("topology.rs:").count(), 2, "{error}");
+        let t = Topology::new("app");
+        t.stream(IN).to(IN);
+        let error = t.subs().err().unwrap().to_string();
+        assert!(error.contains("cycle: in -> in"), "{error}");
     }
 }

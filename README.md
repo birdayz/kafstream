@@ -9,18 +9,44 @@ so far: no joins, no windows, no TLS or SASL. What it does and will do is in the
 [specification](docs/spec/README.md), measurements are in [BENCHMARKS.md](BENCHMARKS.md). The checkpoint
 protocol and the topology are [proven correct](proofs/README.md) in Lean, as a model.
 
-```rust
-let mut t = Topology::new("order-totals");
-t.stream::<Order>("orders")
-    .filter(|o| o.status() == Status::Paid)
-    .aggregate("customers", |t: &mut Totals, o: &Order| {
-        t.orders += 1;
-        t.amount_cents += o.amount_cents;
-    })
-    .to("totals", Emit::OnCheckpoint);
-t.add(IcebergSink::new(catalog, "dev", "shop.totals").upsert().from_topic::<Totals>("totals", DESCRIPTORS)?);
+```rust,no_run
+use kstreams::{App, Config, Json, Topic, Topology};
+use serde::{Deserialize, Serialize};
 
-App::new(t, Config::new("localhost:9092"), open_store("s3://state")?).run(stop).await?;
+#[derive(Json, Serialize, Deserialize)]
+struct Order { customer: String, cents: u64, paid: bool }
+
+#[derive(Json, Serialize, Deserialize, Default, Debug, PartialEq)]
+struct Totals { orders: u64, cents: u64 }
+
+const ORDERS: Topic<(), Order> = Topic::new("orders");
+const TOTALS: Topic<String, Totals> = Topic::new("totals");
+
+fn topology() -> Topology {
+    let t = Topology::new("order-totals");
+    t.stream(ORDERS)
+        .filter(|o| o.paid)
+        .key_by("by-customer", |o| o.customer.clone())
+        .aggregate("customers", |t: &mut Totals, o| {
+            t.orders += 1;
+            t.cents += o.cents;
+        })
+        .to(TOTALS);
+    t
+}
+
+#[tokio::main]
+async fn main() -> kstreams::Result<()> {
+    App::new(topology(), Config::new("localhost:9092", "s3://bucket/state")).run().await
+}
+```
+
+If you know `Iterator`, you know most of it. Tests need no Kafka:
+
+```rust,ignore
+let mut app = TestDriver::new(topology());
+app.send(ORDERS, (), Order { customer: "alice".into(), cents: 500, paid: true });
+assert_eq!(app.received(TOTALS), [("alice".into(), Totals { orders: 1, cents: 500 })]);
 ```
 
 | Crate | What it is |

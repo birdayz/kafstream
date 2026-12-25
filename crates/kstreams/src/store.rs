@@ -1,15 +1,16 @@
 //! Typed state, held in memory and written to the task's database at each checkpoint.
 
+use std::any::Any;
 use std::hash::BuildHasher;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use hashbrown::HashTable;
 use smallvec::SmallVec;
 
-use crate::Result;
 use crate::state::Changes;
+use crate::{Result, Value};
 
-/// Position of a key in a [`Store`]. Valid until the end of the current chunk of records.
+/// Position of a key in a [`Cache`]. Valid until the end of the current chunk of records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot(u32);
 
@@ -32,8 +33,7 @@ struct Entry<V> {
 ///
 /// Reading from object storage is asynchronous and processing is not. So a processor first says which
 /// keys it needs with [`want`](Self::want), and finds them loaded when it processes the records.
-pub struct Store<V> {
-    name: String,
+pub struct Cache<V> {
     hasher: foldhash::fast::RandomState,
     index: HashTable<u32>,
     entries: Vec<Entry<V>>,
@@ -46,10 +46,15 @@ pub struct Store<V> {
     hand: usize,
 }
 
-impl<V: prost::Message + Default> Store<V> {
-    pub fn new(name: &str) -> Self {
-        Store {
-            name: name.to_string(),
+impl<V: Value> Default for Cache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Value> Cache<V> {
+    pub fn new() -> Self {
+        Cache {
             hasher: Default::default(),
             index: HashTable::new(),
             entries: Vec::new(),
@@ -105,6 +110,13 @@ impl<V: prost::Message + Default> Store<V> {
         *self.get_mut(slot) = value;
     }
 
+    /// Looks up a key without loading it.
+    pub(crate) fn find(&self, key: &[u8]) -> Option<&V> {
+        let hash = self.hasher.hash_one(key);
+        let found = (self.index).find(hash, |i| *self.entries[*i as usize].key == *key)?;
+        self.entries[*found as usize].value.as_ref()
+    }
+
     #[inline]
     pub fn get(&self, slot: Slot) -> Option<&V> {
         self.entries[slot.0 as usize].value.as_ref()
@@ -121,6 +133,21 @@ impl<V: prost::Message + Default> Store<V> {
         &mut e.value
     }
 
+    /// Takes the value out, to put it back with `restore`.
+    #[inline]
+    pub(crate) fn take(&mut self, slot: Slot) -> Option<V> {
+        self.entries[slot.0 as usize].value.take()
+    }
+
+    #[inline]
+    pub(crate) fn restore(&mut self, slot: Slot, value: Option<V>, changed: bool) {
+        if changed {
+            *self.get_mut(slot) = value;
+        } else {
+            self.entries[slot.0 as usize].value = value;
+        }
+    }
+
     /// Everything that changed since the last checkpoint.
     pub fn changed(&self) -> impl Iterator<Item = (&[u8], Option<&V>)> {
         self.dirty.iter().map(|i| {
@@ -131,8 +158,9 @@ impl<V: prost::Message + Default> Store<V> {
 }
 
 /// What the runtime needs from a store, whatever its value type is.
-pub trait StateStore: Send {
-    fn name(&self) -> &str;
+pub trait StateStore: Any + Send {
+    /// Makes sure that the key is loaded before processing starts.
+    fn want(&mut self, key: &[u8]) -> Slot;
     fn set_capacity(&mut self, entries: usize);
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
@@ -153,9 +181,10 @@ pub trait StateStore: Send {
     }
 }
 
-impl<V: prost::Message + Default> StateStore for Store<V> {
-    fn name(&self) -> &str {
-        &self.name
+impl<V: Value> StateStore for Cache<V> {
+    #[inline]
+    fn want(&mut self, key: &[u8]) -> Slot {
+        Cache::want(self, key)
     }
 
     fn set_capacity(&mut self, entries: usize) {
@@ -169,7 +198,7 @@ impl<V: prost::Message + Default> StateStore for Store<V> {
     }
 
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()> {
-        self.entries[slot.0 as usize].value = value.map(V::decode).transpose()?;
+        self.entries[slot.0 as usize].value = value.map(V::read).transpose()?;
         Ok(())
     }
 
@@ -238,31 +267,23 @@ impl<V: prost::Message + Default> StateStore for Store<V> {
     }
 }
 
-/// Appends the encoded message.
-pub(crate) fn encode(buf: &mut BytesMut, value: &impl prost::Message) {
-    buf.reserve(value.encoded_len());
-    value
-        .encode(&mut buf.limit(usize::MAX))
-        .expect("the buffer grows");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn changed(s: &mut Store<u64>, epoch: u64) -> usize {
+    fn changed(s: &mut Cache<u64>, epoch: u64) -> usize {
         let mut c = Changes::default();
         s.collect_changes(epoch, 1, &mut c);
         c.len()
     }
 
-    fn unapplied(s: &mut Store<u64>) -> usize {
+    fn unapplied(s: &mut Cache<u64>) -> usize {
         let mut c = Changes::default();
         s.collect_unapplied(1, &mut c);
         c.len()
     }
 
-    fn set(s: &mut Store<u64>, key: u8, value: u64) {
+    fn set(s: &mut Cache<u64>, key: u8, value: u64) {
         let slot = s.want(&[key]);
         s.take_wanted();
         *s.get_mut(slot) = Some(value);
@@ -270,15 +291,14 @@ mod tests {
 
     #[test]
     fn loads_each_key_once_and_tracks_changes() {
-        let mut s = Store::<u64>::new("s");
+        let mut s = Cache::<u64>::new();
         let long = [7; 40];
         let a = s.want(b"a");
         let b = s.want(&long);
         assert_eq!(s.want(b"a"), a);
         assert_eq!(s.want(&long), b);
         assert_eq!(s.take_wanted().len(), 2);
-        s.loaded(a, Some(&prost::Message::encode_to_vec(&7u64)))
-            .unwrap();
+        s.loaded(a, Some(&7u64.to_be_bytes())).unwrap();
         s.loaded(b, None).unwrap();
         assert_eq!((s.get(a), s.get(b)), (Some(&7), None));
         *s.get_mut(a) = Some(8);
@@ -294,8 +314,23 @@ mod tests {
     }
 
     #[test]
+    fn state_counts_as_changed_only_if_it_was() {
+        let mut s = Cache::<u64>::new();
+        set(&mut s, 1, 5);
+        assert_eq!(changed(&mut s, 1), 1);
+        let slot = s.want(&[1]);
+        let value = s.take(slot);
+        s.restore(slot, value, false);
+        assert_eq!(s.get(slot), Some(&5));
+        assert_eq!(changed(&mut s, 2), 0);
+        s.restore(slot, None, true);
+        assert_eq!(s.get(slot), None);
+        assert_eq!(changed(&mut s, 3), 1);
+    }
+
+    #[test]
     fn evicts_only_what_the_database_has() {
-        let mut s = Store::<u64>::new("s");
+        let mut s = Cache::<u64>::new();
         s.set_capacity(2);
         for i in 0..5 {
             set(&mut s, i, 1);
