@@ -1,0 +1,5 @@
+name = "KStreams"
+defaultTargets = ["KStreams"]
+
+[[lean_lib]]
+name = "KStreams"
