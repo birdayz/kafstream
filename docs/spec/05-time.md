@@ -1,7 +1,8 @@
 # 05 Time
 
 Windows, joins and alarms use **event time**: the time in the record, not the time when it is processed. So a
-replay gives the same windows as the first run.
+replay puts each record into the same windows as the first run. Only which records are late (W-6) can differ,
+because that depends on the order in which partitions are read.
 
 The hard part is to know when a point in time has passed. Kafka Streams takes the highest timestamp that a task
 has seen. That has three well-known problems, which T-2 to T-5 avoid:
