@@ -214,7 +214,8 @@ impl Task {
         if let Some(done) = done {
             self.checkpoint_done(done)?;
         }
-        if self.progressed {
+        // Without unapplied changes the next start has less to do.
+        if self.progressed || self.unapplied_bytes > 0 {
             self.start_checkpoint(true)?;
             let done = wait(&mut self.checkpoint).await;
             self.checkpoint_done(done)?;

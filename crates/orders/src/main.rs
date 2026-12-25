@@ -293,7 +293,7 @@ async fn generate(
                 if parts[p].size() >= batch_bytes {
                     producer.send([(&topic, p as i32, &mut parts[p])]).await?;
                 }
-                if tick > 0 && (n as u64 + 1) % (tick / threads).max(1) == 0 {
+                if tick > 0 && (n as u64 + 1).is_multiple_of((tick / threads).max(1)) {
                     let all = parts.iter_mut().enumerate().map(|(p, b)| (&topic, p as i32, b));
                     producer.send(all).await?;
                     let due = Duration::from_secs_f64(i as f64 / rate as f64);

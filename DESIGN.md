@@ -12,64 +12,80 @@ Decisions so far, and what is still open.
 ## Runtime
 
 - Multi-threaded tokio with work stealing, one tokio task per stream task.
-- Async only between batches: fetch, loading cache misses, checkpoint. Processors are synchronous and
-  run in a plain loop over the batch.
-- Heartbeats and SlateDB compaction get their own small runtimes, so slow user code cannot cost us
-  group membership and compaction cannot stall processing.
-
-In a local benchmark, a separate I/O thread feeding processing threads used 20% more CPU than this
-with 5000-record batches and about 2.5x with 50-record batches. One pinned event loop per core used
-the same CPU, but had a third of the throughput when all load was on one worker's partitions. The
-benchmark had one connection per partition, so repeat it with the real client.
+- Async only between chunks of records: fetch, load, checkpoint. Processors are synchronous.
+- Checkpoints and heartbeats have a small runtime and Kafka connections of their own, compactions have
+  another one. When checkpoints shared the threads with processing, they took about 1.3 s instead of
+  0.2 s, because each step had to wait in line behind all busy tasks.
+- A task that fails starts again from its last checkpoint. There are no other retries for its output.
 
 ## State
 
 - One SlateDB per task. No changelog topics.
-- A typed in-memory write-back cache sits in front. SlateDB took about 10 us per get + put with
-  everything in memory, a hash map about 60 ns.
-- Changed keys are written to SlateDB in bulk at each checkpoint. Cache misses are collected per batch
-  and fetched concurrently.
-- Stores are pluggable, SlateDB is the default.
-- Other processes can query state by opening the database read-only, without asking the owner.
+- Processors work on typed values in memory. Before each chunk they name the keys they need, and the
+  missing ones are loaded together.
+- When a task starts, it reads its state with a scan, up to the configured number of entries. If all of it
+  fits, the database is never asked again. Loading each key when it is needed was five times slower for a
+  large state with random access.
+- Values are protobuf. The descriptors are saved next to the state, so that the CLI can show any store
+  without knowing the application.
+- Anyone can read the committed state of a running application with `state::Reader`, without asking the
+  owner. It is at most one checkpoint behind.
 
 ## Checkpoints and exactly-once
 
 1. Process records. Output goes into an open Kafka transaction.
-2. Flush changed keys and create a SlateDB checkpoint.
-3. Commit the input offsets in the transaction, then commit the transaction.
+2. Write all changes to SlateDB as one redo record.
+3. Commit the input offsets with the number of the checkpoint as metadata, and the transaction.
+4. Every 10 checkpoints: write the changes to the actual keys and delete the redo records.
 
-The committed offsets decide which checkpoint is valid. Proposal: store the checkpoint ID in the
-metadata field of the offset commit.
+Kafka decides which checkpoint counts. After a crash, redo records of committed checkpoints are applied and
+others are dropped. This needs no SlateDB checkpoints or clones, and the actual keys never contain
+uncommitted state. Step 4 is separate because writing a key to SlateDB costs several microseconds: doing it
+in each checkpoint took half of all CPU time.
 
-After a crash between 2 and 3, SlateDB is ahead of Kafka and the task has to go back to the previous
-checkpoint. SlateDB 0.18 cannot rewind a database in place: a writer has to start from a clone of the
-checkpoint, under a new path. Read-only access to a checkpoint works directly.
+A new owner first takes over the transactional ID, then reads the offsets, then opens the database. After
+the first step the old owner cannot commit, after the last one it cannot write state. So tasks can move
+without waiting for the old owner, and the group membership does not have to be exact.
+
+### Next: one redo object per instance
+
+With one database write per task and checkpoint, 32 tasks with a checkpoint per second cost about $420 a
+month in S3 writes, more than the machine they run on. If an instance wrote the redo records of all its
+tasks into one object, it would be $13. The offset metadata would then name the object and the position in
+it. SlateDB would only be written in step 4.
 
 ## Iceberg
 
-- Iceberg is a sink of the topology, not the live state store.
-- Tasks write Parquet files and send the file metadata to an internal topic in their Kafka
-  transaction. A single-partition committer task commits them to the table and records its offset in
-  the snapshot properties.
+- Iceberg is a sink of the topology, not the live state store. Changes of a store go to a topic, and the
+  sink appends them to a table. The newest row of each key is the current state, so this needs no upserts.
+- One task per table reads all partitions. It commits less often than the checkpoints, to avoid small files.
+- The offsets are a table property, set in the same commit as the data. So the table knows what it
+  contains, and exactly-once needs neither a Kafka transaction nor a commit topic.
+- `Transaction::commit` of iceberg-rust loads the table again and appends to whatever it finds, which would
+  write rows twice when two sinks compete. We pin the version of the table, so that such a commit fails.
 - We use the REST catalog API. Lakekeeper is the reference catalog.
 
-Missing in iceberg-rust (main, 2026-12-24):
-
-- Upserts and deletes. The only action that adds data is `fast_append`; `RowDeltaAction` is a TODO.
-- Multi-table commits. The endpoint is listed in the REST catalog crate, but nothing calls it.
+Missing in iceberg-rust: upserts and deletes (`fast_append` is the only action that adds data), and
+multi-table commits. Missing in our sink: partitioned tables, compaction, nested and repeated fields.
 
 ## Kafka client
 
 - Our own, in `crates/kafka-client`, to be used by mimir-rs later.
-- `kafka-protocol` is used for request and response messages. Record batches get our own decoder that
+- `kafka-protocol` is used for request and response messages. Record batches have our own codec that
   borrows from the fetch buffer: about 12 ns per record, compared to about 80 ns.
-- Protocol logic is kept free of I/O, so crashes and network faults can be simulated in tests.
+- Redpanda 26.3.2 supports neither KIP-848 nor KIP-1071, so we use the classic group protocol with our own
+  sticky assignor. Tasks keep running during a rebalance.
+- One transactional producer per task. Kafka Streams went away from that because each producer was
+  expensive. Here it is just an ID and some counters, and all of them share the connections.
 - No code from the parts of mimir-rs that are ported from Grafana Mimir, because those are AGPL.
 
 ## Open
 
-- Encoding of keys and values in SlateDB.
-- Exporting state tables to Iceberg. Needs upserts, see above.
-- Group protocol: the classic one with our own assignor works on every broker. Which of KIP-848 and
-  KIP-1071 does Redpanda support?
-- CLI: scope and commands.
+- Redo objects shared by the tasks of an instance, see above.
+- Start processing while the state is still being preloaded.
+- Memory per task: SlateDB has write buffers for each database.
+- Joins, which need records of several topics in the order of their timestamps. Windows and timers.
+- Encoding of keys. They are plain bytes now, and the CLI shows them as text.
+- Changing the number of partitions, and resetting an application.
+- TLS and SASL. Retries in the producer: now each lost connection costs a restart from the last checkpoint.
+- CLI: SQL over the stores, reset, and looking at redo records.
