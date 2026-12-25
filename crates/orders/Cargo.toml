@@ -12,6 +12,7 @@ clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 kafka-client = { path = "../kafka-client" }
 kstreams = { path = "../kstreams" }
+kstreams-iceberg = { path = "../kstreams-iceberg" }
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 prost = "0.14"

@@ -18,6 +18,7 @@ use kafka_client::records::BatchBuilder;
 use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
 use kstreams::{App, Config, Emit, Topology};
+use kstreams_iceberg::IcebergSink;
 use prost::Message;
 
 mod shop {
@@ -114,6 +115,21 @@ struct Run {
     /// Send the orders through a repartition topic first.
     #[arg(long)]
     rekey: bool,
+    /// Also write the changes to this Iceberg table, for example `shop.totals`.
+    #[arg(long)]
+    iceberg: Option<String>,
+    /// Seconds between two commits to the Iceberg table.
+    #[arg(long, default_value_t = 10)]
+    iceberg_interval: u64,
+    /// Iceberg REST catalog.
+    #[arg(
+        long,
+        env = "ICEBERG_CATALOG",
+        default_value = "http://127.0.0.1:18181/catalog"
+    )]
+    catalog: String,
+    #[arg(long, env = "ICEBERG_WAREHOUSE", default_value = "dev")]
+    warehouse: String,
     /// Latency to add to object storage, in milliseconds.
     #[arg(long, default_value_t = 0)]
     write_latency: u64,
@@ -257,7 +273,7 @@ async fn generate(
     Ok(())
 }
 
-fn topology(args: &Run) -> Topology {
+fn topology(args: &Run) -> Result<Topology> {
     let mut t = Topology::new(&args.app);
     t.descriptors(shop::DESCRIPTORS);
     let mut orders = t
@@ -281,7 +297,14 @@ fn topology(args: &Run) -> Topology {
             t.last_item.clone_from(&o.item);
         })
         .to(&args.output, emit);
-    t
+    if let Some(table) = &args.iceberg {
+        t.add(
+            IcebergSink::new(&args.catalog, &args.warehouse, table)
+                .interval(Duration::from_secs(args.iceberg_interval))
+                .from_topic::<Totals>(&args.output, shop::DESCRIPTORS)?,
+        );
+    }
+    Ok(t)
 }
 
 /// (user + system time in seconds, peak memory in MiB)
@@ -309,7 +332,7 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
         read: Duration::from_millis(args.read_latency),
     };
     let (store, requests) = Metered::new(open_store(&args.state)?, latency);
-    let app = App::new(topology(&args), config, Arc::new(store));
+    let app = App::new(topology(&args)?, config, Arc::new(store));
     let stats = app.stats();
     let started = Instant::now();
 

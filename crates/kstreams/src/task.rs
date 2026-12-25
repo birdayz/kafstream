@@ -384,7 +384,8 @@ fn failpoint(name: &str) {
         && left.fetch_sub(1, Relaxed) == 1
     {
         eprintln!("KSTREAMS_CRASH: {name}");
-        std::process::abort();
+        // Not `abort`, which would write a core dump.
+        std::process::exit(134);
     }
 }
 
