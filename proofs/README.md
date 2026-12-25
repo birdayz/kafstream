@@ -1,0 +1,94 @@
+# Proofs
+
+The checkpoint protocol, the topology and an example application, modelled and proven in Lean 4. No
+Mathlib.
+
+```sh
+cd proofs && lake build
+```
+
+If that succeeds, all proofs are complete: `Check.lean` fails to build if a main theorem depends on anything
+but the axioms of Lean itself.
+
+## The model
+
+**A task** (`Protocol.lean`) has any number of owners at the same time: instances that are dead, that hang and
+may continue at any moment, or that just take over. Each step is atomic, and between two steps anything can
+happen, including crashes.
+
+| Step | Code |
+|---|---|
+| `openDb` | `TaskDb::open` |
+| `initProducer`, `readOffset` | `run_with` in `task.rs`, before the state is recovered |
+| `recover` | `TaskDb::recover` |
+| `process` | `Task::process`, one record at a time |
+| `start` | `Task::start_checkpoint` |
+| `stage` | `TaskDb::stage` |
+| `commit` | the Kafka transaction with the offsets |
+| `finish` | `TaskDb::apply` and `Task::checkpoint_done` |
+| `publish` | `TaskDb::publish` |
+| `flush` | SlateDB makes writes durable whenever it wants |
+| `crash` | also errors and clean ends |
+
+**A topology** (`Network.lean`) has any number of tasks, each with the whole protocol. They read and write
+partitions of topics, and their steps are mixed in any order while new input arrives. There must not be a
+cycle, which the library checks at startup (`check_order` in `app.rs`).
+
+## What is proven
+
+For a task, in every state that can be reached (`Task.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `exactly_once` | The committed output is that of the first `offset` records, each one once and in order |
+| `takeover` | A new owner always finds the state that belongs to the committed offset. Recovery never fails |
+| `owner_state` | The owner that can still write works with the right state |
+| `reader` | Others see the state of the last committed checkpoint, or of the one before it |
+| `evicted_entries_come_back` | Dropping an unchanged entry from memory is safe |
+| `way_forward` | There is no dead end: a new owner can always process the rest |
+| `other_order_loses_state` | Taking the producer before opening the database loses state. We had this bug |
+
+For a topology (`Network.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `channel_content`, `channel_order` | Between tasks nothing gets lost or duplicated, and the records of a task keep their order |
+| `can_drain` | There is no dead end: the tasks can always finish everything |
+| `drained_content` | In the end each topic has the records that it has to have, however the tasks ran and crashed |
+
+For aggregations (`Aggregate.lean`, `Changelog.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `key_has_one_partition` | With the same partitioner everywhere, one task sees all records of a key |
+| `totals_correct` | In the end the state has the total of each key |
+| `output_is_changelog` | The output, read as a table, is the state, for both kinds of `Emit` |
+| `results_correct` | In the end the output topic, read as a table, has the total of each key |
+
+And all together for `filter`, `rekey`, `aggregate`, `to` with any number of partitions (`Example.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `app_correct` | When everything is processed, the results are what a simple loop over the input computes |
+| `app_can_finish` | From every state, the application can get there |
+
+## What is assumed
+
+- Kafka commits output, offset and checkpoint number of a transaction together or not at all, and only for
+  the newest producer of a transactional ID. It does not lose or change committed records.
+- SlateDB lets only the newest writer make anything durable, and writes become durable in order.
+- Processors are deterministic: state and output depend on the old state and the record only, not on time or
+  random numbers.
+- For the totals, the order of the records of a key must not matter, like for sums, counts and maxima.
+  Records of different tasks are mixed in a topic in any order.
+
+## What is not covered
+
+- **The Rust code.** This is a proof about a model that was written by hand to match the code. What connects
+  them is `crates/kstreams/tests/protocol.rs`, which runs the same steps in random order against the real
+  database, and the tests that kill instances.
+- That work gets done in time. Proven is that it is always possible, not that it always happens.
+- Tasks with several sources. The model has one per task. Joins do not exist yet.
+- Several aggregations in a row, where the second one uses results of the first. For those, each task
+  processes exactly once, but `drained_content` does not say what the final result is.
+- The Iceberg sink, although it uses the same protocol, the assignment of tasks, and the Kafka client.

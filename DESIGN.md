@@ -23,9 +23,11 @@ Decisions so far, and what is still open.
 - One SlateDB per task. No changelog topics.
 - Processors work on typed values in memory. Before each chunk they name the keys they need, and the
   missing ones are loaded together.
-- When a task starts, it reads its state with a scan, up to the configured number of entries. If all of it
-  fits, the database is never asked again. Loading each key when it is needed was five times slower for a
-  large state with random access.
+- When a task starts, it reads its state with a scan, up to `Config.preloaded_entries`. If all of it fits,
+  the database is never asked again. This is a trade-off, not a necessity: opening a database is cheap, but
+  an aggregation needs the old value of each key, and reading keys one by one costs an S3 read and 100 to
+  300 us of CPU each. With random keys the scan is five times faster. If only few or neighbouring keys are
+  active, loading them when they are needed is faster. See BENCHMARKS.md.
 - Values are protobuf. The descriptors are saved next to the state, so that the CLI can show any store
   without knowing the application.
 - Anyone can read the committed state of a running application with `state::Reader`, without asking the
@@ -43,9 +45,16 @@ others are dropped. This needs no SlateDB checkpoints or clones, and the actual 
 uncommitted state. Step 4 is separate because writing a key to SlateDB costs several microseconds: doing it
 in each checkpoint took half of all CPU time.
 
-A new owner first takes over the transactional ID, then reads the offsets, then opens the database. After
-the first step the old owner cannot commit, after the last one it cannot write state. So tasks can move
+A new owner first opens the database, then takes over the transactional ID, then reads the offsets. After
+the first step the old owner cannot write state, after the second one it cannot commit. So tasks can move
 without waiting for the old owner, and the group membership does not have to be exact.
+
+The order matters. We had the database last at first, and that loses state: an owner hangs before it opens
+the database, a second one takes over and commits, then the first one continues, locks out the second one,
+and drops its redo records because it has read an older offset. This came up when modelling the protocol in
+Lean. `proofs/` shows that the current order is right, and `crates/kstreams/tests/protocol.rs` runs random
+interleavings against the real database: 18 of 400 runs lost state with the old order, none with the new
+one.
 
 ### Next: one redo object per instance
 
@@ -57,7 +66,13 @@ it. SlateDB would only be written in step 4.
 ## Iceberg
 
 - Iceberg is a sink of the topology, not the live state store. Changes of a store go to a topic, and the
-  sink appends them to a table. The newest row of each key is the current state, so this needs no upserts.
+  sink writes them to a table: either all of them, or with `upsert()` one row per key.
+- Upserts use deletion vectors (format v3), so readers do not have to compare keys like with equality
+  deletes. For that the sink has to know the file and row of each key. This index is in a SlateDB of its
+  own, with the same redo records as the state of a task, where the commit of the table takes the place of
+  the Kafka transaction. If the index is lost, or somebody else has changed the table, it is built again
+  from the table.
+- The sink merges small files, and files where more than half of the rows are deleted.
 - One task per table reads all partitions. It commits less often than the checkpoints, to avoid small files.
 - The offsets are a table property, set in the same commit as the data. So the table knows what it
   contains, and exactly-once needs neither a Kafka transaction nor a commit topic.
@@ -65,8 +80,11 @@ it. SlateDB would only be written in step 4.
   write rows twice when two sinks compete. We pin the version of the table, so that such a commit fails.
 - We use the REST catalog API. Lakekeeper is the reference catalog.
 
-Missing in iceberg-rust: upserts and deletes (`fast_append` is the only action that adds data), and
-multi-table commits. Missing in our sink: partitioned tables, compaction, nested and repeated fields.
+iceberg-rust 0.11 can read deletion vectors but not commit them (`fast_append` is the only action that adds
+data). So we write the manifests with the library, and send the commit to the REST catalog ourselves.
+
+Missing in our sink: partitioned tables, nested and repeated fields, OAuth for the catalog (only fixed
+tokens), commits across tables, and equality deletes by other writers.
 
 ## Kafka client
 
@@ -82,7 +100,8 @@ multi-table commits. Missing in our sink: partitioned tables, compaction, nested
 ## Open
 
 - Redo objects shared by the tasks of an instance, see above.
-- Start processing while the state is still being preloaded.
+- Start processing while the state is still being preloaded. And updates that do not need the old value,
+  with the merge operators of SlateDB.
 - Memory per task: SlateDB has write buffers for each database.
 - Joins, which need records of several topics in the order of their timestamps. Windows and timers.
 - Encoding of keys. They are plain bytes now, and the CLI shows them as text.

@@ -276,12 +276,31 @@ fn task_count(sub: &SubTopology, partitions: &HashMap<String, i32>) -> i32 {
     }
 }
 
+/// A topic has to be written by sub-topologies that come before those that read it. So there are no
+/// cycles, which is what `proofs/KStreams/Network.lean` relies on.
+fn check_order(subs: &[SubTopology]) -> Result<()> {
+    for (i, writer) in subs.iter().enumerate() {
+        for topic in &writer.sinks {
+            if let Some(reader) = subs[..=i].iter().find(|s| s.sources.contains(topic)) {
+                bail!(
+                    "{} writes to {topic}, which {} reads: the topology has a cycle, or its parts are \
+                     not in the order of the data flow",
+                    writer.name,
+                    reader.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks the source topics and creates the missing sinks.
 async fn prepare_topics(
     client: &Client,
     topology: &Topology,
     replication: i16,
 ) -> Result<HashMap<String, i32>> {
+    check_order(&topology.subs)?;
     let mut partitions: HashMap<String, i32> = HashMap::new();
     for sub in &topology.subs {
         ensure!(!sub.sources.is_empty(), "{}: no source topic", sub.name);
@@ -538,5 +557,32 @@ impl Stats {
             preloaded: self.preloaded.load(Relaxed),
             restarts: self.restarts.load(Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(name: &str, sources: &[&str], sinks: &[&str]) -> SubTopology {
+        let names = |t: &[&str]| t.iter().map(|t| t.to_string()).collect();
+        SubTopology {
+            name: name.into(),
+            sources: names(sources),
+            sinks: names(sinks),
+            stores: Vec::new(),
+            work: Work::Custom(Arc::new(|_| Box::pin(async { Ok(()) }))),
+        }
+    }
+
+    #[test]
+    fn cycles_are_rejected() {
+        let a = sub("a", &["in"], &["x", "y"]);
+        let b = sub("b", &["x"], &["y"]);
+        let c = sub("c", &["x", "y"], &["out"]);
+        assert!(check_order(&[a.clone(), b.clone(), c.clone()]).is_ok());
+        assert!(check_order(&[b, a.clone()]).is_err());
+        assert!(check_order(&[a, sub("d", &["y"], &["in"])]).is_err());
+        assert!(check_order(&[sub("e", &["x"], &["x"])]).is_err());
     }
 }

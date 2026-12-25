@@ -2,3 +2,8 @@ import KStreams.Basic
 import KStreams.Protocol
 import KStreams.Invariant
 import KStreams.Task
+import KStreams.Network
+import KStreams.Aggregate
+import KStreams.Changelog
+import KStreams.Example
+import KStreams.Check
