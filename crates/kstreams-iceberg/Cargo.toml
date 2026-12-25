@@ -9,8 +9,12 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 arrow-array = "58.4"
+arrow-cast = "58.4"
 arrow-schema = "58.4"
+arrow-select = "58.4"
 async-trait = "0.1"
+bytes = "1"
+crc32fast = "1"
 futures = "0.3"
 iceberg = "0.11"
 iceberg-catalog-rest = "0.11"
@@ -20,6 +24,9 @@ kstreams = { path = "../kstreams" }
 parquet = { version = "58.4", default-features = false, features = ["arrow", "zstd"] }
 prost = "0.14"
 prost-reflect = "0.16"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+roaring = "0.11"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "time"] }
 tracing = "0.1"

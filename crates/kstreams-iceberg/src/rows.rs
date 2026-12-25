@@ -50,12 +50,13 @@ pub(crate) struct Rows {
     partition: Int32Builder,
     offset: Int64Builder,
     timestamp: TimestampMicrosecondBuilder,
-    deleted: BooleanBuilder,
+    /// Only in tables with one row per change.
+    deleted: Option<BooleanBuilder>,
     fields: Vec<Field>,
 }
 
 impl Rows {
-    pub(crate) fn new(message: &MessageDescriptor) -> Result<Self> {
+    pub(crate) fn new(message: &MessageDescriptor, upsert: bool) -> Result<Self> {
         let mut fields = Vec::new();
         for f in message.fields() {
             let column = match f.kind() {
@@ -86,7 +87,7 @@ impl Rows {
                 column,
             });
         }
-        let schema = iceberg_schema(&fields)?;
+        let schema = iceberg_schema(&fields, upsert)?;
         Ok(Rows {
             len: 0,
             schema: Arc::new(schema_to_arrow_schema(&schema)?),
@@ -94,13 +95,13 @@ impl Rows {
             partition: Default::default(),
             offset: Default::default(),
             timestamp: TimestampMicrosecondBuilder::new().with_timezone("+00:00"),
-            deleted: Default::default(),
+            deleted: (!upsert).then(Default::default),
             fields,
         })
     }
 
     pub(crate) fn iceberg_schema(&self) -> Result<Schema> {
-        iceberg_schema(&self.fields)
+        iceberg_schema(&self.fields, self.deleted.is_none())
     }
 
     /// Takes over the field IDs of the table, if it has the columns that we write.
@@ -120,6 +121,10 @@ impl Rows {
         Ok(())
     }
 
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -135,7 +140,9 @@ impl Rows {
         self.partition.append_value(partition);
         self.offset.append_value(record.offset);
         self.timestamp.append_value(record.timestamp * 1000);
-        self.deleted.append_value(record.value.is_none());
+        if let Some(deleted) = &mut self.deleted {
+            deleted.append_value(record.value.is_none());
+        }
         self.len += 1;
         let mut raw = [None; 64];
         let raw = raw
@@ -158,8 +165,12 @@ impl Rows {
             Arc::new(self.partition.finish()),
             Arc::new(self.offset.finish()),
             Arc::new(self.timestamp.finish()),
-            Arc::new(self.deleted.finish()),
         ];
+        columns.extend(
+            self.deleted
+                .iter_mut()
+                .map(|d| -> ArrayRef { Arc::new(d.finish()) }),
+        );
         columns.extend(self.fields.iter_mut().map(|f| -> ArrayRef {
             match &mut f.column {
                 Column::Bool(b) => Arc::new(b.finish()),
@@ -180,7 +191,7 @@ impl Rows {
 }
 
 /// The IDs are placeholders: the catalog assigns new ones when it creates the table.
-fn iceberg_schema(fields: &[Field]) -> Result<Schema> {
+fn iceberg_schema(fields: &[Field], upsert: bool) -> Result<Schema> {
     let required =
         |id, name: &str, t| Arc::new(NestedField::required(id, name, Type::Primitive(t)));
     let mut columns = vec![
@@ -188,8 +199,10 @@ fn iceberg_schema(fields: &[Field]) -> Result<Schema> {
         required(2, "_partition", PrimitiveType::Int),
         required(3, "_offset", PrimitiveType::Long),
         required(4, "_timestamp", PrimitiveType::Timestamptz),
-        required(5, "_deleted", PrimitiveType::Boolean),
     ];
+    if !upsert {
+        columns.push(required(5, "_deleted", PrimitiveType::Boolean));
+    }
     for (id, f) in (6..).zip(fields) {
         let t = match f.column {
             Column::Bool(_) => PrimitiveType::Boolean,
@@ -206,7 +219,11 @@ fn iceberg_schema(fields: &[Field]) -> Result<Schema> {
             Type::Primitive(t),
         )));
     }
-    Ok(Schema::builder().with_fields(columns).build()?)
+    let key = if upsert { vec![1] } else { Vec::new() };
+    Ok(Schema::builder()
+        .with_fields(columns)
+        .with_identifier_field_ids(key)
+        .build()?)
 }
 
 impl Field {
@@ -370,7 +387,7 @@ mod tests {
         m.set_field_by_name("b", Value::Bytes(vec![1, 2].into()));
         m.set_field_by_name("t", Value::Bool(true));
         let bytes = m.encode_to_vec();
-        let mut rows = Rows::new(&d).unwrap();
+        let mut rows = Rows::new(&d, false).unwrap();
         for (offset, value) in [Some(&bytes[..]), Some(&[][..]), None]
             .into_iter()
             .enumerate()

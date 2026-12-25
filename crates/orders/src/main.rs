@@ -66,6 +66,13 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         seconds: u64,
     },
+    /// Compare the Iceberg table with what it should be.
+    CheckTable {
+        #[command(flatten)]
+        orders: Orders,
+        #[command(flatten)]
+        iceberg: Iceberg,
+    },
     /// Compare the output with what it should be.
     Check {
         #[command(flatten)]
@@ -95,6 +102,9 @@ struct Orders {
     records: u64,
     #[arg(long, default_value_t = 100_000)]
     customers: u64,
+    /// Number of the first order. Each number stands for the same customer and amount every time.
+    #[arg(long, default_value_t = 0)]
+    first: u64,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -108,6 +118,9 @@ struct Iceberg {
     /// Write the changes to this Iceberg table, for example `shop.totals`.
     #[arg(long)]
     iceberg: Option<String>,
+    /// Keep one row per customer in the Iceberg table instead of one per change.
+    #[arg(long)]
+    upsert: bool,
     /// Seconds between two commits to the Iceberg table.
     #[arg(long, default_value_t = 10)]
     iceberg_interval: u64,
@@ -125,10 +138,12 @@ struct Iceberg {
 impl Iceberg {
     fn add_to(&self, topology: &mut Topology, topic: &str) -> Result<()> {
         if let Some(table) = &self.iceberg {
-            let sink = IcebergSink::new(&self.catalog, &self.warehouse, table)
-                .interval(Duration::from_secs(self.iceberg_interval))
-                .from_topic::<Totals>(topic, shop::DESCRIPTORS)?;
-            topology.add(sink);
+            let mut sink = IcebergSink::new(&self.catalog, &self.warehouse, table)
+                .interval(Duration::from_secs(self.iceberg_interval));
+            if self.upsert {
+                sink = sink.upsert();
+            }
+            topology.add(sink.from_topic::<Totals>(topic, shop::DESCRIPTORS)?);
         }
         Ok(())
     }
@@ -155,6 +170,9 @@ struct Run {
     /// Entries that each task keeps in memory.
     #[arg(long, default_value_t = 1_000_000)]
     cached: usize,
+    /// Entries that each task loads before it starts processing.
+    #[arg(long, default_value_t = 1_000_000)]
+    preload: usize,
     #[arg(long)]
     instance: Option<String>,
     /// Send the orders through a repartition topic first.
@@ -212,6 +230,7 @@ fn main() -> Result<()> {
                 app.run(tokio::time::sleep(Duration::from_secs(seconds)))
                     .await
             }
+            Command::CheckTable { orders, iceberg } => check_table(orders, iceberg).await,
             Command::Check {
                 orders,
                 output,
@@ -272,7 +291,7 @@ async fn generate(
             // Small batches at a fixed rate, large ones otherwise.
             let (batch_bytes, tick) = if rate > 0 { (usize::MAX, rate / 100) } else { (200 << 10, 0) };
             for (n, i) in (w..orders.records).step_by(threads as usize).enumerate() {
-                let (customer, amount_cents) = order(i, orders.customers);
+                let (customer, amount_cents) = order(orders.first + i, orders.customers);
                 let now = now_ms();
                 let h = hash(i ^ 0xabcdef);
                 let value = Order {
@@ -366,6 +385,7 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.apply_every = args.apply_every;
     config.cached_entries = args.cached;
+    config.preloaded_entries = args.preload;
     config.instance_id = args.instance.clone();
     let latency = Latency {
         write: Duration::from_millis(args.write_latency),
@@ -537,14 +557,91 @@ async fn read_all(
     Ok(())
 }
 
-async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) -> Result<()> {
+/// Number of orders and sum for each customer.
+fn expected(orders: &Orders) -> HashMap<String, (u64, i64)> {
     let mut want: HashMap<String, (u64, i64)> = HashMap::new();
     for i in 0..orders.records {
-        let (customer, amount) = order(i, orders.customers);
+        let (customer, amount) = order(orders.first + i, orders.customers);
         let e = want.entry(format!("c{customer:08}")).or_default();
         e.0 += 1;
         e.1 += amount;
     }
+    want
+}
+
+/// Reads the table with iceberg-rust, which has its own implementation of deletion vectors.
+async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
+    use ::iceberg::{Catalog, CatalogBuilder, TableIdent};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use futures::TryStreamExt;
+    use iceberg_catalog_rest::{
+        REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
+    };
+    let name = iceberg.iceberg.context("--iceberg is missing")?;
+    let properties = HashMap::from([
+        (REST_CATALOG_PROP_URI.to_string(), iceberg.catalog),
+        (REST_CATALOG_PROP_WAREHOUSE.to_string(), iceberg.warehouse),
+        (
+            "header.X-Iceberg-Access-Delegation".to_string(),
+            "vended-credentials".to_string(),
+        ),
+    ]);
+    let storage = iceberg_storage_opendal::OpenDalResolvingStorageFactory::new();
+    let catalog = RestCatalogBuilder::default()
+        .with_storage_factory(Arc::new(storage))
+        .load("check", properties)
+        .await?;
+    let table = catalog
+        .load_table(&TableIdent::from_strs(name.split('.'))?)
+        .await?;
+    let scan = table
+        .scan()
+        .select(["_key", "orders", "amount_cents"])
+        .build()?;
+    let mut batches = scan.to_arrow().await?;
+    let mut got: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut rows = 0;
+    while let Some(batch) = batches.try_next().await? {
+        let keys = batch.column(0).as_string::<i32>();
+        let number = |c: usize| batch.column(c).as_primitive::<Int64Type>();
+        for i in 0..batch.num_rows() {
+            rows += 1;
+            let new = (number(1).value(i), number(2).value(i));
+            match got.get_mut(keys.value(i)) {
+                None => drop(got.insert(keys.value(i).to_string(), new)),
+                Some(_) if iceberg.upsert => bail!("two rows for {}", keys.value(i)),
+                Some(old) => *old = new.max(*old),
+            }
+        }
+    }
+    let want = expected(&orders);
+    for (key, (n, amount)) in &want {
+        let t = got.get(key).with_context(|| format!("{key} is missing"))?;
+        ensure!(
+            (t.0 as u64, t.1) == (*n, *amount),
+            "{key}: {t:?}, should be ({n}, {amount})"
+        );
+    }
+    ensure!(
+        got.len() == want.len(),
+        "{} customers, should be {}",
+        got.len(),
+        want.len()
+    );
+    if !iceberg.upsert {
+        ensure!(
+            rows == orders.records,
+            "{rows} rows, should be {}",
+            orders.records
+        );
+    }
+    println!("{name} is correct: {rows} rows, {} customers", want.len());
+    Ok(())
+}
+
+async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) -> Result<()> {
+    let want = expected(&orders);
     let mut got: HashMap<String, Totals> = HashMap::new();
     let mut rows = 0u64;
     read_all(brokers, output, |r| {

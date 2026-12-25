@@ -1827,6 +1827,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2417,6 +2418,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "fastrand",
  "foldhash 0.2.0",
  "futures",
  "hashbrown 0.16.1",
@@ -2455,8 +2457,12 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "arrow-array",
+ "arrow-cast",
  "arrow-schema",
+ "arrow-select",
  "async-trait",
+ "bytes",
+ "crc32fast",
  "futures",
  "iceberg",
  "iceberg-catalog-rest",
@@ -2466,6 +2472,9 @@ dependencies = [
  "parquet",
  "prost",
  "prost-reflect",
+ "reqwest 0.12.28",
+ "roaring",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -3177,8 +3186,12 @@ name = "orders"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
  "clap",
  "futures",
+ "iceberg",
+ "iceberg-catalog-rest",
+ "iceberg-storage-opendal",
  "kafka-client",
  "kstreams",
  "kstreams-iceberg",
@@ -3911,16 +3924,21 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "js-sys",
  "log",
  "percent-encoding",
  "pin-project-lite",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tower-service",
@@ -3928,6 +3946,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4049,6 +4068,7 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -5350,6 +5370,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

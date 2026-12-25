@@ -10,6 +10,10 @@ publish.workspace = true
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
+arrow-array = "58.4"
+iceberg = "0.11"
+iceberg-catalog-rest = "0.11"
+iceberg-storage-opendal = "0.11"
 kafka-client = { path = "../kafka-client" }
 kstreams = { path = "../kstreams" }
 kstreams-iceberg = { path = "../kstreams-iceberg" }

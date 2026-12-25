@@ -97,6 +97,14 @@ impl<V: prost::Message + Default> Store<V> {
         Slot(i)
     }
 
+    /// Sets a value without looking at the old one, so the key does not have to be loaded.
+    pub fn put(&mut self, key: &[u8], value: Option<V>) {
+        let wanted = self.wanted.len();
+        let slot = self.want(key);
+        self.wanted.truncate(wanted);
+        *self.get_mut(slot) = value;
+    }
+
     #[inline]
     pub fn get(&self, slot: Slot) -> Option<&V> {
         self.entries[slot.0 as usize].value.as_ref()

@@ -37,6 +37,9 @@ pub struct Config {
     pub apply_every: u64,
     /// Entries that each store of a task keeps in memory.
     pub cached_entries: usize,
+    /// Entries that each store of a task loads before it starts processing. Others are loaded when they
+    /// are needed.
+    pub preloaded_entries: usize,
     /// Memory for blocks read from object storage, shared by all tasks.
     pub block_cache_bytes: u64,
     /// Reads from the database that one task has in flight.
@@ -57,6 +60,7 @@ impl Config {
             checkpoint_interval: Duration::from_secs(1),
             apply_every: 10,
             cached_entries: 1_000_000,
+            preloaded_entries: 1_000_000,
             block_cache_bytes: 256 << 20,
             parallel_loads: 256,
             instance_id: None,
@@ -422,13 +426,12 @@ async fn supervise(
                 // A task of its own turns a panic in user code into an error.
                 tokio::spawn(async move { task::run(shared, &sub, &make, id, stop).await })
             }
-            Work::Custom(make) => tokio::spawn(make(CustomTask {
-                id: id.clone(),
-                client: shared.client.clone(),
-                fetcher: shared.fetcher.clone(),
-                sources: sub.sources.clone(),
-                stop: stop.clone(),
-            })),
+            Work::Custom(make) => tokio::spawn(make(CustomTask::new(
+                shared.clone(),
+                id.clone(),
+                sub.sources.clone(),
+                stop.clone(),
+            ))),
         };
         let error = match run.await {
             Ok(Ok(())) => return,

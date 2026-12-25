@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures::StreamExt;
 use parking_lot::Mutex;
 use slatedb::config::{CompactorOptions, DbReaderOptions, ScanOptions, Settings};
 use slatedb::db_cache::DbCache;
@@ -27,7 +28,7 @@ use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBat
 use tokio::runtime::Handle;
 
 use crate::Result;
-use crate::store::encode;
+use crate::store::{StateStore, encode};
 
 /// First byte of every key: 0 for the runtime, then one number per store.
 const META: u8 = 0;
@@ -64,7 +65,7 @@ pub struct Changes {
 const ENTRY_HEADER: usize = 8;
 
 impl Changes {
-    pub(crate) fn push(&mut self, store: u8, key: &[u8], value: Option<&impl prost::Message>) {
+    pub fn push(&mut self, store: u8, key: &[u8], value: Option<&impl prost::Message>) {
         let at = self.buf.len();
         self.buf.put_u32(1 + key.len() as u32);
         self.buf.put_u32(0);
@@ -278,6 +279,45 @@ impl TaskDb {
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.db.get(key).await?)
+    }
+
+    /// Loads the keys that a store wants. Returns how many there were.
+    pub async fn load_wanted(
+        &self,
+        id: u8,
+        store: &mut dyn StateStore,
+        parallel: usize,
+    ) -> Result<u64> {
+        let wanted = store.take_wanted();
+        let count = wanted.len() as u64;
+        let mut loads = futures::stream::iter(wanted)
+            .map(|(slot, key)| async move { (slot, self.get(&store_key(id, &key)).await) })
+            .buffer_unordered(parallel);
+        while let Some((slot, value)) = loads.next().await {
+            store.loaded(slot, value?.as_deref())?;
+        }
+        Ok(count)
+    }
+
+    /// Deletes everything and starts again at a checkpoint.
+    pub async fn reset(&self, epoch: u64) -> Result<()> {
+        let mut it = self.db.scan(..).await?;
+        let mut batch = WriteBatch::new();
+        let mut n = 0;
+        while let Some(kv) = it.next().await? {
+            batch.delete(kv.key);
+            n += 1;
+            if n % 10_000 == 0 {
+                self.db
+                    .write(std::mem::replace(&mut batch, WriteBatch::new()))
+                    .await?;
+            }
+        }
+        batch.put(APPLIED, epoch.to_be_bytes());
+        batch.put(COMMITTED, epoch.to_be_bytes());
+        self.db.write(batch).await?;
+        self.redo.lock().clear();
+        Ok(())
     }
 
     /// Reads a whole store in large pieces, which is much faster than one key at a time.
@@ -535,6 +575,27 @@ mod tests {
         assert!(db.recover(5).await.is_err());
         assert!(db.recover(0).await.is_err());
         assert!(db.recover(7).await.is_err());
+    }
+
+    /// A key that is written in one checkpoint and deleted in a later one, both not applied.
+    #[tokio::test]
+    async fn deleted_keys_stay_deleted() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&store).await;
+        db.stage(1, &changes(&[("a", Some(1)), ("b", None), ("c", Some(1))]))
+            .await
+            .unwrap();
+        db.stage(2, &changes(&[("a", None), ("b", Some(2)), ("c", None)]))
+            .await
+            .unwrap();
+        db.stage(3, &changes(&[("c", Some(3))])).await.unwrap();
+        let db = open(&store).await;
+        assert_eq!(db.recover(3).await.unwrap(), recovered(3, 0));
+        assert_eq!(value(&db, "a").await, None);
+        assert_eq!(
+            (value(&db, "b").await, value(&db, "c").await),
+            (Some(2), Some(3))
+        );
     }
 
     #[tokio::test]

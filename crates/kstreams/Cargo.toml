@@ -22,3 +22,6 @@ slatedb = "0.18"
 smallvec = { version = "1", features = ["union"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+
+[dev-dependencies]
+fastrand = "2"

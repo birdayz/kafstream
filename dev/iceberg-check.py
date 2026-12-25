@@ -1,27 +1,28 @@
-"""Reads a table through the catalog with DuckDB and checks that every row is there exactly once.
+"""Reads a table through the catalog with DuckDB, as an independent check.
 
-uv run --with duckdb dev/iceberg-check.py shop.totals
+uv run --with duckdb dev/iceberg-check.py shop.totals [--upsert]
 """
 
 import sys
 
 import duckdb
 
-table = sys.argv[1]
+table, upsert = sys.argv[1], "--upsert" in sys.argv
 db = duckdb.connect()
 db.execute("INSTALL iceberg; LOAD iceberg; INSTALL httpfs; LOAD httpfs")
 db.execute(
     "ATTACH 'dev' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:18181/catalog', AUTHORIZATION_TYPE 'none')"
 )
 db.execute(f"CREATE TEMP TABLE t AS SELECT * FROM lake.{table}")
-print(db.sql("DESCRIBE t"))
-rows, distinct = db.sql("SELECT count(*), count(DISTINCT (_partition, _offset)) FROM t").fetchone()
+print("DuckDB", duckdb.__version__)
+unique = "_key" if upsert else "(_partition, _offset)"
+rows, distinct = db.sql(f"SELECT count(*), count(DISTINCT {unique}) FROM t").fetchall()[0]
 print(f"{rows} rows, {rows - distinct} duplicates")
+# A table with one row per change has the current state in the newest row of each key.
+latest = "" if upsert else "QUALIFY row_number() OVER (PARTITION BY _key ORDER BY _offset DESC) = 1"
 print(
-    db.sql("""
-    WITH latest AS (
-        SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY _key ORDER BY _offset DESC) = 1
-    )
+    db.sql(f"""
+    WITH latest AS (SELECT * FROM t {latest})
     SELECT count(*) AS customers, sum(orders) AS orders, sum(amount_cents) / 100 AS amount FROM latest
     """)
 )

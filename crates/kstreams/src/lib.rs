@@ -18,7 +18,7 @@ pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use kafka_client::records::Record;
 pub use output::{Output, partition_for};
 pub use store::{Slot, StateStore, Store};
-pub use task::CustomTask;
+pub use task::{CustomTask, failpoint};
 pub use topology::{Emit, Processor, StoreInfo, Stream, SubTopology, Table, Topology, Work};
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;

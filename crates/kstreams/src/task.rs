@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use futures::StreamExt;
 use kafka_client::Client;
 use kafka_client::client::EARLIEST;
 use kafka_client::compression::KafkaCompression;
@@ -15,7 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::Result;
-use crate::app::{Shared, TaskId};
+use crate::app::{Config, Shared, TaskId};
 use crate::output::Output;
 use crate::state::{Changes, DbOptions, FIRST_STORE, TaskDb};
 use crate::topology::{NewProcessor, Processor, SubTopology};
@@ -27,12 +26,51 @@ const MAX_WAITING_OUTPUT: usize = 32 << 20;
 
 /// What a [`Work::Custom`](crate::Work::Custom) task gets.
 pub struct CustomTask {
+    cx: Arc<Shared>,
     pub id: TaskId,
     pub client: Client,
     pub fetcher: Arc<Fetcher>,
     pub sources: Vec<String>,
     /// Becomes true when the task has to end.
     pub stop: watch::Receiver<bool>,
+}
+
+impl CustomTask {
+    pub(crate) fn new(
+        cx: Arc<Shared>,
+        id: TaskId,
+        sources: Vec<String>,
+        stop: watch::Receiver<bool>,
+    ) -> Self {
+        let (client, fetcher) = (cx.client.clone(), cx.fetcher.clone());
+        CustomTask {
+            cx,
+            id,
+            client,
+            fetcher,
+            sources,
+            stop,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cx.config
+    }
+
+    /// Opens the database of this task and fences a previous owner. It has to be closed again.
+    pub async fn open_db(&self) -> Result<TaskDb> {
+        open_db(&self.cx, &self.id).await
+    }
+}
+
+async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
+    let options = DbOptions {
+        background: cx.background.clone(),
+        block_cache: cx.block_cache.clone(),
+        block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
+    };
+    let path = cx.layout.task_db(&id.sub, id.partition);
+    TaskDb::open(&path, cx.store.clone(), options).await
 }
 
 struct Source {
@@ -72,12 +110,30 @@ pub(crate) async fn run(
     sub: &SubTopology,
     make: &NewProcessor,
     id: TaskId,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let started = Instant::now();
+    // The order matters. First the database: from here on, nobody else writes state. Then the producer:
+    // from here on, nobody commits what was written before. Only then the offsets are final. In another
+    // order, an owner that hangs in between can wake up with old offsets, lock out its successor, and
+    // drop state that the successor has committed. There is a proof in `proofs/`.
+    let db = open_db(&cx, &id).await?;
+    let result = run_with(cx, sub, make, id, stop, db.clone(), started).await;
+    // Also after an error, to end its background work.
+    let closed = db.close().await;
+    result.and(closed)
+}
+
+async fn run_with(
+    cx: Arc<Shared>,
+    sub: &SubTopology,
+    make: &NewProcessor,
+    id: TaskId,
+    mut stop: watch::Receiver<bool>,
+    db: TaskDb,
+    started: Instant,
+) -> Result<()> {
     let app = &cx.app_id;
-    // The order matters. First the producer: after this, a previous owner cannot commit anymore, so
-    // the offsets are final. Then the database, which stops the previous owner from writing state.
     let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
     let timeout = cx.config.transaction_timeout;
     let codec = KafkaCompression::Lz4;
@@ -95,13 +151,6 @@ pub(crate) async fn run(
             .parse()
             .context("offsets were not committed by kstreams")?,
     };
-    let options = DbOptions {
-        background: cx.background.clone(),
-        block_cache: cx.block_cache.clone(),
-        block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
-    };
-    let path = cx.layout.task_db(&id.sub, id.partition);
-    let db = TaskDb::open(&path, cx.store.clone(), options).await?;
     let recovered = db.recover(epoch).await?;
 
     let mut sources = Vec::new();
@@ -127,11 +176,13 @@ pub(crate) async fn run(
         store.set_capacity(cx.config.cached_entries);
         if epoch > 0 {
             let mut entries = db.scan(FIRST_STORE + i as u8).await?;
+            let mut left = cx.config.preloaded_entries;
             while let Some(kv) = entries.next().await? {
-                if !store.preload(&kv.key[1..], &kv.value)? {
+                if left == 0 || !store.preload(&kv.key[1..], &kv.value)? {
                     complete = false;
                     break;
                 }
+                left -= 1;
                 cx.stats.preloaded.fetch_add(1, Relaxed);
             }
         }
@@ -169,9 +220,7 @@ pub(crate) async fn run(
     if let Some(checkpoint) = &task.checkpoint {
         checkpoint.abort();
     }
-    // Also after an error, to end its background work.
-    let closed = task.db.close().await;
-    result.and(closed)
+    result
 }
 
 impl Task {
@@ -244,15 +293,20 @@ impl Task {
                 self.processor.prefetch(&r)?;
             }
         }
-        for store in 0..self.processor.stores().len() {
-            load(
-                &self.cx,
-                &self.db,
-                &mut *self.processor,
-                store,
-                self.complete,
-            )
-            .await?;
+        if self.complete {
+            self.processor
+                .stores()
+                .into_iter()
+                .for_each(|s| drop(s.take_wanted()));
+        } else {
+            let parallel = self.cx.config.parallel_loads;
+            for (i, store) in self.processor.stores().into_iter().enumerate() {
+                let loaded = self
+                    .db
+                    .load_wanted(FIRST_STORE + i as u8, store, parallel)
+                    .await?;
+                self.cx.stats.loaded.fetch_add(loaded, Relaxed);
+            }
         }
         let mut count = 0;
         for r in records.into_iter().flatten().skip(skip) {
@@ -362,32 +416,6 @@ impl Task {
 /// The producer comes back, and whether the changes are in the actual keys now.
 type CheckpointDone = Result<(Producer, bool)>;
 
-/// Loads what a store wants from the database.
-async fn load(
-    cx: &Shared,
-    db: &TaskDb,
-    processor: &mut dyn Processor,
-    index: usize,
-    complete: bool,
-) -> Result<()> {
-    let wanted = processor.stores()[index].take_wanted();
-    if wanted.is_empty() || complete {
-        return Ok(());
-    }
-    cx.stats.loaded.fetch_add(wanted.len() as u64, Relaxed);
-    let store = FIRST_STORE + index as u8;
-    let mut loads = futures::stream::iter(wanted)
-        .map(|(slot, key)| async move {
-            let value = db.get(&crate::state::store_key(store, &key)).await;
-            (slot, value)
-        })
-        .buffer_unordered(cx.config.parallel_loads);
-    while let Some((slot, value)) = loads.next().await {
-        processor.stores()[index].loaded(slot, value?.as_deref())?;
-    }
-    Ok(())
-}
-
 async fn next(sources: &mut [Source]) -> (usize, kafka_client::Result<Fetched>) {
     let streams = sources.iter_mut().map(|s| Box::pin(s.stream.recv()));
     let (fetched, index, _) = futures::future::select_all(streams).await;
@@ -411,7 +439,8 @@ async fn wait(checkpoint: &mut Option<JoinHandle<CheckpointDone>>) -> Checkpoint
 
 /// Ends the process at a named point, for crash tests: `KSTREAMS_CRASH=staged:20` crashes when the
 /// point is reached for the 20th time.
-fn failpoint(name: &str) {
+#[doc(hidden)]
+pub fn failpoint(name: &str) {
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicI64;
     static CRASH: LazyLock<Option<(String, AtomicI64)>> = LazyLock::new(|| {
