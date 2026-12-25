@@ -27,6 +27,10 @@ if [ "$1" = build ]; then
   jar org.slf4j slf4j-api "$(dep kafka-clients slf4j-api)"
   LZ4=$(dep kafka-clients lz4-java)
   jar at.yawk.lz4 lz4-java "$LZ4" || jar org.lz4 lz4-java "$LZ4"
+  JACKSON=$(dep kafka-streams jackson-databind)
+  jar com.fasterxml.jackson.core jackson-databind "$JACKSON"
+  jar com.fasterxml.jackson.core jackson-core "$JACKSON"
+  jar com.fasterxml.jackson.core jackson-annotations "$JACKSON" || jar com.fasterxml.jackson.core jackson-annotations "${JACKSON%.*}"
   # Has to match the installed protoc.
   jar com.google.protobuf protobuf-java "4.$(protoc --version | grep -oP '[0-9]+\.[0-9.]+')"
   protoc -I ../../crates/orders/proto --java_out=build/gen shop.proto
@@ -34,4 +38,4 @@ if [ "$1" = build ]; then
   exit
 fi
 mkdir -p "build/state"
-java java -Xmx4g -cp 'build/lib/*:build/classes' OrderTotals "$1" "$2" "$3" "$PWD/build/state" "$4" "$5"
+java java ${JAVA_ARGS:--Xmx4g} -cp 'build/lib/*:build/classes' OrderTotals "$1" "$2" "$3" "$PWD/build/state" "$4" "$5"

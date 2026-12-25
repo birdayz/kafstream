@@ -489,6 +489,7 @@ pub struct Stats {
     pub(crate) changed_keys: AtomicU64,
     pub(crate) applied_keys: AtomicU64,
     pub(crate) loaded: AtomicU64,
+    pub(crate) preloaded: AtomicU64,
     pub(crate) restarts: AtomicU64,
     /// Until the changes of a checkpoint are durable.
     pub stage: Histogram,
@@ -505,7 +506,10 @@ pub struct StatsSnapshot {
     pub processing: Duration,
     pub changed_keys: u64,
     pub applied_keys: u64,
+    /// One by one, because they were not in memory.
     pub loaded: u64,
+    /// All at once when a task started.
+    pub preloaded: u64,
     pub restarts: u64,
 }
 
@@ -528,6 +532,7 @@ impl Stats {
             changed_keys: self.changed_keys.load(Relaxed),
             applied_keys: self.applied_keys.load(Relaxed),
             loaded: self.loaded.load(Relaxed),
+            preloaded: self.preloaded.load(Relaxed),
             restarts: self.restarts.load(Relaxed),
         }
     }

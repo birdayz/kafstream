@@ -67,6 +67,9 @@ impl Test {
         .args(args);
         if self.rekey {
             c.arg("--rekey");
+        } else {
+            // Less than half of the keys of a task, so that they are evicted and loaded all the time.
+            c.args(["--cached", "500"]);
         }
         c.stdout(Stdio::null());
         c

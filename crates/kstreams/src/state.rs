@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
-use slatedb::config::{CompactorOptions, DbReaderOptions, Settings};
+use slatedb::config::{CompactorOptions, DbReaderOptions, ScanOptions, Settings};
 use slatedb::db_cache::DbCache;
 use slatedb::object_store::ObjectStore;
 use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
@@ -174,6 +174,9 @@ impl TaskDb {
             // Only checkpoints decide when to write.
             flush_interval: None,
             manifest_poll_interval: Duration::from_secs(5),
+            // Each task has buffers of this size, so the defaults would add up.
+            l0_sst_size_bytes: 16 << 20,
+            max_unflushed_bytes: 128 << 20,
             compactor_options: None,
             ..Default::default()
         };
@@ -275,6 +278,20 @@ impl TaskDb {
 
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.db.get(key).await?)
+    }
+
+    /// Reads a whole store in large pieces, which is much faster than one key at a time.
+    pub async fn scan(&self, store: u8) -> Result<DbIterator> {
+        let options = ScanOptions {
+            read_ahead_bytes: 4 << 20,
+            max_fetch_tasks: 4,
+            cache_blocks: false,
+            ..Default::default()
+        };
+        Ok(self
+            .db
+            .scan_prefix_with_options([store], .., &options)
+            .await?)
     }
 
     pub async fn flush(&self) -> Result<()> {

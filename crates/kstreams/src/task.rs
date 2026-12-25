@@ -122,8 +122,19 @@ pub(crate) async fn run(
         });
     }
     let mut processor = make();
-    for store in processor.stores() {
+    let mut complete = true;
+    for (i, store) in processor.stores().into_iter().enumerate() {
         store.set_capacity(cx.config.cached_entries);
+        if epoch > 0 {
+            let mut entries = db.scan(FIRST_STORE + i as u8).await?;
+            while let Some(kv) = entries.next().await? {
+                if !store.preload(&kv.key[1..], &kv.value)? {
+                    complete = false;
+                    break;
+                }
+                cx.stats.preloaded.fetch_add(1, Relaxed);
+            }
+        }
     }
     let sinks = sub
         .sinks
@@ -146,7 +157,7 @@ pub(crate) async fn run(
         unpublished: false,
         applied: epoch,
         unapplied_bytes: 0,
-        complete: epoch == 0,
+        complete,
         buffers: Vec::new(),
         cx,
         id,

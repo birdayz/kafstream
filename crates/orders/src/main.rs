@@ -55,6 +55,17 @@ enum Command {
     },
     /// Run the application.
     Run(Run),
+    /// Only write the output of another application to an Iceberg table.
+    Sink {
+        #[arg(long)]
+        app: String,
+        #[arg(long)]
+        topic: String,
+        #[command(flatten)]
+        iceberg: Iceberg,
+        #[arg(long, default_value_t = 30)]
+        seconds: u64,
+    },
     /// Compare the output with what it should be.
     Check {
         #[command(flatten)]
@@ -93,6 +104,37 @@ enum EmitArg {
 }
 
 #[derive(Args)]
+struct Iceberg {
+    /// Write the changes to this Iceberg table, for example `shop.totals`.
+    #[arg(long)]
+    iceberg: Option<String>,
+    /// Seconds between two commits to the Iceberg table.
+    #[arg(long, default_value_t = 10)]
+    iceberg_interval: u64,
+    /// Iceberg REST catalog.
+    #[arg(
+        long,
+        env = "ICEBERG_CATALOG",
+        default_value = "http://127.0.0.1:18181/catalog"
+    )]
+    catalog: String,
+    #[arg(long, env = "ICEBERG_WAREHOUSE", default_value = "dev")]
+    warehouse: String,
+}
+
+impl Iceberg {
+    fn add_to(&self, topology: &mut Topology, topic: &str) -> Result<()> {
+        if let Some(table) = &self.iceberg {
+            let sink = IcebergSink::new(&self.catalog, &self.warehouse, table)
+                .interval(Duration::from_secs(self.iceberg_interval))
+                .from_topic::<Totals>(topic, shop::DESCRIPTORS)?;
+            topology.add(sink);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
 struct Run {
     #[arg(long, default_value = "orders")]
     topic: String,
@@ -118,21 +160,8 @@ struct Run {
     /// Send the orders through a repartition topic first.
     #[arg(long)]
     rekey: bool,
-    /// Also write the changes to this Iceberg table, for example `shop.totals`.
-    #[arg(long)]
-    iceberg: Option<String>,
-    /// Seconds between two commits to the Iceberg table.
-    #[arg(long, default_value_t = 10)]
-    iceberg_interval: u64,
-    /// Iceberg REST catalog.
-    #[arg(
-        long,
-        env = "ICEBERG_CATALOG",
-        default_value = "http://127.0.0.1:18181/catalog"
-    )]
-    catalog: String,
-    #[arg(long, env = "ICEBERG_WAREHOUSE", default_value = "dev")]
-    warehouse: String,
+    #[command(flatten)]
+    iceberg: Iceberg,
     /// Latency to add to object storage, in milliseconds.
     #[arg(long, default_value_t = 0)]
     write_latency: u64,
@@ -170,6 +199,19 @@ fn main() -> Result<()> {
                 rate,
             } => generate(&cli.brokers, orders, partitions, rate, cli.threads as u64).await,
             Command::Run(args) => run(&cli.brokers, args).await,
+            Command::Sink {
+                app,
+                topic,
+                iceberg,
+                seconds,
+            } => {
+                let mut topology = Topology::new(&app);
+                iceberg.add_to(&mut topology, &topic)?;
+                let store = open_store("memory:///")?;
+                let app = App::new(topology, Config::new(&cli.brokers), store);
+                app.run(tokio::time::sleep(Duration::from_secs(seconds)))
+                    .await
+            }
             Command::Check {
                 orders,
                 output,
@@ -300,13 +342,7 @@ fn topology(args: &Run) -> Result<Topology> {
             t.last_item.clone_from(&o.item);
         })
         .to(&args.output, emit);
-    if let Some(table) = &args.iceberg {
-        t.add(
-            IcebergSink::new(&args.catalog, &args.warehouse, table)
-                .interval(Duration::from_secs(args.iceberg_interval))
-                .from_topic::<Totals>(&args.output, shop::DESCRIPTORS)?,
-        );
-    }
+    args.iceberg.add_to(&mut t, &args.output)?;
     Ok(t)
 }
 
@@ -413,8 +449,8 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
     );
     println!("memory             {rss} MiB peak");
     println!(
-        "state              {} changes, {} keys written, {} loaded",
-        s.changed_keys, s.applied_keys, s.loaded
+        "state              {} changes, {} keys written, {} preloaded, {} loaded",
+        s.changed_keys, s.applied_keys, s.preloaded, s.loaded
     );
     let q = |h: &kstreams::Histogram| {
         format!(

@@ -129,6 +129,8 @@ pub trait StateStore: Send {
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()>;
+    /// Adds an entry from the database before processing starts. Returns false if there is no room.
+    fn preload(&mut self, key: &[u8], value: &[u8]) -> Result<bool>;
     /// Adds everything that changed since the last checkpoint.
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes);
     /// Adds everything that changed since the last call of this method. Only right after
@@ -161,6 +163,16 @@ impl<V: prost::Message + Default> StateStore for Store<V> {
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()> {
         self.entries[slot.0 as usize].value = value.map(V::decode).transpose()?;
         Ok(())
+    }
+
+    fn preload(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
+        if self.len() >= self.capacity {
+            return Ok(false);
+        }
+        let slot = self.want(key);
+        self.wanted.clear();
+        self.loaded(slot, Some(value))?;
+        Ok(true)
     }
 
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes) {
