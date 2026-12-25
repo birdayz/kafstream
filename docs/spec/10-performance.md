@@ -1,0 +1,44 @@
+# 10 Performance
+
+Numbers and how they were measured are in [BENCHMARKS.md](../../BENCHMARKS.md).
+
+## Budgets
+
+CPU time per record counts, not throughput, because it can be measured on a busy machine and it is what costs
+money.
+
+**P-1** (planned) `dev/bench.sh` runs before and after each change of the processing path. More than 5% extra
+CPU per record needs a reason in the commit message.
+
+| What | Today | Budget |
+|---|---|---|
+| Decode, filter, aggregate, send every change | 1.8 us | 1.5 us |
+| The same, output once per checkpoint | 1.4 to 2.4 us | 1.2 us |
+| Each stateless operator on top | not measured | 20 ns |
+| Record in a tumbling window, compared to none | not built | +20% |
+| Join with a table in memory | not built | 1 us |
+| Input to committed output, checkpoints of 100 ms, p50 | 0.3 s | 0.2 s |
+
+## Principles
+
+**P-2** (planned) No allocation per record in the runtime. Records are read from the fetch buffer, and output is
+encoded into the batch. What the user's types allocate is up to them. A test counts the allocations.
+
+**P-3** (building) A value that nobody has changed is passed on as it came, without encoding it again.
+
+**P-4** (done) Checkpoints and heartbeats have threads and Kafka connections of their own. So has compaction.
+No test: only seen in benchmarks.
+
+*Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
+line behind all busy tasks.
+
+## Next, by expected effect
+
+1. **One redo object per instance** (C-8): S3 requests from about $470 to $13 a month for 32 tasks, and
+   checkpoints of 100 ms at a reasonable price.
+2. **Processing during preload** (S-5): a task with a large state starts in seconds instead of half a minute.
+3. **Updates without the old value.** Sums and counts could use the merge operators of SlateDB, so keys that are
+   not in memory do not have to be read. Our benchmark with random keys spent 200 s on that.
+4. **Iceberg files from all tasks** (O-6), instead of one task per table with about 1M rows/s.
+5. **Batches of columns.** Decoding only the fields that a topology uses, for whole batches. This needs an idea
+   of how it fits the API, where functions get whole values.

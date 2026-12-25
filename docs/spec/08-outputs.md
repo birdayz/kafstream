@@ -1,0 +1,100 @@
+# 08 Outputs
+
+**The Kafka commit of a task decides about everything it has written, wherever that is.** Outputs other than
+topics are prepared before the commit, such that nobody can see them, and published after it. If a task crashes
+in between, the next owner publishes them. So all outputs agree with each other and with the state.
+
+`to(..)` is the only verb. What it means depends on what it is given:
+
+| | `to(topic)` | `to(iceberg table)` |
+|---|---|---|
+| Stream | one record each | one row each |
+| Table | the changed keys, once per checkpoint | **one row per key**, always the current value |
+| `table.changes()` | every change | one row per change: the history |
+
+## Topics
+
+**O-1** (done) All records that a task writes between two checkpoints are in one Kafka transaction, in all
+topics, together with its input offsets.
+Checked by `crash.rs::at_random_with_repartitioning`.
+
+**O-2** (building) Topics that do not exist are created when the application starts, with as many partitions as
+the source.
+
+## Iceberg, today
+
+A sink of its own reads a topic and writes it to a table. One task per table reads all partitions.
+
+**O-3** (done) Each record of the topic is in the table once. The offsets are a property of the table, set in
+the same commit as the data. So the table itself knows what it has.
+Checked by `iceberg.rs::upserts_survive_crashes`.
+
+**O-4** (done) With `upsert()` the table has one row per key. Old rows are removed with deletion vectors (format
+v3), so readers have no extra work.
+Checked by `iceberg.rs::upserts_survive_crashes`.
+
+**O-5** (done) If somebody else changes the table, the sink notices and builds its index of keys again.
+Checked by `iceberg.rs::upserts_survive_crashes`.
+
+*How:* iceberg-rust 0.11 can read deletion vectors but not commit them. So we write the manifests with the
+library, and send the commit to the REST catalog ourselves, for exactly the version of the table that we have
+seen. If two sinks compete, one of them fails instead of writing rows twice. Not supported: partitioned tables,
+nested and repeated fields, OAuth for the catalog, and equality deletes by other writers.
+
+## Iceberg, next
+
+The topic in between goes away, and tables become part of the transaction of the task.
+
+**O-6** (planned) Tasks write data files themselves. Until a file is complete, its rows are part of the
+checkpoint, so they survive a crash.
+
+**O-7** (planned) A complete file is registered in the Kafka transaction of the checkpoint that has its last
+row. Only registered files get into the table. The names of files that were not registered are known, and they
+are deleted.
+
+**O-8** (planned) One committer per application publishes the registered files of all tasks, every `interval`
+(default one minute). Its position is a property of the tables, so publishing twice has no effect.
+
+**O-9** (planned) **All tables of an application change together**, in one commit of the catalog. A query over
+two tables sees both at the same point. This needs a catalog with multi-table commits, like Lakekeeper. With
+others, the tables are committed one after the other, and the application warns at the start.
+
+**O-10** (planned) Each snapshot has the property `kstreams.time`: all input up to this time is in the table,
+except late records. So a query can know that the day is complete.
+
+**O-11** (planned) For a table with one row per key, the task that owns a key also knows where its row is. Only
+this task deletes it. So upserts run in parallel, one task per partition, and the index is part of the state of
+the task.
+
+**O-12** (planned) Tasks merge their own small files, and those with many deleted rows. Merging and new data
+never conflict, because the same task does both.
+
+**O-13** (planned) If a table cannot be committed, its files wait and nothing is skipped. Other outputs go on.
+The lag is visible in the statistics and in `kstreams show`.
+
+**O-14** (planned) Columns come from the value type: protobuf fields, or the fields of a struct with
+`#[derive(Json)]`. The parts of the key are columns too. Nested and repeated fields become Iceberg structs and
+lists. A new field adds a column, others are never changed or removed.
+
+**O-15** (planned) Tables can be partitioned by columns or by time.
+
+*Why files and not rows go through Kafka:* today each row is written to a topic, read again, and encoded by one
+task per table. With O-6 there is no topic to pay for, and all tasks encode in parallel.
+
+*What this does not give:* a table is behind the topics by up to `interval`. A commit per checkpoint would be
+possible, but a snapshot per second makes tables slow to read.
+
+## Other systems
+
+**O-16** (planned) The same two steps are a public trait, for databases and others:
+
+```rust
+trait Output<K, V> {
+    /// Writes records such that nobody can see them. Returns what is needed to publish them.
+    async fn prepare(&mut self, records: Vec<Record<K, V>>) -> Result<Prepared>;
+    /// Makes them visible. May be called again for the same `prepared`.
+    async fn publish(&mut self, prepared: Prepared) -> Result<()>;
+}
+```
+
+`Prepared` is part of the checkpoint. A system that can do both steps is exactly-once.
