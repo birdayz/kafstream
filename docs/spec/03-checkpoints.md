@@ -61,5 +61,18 @@ object.
 and does not have to: an object counts only if a committed offset names it, and C-6 takes the right to commit
 away from the old owner. The Lean model gets this variant before the code does.
 
+**C-11** (planned) With one object per instance, the default interval is **250 ms**. An object is written when
+the interval is over or enough changes have piled up, whichever comes first, and none if nothing has changed.
+While one is being written, the next one collects. So under load, or when the storage is slow, objects get
+bigger and not more frequent.
+
+**C-12** (planned) A task never waits for another one. The object has the changes of all tasks that are ready,
+the others are in the next one. Each task still commits its own Kafka transaction once the object is durable.
+
+*What it costs:* 4 objects per second and instance, about $52 a month at S3 prices, for any number of tasks.
+Without C-8, 32 tasks would cost about $1,900. The number of Kafka transactions also grows by four: with 32
+tasks, 128 per second, each with a marker in every partition it has written to. This has to be measured before
+250 ms becomes the default. WarpStream uses the same 250 ms for the same reason.
+
 *Why:* today each task writes an object per checkpoint. 32 tasks at one second cost about $470 a month in
 requests, one object for all about $13. And checkpoints several times per second become affordable.

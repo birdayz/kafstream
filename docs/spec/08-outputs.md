@@ -54,8 +54,8 @@ row. Only registered files get into the table. Each owner of a task uses names t
 an old owner that wakes up cannot overwrite a registered file. The names are part of the checkpoint before the
 upload begins, so files that were never registered can be deleted.
 
-**O-8** (planned) One committer per application publishes the registered files of all tasks, every `interval`
-(default one minute). Its position is a property of the tables, so publishing twice has no effect.
+**O-8** (planned) One committer per application publishes the registered files of all tasks, as O-18 says. Its
+position is a property of the tables, so publishing twice has no effect.
 
 **O-9** (planned) **All tables of an application change together**, in one commit of the catalog. A query over
 two tables sees both at the same point. This needs a catalog with multi-table commits, like Lakekeeper. With
@@ -81,12 +81,30 @@ lists. A new field adds a column, others are never changed or removed.
 **O-17** (open) If somebody else changes a table (O-5), the index of all tasks is wrong. The committer notices
 it, but how it tells the tasks, and what happens to files that are already registered, is not specified yet.
 
+**O-18** (planned) `freshness` says how old a table may get, 10 s by default. It is a target: a commit happens
+when it is due or when enough data is there, right away after a quiet time, and never without new data. While
+one is running, the next one collects. If commits take longer than the target, they get bigger and not more
+frequent.
+
+*Why not 250 ms as in C-11:* that makes data durable, with one object for everything. A commit to Iceberg is
+several objects and a request to the catalog, for each table, and every snapshot makes queries slower to plan
+until it expires.
+
+**O-19** (planned) Snapshots that are no longer needed are removed in the same commit that adds a new one, by
+age and number. Snapshots with a tag or a branch stay.
+
+**O-20** (open) **Reading what is not in the table yet.** The offsets in the table say exactly which records it
+has. So a reader can add the committed records after them: every record once, no gap. For a table with one row
+per key, the newest value from the state replaces the row. Open is who does it: engines like Trino and Spark
+cannot, so it would be part of `kstreams sql`, or an extension for DuckDB. With O-6 the rows come from the
+checkpoints and not from a topic, and they must not be deleted while somebody reads them.
+
 **O-15** (planned) Tables can be partitioned by columns or by time.
 
 *Why files and not rows go through Kafka:* today each row is written to a topic, read again, and encoded by one
 task per table. With O-6 there is no topic to pay for, and all tasks encode in parallel.
 
-*What this does not give:* a table is behind the topics by up to `interval`. A commit per checkpoint would be
+*What this does not give:* a table is behind the topics by up to `freshness`. A commit per checkpoint would be
 possible, but a snapshot per second makes tables slow to read.
 
 ## Other systems
