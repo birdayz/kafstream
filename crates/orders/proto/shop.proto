@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package shop.v1;
+
+message Order {
+  string customer = 1;
+  int64 amount_cents = 2;
+  string currency = 3;
+  Status status = 4;
+  string item = 5;
+  int32 quantity = 6;
+  int64 created_ms = 7;
+  // Makes the records about 200 bytes long.
+  string note = 8;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_PAID = 1;
+  STATUS_REFUNDED = 2;
+}
+
+message Totals {
+  uint64 orders = 1;
+  int64 amount_cents = 2;
+  int64 largest_cents = 3;
+  int64 last_order_ms = 4;
+  string last_item = 5;
+}

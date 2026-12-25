@@ -1,0 +1,525 @@
+//! Runs the tasks of an application that are assigned to this instance.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+
+use anyhow::{Context, bail, ensure};
+use bytes::Bytes;
+use kafka_client::Client;
+use kafka_client::fetcher::{FetchConfig, Fetcher};
+use kafka_client::group::{self, Assignor, GroupConfig};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use slatedb::db_cache::DbCache;
+use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
+use slatedb::object_store::ObjectStore;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::Result;
+use crate::assign::assign_tasks;
+use crate::layout::{AppInfo, Layout, SubInfo};
+use crate::task::{self, CustomTask, RESTART_DELAY};
+use crate::topology::{SubTopology, Topology, Work};
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub brokers: String,
+    /// Output becomes visible and input counts as processed once per interval.
+    pub checkpoint_interval: Duration,
+    /// Entries that each store of a task keeps in memory.
+    pub cached_entries: usize,
+    /// Memory for blocks read from object storage, shared by all tasks.
+    pub block_cache_bytes: u64,
+    /// Reads from the database that one task has in flight.
+    pub parallel_loads: usize,
+    /// Identifies this instance across restarts, so that it gets its tasks back without waiting for
+    /// the session timeout.
+    pub instance_id: Option<String>,
+    pub session_timeout: Duration,
+    pub transaction_timeout: Duration,
+    pub replication: i16,
+    pub fetch: FetchConfig,
+}
+
+impl Config {
+    pub fn new(brokers: &str) -> Self {
+        Config {
+            brokers: brokers.to_string(),
+            checkpoint_interval: Duration::from_secs(1),
+            cached_entries: 1_000_000,
+            block_cache_bytes: 256 << 20,
+            parallel_loads: 256,
+            instance_id: None,
+            session_timeout: Duration::from_secs(10),
+            transaction_timeout: Duration::from_secs(60),
+            replication: 1,
+            fetch: FetchConfig::default(),
+        }
+    }
+}
+
+/// A sub-topology and a partition.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaskId {
+    pub sub: String,
+    pub partition: i32,
+}
+
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.sub, self.partition)
+    }
+}
+
+/// What all tasks of an instance share.
+pub(crate) struct Shared {
+    pub app_id: String,
+    pub config: Config,
+    pub client: Client,
+    pub fetcher: Arc<Fetcher>,
+    pub store: Arc<dyn ObjectStore>,
+    pub layout: Layout,
+    /// Partition counts of all topics in the topology.
+    pub partitions: HashMap<String, i32>,
+    pub background: Handle,
+    pub block_cache: Arc<dyn DbCache>,
+    pub block_cache_ids: AtomicU64,
+    pub stats: Arc<Stats>,
+}
+
+pub struct App {
+    topology: Topology,
+    config: Config,
+    store: Arc<dyn ObjectStore>,
+    stats: Arc<Stats>,
+}
+
+impl App {
+    /// State goes to `store`, in a directory with the name of the application.
+    pub fn new(topology: Topology, config: Config, store: Arc<dyn ObjectStore>) -> Self {
+        App {
+            topology,
+            config,
+            store,
+            stats: Arc::default(),
+        }
+    }
+
+    pub fn stats(&self) -> Arc<Stats> {
+        self.stats.clone()
+    }
+
+    /// Runs until `stop` completes, then takes a last checkpoint.
+    pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
+        let App {
+            topology,
+            config,
+            store,
+            stats,
+        } = self;
+        let client = Client::connect(&config.brokers, &topology.app_id).await?;
+        let partitions = prepare_topics(&client, &topology, config.replication).await?;
+        let layout = Layout::new(&topology.app_id);
+        let subs = topology.subs;
+        let info = AppInfo {
+            app_id: topology.app_id.clone(),
+            subs: subs
+                .iter()
+                .map(|s| SubInfo::new(s, task_count(s, &partitions)))
+                .collect(),
+        };
+        layout.save(&*store, &info, topology.descriptors).await?;
+        let tasks: Vec<TaskId> = info
+            .subs
+            .iter()
+            .flat_map(|s| {
+                (0..s.partitions).map(|p| TaskId {
+                    sub: s.name.clone(),
+                    partition: p,
+                })
+            })
+            .collect();
+
+        let background = Background::start(2)?;
+        let cache = FoyerCacheOptions {
+            max_capacity: config.block_cache_bytes,
+            ..Default::default()
+        };
+        let shared = Arc::new(Shared {
+            app_id: topology.app_id.clone(),
+            fetcher: Arc::new(Fetcher::new(client.clone(), config.fetch.clone())),
+            client,
+            store,
+            layout,
+            partitions,
+            background: background.handle.clone(),
+            block_cache: Arc::new(FoyerCache::new_with_opts(cache)),
+            block_cache_ids: AtomicU64::new(0),
+            stats,
+            config,
+        });
+        let mut running = Running {
+            shared: shared.clone(),
+            subs: Arc::new(subs),
+            tasks: HashMap::new(),
+        };
+        let (assigned, mut assignments) = mpsc::unbounded_channel();
+        let owned = Arc::new(Mutex::new(Vec::new()));
+        let assignor = TaskAssignor {
+            tasks,
+            owned: owned.clone(),
+            assigned,
+        };
+        let (leave, left) = watch::channel(false);
+        let mut group = tokio::spawn(join_group(
+            shared.clone(),
+            background.handle.clone(),
+            assignor,
+            left,
+        ));
+
+        let mut stop = std::pin::pin!(stop);
+        let result = loop {
+            tokio::select! {
+                () = &mut stop => break Ok(()),
+                r = &mut group => break Err(r.map_or_else(|e| e.into(), |r| r.unwrap_err())),
+                Some(tasks) = assignments.recv() => {
+                    *owned.lock() = tasks.clone();
+                    running.update(tasks);
+                }
+            }
+        };
+        running.stop_all().await;
+        let _ = leave.send(true);
+        if result.is_ok() {
+            let _ = group.await;
+        }
+        result
+    }
+}
+
+async fn join_group(
+    shared: Arc<Shared>,
+    background: Handle,
+    assignor: TaskAssignor,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let config = GroupConfig {
+        group: shared.app_id.clone(),
+        protocol: "kstreams-1".into(),
+        instance_id: shared.config.instance_id.clone(),
+        session_timeout: shared.config.session_timeout,
+        rebalance_timeout: shared.config.session_timeout,
+    };
+    // Heartbeats have a runtime and connections of their own. User code that hogs all workers must not
+    // cost us the membership.
+    let run = background.spawn(async move {
+        let client = Client::connect(&shared.config.brokers, &shared.app_id).await?;
+        group::run(client, config, assignor, stop.clone()).await;
+        if !*stop.borrow() {
+            bail!("group membership ended");
+        }
+        Ok(())
+    });
+    run.await?
+}
+
+/// A small runtime for heartbeats and compactions.
+struct Background {
+    handle: Handle,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Background {
+    fn start(threads: usize) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("kstreams-bg")
+            .enable_all()
+            .build()?;
+        Ok(Background {
+            handle: runtime.handle().clone(),
+            runtime: Some(runtime),
+        })
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // A runtime must not be dropped the normal way inside of another one.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+fn task_count(sub: &SubTopology, partitions: &HashMap<String, i32>) -> i32 {
+    match sub.work {
+        Work::Process(_) => partitions[&sub.sources[0]],
+        Work::Custom(_) => 1,
+    }
+}
+
+/// Checks the source topics and creates the missing sinks.
+async fn prepare_topics(
+    client: &Client,
+    topology: &Topology,
+    replication: i16,
+) -> Result<HashMap<String, i32>> {
+    let mut partitions: HashMap<String, i32> = HashMap::new();
+    for sub in &topology.subs {
+        ensure!(!sub.sources.is_empty(), "{}: no source topic", sub.name);
+        for topic in &sub.sources {
+            if !partitions.contains_key(topic) {
+                let n = client.partition_count(topic).await?;
+                let n = n.with_context(|| format!("source topic {topic} does not exist"))?;
+                partitions.insert(topic.clone(), n);
+            }
+        }
+        let counts: Vec<_> = sub.sources.iter().map(|t| (t, partitions[t])).collect();
+        if matches!(sub.work, Work::Process(_)) && counts.iter().any(|c| c.1 != counts[0].1) {
+            bail!(
+                "{}: sources need the same number of partitions: {counts:?}",
+                sub.name
+            );
+        }
+        for topic in &sub.sinks {
+            if partitions.contains_key(topic) {
+                continue;
+            }
+            let n = match client.partition_count(topic).await? {
+                Some(n) => n,
+                None => {
+                    client
+                        .create_topic(topic, counts[0].1, replication, &[])
+                        .await?;
+                    counts[0].1
+                }
+            };
+            partitions.insert(topic.clone(), n);
+        }
+    }
+    Ok(partitions)
+}
+
+struct TaskAssignor {
+    tasks: Vec<TaskId>,
+    owned: Arc<Mutex<Vec<TaskId>>>,
+    assigned: mpsc::UnboundedSender<Vec<TaskId>>,
+}
+
+impl Assignor for TaskAssignor {
+    fn metadata(&mut self) -> Bytes {
+        serde_json::to_vec(&*self.owned.lock())
+            .expect("always serializable")
+            .into()
+    }
+
+    fn assign(&mut self, members: &[(String, Bytes)]) -> Vec<(String, Bytes)> {
+        let members = members
+            .iter()
+            .map(|(id, owned)| {
+                (
+                    id.clone(),
+                    serde_json::from_slice(owned).unwrap_or_default(),
+                )
+            })
+            .collect();
+        assign_tasks(&self.tasks, members)
+            .into_iter()
+            .map(|(id, tasks)| (id, serde_json::to_vec(&tasks).expect("serializable").into()))
+            .collect()
+    }
+
+    fn assigned(&mut self, assignment: Option<Bytes>) {
+        let tasks = assignment.map_or(Vec::new(), |a| {
+            serde_json::from_slice(&a).unwrap_or_default()
+        });
+        let _ = self.assigned.send(tasks);
+    }
+}
+
+/// The tasks of this instance. They keep running during a rebalance, and only those that moved away
+/// are stopped. If their new owner is faster, it fences them, which is just as good.
+struct Running {
+    shared: Arc<Shared>,
+    subs: Arc<Vec<SubTopology>>,
+    tasks: HashMap<TaskId, (watch::Sender<bool>, JoinHandle<()>)>,
+}
+
+impl Running {
+    fn update(&mut self, assigned: Vec<TaskId>) {
+        tracing::info!("assigned {} tasks", assigned.len());
+        self.tasks.retain(|_, (_, handle)| !handle.is_finished());
+        for (id, (stop, _)) in &self.tasks {
+            if !assigned.contains(id) {
+                let _ = stop.send(true);
+            }
+        }
+        for id in assigned {
+            let previous = match self.tasks.remove(&id) {
+                Some((stop, handle)) if !*stop.borrow() => {
+                    self.tasks.insert(id, (stop, handle));
+                    continue;
+                }
+                // Came back while it was still stopping.
+                stopping => stopping.map(|(_, handle)| handle),
+            };
+            let (stop, stopped) = watch::channel(false);
+            let task = supervise(
+                self.shared.clone(),
+                self.subs.clone(),
+                id.clone(),
+                previous,
+                stopped,
+            );
+            self.tasks.insert(id, (stop, tokio::spawn(task)));
+        }
+    }
+
+    async fn stop_all(self) {
+        for (stop, _) in self.tasks.values() {
+            let _ = stop.send(true);
+        }
+        for (_, (_, handle)) in self.tasks {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Runs a task, and again after errors: it then continues from its last checkpoint.
+async fn supervise(
+    shared: Arc<Shared>,
+    subs: Arc<Vec<SubTopology>>,
+    id: TaskId,
+    previous: Option<JoinHandle<()>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    if let Some(previous) = previous {
+        let _ = previous.await;
+    }
+    let Some(sub) = subs.iter().find(|s| s.name == id.sub) else {
+        tracing::error!("{id}: assigned by an instance with a different topology");
+        return;
+    };
+    while !*stop.borrow() {
+        let run = match &sub.work {
+            Work::Process(make) => {
+                let (shared, sub, make) = (shared.clone(), sub.clone(), make.clone());
+                let (id, stop) = (id.clone(), stop.clone());
+                // A task of its own turns a panic in user code into an error.
+                tokio::spawn(async move { task::run(shared, &sub, &make, id, stop).await })
+            }
+            Work::Custom(make) => tokio::spawn(make(CustomTask {
+                id: id.clone(),
+                client: shared.client.clone(),
+                fetcher: shared.fetcher.clone(),
+                sources: sub.sources.clone(),
+                stop: stop.clone(),
+            })),
+        };
+        let error = match run.await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e,
+            Err(e) => e.into(),
+        };
+        if *stop.borrow() {
+            // Its new owner was faster.
+            tracing::info!("{id}: stopped without a last checkpoint: {error:#}");
+            return;
+        }
+        tracing::warn!("{id}: restarting after: {error:#}");
+        shared.stats.restarts.fetch_add(1, Relaxed);
+        tokio::select! {
+            () = tokio::time::sleep(RESTART_DELAY) => {}
+            _ = stop.wait_for(|s| *s) => {}
+        }
+    }
+}
+
+/// Durations with a precision of about 3%.
+pub struct Histogram(Vec<AtomicU64>);
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Histogram((0..32 * 40).map(|_| AtomicU64::new(0)).collect())
+    }
+}
+
+impl Histogram {
+    pub fn record(&self, d: Duration) {
+        // 32 buckets for each power of two, in microseconds.
+        let us = (d.as_micros() as u64).max(1);
+        let exp = us.ilog2() as usize;
+        let sub = ((us << 5 >> exp) & 31) as usize;
+        self.0[(exp * 32 + sub).min(self.0.len() - 1)].fetch_add(1, Relaxed);
+    }
+
+    /// In milliseconds.
+    pub fn quantile(&self, q: f64) -> f64 {
+        let counts: Vec<u64> = self.0.iter().map(|c| c.load(Relaxed)).collect();
+        let mut left = (counts.iter().sum::<u64>() as f64 * q).ceil() as u64;
+        for (i, c) in counts.iter().enumerate() {
+            if left <= *c && *c > 0 {
+                return (1u64 << (i / 32)) as f64 * (1.0 + (i % 32) as f64 / 32.0) / 1000.0;
+            }
+            left -= c;
+        }
+        0.0
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub(crate) input: AtomicU64,
+    pub(crate) output: AtomicU64,
+    pub(crate) processing_nanos: AtomicU64,
+    pub(crate) changed_keys: AtomicU64,
+    pub(crate) loaded: AtomicU64,
+    pub(crate) restarts: AtomicU64,
+    /// Until the changes of a checkpoint are durable.
+    pub stage: Histogram,
+    /// Until the checkpoint is committed in Kafka.
+    pub checkpoint: Histogram,
+    /// From getting a task to being ready to process.
+    pub start: Histogram,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatsSnapshot {
+    pub input: u64,
+    pub output: u64,
+    pub processing: Duration,
+    pub changed_keys: u64,
+    pub loaded: u64,
+    pub restarts: u64,
+}
+
+impl Stats {
+    pub(crate) fn processed(&self, records: u64, took: Duration) {
+        self.input.fetch_add(records, Relaxed);
+        self.processing_nanos
+            .fetch_add(took.as_nanos() as u64, Relaxed);
+    }
+
+    pub(crate) fn started(&self, took: Duration) {
+        self.start.record(took);
+    }
+
+    pub fn snapshot(&self) -> StatsSnapshot {
+        StatsSnapshot {
+            input: self.input.load(Relaxed),
+            output: self.output.load(Relaxed),
+            processing: Duration::from_nanos(self.processing_nanos.load(Relaxed)),
+            changed_keys: self.changed_keys.load(Relaxed),
+            loaded: self.loaded.load(Relaxed),
+            restarts: self.restarts.load(Relaxed),
+        }
+    }
+}

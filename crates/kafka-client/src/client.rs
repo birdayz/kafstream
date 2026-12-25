@@ -1,0 +1,437 @@
+//! Cluster metadata, connection pool and coordinator lookup.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
+use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
+use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
+use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
+use kafka_protocol::messages::{
+    CreateTopicsRequest, DeleteTopicsRequest, FindCoordinatorRequest, GroupId, ListOffsetsRequest,
+    MetadataRequest, OffsetFetchRequest, TopicName,
+};
+use kafka_protocol::protocol::{Decodable, HeaderVersion, Request, StrBytes};
+use parking_lot::Mutex;
+
+use crate::conn::Conn;
+use crate::error::check;
+use crate::{Error, Result};
+
+pub const EARLIEST: i64 = -2;
+pub const LATEST: i64 = -1;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Brokers answer the requests of a connection in order, so a long poll holds up everything behind
+/// it. Each kind of traffic gets its own connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lane {
+    Control,
+    Produce,
+    Group,
+    Fetch(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Coordinator {
+    Group,
+    Transaction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedOffset {
+    pub offset: i64,
+    pub metadata: String,
+}
+
+#[derive(Default)]
+struct Metadata {
+    brokers: HashMap<i32, String>,
+    /// Leader of each partition, by partition index.
+    leaders: HashMap<String, Vec<i32>>,
+}
+
+type Slot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
+
+struct Inner {
+    seeds: Vec<String>,
+    client_id: String,
+    metadata: Mutex<Metadata>,
+    conns: Mutex<HashMap<(String, Lane), Slot>>,
+    coordinators: Mutex<HashMap<(Coordinator, String), i32>>,
+}
+
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+pub(crate) fn str_bytes(s: &str) -> StrBytes {
+    StrBytes::from_string(s.to_string())
+}
+
+pub(crate) fn topic_name(s: &str) -> TopicName {
+    TopicName(str_bytes(s))
+}
+
+impl Client {
+    /// `brokers` is a comma-separated list of `host:port`.
+    pub async fn connect(brokers: &str, client_id: &str) -> Result<Self> {
+        let client = Client(Arc::new(Inner {
+            seeds: brokers.split(',').map(|s| s.trim().to_string()).collect(),
+            client_id: client_id.to_string(),
+            metadata: Mutex::default(),
+            conns: Mutex::default(),
+            coordinators: Mutex::default(),
+        }));
+        client.refresh_metadata(&[]).await?;
+        Ok(client)
+    }
+
+    async fn conn_to(&self, addr: &str, lane: Lane) -> Result<Arc<Conn>> {
+        let slot = self
+            .0
+            .conns
+            .lock()
+            .entry((addr.to_string(), lane))
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().await;
+        if let Some(conn) = slot.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(conn.clone());
+        }
+        let conn = Arc::new(Conn::connect(addr, &self.0.client_id).await?);
+        *slot = Some(conn.clone());
+        Ok(conn)
+    }
+
+    pub async fn conn(&self, broker: i32, lane: Lane) -> Result<Arc<Conn>> {
+        let addr = self
+            .0
+            .metadata
+            .lock()
+            .brokers
+            .get(&broker)
+            .cloned()
+            .ok_or_else(|| Error::protocol(format!("unknown broker {broker}")))?;
+        self.conn_to(&addr, lane).await
+    }
+
+    /// A connection to any broker that can be reached.
+    pub async fn any_conn(&self) -> Result<Arc<Conn>> {
+        let mut addrs: Vec<String> = self.0.metadata.lock().brokers.values().cloned().collect();
+        addrs.extend(self.0.seeds.iter().cloned());
+        let mut last = Error::protocol("no brokers configured");
+        for addr in addrs {
+            match self.conn_to(&addr, Lane::Control).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Reloads brokers and the given topics.
+    pub async fn refresh_metadata(&self, topics: &[&str]) -> Result<()> {
+        let topics = topics
+            .iter()
+            .map(|t| MetadataRequestTopic::default().with_name(Some(topic_name(t))))
+            .collect();
+        let req = MetadataRequest::default()
+            .with_topics(Some(topics))
+            .with_allow_auto_topic_creation(false);
+        let resp = request(&*self.any_conn().await?, &req, 9).await?;
+        let mut md = self.0.metadata.lock();
+        md.brokers = resp
+            .brokers
+            .iter()
+            .map(|b| (b.node_id.0, format!("{}:{}", b.host.as_str(), b.port)))
+            .collect();
+        for t in &resp.topics {
+            let name = t.name.as_ref().map_or("", |n| n.0.as_str()).to_string();
+            if t.error_code != 0 {
+                md.leaders.remove(&name);
+                continue;
+            }
+            let mut leaders = vec![-1; t.partitions.len()];
+            for p in &t.partitions {
+                if let Some(slot) = leaders.get_mut(p.partition_index as usize) {
+                    *slot = p.leader_id.0;
+                }
+            }
+            md.leaders.insert(name, leaders);
+        }
+        Ok(())
+    }
+
+    /// Leader from the cache, looked up if it is not known.
+    pub async fn leader(&self, topic: &str, partition: i32) -> Result<i32> {
+        for refresh in [false, true] {
+            if refresh {
+                self.refresh_metadata(&[topic]).await?;
+            }
+            let md = self.0.metadata.lock();
+            if let Some(&leader) = md
+                .leaders
+                .get(topic)
+                .and_then(|l| l.get(partition as usize))
+                .filter(|l| **l >= 0)
+            {
+                return Ok(leader);
+            }
+        }
+        Err(Error::Broker {
+            context: "leader lookup",
+            error: ResponseError::LeaderNotAvailable,
+        })
+    }
+
+    /// Number of partitions, or `None` if the topic does not exist.
+    pub async fn partition_count(&self, topic: &str) -> Result<Option<i32>> {
+        self.refresh_metadata(&[topic]).await?;
+        Ok(self
+            .0
+            .metadata
+            .lock()
+            .leaders
+            .get(topic)
+            .map(|l| l.len() as i32))
+    }
+
+    pub async fn coordinator(&self, kind: Coordinator, key: &str) -> Result<i32> {
+        let cache_key = (kind, key.to_string());
+        if let Some(&id) = self.0.coordinators.lock().get(&cache_key) {
+            return Ok(id);
+        }
+        let req = FindCoordinatorRequest::default()
+            .with_key(str_bytes(key))
+            .with_key_type((kind == Coordinator::Transaction) as i8);
+        let id = retry(|| async {
+            let resp = request(&*self.any_conn().await?, &req, 3).await?;
+            check("FindCoordinator", resp.error_code)?;
+            Ok(resp.node_id.0)
+        })
+        .await?;
+        if !self.0.metadata.lock().brokers.contains_key(&id) {
+            self.refresh_metadata(&[]).await?;
+        }
+        self.0.coordinators.lock().insert(cache_key, id);
+        Ok(id)
+    }
+
+    /// Sends a request to a coordinator. `code` reads the response's error code. Moved coordinators
+    /// and other temporary errors are retried.
+    pub async fn coordinator_request<R: Request>(
+        &self,
+        (kind, key): (Coordinator, &str),
+        context: &'static str,
+        req: &R,
+        max_version: i16,
+        code: impl Fn(&R::Response) -> i16,
+    ) -> Result<R::Response> {
+        retry(|| async {
+            let result = async {
+                let broker = self.coordinator(kind, key).await?;
+                let conn = self.conn(broker, Lane::Control).await?;
+                let resp = request(&conn, req, max_version).await?;
+                check(context, code(&resp))?;
+                Ok(resp)
+            }
+            .await;
+            if let Err(Error::Io(_) | Error::Closed | Error::Timeout(_)) = &result {
+                self.forget_coordinator(kind, key);
+            }
+            if let Err(Error::Broker {
+                error: ResponseError::NotCoordinator | ResponseError::CoordinatorNotAvailable,
+                ..
+            }) = &result
+            {
+                self.forget_coordinator(kind, key);
+            }
+            result
+        })
+        .await
+    }
+
+    pub fn forget_coordinator(&self, kind: Coordinator, key: &str) {
+        self.0.coordinators.lock().remove(&(kind, key.to_string()));
+    }
+
+    /// Offset for a timestamp, or for [`EARLIEST`] or [`LATEST`].
+    pub async fn list_offset(
+        &self,
+        topic: &str,
+        partition: i32,
+        timestamp: i64,
+        read_committed: bool,
+    ) -> Result<i64> {
+        let req = ListOffsetsRequest::default()
+            .with_replica_id((-1).into())
+            .with_isolation_level(read_committed as i8)
+            .with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(topic_name(topic))
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(partition)
+                            .with_timestamp(timestamp),
+                    ]),
+            ]);
+        retry(|| async {
+            let leader = self.leader(topic, partition).await?;
+            let resp = request(&*self.conn(leader, Lane::Control).await?, &req, 5).await?;
+            let p = resp
+                .topics
+                .first()
+                .and_then(|t| t.partitions.first())
+                .ok_or_else(|| Error::protocol("empty ListOffsets response"))?;
+            if let Err(e) = check("ListOffsets", p.error_code) {
+                self.refresh_metadata(&[topic]).await?;
+                return Err(e);
+            }
+            Ok(p.offset)
+        })
+        .await
+    }
+
+    /// Committed offsets of a group. Waits for open transactions that contain offsets.
+    pub async fn committed_offsets(
+        &self,
+        group: &str,
+        partitions: &[(&str, i32)],
+    ) -> Result<HashMap<(String, i32), CommittedOffset>> {
+        let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+        for (t, p) in partitions {
+            by_topic.entry(t).or_default().push(*p);
+        }
+        let topics = by_topic
+            .into_iter()
+            .map(|(t, ps)| {
+                OffsetFetchRequestTopic::default()
+                    .with_name(topic_name(t))
+                    .with_partition_indexes(ps)
+            })
+            .collect();
+        let req = OffsetFetchRequest::default()
+            .with_group_id(GroupId(str_bytes(group)))
+            .with_topics(Some(topics))
+            .with_require_stable(true);
+        let resp = self
+            .coordinator_request((Coordinator::Group, group), "OffsetFetch", &req, 7, |r| {
+                let mut parts = r.topics.iter().flat_map(|t| &t.partitions);
+                match r.error_code {
+                    0 => parts.find_map(|p| (p.error_code != 0).then_some(p.error_code)),
+                    code => Some(code),
+                }
+                .unwrap_or(0)
+            })
+            .await?;
+        let mut out = HashMap::new();
+        for t in resp.topics {
+            for p in t.partitions.iter().filter(|p| p.committed_offset >= 0) {
+                out.insert(
+                    (t.name.0.to_string(), p.partition_index),
+                    CommittedOffset {
+                        offset: p.committed_offset,
+                        metadata: p.metadata.as_ref().map_or(String::new(), |m| m.to_string()),
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Creates a topic. An existing topic is left as it is.
+    pub async fn create_topic(
+        &self,
+        topic: &str,
+        partitions: i32,
+        replication: i16,
+        config: &[(&str, &str)],
+    ) -> Result<()> {
+        let configs = config
+            .iter()
+            .map(|(k, v)| {
+                CreatableTopicConfig::default()
+                    .with_name(str_bytes(k))
+                    .with_value(Some(str_bytes(v)))
+            })
+            .collect();
+        let req = CreateTopicsRequest::default()
+            .with_timeout_ms(REQUEST_TIMEOUT.as_millis() as i32)
+            .with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(topic_name(topic))
+                    .with_num_partitions(partitions)
+                    .with_replication_factor(replication)
+                    .with_configs(configs),
+            ]);
+        let resp = request(&*self.any_conn().await?, &req, 6).await?;
+        for t in &resp.topics {
+            match check("CreateTopics", t.error_code) {
+                Err(e) if e.code() == Some(ResponseError::TopicAlreadyExists) => {}
+                r => r?,
+            }
+        }
+        // Leaders are elected in the background.
+        retry(|| async {
+            for p in 0..partitions {
+                self.leader(topic, p).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_topic(&self, topic: &str) -> Result<()> {
+        let req = DeleteTopicsRequest::default()
+            .with_timeout_ms(REQUEST_TIMEOUT.as_millis() as i32)
+            .with_topic_names(vec![topic_name(topic)]);
+        let resp = request(&*self.any_conn().await?, &req, 4).await?;
+        self.0.metadata.lock().leaders.remove(topic);
+        for t in &resp.responses {
+            match check("DeleteTopics", t.error_code) {
+                Err(e) if e.code() == Some(ResponseError::UnknownTopicOrPartition) => {}
+                r => r?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sends a request and waits for the response.
+pub async fn request<R: Request>(conn: &Conn, req: &R, max_version: i16) -> Result<R::Response>
+where
+    R::Response: Decodable + HeaderVersion,
+{
+    request_timeout(conn, req, max_version, REQUEST_TIMEOUT).await
+}
+
+pub async fn request_timeout<R: Request>(
+    conn: &Conn,
+    req: &R,
+    max_version: i16,
+    timeout: Duration,
+) -> Result<R::Response> {
+    let reply = conn.send(req, max_version)?;
+    tokio::time::timeout(timeout, reply.recv())
+        .await
+        .map_err(|_| Error::Timeout("response"))?
+}
+
+/// Retries temporary errors with backoff, for about 30 seconds.
+pub async fn retry<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -> Result<T> {
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        match f().await {
+            Err(e) if e.is_retriable() && tokio::time::Instant::now() < deadline => {
+                tracing::debug!("retrying in {backoff:?}: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(500));
+            }
+            r => return r,
+        }
+    }
+}

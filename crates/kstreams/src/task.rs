@@ -1,0 +1,391 @@
+//! Runs one task: reads its partitions, processes, and takes checkpoints.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use futures::StreamExt;
+use kafka_client::Client;
+use kafka_client::client::EARLIEST;
+use kafka_client::compression::KafkaCompression;
+use kafka_client::fetcher::{Fetched, Fetcher, PartitionStream};
+use kafka_client::producer::{OffsetCommit, Producer};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::Result;
+use crate::app::{Shared, TaskId};
+use crate::output::Output;
+use crate::state::{Changes, DbOptions, FIRST_STORE, TaskDb};
+use crate::topology::{NewProcessor, Processor, SubTopology};
+
+/// Output that may pile up while a checkpoint is in progress.
+const MAX_WAITING_OUTPUT: usize = 32 << 20;
+
+/// What a [`Work::Custom`](crate::Work::Custom) task gets.
+pub struct CustomTask {
+    pub id: TaskId,
+    pub client: Client,
+    pub fetcher: Arc<Fetcher>,
+    pub sources: Vec<String>,
+    /// Becomes true when the task has to end.
+    pub stop: watch::Receiver<bool>,
+}
+
+struct Source {
+    topic: String,
+    /// Next offset to process.
+    position: i64,
+    stream: PartitionStream,
+}
+
+struct Task {
+    cx: Arc<Shared>,
+    id: TaskId,
+    db: TaskDb,
+    processor: Box<dyn Processor>,
+    sources: Vec<Source>,
+    output: Output,
+    /// `None` while a checkpoint is using it.
+    producer: Option<Producer>,
+    checkpoint: Option<JoinHandle<Result<Producer>>>,
+    /// Number of the last checkpoint that was started.
+    epoch: u64,
+    /// There are records that no checkpoint covers yet.
+    progressed: bool,
+    /// The last checkpoint has been applied, but that is not durable yet.
+    unflushed: bool,
+    /// Everything in the database is also in memory, so a missing key does not exist.
+    complete: bool,
+    buffers: Vec<Vec<u8>>,
+}
+
+pub(crate) async fn run(
+    cx: Arc<Shared>,
+    sub: &SubTopology,
+    make: &NewProcessor,
+    id: TaskId,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let started = Instant::now();
+    let app = &cx.app_id;
+    // The order matters. First the producer: after this, a previous owner cannot commit anymore, so
+    // the offsets are final. Then the database, which stops the previous owner from writing state.
+    let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
+    let timeout = cx.config.transaction_timeout;
+    let codec = KafkaCompression::Lz4;
+    let producer = Producer::transactional(cx.client.clone(), &txn_id, timeout, codec).await?;
+    let parts: Vec<_> = sub
+        .sources
+        .iter()
+        .map(|t| (t.as_str(), id.partition))
+        .collect();
+    let committed = cx.client.committed_offsets(app, &parts).await?;
+    let epoch = match committed.values().next() {
+        None => 0,
+        Some(c) => c
+            .metadata
+            .parse()
+            .context("offsets were not committed by kstreams")?,
+    };
+    let options = DbOptions {
+        background: cx.background.clone(),
+        block_cache: cx.block_cache.clone(),
+        block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
+    };
+    let path = cx.layout.task_db(&id.sub, id.partition);
+    let db = TaskDb::open(&path, cx.store.clone(), options).await?;
+    let recovered = db.recover(epoch).await?;
+
+    let mut sources = Vec::new();
+    for topic in &sub.sources {
+        let position = match committed.get(&(topic.clone(), id.partition)) {
+            Some(c) => c.offset,
+            None => {
+                cx.client
+                    .list_offset(topic, id.partition, EARLIEST, true)
+                    .await?
+            }
+        };
+        let stream = cx.fetcher.subscribe(topic, id.partition, position);
+        sources.push(Source {
+            topic: topic.clone(),
+            position,
+            stream,
+        });
+    }
+    let mut processor = make();
+    for store in processor.stores() {
+        store.set_capacity(cx.config.cached_entries);
+    }
+    let sinks = sub
+        .sinks
+        .iter()
+        .map(|t| (t.as_str().into(), cx.partitions[t]));
+    tracing::info!(
+        "{id}: started at checkpoint {epoch} ({recovered:?}) in {:?}",
+        started.elapsed()
+    );
+    cx.stats.started(started.elapsed());
+    let mut task = Task {
+        output: Output::new(sinks),
+        db,
+        processor,
+        sources,
+        producer: Some(producer),
+        checkpoint: None,
+        epoch,
+        progressed: false,
+        unflushed: true,
+        complete: epoch == 0,
+        buffers: Vec::new(),
+        cx,
+        id,
+    };
+    let result = match task.run(&mut stop).await {
+        Ok(()) => task.finish().await,
+        Err(e) => Err(e),
+    };
+    if let Some(checkpoint) = &task.checkpoint {
+        checkpoint.abort();
+    }
+    // Also after an error, to end its background work.
+    let closed = task.db.close().await;
+    result.and(closed)
+}
+
+impl Task {
+    async fn run(&mut self, stop: &mut watch::Receiver<bool>) -> Result<()> {
+        // Spread the checkpoints of the tasks over the interval.
+        let interval = self.cx.config.checkpoint_interval;
+        let offset = interval.mul_f64((self.id.partition as f64 * 0.618).fract());
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + offset, interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let room = self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT;
+            tokio::select! {
+                biased;
+                () = stopped(stop) => return Ok(()),
+                done = wait(&mut self.checkpoint) => self.checkpoint_done(done)?,
+                _ = timer.tick(), if self.checkpoint.is_none() => {
+                    if self.progressed {
+                        self.start_checkpoint()?;
+                    } else if self.unflushed {
+                        self.db.flush().await?;
+                        self.unflushed = false;
+                    }
+                }
+                (source, fetched) = next(&mut self.sources), if room => {
+                    self.process(source, fetched?).await?;
+                }
+            }
+            if let Some(producer) = &mut self.producer {
+                self.output.take_full().send(producer).await?;
+            }
+        }
+    }
+
+    /// Commits what has been processed.
+    async fn finish(&mut self) -> Result<()> {
+        let done = match &mut self.checkpoint {
+            None => None,
+            some => Some(wait(some).await),
+        };
+        if let Some(done) = done {
+            self.checkpoint_done(done)?;
+        }
+        if self.progressed {
+            self.start_checkpoint()?;
+            let done = wait(&mut self.checkpoint).await;
+            self.checkpoint_done(done)?;
+        }
+        tracing::info!("{}: stopped at checkpoint {}", self.id, self.epoch);
+        Ok(())
+    }
+
+    async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
+        let started = Instant::now();
+        let batches = fetched.batches()?;
+        let position = self.sources[source].position;
+        self.buffers
+            .resize_with(batches.len().max(self.buffers.len()), Vec::new);
+        let mut records = Vec::with_capacity(batches.len());
+        for (batch, buf) in batches.iter().zip(&mut self.buffers) {
+            records.push(batch.records(buf)?);
+        }
+        // A batch may start before the position, if we continue in the middle of it.
+        let mut skip = 0;
+        for r in records.iter().flat_map(Clone::clone) {
+            let r = r?;
+            if r.offset < position {
+                skip += 1;
+            } else {
+                self.processor.prefetch(&r)?;
+            }
+        }
+        for store in 0..self.processor.stores().len() {
+            load(
+                &self.cx,
+                &self.db,
+                &mut *self.processor,
+                store,
+                self.complete,
+            )
+            .await?;
+        }
+        let mut count = 0;
+        for r in records.into_iter().flatten().skip(skip) {
+            self.processor.process(&r?, &mut self.output)?;
+            count += 1;
+        }
+        self.sources[source].position = fetched.next_offset;
+        // Transaction markers alone are no reason for a checkpoint. In a chain of sub-topologies they
+        // would keep each other busy forever.
+        self.progressed |= count > 0;
+        self.cx.stats.processed(count, started.elapsed());
+        Ok(())
+    }
+
+    fn start_checkpoint(&mut self) -> Result<()> {
+        let started = Instant::now();
+        self.processor.before_checkpoint(&mut self.output)?;
+        self.epoch += 1;
+        self.progressed = false;
+        let epoch = self.epoch;
+        let mut changes = Changes::default();
+        for (i, store) in self.processor.stores().into_iter().enumerate() {
+            store.collect_changes(epoch, FIRST_STORE + i as u8, &mut changes);
+        }
+        let changes = changes.freeze();
+        let batches = self.output.take_all();
+        let stats = self.cx.stats.clone();
+        stats
+            .output
+            .fetch_add(std::mem::take(&mut self.output.records), Relaxed);
+        stats.changed_keys.fetch_add(changes.len() as u64, Relaxed);
+        stats
+            .processing_nanos
+            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+
+        let positions: Vec<_> = self
+            .sources
+            .iter()
+            .map(|s| (s.topic.clone(), s.position))
+            .collect();
+        let (group, partition) = (self.cx.app_id.clone(), self.id.partition);
+        let mut producer = self.producer.take().context("checkpoint already running")?;
+        let db = self.db.clone();
+        // In its own tokio task, so that processing continues in the meantime.
+        self.checkpoint = Some(tokio::spawn(async move {
+            let send = async {
+                batches.send(&mut producer).await?;
+                Ok(producer.flush().await?)
+            };
+            let stage = async {
+                let r = db.stage(epoch, &changes).await;
+                stats.stage.record(started.elapsed());
+                r
+            };
+            let ((), ()) = tokio::try_join!(send, stage)?;
+            failpoint("staged");
+            let metadata = epoch.to_string();
+            let offsets: Vec<_> = positions
+                .iter()
+                .map(|(topic, offset)| OffsetCommit {
+                    topic,
+                    partition,
+                    offset: *offset,
+                    metadata: &metadata,
+                })
+                .collect();
+            producer.commit(&group, &offsets).await?;
+            failpoint("committed");
+            stats.checkpoint.record(started.elapsed());
+            db.apply(epoch, &changes).await?;
+            failpoint("applied");
+            Ok(producer)
+        }));
+        Ok(())
+    }
+
+    fn checkpoint_done(&mut self, producer: Result<Producer>) -> Result<()> {
+        self.producer = Some(producer?);
+        self.checkpoint = None;
+        self.unflushed = true;
+        for store in self.processor.stores() {
+            if store.evict(self.epoch) {
+                self.complete = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Loads what a store wants from the database.
+async fn load(
+    cx: &Shared,
+    db: &TaskDb,
+    processor: &mut dyn Processor,
+    index: usize,
+    complete: bool,
+) -> Result<()> {
+    let wanted = processor.stores()[index].take_wanted();
+    if wanted.is_empty() || complete {
+        return Ok(());
+    }
+    cx.stats.loaded.fetch_add(wanted.len() as u64, Relaxed);
+    let store = FIRST_STORE + index as u8;
+    let mut loads = futures::stream::iter(wanted)
+        .map(|(slot, key)| async move {
+            let value = db.get(&crate::state::store_key(store, &key)).await;
+            (slot, value)
+        })
+        .buffer_unordered(cx.config.parallel_loads);
+    while let Some((slot, value)) = loads.next().await {
+        processor.stores()[index].loaded(slot, value?.as_deref())?;
+    }
+    Ok(())
+}
+
+async fn next(sources: &mut [Source]) -> (usize, kafka_client::Result<Fetched>) {
+    let streams = sources.iter_mut().map(|s| Box::pin(s.stream.recv()));
+    let (fetched, index, _) = futures::future::select_all(streams).await;
+    (index, fetched)
+}
+
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    // An error means that the sender is gone, which is a stop as well.
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+async fn wait(checkpoint: &mut Option<JoinHandle<Result<Producer>>>) -> Result<Producer> {
+    match checkpoint {
+        None => std::future::pending().await,
+        Some(handle) => match handle.await {
+            Ok(r) => r,
+            Err(e) => bail!("checkpoint: {e}"),
+        },
+    }
+}
+
+/// Ends the process at a named point, for crash tests: `KSTREAMS_CRASH=staged:20` crashes when the
+/// point is reached for the 20th time.
+fn failpoint(name: &str) {
+    use std::sync::LazyLock;
+    use std::sync::atomic::AtomicI64;
+    static CRASH: LazyLock<Option<(String, AtomicI64)>> = LazyLock::new(|| {
+        let var = std::env::var("KSTREAMS_CRASH").ok()?;
+        let (name, n) = var.split_once(':')?;
+        Some((name.to_string(), AtomicI64::new(n.parse().ok()?)))
+    });
+    if let Some((at, left)) = &*CRASH
+        && at == name
+        && left.fetch_sub(1, Relaxed) == 1
+    {
+        eprintln!("KSTREAMS_CRASH: {name}");
+        std::process::abort();
+    }
+}
+
+pub(crate) const RESTART_DELAY: Duration = Duration::from_millis(500);

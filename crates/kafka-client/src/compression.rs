@@ -585,7 +585,7 @@ impl Decompressor {
     }
 }
 
-fn decompress_into(
+pub(crate) fn decompress_into(
     src: &[u8],
     codec: KafkaCompression,
     max_bytes: usize,

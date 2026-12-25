@@ -1,0 +1,574 @@
+//! Example application: totals per customer from a stream of orders.
+//!
+//! `gen` writes orders, `run` processes them and `check` proves that each one was counted exactly once.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use kafka_client::Client;
+use kafka_client::client::{EARLIEST, LATEST};
+use kafka_client::compression::KafkaCompression;
+use kafka_client::fetcher::{FetchConfig, Fetcher};
+use kafka_client::producer::Producer;
+use kafka_client::records::BatchBuilder;
+use kstreams::layout::open_store;
+use kstreams::meter::{Latency, Metered};
+use kstreams::{App, Config, Emit, Topology};
+use prost::Message;
+
+mod shop {
+    include!(concat!(env!("OUT_DIR"), "/shop.v1.rs"));
+    pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
+}
+use shop::{Order, Status, Totals};
+
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Parser)]
+struct Cli {
+    #[arg(long, env = "KAFKA_BROKERS", default_value = "127.0.0.1:19092")]
+    brokers: String,
+    /// Worker threads.
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write orders.
+    Gen {
+        #[command(flatten)]
+        orders: Orders,
+        #[arg(long, default_value_t = 32)]
+        partitions: i32,
+        /// Orders per second, 0 for as fast as possible.
+        #[arg(long, default_value_t = 0)]
+        rate: u64,
+    },
+    /// Run the application.
+    Run(Run),
+    /// Compare the output with what it should be.
+    Check {
+        #[command(flatten)]
+        orders: Orders,
+        #[arg(long, default_value = "totals")]
+        output: String,
+        /// The output has every single change, not just one per checkpoint.
+        #[arg(long)]
+        every_change: bool,
+    },
+    /// Measure how long it takes until an order shows up in the committed output.
+    Latency {
+        #[arg(long, default_value = "totals")]
+        output: String,
+        #[arg(long, default_value_t = 20)]
+        seconds: u64,
+    },
+    /// Delete a topic.
+    Drop { topics: Vec<String> },
+}
+
+#[derive(Args, Clone)]
+struct Orders {
+    #[arg(long, default_value = "orders")]
+    topic: String,
+    #[arg(long, default_value_t = 1_000_000)]
+    records: u64,
+    #[arg(long, default_value_t = 100_000)]
+    customers: u64,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EmitArg {
+    Every,
+    Checkpoint,
+}
+
+#[derive(Args)]
+struct Run {
+    #[arg(long, default_value = "orders")]
+    topic: String,
+    #[arg(long, default_value = "totals")]
+    output: String,
+    #[arg(long, default_value = "order-totals")]
+    app: String,
+    #[arg(long, env = "KSTREAMS_STATE", default_value = "s3://state")]
+    state: String,
+    #[arg(long, value_enum, default_value = "checkpoint")]
+    emit: EmitArg,
+    /// Checkpoint interval in milliseconds.
+    #[arg(long, default_value_t = 1000)]
+    interval: u64,
+    /// Entries that each task keeps in memory.
+    #[arg(long, default_value_t = 1_000_000)]
+    cached: usize,
+    #[arg(long)]
+    instance: Option<String>,
+    /// Send the orders through a repartition topic first.
+    #[arg(long)]
+    rekey: bool,
+    /// Latency to add to object storage, in milliseconds.
+    #[arg(long, default_value_t = 0)]
+    write_latency: u64,
+    #[arg(long, default_value_t = 0)]
+    read_latency: u64,
+    /// Stop when all orders that exist now are processed.
+    #[arg(long)]
+    until_end: bool,
+    /// Stop after this many seconds.
+    #[arg(long)]
+    seconds: Option<u64>,
+    /// Print progress every second.
+    #[arg(long)]
+    progress: bool,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or("warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cli.threads)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        match cli.command {
+            Command::Gen {
+                orders,
+                partitions,
+                rate,
+            } => generate(&cli.brokers, orders, partitions, rate, cli.threads as u64).await,
+            Command::Run(args) => run(&cli.brokers, args).await,
+            Command::Check {
+                orders,
+                output,
+                every_change,
+            } => check(&cli.brokers, orders, &output, every_change).await,
+            Command::Latency { output, seconds } => latency(&cli.brokers, &output, seconds).await,
+            Command::Drop { topics } => {
+                let client = Client::connect(&cli.brokers, "orders-drop").await?;
+                for t in topics {
+                    client.delete_topic(&t).await?;
+                }
+                Ok(())
+            }
+        }
+    })
+}
+
+fn now_ms() -> i64 {
+    SystemTime::UNIX_EPOCH
+        .elapsed()
+        .expect("clock is after 1970")
+        .as_millis() as i64
+}
+
+fn hash(i: u64) -> u64 {
+    let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Customer and amount of an order. The rest is decoration.
+fn order(i: u64, customers: u64) -> (u64, i64) {
+    let h = hash(i);
+    (h % customers, (hash(h) % 50_000) as i64 + 1)
+}
+
+async fn generate(
+    brokers: &str,
+    orders: Orders,
+    partitions: i32,
+    rate: u64,
+    threads: u64,
+) -> Result<()> {
+    let client = Client::connect(brokers, "orders-gen").await?;
+    client
+        .create_topic(&orders.topic, partitions, 1, &[])
+        .await?;
+    let started = Instant::now();
+    let mut writers = tokio::task::JoinSet::new();
+    for w in 0..threads {
+        let (client, orders) = (client.clone(), orders.clone());
+        writers.spawn(async move {
+            let topic: Arc<str> = orders.topic.as_str().into();
+            let mut producer = Producer::idempotent(client, KafkaCompression::Lz4).await?;
+            let mut parts: Vec<BatchBuilder> = (0..partitions).map(|_| Default::default()).collect();
+            let mut buf = Vec::new();
+            // Small batches at a fixed rate, large ones otherwise.
+            let (batch_bytes, tick) = if rate > 0 { (usize::MAX, rate / 100) } else { (200 << 10, 0) };
+            for (n, i) in (w..orders.records).step_by(threads as usize).enumerate() {
+                let (customer, amount_cents) = order(i, orders.customers);
+                let now = now_ms();
+                let h = hash(i ^ 0xabcdef);
+                let value = Order {
+                    customer: format!("c{customer:08}"),
+                    amount_cents,
+                    currency: "EUR".into(),
+                    status: Status::Paid.into(),
+                    item: format!("item-{:06}", h % 50_000),
+                    quantity: (h >> 20) as i32 % 9 + 1,
+                    created_ms: now,
+                    note: format!("{h:016x} please leave the parcel at the back door {:016x} and ring {:016x} twice, thanks", hash(h), hash(h + 1)),
+                };
+                buf.clear();
+                value.encode(&mut buf)?;
+                let key = value.customer.as_bytes();
+                let p = kstreams::partition_for(key, partitions as usize);
+                parts[p].push(now, Some(key), Some(&buf));
+                if parts[p].size() >= batch_bytes {
+                    producer.send([(&topic, p as i32, &mut parts[p])]).await?;
+                }
+                if tick > 0 && (n as u64 + 1) % (tick / threads).max(1) == 0 {
+                    let all = parts.iter_mut().enumerate().map(|(p, b)| (&topic, p as i32, b));
+                    producer.send(all).await?;
+                    let due = Duration::from_secs_f64(i as f64 / rate as f64);
+                    tokio::time::sleep(due.saturating_sub(started.elapsed())).await;
+                }
+            }
+            let all = parts.iter_mut().enumerate().map(|(p, b)| (&topic, p as i32, b));
+            producer.send(all).await?;
+            producer.flush().await?;
+            anyhow::Ok(())
+        });
+    }
+    while let Some(r) = writers.join_next().await {
+        r??;
+    }
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "{} orders in {secs:.1} s, {:.2} M/s",
+        orders.records,
+        orders.records as f64 / secs / 1e6
+    );
+    Ok(())
+}
+
+fn topology(args: &Run) -> Topology {
+    let mut t = Topology::new(&args.app);
+    t.descriptors(shop::DESCRIPTORS);
+    let mut orders = t
+        .stream::<Order>(&args.topic)
+        .filter(|o| o.status() == Status::Paid);
+    if args.rekey {
+        orders = orders.rekey("by-customer", |o, key| {
+            key.extend_from_slice(o.customer.as_bytes())
+        });
+    }
+    let emit = match args.emit {
+        EmitArg::Every => Emit::EveryChange,
+        EmitArg::Checkpoint => Emit::OnCheckpoint,
+    };
+    orders
+        .aggregate("customers", |t: &mut Totals, o: &Order| {
+            t.orders += 1;
+            t.amount_cents += o.amount_cents;
+            t.largest_cents = t.largest_cents.max(o.amount_cents);
+            t.last_order_ms = o.created_ms;
+            t.last_item.clone_from(&o.item);
+        })
+        .to(&args.output, emit);
+    t
+}
+
+/// (user + system time in seconds, peak memory in MiB)
+fn usage() -> (f64, u64) {
+    // SAFETY: getrusage fills in the struct, and all-zero is a valid value for it.
+    let u = unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut u);
+        u
+    };
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    (
+        secs(u.ru_utime) + secs(u.ru_stime),
+        u.ru_maxrss as u64 / 1024,
+    )
+}
+
+async fn run(brokers: &str, args: Run) -> Result<()> {
+    let mut config = Config::new(brokers);
+    config.checkpoint_interval = Duration::from_millis(args.interval);
+    config.cached_entries = args.cached;
+    config.instance_id = args.instance.clone();
+    let latency = Latency {
+        write: Duration::from_millis(args.write_latency),
+        read: Duration::from_millis(args.read_latency),
+    };
+    let (store, requests) = Metered::new(open_store(&args.state)?, latency);
+    let app = App::new(topology(&args), config, Arc::new(store));
+    let stats = app.stats();
+    let started = Instant::now();
+
+    let client = Client::connect(brokers, "orders-run").await?;
+    let end = async {
+        if !args.until_end {
+            return std::future::pending().await;
+        }
+        // The rekeyed topic is still growing, so look at the input of the last step only when the first
+        // one is done.
+        let mut topics = vec![args.topic.clone()];
+        if args.rekey {
+            topics.push(format!("{}-by-customer-repartition", args.app));
+        }
+        for topic in topics {
+            caught_up(&client, &args.app, &topic).await?;
+        }
+        Ok(())
+    };
+    let time = async {
+        match args.seconds {
+            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let progress = async {
+        let mut last = stats.snapshot();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = stats.snapshot();
+            if args.progress {
+                eprintln!(
+                    "{:>5.1}s  {:>7.0} k/s  loaded {:>7}  checkpoint p50 {:.0} ms  p99 {:.0} ms",
+                    started.elapsed().as_secs_f64(),
+                    (now.input - last.input) as f64 / 1000.0,
+                    now.loaded - last.loaded,
+                    stats.checkpoint.quantile(0.5),
+                    stats.checkpoint.quantile(0.99),
+                );
+            }
+            last = now;
+        }
+    };
+    let processed = std::cell::Cell::new(Duration::ZERO);
+    let stop = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal handler");
+        tokio::select! {
+            r = end => if let Err::<(), anyhow::Error>(e) = r { eprintln!("cannot see progress: {e:#}") },
+            () = time => {}
+            () = progress => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        processed.set(started.elapsed());
+    };
+    app.run(stop).await?;
+
+    let s = stats.snapshot();
+    let secs = processed.get().as_secs_f64();
+    let (cpu, rss) = usage();
+    let per_record = |x: f64| x / (s.input.max(1)) as f64;
+    println!(
+        "input              {} records in {secs:.1} s, {:.2} M/s",
+        s.input,
+        s.input as f64 / secs / 1e6
+    );
+    println!("output             {} records", s.output);
+    println!(
+        "cpu                {:.1} s, {:.0} ns per record, {:.0} ns of that processing",
+        cpu,
+        per_record(cpu * 1e9),
+        per_record(s.processing.as_nanos() as f64)
+    );
+    println!("memory             {rss} MiB peak");
+    println!(
+        "state              {} keys written, {} loaded",
+        s.changed_keys, s.loaded
+    );
+    let q = |h: &kstreams::Histogram| {
+        format!(
+            "p50 {:.0} ms, p99 {:.0} ms",
+            h.quantile(0.5),
+            h.quantile(0.99)
+        )
+    };
+    println!("state durable      {}", q(&stats.stage));
+    println!("checkpoint         {}", q(&stats.checkpoint));
+    println!("task start         {}", q(&stats.start));
+    println!("task restarts      {}", s.restarts);
+    let r = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
+    println!(
+        "object storage     {} writes ({} MiB), {} lists, {} reads: ${:.4}",
+        r(&requests.writes),
+        r(&requests.bytes_written) >> 20,
+        r(&requests.lists),
+        r(&requests.reads),
+        requests.cost()
+    );
+    Ok(())
+}
+
+/// Waits until the group has committed everything that is in the topic now.
+async fn caught_up(client: &Client, group: &str, topic: &str) -> Result<()> {
+    let n = client
+        .partition_count(topic)
+        .await?
+        .context("no such topic")?;
+    let mut ends = HashMap::new();
+    for p in 0..n {
+        ends.insert(p, client.list_offset(topic, p, LATEST, true).await?);
+    }
+    loop {
+        let parts: Vec<_> = ends.keys().map(|p| (topic, *p)).collect();
+        let committed = client.committed_offsets(group, &parts).await?;
+        // The last offsets can be transaction markers, which are not worth a checkpoint.
+        let slack = if topic.ends_with("-repartition") {
+            1
+        } else {
+            0
+        };
+        ends.retain(|p, end| {
+            let at = committed
+                .get(&(topic.to_string(), *p))
+                .map_or(0, |c| c.offset);
+            at + slack < *end
+        });
+        if ends.is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Reads all partitions up to their current end.
+async fn read_all(
+    brokers: &str,
+    topic: &str,
+    mut f: impl FnMut(&kstreams::Record<'_>) -> Result<()>,
+) -> Result<()> {
+    let client = Client::connect(brokers, "orders-read").await?;
+    let fetcher = Fetcher::new(client.clone(), FetchConfig::default());
+    let n = client
+        .partition_count(topic)
+        .await?
+        .context("no such topic")?;
+    let mut buf = Vec::new();
+    for p in 0..n {
+        let end = client.list_offset(topic, p, LATEST, true).await?;
+        let mut at = client.list_offset(topic, p, EARLIEST, true).await?;
+        let mut stream = fetcher.subscribe(topic, p, at);
+        while at < end {
+            let fetched = stream.recv().await?;
+            for b in fetched.batches()? {
+                for r in b.records(&mut buf)? {
+                    f(&r?)?;
+                }
+            }
+            at = fetched.next_offset;
+        }
+    }
+    Ok(())
+}
+
+async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) -> Result<()> {
+    let mut want: HashMap<String, (u64, i64)> = HashMap::new();
+    for i in 0..orders.records {
+        let (customer, amount) = order(i, orders.customers);
+        let e = want.entry(format!("c{customer:08}")).or_default();
+        e.0 += 1;
+        e.1 += amount;
+    }
+    let mut got: HashMap<String, Totals> = HashMap::new();
+    let mut rows = 0u64;
+    read_all(brokers, output, |r| {
+        rows += 1;
+        let key = str::from_utf8(r.key.unwrap_or_default())?.to_string();
+        let t = Totals::decode(r.value.unwrap_or_default())?;
+        let last = got.get(&key).map_or(0, |t| t.orders);
+        if every_change {
+            ensure!(
+                t.orders == last + 1,
+                "{key}: order {} follows {last}",
+                t.orders
+            );
+        } else {
+            ensure!(t.orders > last, "{key}: order {} follows {last}", t.orders);
+        }
+        got.insert(key, t);
+        Ok(())
+    })
+    .await?;
+    for (key, (n, amount)) in &want {
+        let t = got.get(key).with_context(|| format!("{key} is missing"))?;
+        if (t.orders, t.amount_cents) != (*n, *amount) {
+            bail!(
+                "{key}: {} orders and {} cents, should be {n} and {amount}",
+                t.orders,
+                t.amount_cents
+            );
+        }
+    }
+    ensure!(
+        got.len() == want.len(),
+        "{} customers, should be {}",
+        got.len(),
+        want.len()
+    );
+    println!(
+        "exactly once: {} orders, {} customers, {rows} output records",
+        orders.records,
+        want.len()
+    );
+    Ok(())
+}
+
+async fn latency(brokers: &str, topic: &str, seconds: u64) -> Result<()> {
+    let client = Client::connect(brokers, "orders-latency").await?;
+    let config = FetchConfig {
+        max_wait: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let fetcher = Fetcher::new(client.clone(), config);
+    let n = client
+        .partition_count(topic)
+        .await?
+        .context("no such topic")?;
+    let histogram = Arc::new(kstreams::Histogram::default());
+    let mut readers = tokio::task::JoinSet::new();
+    for p in 0..n {
+        let end = client.list_offset(topic, p, LATEST, true).await?;
+        let mut stream = fetcher.subscribe(topic, p, end);
+        let histogram = histogram.clone();
+        readers.spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                let batches = stream.recv().await?.batches()?;
+                let now = now_ms();
+                for b in batches {
+                    for r in b.records(&mut buf)? {
+                        let age = (now - r?.timestamp).max(0) as u64;
+                        histogram.record(Duration::from_millis(age));
+                    }
+                }
+            }
+            #[allow(unreachable_code)]
+            anyhow::Ok(())
+        });
+    }
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        Some(r) = readers.join_next() => r??,
+    }
+    let q = |q| histogram.quantile(q);
+    println!(
+        "input to committed output: p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        q(0.5),
+        q(0.99),
+        q(1.0)
+    );
+    Ok(())
+}

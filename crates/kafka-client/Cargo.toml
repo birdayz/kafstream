@@ -10,13 +10,19 @@ license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 [dependencies]
 anyhow = "1"
 bytes = "1"
+crc32c = "0.6"
 flate2 = "1"
-kafka-protocol = { version = "0.19", default-features = false, features = ["client"] }
+kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client"] }
 lz4_flex = "0.11"
+futures = "0.3"
+parking_lot = "0.12"
 rand = "0.8"
 snap = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = "0.1"
 zstd = "0.13"
 
 [dev-dependencies]
 base64 = "0.22"
+tokio = { version = "1", features = ["full"] }

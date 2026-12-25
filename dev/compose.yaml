@@ -1,0 +1,108 @@
+# Local stack for development and tests. Everything listens on 127.0.0.1 only.
+#   Kafka API 19092, S3 19000 (console 19001), Lakekeeper 18181
+name: kstreams-dev
+
+x-host: &host
+  network_mode: host
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v26.3.2
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=4
+      - --memory=4G
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:19092
+    ports: ["127.0.0.1:19092:19092"]
+
+  s3:
+    <<: *host
+    # Maintained MinIO fork, also what Lakekeeper uses in its examples.
+    image: pgsty/silo:RELEASE.2026-09-03T13-18-01Z
+    command: server /data --address 127.0.0.1:19000 --console-address 127.0.0.1:19001
+    environment:
+      MINIO_ROOT_USER: kstreams
+      MINIO_ROOT_PASSWORD: kstreams-secret
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:19000/minio/health/live || mc ready local"]
+      interval: 2s
+      retries: 30
+
+  buckets:
+    <<: *host
+    image: amazon/aws-cli:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for b in state warehouse; do
+          for i in $$(seq 30); do
+            aws --endpoint-url http://127.0.0.1:19000 s3api head-bucket --bucket $$b 2>/dev/null && break
+            aws --endpoint-url http://127.0.0.1:19000 s3 mb s3://$$b && break
+            sleep 1
+          done
+        done
+    environment: &aws
+      AWS_ACCESS_KEY_ID: kstreams
+      AWS_SECRET_ACCESS_KEY: kstreams-secret
+      AWS_DEFAULT_REGION: us-east-1
+    depends_on: [s3]
+
+  db:
+    <<: *host
+    image: postgres:17-alpine
+    command: postgres -c listen_addresses=127.0.0.1 -c port=15432
+    environment:
+      POSTGRES_PASSWORD: postgres
+      PGPORT: 15432
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1 -p 15432"]
+      interval: 1s
+      retries: 30
+
+  migrate:
+    <<: *host
+    image: quay.io/lakekeeper/catalog:latest
+    command: ["migrate"]
+    environment: &lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: dev-only-not-secret
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:postgres@127.0.0.1:15432/postgres
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:postgres@127.0.0.1:15432/postgres
+      LAKEKEEPER__BIND_IP: 127.0.0.1
+      LAKEKEEPER__LISTEN_PORT: 18181
+      LAKEKEEPER__METRICS_PORT: 18182
+      LAKEKEEPER__BASE_URI: http://127.0.0.1:18181
+      RUST_LOG: warn
+    depends_on:
+      db: { condition: service_healthy }
+
+  lakekeeper:
+    <<: *host
+    image: quay.io/lakekeeper/catalog:latest
+    command: ["serve"]
+    environment: *lakekeeper
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  warehouse:
+    <<: *host
+    image: curlimages/curl
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        U=http://127.0.0.1:18181
+        for i in $$(seq 60); do curl -sf $$U/health >/dev/null && break; sleep 1; done
+        curl -s -X POST $$U/management/v1/bootstrap -H 'Content-Type: application/json' -d '{"accept-terms-of-use": true}'
+        curl -s -X POST $$U/management/v1/warehouse -H 'Content-Type: application/json' -d '{
+          "warehouse-name": "dev",
+          "storage-profile": {"type": "s3", "bucket": "warehouse", "key-prefix": "dev",
+            "endpoint": "http://127.0.0.1:19000", "sts-endpoint": "http://127.0.0.1:19000",
+            "region": "us-east-1", "path-style-access": true, "flavor": "s3-compat", "sts-enabled": true},
+          "storage-credential": {"type": "s3", "credential-type": "access-key",
+            "access-key-id": "kstreams", "secret-access-key": "kstreams-secret"}}'
+    depends_on:
+      lakekeeper: { condition: service_started }
+      buckets: { condition: service_completed_successfully }

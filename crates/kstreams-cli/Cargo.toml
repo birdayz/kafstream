@@ -1,0 +1,24 @@
+[package]
+name = "kstreams-cli"
+description = "Looks into kstreams applications and their state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kstreams"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+comfy-table = "8"
+futures = "0.3"
+kafka-client = { path = "../kafka-client" }
+kstreams = { path = "../kstreams" }
+prost-reflect = { version = "0.16", features = ["serde"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+slatedb = "0.18"
+tokio = { version = "1", features = ["full"] }

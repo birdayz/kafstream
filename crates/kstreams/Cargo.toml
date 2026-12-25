@@ -1,0 +1,23 @@
+[package]
+name = "kstreams"
+description = "Stream processing on Kafka with state in object storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+foldhash = "0.2"
+futures = "0.3"
+indexmap = "2"
+kafka-client = { path = "../kafka-client" }
+parking_lot = "0.12"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slatedb = "0.18"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
