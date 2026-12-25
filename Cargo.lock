@@ -2442,6 +2442,7 @@ dependencies = [
  "futures",
  "kafka-client",
  "kstreams",
+ "libc",
  "prost-reflect",
  "serde_json",
  "slatedb",

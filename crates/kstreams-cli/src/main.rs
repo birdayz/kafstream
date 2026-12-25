@@ -81,6 +81,9 @@ enum Format {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // End quietly when the output goes to a command like `head`. Rust turns that into a panic by default.
+    // SAFETY: no other thread changes signal handlers.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let cli = Cli::parse();
     let store = open_store(&cli.state)?;
     match cli.command {
