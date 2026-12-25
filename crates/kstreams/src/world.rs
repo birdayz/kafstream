@@ -1,0 +1,111 @@
+//! Everything that comes from outside of the process, so that a simulation can replace it (V-10 in
+//! `docs/spec/12-correctness.md`). Object storage is separate, as it is replaceable anyway.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use kafka_client::network::{Network, Tcp};
+use slatedb_common::clock::{DefaultSystemClock, SystemClock};
+use tokio::runtime::{Handle, Runtime};
+
+use crate::Result;
+
+#[derive(Clone)]
+pub struct World {
+    pub(crate) network: Arc<dyn Network>,
+    pub(crate) clock: Arc<dyn SystemClock>,
+    /// The last seed that was handed out, if this is a simulation.
+    seeds: Option<Arc<AtomicU64>>,
+    bug: Option<Bug>,
+}
+
+/// Bugs that the simulation has to find (V-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bug {
+    /// A new owner takes the producer before it opens the database.
+    ProducerFirst,
+    /// The transaction is committed before the changes are durable.
+    CommitBeforeStage,
+    /// Input of transactions that were aborted is processed too.
+    ReadUncommitted,
+    /// Entries are dropped from memory although the database does not have them yet.
+    EvictEarly,
+}
+
+impl World {
+    pub fn real() -> Self {
+        World {
+            network: Arc::new(Tcp),
+            clock: Arc::new(DefaultSystemClock::new()),
+            seeds: None,
+            bug: None,
+        }
+    }
+
+    /// Everything runs on the current runtime, which has to have simulated time.
+    #[cfg(feature = "simulation")]
+    pub fn simulated(network: Arc<dyn Network>, clock: Arc<dyn SystemClock>, seed: u64) -> Self {
+        World {
+            network,
+            clock,
+            seeds: Some(Arc::new(AtomicU64::new(seed))),
+            bug: None,
+        }
+    }
+
+    /// Switches on a known bug.
+    #[cfg(feature = "simulation")]
+    pub fn with_bug(mut self, bug: Option<Bug>) -> Self {
+        self.bug = bug;
+        self
+    }
+
+    /// Never true outside of simulations.
+    #[inline]
+    pub(crate) fn has(&self, bug: Bug) -> bool {
+        self.bug == Some(bug)
+    }
+
+    /// For things that need randomness of their own.
+    pub(crate) fn seed(&self) -> u64 {
+        match &self.seeds {
+            None => fastrand::u64(..),
+            // An odd number, so that all seeds are different.
+            Some(last) => last.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed),
+        }
+    }
+
+    /// Threads for work that must not get in the way of others.
+    pub(crate) fn threads(&self, name: &str, threads: usize) -> Result<Background> {
+        if self.seeds.is_some() {
+            return Ok(Background {
+                handle: Handle::current(),
+                runtime: None,
+            });
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name(name)
+            .enable_all()
+            .build()?;
+        Ok(Background {
+            handle: runtime.handle().clone(),
+            runtime: Some(runtime),
+        })
+    }
+}
+
+/// A small runtime next to the one that does the processing.
+pub(crate) struct Background {
+    pub handle: Handle,
+    runtime: Option<Runtime>,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // A runtime must not be dropped the normal way inside of another one.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}

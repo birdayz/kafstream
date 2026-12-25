@@ -1,6 +1,6 @@
 //! Runs the tasks of an application that are assigned to this instance.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -27,6 +27,7 @@ use crate::assign::assign_tasks;
 use crate::layout::{AppInfo, Layout, SubInfo, open_store};
 use crate::task::{self, CustomTask, RESTART_DELAY};
 use crate::topology::{SubTopology, Topology, Work};
+use crate::world::{Bug, World};
 
 /// Settings of an [`App`]. Most of them have good defaults:
 ///
@@ -61,7 +62,8 @@ pub struct Config {
     /// Reads from the database that one task has in flight.
     pub parallel_loads: usize,
     /// Identifies this instance across restarts, so that it gets its tasks back without waiting for
-    /// the session timeout.
+    /// the session timeout. No two of them can have the same: when a second one starts, the first ends
+    /// with an error.
     pub instance_id: Option<String>,
     pub session_timeout: Duration,
     pub transaction_timeout: Duration,
@@ -119,13 +121,14 @@ pub(crate) struct Shared {
     pub store: Arc<dyn ObjectStore>,
     pub layout: Layout,
     /// Partition counts of all topics in the topology.
-    pub partitions: HashMap<String, i32>,
+    pub partitions: BTreeMap<String, i32>,
     /// For checkpoints and heartbeats, which must not wait until user code is done.
     pub io: Handle,
     /// For compactions.
     pub background: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_ids: AtomicU64,
+    pub world: World,
     pub stats: Arc<Stats>,
 }
 
@@ -136,6 +139,7 @@ pub struct App {
     config: Config,
     store: Option<Arc<dyn ObjectStore>>,
     stats: Arc<Stats>,
+    world: World,
 }
 
 impl App {
@@ -145,12 +149,20 @@ impl App {
             config,
             store: None,
             stats: Arc::default(),
+            world: World::real(),
         }
     }
 
     /// Keeps the state in this object store, instead of the one that [`Config::state`] names.
     pub fn object_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// Where time, threads and connections come from. For simulations.
+    #[doc(hidden)]
+    pub fn world(mut self, world: World) -> Self {
+        self.world = world;
         self
     }
 
@@ -180,6 +192,7 @@ impl App {
             config,
             store,
             stats,
+            world,
         } = self;
         // First what can be wrong without looking at anything else.
         let subs = topology.subs()?;
@@ -193,7 +206,10 @@ impl App {
             None => open_store(&config.state)
                 .with_context(|| format!("cannot use {:?} for the state", config.state))?,
         };
-        let client = Client::connect(&config.brokers, &app_id).await?;
+        let connect = async |on: Handle| {
+            Client::connect_on(on, world.network.clone(), &config.brokers, &app_id).await
+        };
+        let client = connect(Handle::current()).await?;
         let partitions = prepare_topics(&client, &subs, config.replication).await?;
         let layout = Layout::new(&app_id);
         let info = AppInfo {
@@ -216,16 +232,18 @@ impl App {
             })
             .collect();
 
-        let io = Background::start("kstreams-io", 2)?;
-        let background = Background::start("kstreams-bg", 2)?;
-        let io_client = Client::connect_on(io.handle.clone(), &config.brokers, &app_id).await?;
+        let io = world.threads("kstreams-io", 2)?;
+        let background = world.threads("kstreams-bg", 2)?;
+        let io_client = connect(io.handle.clone()).await?;
         let cache = FoyerCacheOptions {
             max_capacity: config.block_cache_bytes,
             ..Default::default()
         };
+        let mut fetch = config.fetch.clone();
+        fetch.read_committed &= !world.has(Bug::ReadUncommitted);
         let shared = Arc::new(Shared {
             app_id,
-            fetcher: Arc::new(Fetcher::new(client.clone(), config.fetch.clone())),
+            fetcher: Arc::new(Fetcher::new(client.clone(), fetch)),
             client,
             io_client,
             store,
@@ -237,11 +255,12 @@ impl App {
             block_cache_ids: AtomicU64::new(0),
             stats,
             config,
+            world,
         });
         let mut running = Running {
             shared: shared.clone(),
             subs: Arc::new(subs),
-            tasks: HashMap::new(),
+            tasks: BTreeMap::new(),
         };
         let (assigned, mut assignments) = mpsc::unbounded_channel();
         let owned = Arc::new(Mutex::new(Vec::new()));
@@ -257,7 +276,7 @@ impl App {
         let result = loop {
             tokio::select! {
                 () = &mut stop => break Ok(()),
-                r = &mut group => break Err(r.map_or_else(|e| e.into(), |r| r.unwrap_err())),
+                r = &mut group => break r?.and_then(|()| bail!("left the group")),
                 Some(tasks) = assignments.recv() => {
                     *owned.lock() = tasks.clone();
                     running.update(tasks);
@@ -287,45 +306,14 @@ async fn join_group(
     };
     let client = shared.io_client.clone();
     let run = shared.io.spawn(async move {
-        group::run(client, config, assignor, stop.clone()).await;
-        if !*stop.borrow() {
-            bail!("group membership ended");
-        }
-        Ok(())
+        let instance = config.instance_id.clone();
+        let result = group::run(client, config, assignor, stop).await;
+        result.with_context(|| format!("another process has the instance ID {instance:?}"))
     });
     run.await?
 }
 
-/// A small runtime next to the one that does the processing.
-struct Background {
-    handle: Handle,
-    runtime: Option<tokio::runtime::Runtime>,
-}
-
-impl Background {
-    fn start(name: &str, threads: usize) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(threads)
-            .thread_name(name)
-            .enable_all()
-            .build()?;
-        Ok(Background {
-            handle: runtime.handle().clone(),
-            runtime: Some(runtime),
-        })
-    }
-}
-
-impl Drop for Background {
-    fn drop(&mut self) {
-        // A runtime must not be dropped the normal way inside of another one.
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-fn task_count(sub: &SubTopology, partitions: &HashMap<String, i32>) -> i32 {
+fn task_count(sub: &SubTopology, partitions: &BTreeMap<String, i32>) -> i32 {
     match sub.work {
         Work::Process(_) => partitions[&sub.sources[0]],
         Work::Custom(_) => 1,
@@ -337,8 +325,8 @@ async fn prepare_topics(
     client: &Client,
     subs: &[SubTopology],
     replication: i16,
-) -> Result<HashMap<String, i32>> {
-    let mut partitions: HashMap<String, i32> = HashMap::new();
+) -> Result<BTreeMap<String, i32>> {
+    let mut partitions: BTreeMap<String, i32> = BTreeMap::new();
     for sub in subs {
         ensure!(!sub.sources.is_empty(), "{}: no source topic", sub.name);
         for topic in &sub.sources {
@@ -416,7 +404,7 @@ impl Assignor for TaskAssignor {
 struct Running {
     shared: Arc<Shared>,
     subs: Arc<Vec<SubTopology>>,
-    tasks: HashMap<TaskId, (watch::Sender<bool>, JoinHandle<()>)>,
+    tasks: BTreeMap<TaskId, (watch::Sender<bool>, JoinHandle<()>)>,
 }
 
 impl Running {

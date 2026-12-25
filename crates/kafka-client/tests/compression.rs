@@ -1,3 +1,4 @@
+#![expect(clippy::disallowed_methods, reason = "a test of real threads")]
 // SPDX-License-Identifier: (MIT OR Apache-2.0) AND BSD-3-Clause
 //! Ported from github.com/twmb/franz-go/pkg/kgo/compression_test.go
 

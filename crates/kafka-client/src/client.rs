@@ -16,8 +16,9 @@ use kafka_protocol::messages::{
 use kafka_protocol::protocol::{Decodable, HeaderVersion, Request, StrBytes};
 use parking_lot::Mutex;
 
-use crate::conn::Conn;
+use crate::conn::{Conn, Reply};
 use crate::error::check;
+use crate::network::{Network, Tcp};
 use crate::{Error, Result};
 
 pub const EARLIEST: i64 = -2;
@@ -49,7 +50,7 @@ pub struct CommittedOffset {
 
 #[derive(Default)]
 struct Metadata {
-    brokers: HashMap<i32, String>,
+    brokers: BTreeMap<i32, String>,
     /// Leader of each partition, by partition index.
     leaders: HashMap<String, Vec<i32>>,
 }
@@ -60,6 +61,7 @@ struct Inner {
     seeds: Vec<String>,
     client_id: String,
     runtime: tokio::runtime::Handle,
+    network: Arc<dyn Network>,
     metadata: Mutex<Metadata>,
     conns: Mutex<HashMap<(String, Lane), Slot>>,
     coordinators: Mutex<HashMap<(Coordinator, String), i32>>,
@@ -80,13 +82,15 @@ impl Client {
     /// `brokers` is a comma-separated list of `host:port`. The connections run on the current tokio
     /// runtime.
     pub async fn connect(brokers: &str, client_id: &str) -> Result<Self> {
-        Self::connect_on(tokio::runtime::Handle::current(), brokers, client_id).await
+        let runtime = tokio::runtime::Handle::current();
+        Self::connect_on(runtime, Arc::new(Tcp), brokers, client_id).await
     }
 
     /// Like [`connect`](Self::connect), with connections on another runtime. So they are not held up
-    /// when the current one is busy.
+    /// when the current one is busy. They are made by `network`.
     pub async fn connect_on(
         runtime: tokio::runtime::Handle,
+        network: Arc<dyn Network>,
         brokers: &str,
         client_id: &str,
     ) -> Result<Self> {
@@ -94,6 +98,7 @@ impl Client {
             seeds: brokers.split(',').map(|s| s.trim().to_string()).collect(),
             client_id: client_id.to_string(),
             runtime,
+            network,
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),
@@ -114,8 +119,8 @@ impl Client {
         if let Some(conn) = slot.as_ref().filter(|c| !c.is_closed()) {
             return Ok(conn.clone());
         }
-        let (to, client_id) = (addr.to_string(), self.0.client_id.clone());
-        let connect = async move { Conn::connect(&to, &client_id).await };
+        let (to, inner) = (addr.to_string(), self.0.clone());
+        let connect = async move { Conn::connect(&*inner.network, &to, &inner.client_id).await };
         let conn = self
             .0
             .runtime
@@ -135,7 +140,11 @@ impl Client {
             .brokers
             .get(&broker)
             .cloned()
-            .ok_or_else(|| Error::protocol(format!("unknown broker {broker}")))?;
+            // It may just have left the cluster.
+            .ok_or(Error::Broker {
+                context: "unknown broker",
+                error: ResponseError::LeaderNotAvailable,
+            })?;
         self.conn_to(&addr, lane).await
     }
 
@@ -143,6 +152,14 @@ impl Client {
     pub async fn any_conn(&self) -> Result<Arc<Conn>> {
         let mut addrs: Vec<String> = self.0.metadata.lock().brokers.values().cloned().collect();
         addrs.extend(self.0.seeds.iter().cloned());
+        // Do not wait for one that is gone if there is a connection to another.
+        let open = |addr: &String| {
+            let conns = self.0.conns.lock();
+            let slot = conns.get(&(addr.clone(), Lane::Control));
+            let conn = slot.and_then(|s| s.try_lock().ok()?.clone());
+            conn.is_some_and(|c| !c.is_closed())
+        };
+        addrs.sort_by_cached_key(|addr| !open(addr));
         let mut last = Error::protocol("no brokers configured");
         for addr in addrs {
             match self.conn_to(&addr, Lane::Control).await {
@@ -260,19 +277,29 @@ impl Client {
                 Ok(resp)
             }
             .await;
-            if let Err(Error::Io(_) | Error::Closed | Error::Timeout(_)) = &result {
-                self.forget_coordinator(kind, key);
-            }
-            if let Err(Error::Broker {
-                error: ResponseError::NotCoordinator | ResponseError::CoordinatorNotAvailable,
-                ..
-            }) = &result
+            if let Err(
+                Error::Io(_)
+                | Error::Closed
+                | Error::Timeout(_)
+                | Error::Broker {
+                    error:
+                        ResponseError::NotCoordinator
+                        | ResponseError::CoordinatorNotAvailable
+                        | ResponseError::LeaderNotAvailable,
+                    ..
+                },
+            ) = &result
             {
                 self.forget_coordinator(kind, key);
             }
             result
         })
         .await
+    }
+
+    /// The next one who needs the leader of a partition of this topic asks for it again (K-10).
+    pub fn forget_leaders(&self, topic: &str) {
+        self.0.metadata.lock().leaders.remove(topic);
     }
 
     pub fn forget_coordinator(&self, kind: Coordinator, key: &str) {
@@ -300,17 +327,17 @@ impl Client {
                     ]),
             ]);
         retry(|| async {
-            let leader = self.leader(topic, partition).await?;
-            let resp = request(&*self.conn(leader, Lane::Control).await?, &req, 5).await?;
+            let result = async {
+                let leader = self.leader(topic, partition).await?;
+                request(&*self.conn(leader, Lane::Control).await?, &req, 5).await
+            };
+            let resp = result.await.inspect_err(|_| self.forget_leaders(topic))?;
             let p = resp
                 .topics
                 .first()
                 .and_then(|t| t.partitions.first())
                 .ok_or_else(|| Error::protocol("empty ListOffsets response"))?;
-            if let Err(e) = check("ListOffsets", p.error_code) {
-                self.refresh_metadata(&[topic]).await?;
-                return Err(e);
-            }
+            check("ListOffsets", p.error_code).inspect_err(|_| self.forget_leaders(topic))?;
             Ok(p.offset)
         })
         .await
@@ -321,7 +348,7 @@ impl Client {
         &self,
         group: &str,
         partitions: &[(&str, i32)],
-    ) -> Result<HashMap<(String, i32), CommittedOffset>> {
+    ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
         let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for (t, p) in partitions {
             by_topic.entry(t).or_default().push(*p);
@@ -348,7 +375,7 @@ impl Client {
                 .unwrap_or(0)
             })
             .await?;
-        let mut out = HashMap::new();
+        let mut out = BTreeMap::new();
         for t in resp.topics {
             for p in t.partitions.iter().filter(|p| p.committed_offset >= 0) {
                 out.insert(
@@ -435,10 +462,23 @@ pub async fn request_timeout<R: Request>(
     max_version: i16,
     timeout: Duration,
 ) -> Result<R::Response> {
-    let reply = conn.send(req, max_version)?;
-    tokio::time::timeout(timeout, reply.recv())
-        .await
-        .map_err(|_| Error::Timeout("response"))?
+    answer(conn, conn.send(req, max_version)?, timeout).await
+}
+
+/// Waits for a response. Without one, the connection is closed: what comes behind it would have to wait as well,
+/// and nobody knows whether the broker is still there (K-11).
+pub(crate) async fn answer<T: Decodable + HeaderVersion>(
+    conn: &Conn,
+    reply: Reply<T>,
+    timeout: Duration,
+) -> Result<T> {
+    match tokio::time::timeout(timeout, reply.recv()).await {
+        Ok(r) => r,
+        Err(_) => {
+            conn.close();
+            Err(Error::Timeout("response"))
+        }
+    }
 }
 
 /// Retries temporary errors with backoff, for about 30 seconds.

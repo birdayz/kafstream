@@ -116,6 +116,7 @@ impl World {
             background: tokio::runtime::Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
+            world: kstreams::runtime::World::real(),
         };
         let db = TaskDb::open("db", self.store.clone(), options).await;
         owner.db = Some(db.unwrap());

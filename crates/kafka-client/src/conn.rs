@@ -11,11 +11,11 @@ use kafka_protocol::messages::{ApiVersionsRequest, RequestHeader, ResponseHeader
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 
 use crate::error::check;
+use crate::network::{Network, ReadHalf, WriteHalf};
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,12 +35,21 @@ struct Inflight {
     queue: VecDeque<(i32, oneshot::Sender<Bytes>)>,
 }
 
+impl Inflight {
+    fn close(&mut self) {
+        self.closed = true;
+        // Dropping the senders makes every waiting `Reply` return `Closed`.
+        self.queue.clear();
+    }
+}
+
 pub struct Conn {
     tx: mpsc::UnboundedSender<Outgoing>,
     inflight: Arc<Mutex<Inflight>>,
     client_id: StrBytes,
     next_id: AtomicI32,
     versions: HashMap<i16, (i16, i16)>,
+    loops: [AbortHandle; 2],
 }
 
 /// A response that is still on its way.
@@ -60,22 +69,21 @@ impl<T: Decodable + HeaderVersion> Reply<T> {
 }
 
 impl Conn {
-    pub async fn connect(addr: &str, client_id: &str) -> Result<Self> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    pub async fn connect(network: &dyn Network, addr: &str, client_id: &str) -> Result<Self> {
+        let (r, w) = tokio::time::timeout(CONNECT_TIMEOUT, network.connect(addr))
             .await
             .map_err(|_| Error::Timeout("connect"))??;
-        stream.set_nodelay(true)?;
-        let (r, w) = stream.into_split();
         let inflight = Arc::new(Mutex::new(Inflight::default()));
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(write_loop(w, rx, inflight.clone()));
-        tokio::spawn(read_loop(r, inflight.clone()));
+        let write = tokio::spawn(write_loop(w, rx, inflight.clone()));
+        let read = tokio::spawn(read_loop(r, inflight.clone()));
         let mut conn = Conn {
             tx,
             inflight,
             client_id: StrBytes::from_string(client_id.to_string()),
             next_id: AtomicI32::new(0),
             versions: HashMap::from([(ApiVersionsRequest::KEY, (0, 3))]),
+            loops: [write.abort_handle(), read.abort_handle()],
         };
         let req = ApiVersionsRequest::default()
             .with_client_software_name(StrBytes::from_static_str("kstreams-rs"))
@@ -94,6 +102,12 @@ impl Conn {
 
     pub fn is_closed(&self) -> bool {
         self.inflight.lock().closed
+    }
+
+    /// Ends the connection. Whoever waits for an answer gets [`Error::Closed`].
+    pub fn close(&self) {
+        self.loops.iter().for_each(AbortHandle::abort);
+        self.inflight.lock().close();
     }
 
     /// Version range the broker supports for an API, if it knows the API at all.
@@ -145,7 +159,7 @@ impl Conn {
 }
 
 async fn write_loop(
-    mut w: OwnedWriteHalf,
+    mut w: WriteHalf,
     mut rx: mpsc::UnboundedReceiver<Outgoing>,
     inflight: Arc<Mutex<Inflight>>,
 ) {
@@ -164,17 +178,14 @@ async fn write_loop(
     }
 }
 
-async fn read_loop(mut r: OwnedReadHalf, inflight: Arc<Mutex<Inflight>>) {
+async fn read_loop(mut r: ReadHalf, inflight: Arc<Mutex<Inflight>>) {
     if let Err(e) = read_frames(&mut r, &inflight).await {
         tracing::debug!("connection lost: {e}");
     }
-    let mut inflight = inflight.lock();
-    inflight.closed = true;
-    // Dropping the senders makes every waiting `Reply` return `Closed`.
-    inflight.queue.clear();
+    inflight.lock().close();
 }
 
-async fn read_frames(r: &mut OwnedReadHalf, inflight: &Mutex<Inflight>) -> Result<()> {
+async fn read_frames(r: &mut ReadHalf, inflight: &Mutex<Inflight>) -> Result<()> {
     loop {
         let len = r.read_i32().await? as usize;
         if !(4..=MAX_FRAME).contains(&len) {

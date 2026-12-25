@@ -8,7 +8,17 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# Dependencies change rarely, and the simulation runs many times faster like this.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
+debug = "line-tables-only"
+
+# For many seeds of the simulation: builds fast, and runs a lot faster than `dev`.
+[profile.sim]
+inherits = "dev"
+opt-level = 1
 debug = "line-tables-only"

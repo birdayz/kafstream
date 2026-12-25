@@ -1,9 +1,9 @@
 //! Runs one task: reads its partitions, processes, and takes checkpoints.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use kafka_client::Client;
@@ -13,12 +13,14 @@ use kafka_client::fetcher::{Fetched, Fetcher, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::Result;
 use crate::app::{Config, Shared, TaskId};
 use crate::output::Output;
 use crate::state::{Changes, DbOptions, TaskDb};
 use crate::topology::{NewProcessor, Processor, SubTopology};
+use crate::world::Bug;
 
 /// Changes that may be in redo records only. All of them have to be read after a crash.
 const MAX_UNAPPLIED: usize = 64 << 20;
@@ -69,6 +71,7 @@ async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
         background: cx.background.clone(),
         block_cache: cx.block_cache.clone(),
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
+        world: cx.world.clone(),
     };
     let path = cx.layout.task_db(&id.sub, id.partition);
     TaskDb::open(&path, cx.store.clone(), options).await
@@ -120,13 +123,41 @@ pub(crate) async fn run(
     // from here on, nobody commits what was written before. Only then the offsets are final. In another
     // order, an owner that hangs in between can wake up with old offsets, lock out its successor, and
     // drop state that the successor has committed. There is a proof in `proofs/`.
+    let early = match cx.world.has(Bug::ProducerFirst) {
+        true => Some(claim(&cx, sub, &id).await?),
+        false => None,
+    };
     let db = open_db(&cx, &id).await?;
-    let result = run_with(cx, sub, make, id, stop, db.clone(), started).await;
+    let claimed = match early {
+        Some(claimed) => Ok(claimed),
+        None => claim(&cx, sub, &id).await,
+    };
+    let result = match claimed {
+        Ok(claimed) => run_with(cx, sub, make, id, stop, db.clone(), claimed, started).await,
+        Err(e) => Err(e),
+    };
     // Also after an error, to end its background work.
     let closed = db.close().await;
     result.and(closed)
 }
 
+type Claimed = (Producer, BTreeMap<(String, i32), CommittedOffset>);
+
+/// Takes over the right to commit, and then finds out what is committed.
+async fn claim(cx: &Shared, sub: &SubTopology, id: &TaskId) -> Result<Claimed> {
+    let app = &cx.app_id;
+    let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
+    let timeout = cx.config.transaction_timeout;
+    let codec = KafkaCompression::Lz4;
+    let producer = Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
+    let parts: Vec<_> = (sub.sources.iter())
+        .map(|t| (t.as_str(), id.partition))
+        .collect();
+    let committed = cx.client.committed_offsets(app, &parts).await?;
+    Ok((producer, committed))
+}
+
+#[expect(clippy::too_many_arguments, reason = "all of it is needed once")]
 async fn run_with(
     cx: Arc<Shared>,
     sub: &SubTopology,
@@ -134,19 +165,9 @@ async fn run_with(
     id: TaskId,
     mut stop: watch::Receiver<bool>,
     db: TaskDb,
+    (producer, committed): Claimed,
     started: Instant,
 ) -> Result<()> {
-    let app = &cx.app_id;
-    let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
-    let timeout = cx.config.transaction_timeout;
-    let codec = KafkaCompression::Lz4;
-    let producer = Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
-    let parts: Vec<_> = sub
-        .sources
-        .iter()
-        .map(|t| (t.as_str(), id.partition))
-        .collect();
-    let committed = cx.client.committed_offsets(app, &parts).await?;
     let epoch = last_checkpoint(&id.sub, &committed)?;
     let recovered = db.recover(epoch).await?;
     let stores = db.open_stores(epoch, &sub.stores).await?;
@@ -236,7 +257,7 @@ impl Task {
         // Spread the checkpoints of the tasks over the interval.
         let interval = self.cx.config.checkpoint_interval;
         let offset = interval.mul_f64((self.id.partition as f64 * 0.618).fract());
-        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + offset, interval);
+        let mut timer = tokio::time::interval_at(Instant::now() + offset, interval);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let room = self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT;
@@ -348,6 +369,11 @@ impl Task {
             }
             all.freeze()
         });
+        if apply && self.cx.world.has(Bug::EvictEarly) {
+            for store in self.processor.stores() {
+                self.complete &= !store.evict(u64::MAX);
+            }
+        }
         let changes = changes.freeze();
         let batches = self.output.take_all();
         let stats = self.cx.stats.clone();
@@ -370,6 +396,7 @@ impl Task {
         );
         let mut producer = self.producer.take().context("checkpoint already running")?;
         let db = self.db.clone();
+        let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
         // Processing continues in the meantime.
         self.checkpoint = Some(self.cx.io.spawn(async move {
             let send = async {
@@ -381,7 +408,10 @@ impl Task {
                 stats.stage.record(started.elapsed());
                 r
             };
-            let ((), ()) = tokio::try_join!(send, stage)?;
+            match commit_first {
+                true => send.await?,
+                false => drop(tokio::try_join!(send, stage)?),
+            }
             failpoint("staged");
             let metadata = metadata(epoch, &sub);
             let offsets: Vec<_> = positions
@@ -394,6 +424,9 @@ impl Task {
                 })
                 .collect();
             producer.commit(&group, &offsets).await?;
+            if commit_first {
+                db.stage(epoch, &changes).await?;
+            }
             failpoint("committed");
             stats.checkpoint.record(started.elapsed());
             if let Some(all) = &all {
@@ -429,7 +462,7 @@ fn metadata(epoch: u64, sub: &str) -> String {
 
 /// Number of the last checkpoint, from the offsets of all sources of a task. A source that was added later, or
 /// was not there for a while, has an older number or none.
-fn last_checkpoint(sub: &str, committed: &HashMap<(String, i32), CommittedOffset>) -> Result<u64> {
+fn last_checkpoint(sub: &str, committed: &BTreeMap<(String, i32), CommittedOffset>) -> Result<u64> {
     let mut last = 0;
     for ((topic, partition), offset) in committed {
         let parsed =
@@ -497,7 +530,7 @@ pub(crate) const RESTART_DELAY: Duration = Duration::from_millis(500);
 mod tests {
     use super::*;
 
-    fn offsets(of: &[(&str, &str)]) -> HashMap<(String, i32), CommittedOffset> {
+    fn offsets(of: &[(&str, &str)]) -> BTreeMap<(String, i32), CommittedOffset> {
         let offset = |metadata: &str| CommittedOffset {
             offset: 1,
             metadata: metadata.into(),

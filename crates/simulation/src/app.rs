@@ -1,0 +1,226 @@
+//! Random applications, and what they have to compute.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, ensure};
+use fastrand::Rng;
+use kstreams::testing::TestDriver;
+use kstreams::{OnError, State, Stream, Topic, Topology};
+
+use crate::kafka::Seen;
+
+pub type In = Topic<String, u64>;
+
+pub const INPUTS: [&str; 2] = ["in", "more"];
+const DEAD: &str = "dead";
+
+#[derive(Debug, Clone)]
+enum Step {
+    Filter,
+    Map,
+    FlatMap,
+    TryMap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// All records, as they are.
+    Stream,
+    /// The count per key, whenever it changes.
+    CountChanges,
+    /// The same, with `process`.
+    Process,
+    /// The count per key, once per checkpoint.
+    Count,
+    Sum,
+    Max,
+}
+
+impl End {
+    /// Whether only the last value of each key matters.
+    fn is_table(self) -> bool {
+        matches!(self, End::Count | End::Sum | End::Max)
+    }
+}
+
+/// What an application does.
+#[derive(Debug, Clone)]
+pub struct Shape {
+    pub inputs: usize,
+    before: Vec<Step>,
+    moves: bool,
+    after: Vec<Step>,
+    ends: Vec<End>,
+}
+
+fn steps(random: &mut Rng) -> Vec<Step> {
+    let step = |random: &mut Rng| match random.u8(..4) {
+        0 => Step::Filter,
+        1 => Step::Map,
+        2 => Step::FlatMap,
+        _ => Step::TryMap,
+    };
+    (0..random.usize(..3)).map(|_| step(random)).collect()
+}
+
+fn apply<'t>(mut s: Stream<'t, String, u64>, steps: &[Step]) -> Stream<'t, String, u64> {
+    for step in steps {
+        s = match step {
+            Step::Filter => s.filter(|v| v % 3 != 0),
+            Step::Map => s.map(|v| v * 2 + 1),
+            Step::FlatMap => s.flat_map(|v| [v, v + 1_000_000]),
+            Step::TryMap => s.try_map(|v| {
+                ensure!(v % 11 != 0, "{v} is not allowed");
+                Ok(v)
+            }),
+        };
+    }
+    s
+}
+
+impl Shape {
+    pub fn random(random: &mut Rng) -> Self {
+        let end = |random: &mut Rng| match random.u8(..6) {
+            0 => End::Stream,
+            1 => End::CountChanges,
+            2 => End::Process,
+            3 => End::Count,
+            4 => End::Sum,
+            _ => End::Max,
+        };
+        Shape {
+            inputs: random.usize(1..=2),
+            before: steps(random),
+            moves: random.bool(),
+            after: steps(random),
+            ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
+        }
+    }
+
+    pub fn topology(&self) -> Topology {
+        let t = Topology::new("app");
+        t.on_error(OnError::dead_letters(DEAD));
+        let mut s = t.stream(In::new(INPUTS[0]));
+        if self.inputs > 1 {
+            s = s.merge(t.stream(In::new(INPUTS[1])));
+        }
+        s = apply(s, &self.before);
+        if self.moves {
+            s = s.key_by("moved", |v| format!("m{}", v % 7));
+        }
+        s = apply(s, &self.after);
+        for (i, end) in self.ends.iter().enumerate() {
+            const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
+            let (s, out, store) = (s.clone(), In::named(self.output(i)), STORES[i]);
+            match end {
+                End::Stream => s.to(out),
+                End::CountChanges => s.count(store).changes().to(out),
+                End::Process => s
+                    .process(store, |n: &mut State<u64>, _, cx| {
+                        let now = n.unwrap_or(0) + 1;
+                        **n = Some(now);
+                        cx.send(now);
+                        Ok(())
+                    })
+                    .to(out),
+                End::Count => s.count(store).to(out),
+                End::Sum => s.reduce(store, |a, b| a.wrapping_add(b)).to(out),
+                End::Max => s.reduce(store, u64::max).to(out),
+            }
+        }
+        drop(s);
+        t
+    }
+
+    fn output(&self, i: usize) -> String {
+        format!("out-{i}")
+    }
+
+    /// Topics whose records have to be processed until everything is done.
+    pub fn sources(&self) -> Vec<String> {
+        let inputs = INPUTS[..self.inputs].iter().map(|t| t.to_string());
+        let moved = self.moves.then(|| "app-moved-repartition".to_string());
+        inputs.chain(moved).collect()
+    }
+
+    /// Compares the committed output with that of the test driver. `read` returns what is in a topic.
+    pub fn check(
+        &self,
+        input: &[(usize, String, u64)],
+        read: impl Fn(&str) -> Result<Vec<Seen>>,
+    ) -> Result<()> {
+        let mut reference = TestDriver::new(self.topology());
+        for (topic, key, value) in input {
+            reference.send(In::new(INPUTS[*topic]), key.clone(), *value);
+        }
+        for (i, end) in self.ends.iter().enumerate() {
+            let topic = self.output(i);
+            let want = reference.received(In::named(topic.clone()));
+            let got = read(&topic)?
+                .into_iter()
+                .map(entry)
+                .collect::<Result<Vec<_>>>()?;
+            match end.is_table() {
+                true => {
+                    let last: BTreeMap<_, _> = got.iter().cloned().collect();
+                    let want: BTreeMap<_, _> = want.into_iter().collect();
+                    same(
+                        &topic,
+                        last.into_iter().collect(),
+                        want.into_iter().collect(),
+                    )?;
+                }
+                false => same(&topic, got.clone(), want)?,
+            }
+            if *end != End::Stream && *end != End::Sum {
+                in_order(&topic, &got, end.is_table())?;
+            }
+        }
+        let want = reference.received(In::new(DEAD));
+        let got = read(DEAD)?
+            .into_iter()
+            .map(entry)
+            .collect::<Result<Vec<_>>>()?;
+        same(DEAD, got, want)
+    }
+}
+
+fn entry(r: Seen) -> Result<(String, u64)> {
+    let key = String::from_utf8(r.key.unwrap_or_default())?;
+    let value = r.value.unwrap_or_default();
+    Ok((key, <u64 as kstreams::Value>::read(&value)?))
+}
+
+/// The same records, in any order.
+fn same(topic: &str, mut got: Vec<(String, u64)>, mut want: Vec<(String, u64)>) -> Result<()> {
+    got.sort();
+    want.sort();
+    if got == want {
+        return Ok(());
+    }
+    let mut count: BTreeMap<_, i64> = BTreeMap::new();
+    got.iter().for_each(|r| *count.entry(r).or_default() += 1);
+    want.iter().for_each(|r| *count.entry(r).or_default() -= 1);
+    let wrong: Vec<_> = count.iter().filter(|c| *c.1 != 0).collect();
+    let some: Vec<_> = wrong.iter().take(6).collect();
+    anyhow::bail!(
+        "{topic} has {} records instead of {}, and {} are too many (+) or too few (-): {some:?}",
+        got.len(),
+        want.len(),
+        wrong.len()
+    )
+}
+
+/// Values of a key only grow, and by one if every change is there.
+fn in_order(topic: &str, all: &[(String, u64)], gaps: bool) -> Result<()> {
+    let mut last: BTreeMap<&str, u64> = BTreeMap::new();
+    for (key, value) in all {
+        let before = last.insert(key, *value);
+        let ok = match gaps {
+            true => before.is_none_or(|b| b <= *value),
+            false => before.unwrap_or(0) + 1 == *value,
+        };
+        ensure!(ok, "{topic}: {key} goes from {before:?} to {value}");
+    }
+    Ok(())
+}

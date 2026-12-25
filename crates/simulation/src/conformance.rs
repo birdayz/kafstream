@@ -1,0 +1,367 @@
+//! What our client and our proofs expect from Kafka. The simulated one and real ones have to pass the same
+//! checks (V-13 in `docs/spec`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::Duration;
+
+use bytes::Bytes;
+use kafka_client::client::{EARLIEST, LATEST};
+use kafka_client::compression::KafkaCompression;
+use kafka_client::fetcher::{FetchConfig, Fetcher, PartitionStream};
+use kafka_client::group::{self, Assignor, GroupConfig};
+use kafka_client::network::Network;
+use kafka_client::producer::{OffsetCommit, Producer};
+use kafka_client::records::BatchBuilder;
+use kafka_client::{Client, Result};
+use kafka_protocol::error::ResponseError;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, watch};
+
+/// A cluster, simulated or real.
+#[derive(Clone)]
+pub struct Env {
+    pub network: Arc<dyn Network>,
+    pub brokers: String,
+    /// Makes the names of topics and groups different from those of other runs.
+    pub run: String,
+}
+
+impl Env {
+    async fn client(&self) -> Client {
+        let (on, network) = (Handle::current(), self.network.clone());
+        let client = Client::connect_on(on, network, &self.brokers, "conformance").await;
+        client.expect("can connect")
+    }
+
+    fn unique(&self, name: &str) -> String {
+        static N: AtomicU32 = AtomicU32::new(0);
+        format!("{name}-{}-{}", self.run, N.fetch_add(1, Relaxed))
+    }
+}
+
+pub async fn all(env: Env) {
+    transactions(&env).await;
+    old_producers_cannot_do_anything(&env).await;
+    offsets_are_visible_after_the_records(&env).await;
+    acknowledged_records_are_returned(&env).await;
+    forgotten_transactions_time_out(&env).await;
+    membership(&env).await;
+    static_members_come_back_without_a_rebalance(&env).await;
+}
+
+async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {
+    let mut b = BatchBuilder::default();
+    for v in values {
+        b.push(1_700_000_000_000, Some(b"key"), Some(v.as_bytes()));
+    }
+    p.send([(topic, partition, &mut b)]).await
+}
+
+async fn producer(client: &Client, id: &str, timeout: u64) -> Result<Producer> {
+    let timeout = Duration::from_secs(timeout);
+    Producer::transactional(client.clone(), id, timeout, KafkaCompression::Lz4).await
+}
+
+fn offset<'a>(topic: &'a str, offset: i64, metadata: &'a str) -> OffsetCommit<'a> {
+    OffsetCommit {
+        topic,
+        partition: 0,
+        offset,
+        metadata,
+    }
+}
+
+fn subscribe(client: &Client, topic: &str, read_committed: bool) -> PartitionStream {
+    let config = FetchConfig {
+        read_committed,
+        ..Default::default()
+    };
+    Fetcher::new(client.clone(), config).subscribe(topic, 0, 0)
+}
+
+/// Reads that many records, and makes sure that there are no more.
+async fn read(stream: &mut PartitionStream, count: usize) -> Vec<String> {
+    let (mut out, mut buf) = (Vec::new(), Vec::new());
+    loop {
+        let wait = Duration::from_secs(if out.len() < count { 30 } else { 1 });
+        let Ok(f) = tokio::time::timeout(wait, stream.recv()).await else {
+            return out;
+        };
+        for b in f.unwrap().batches().unwrap() {
+            for r in b.records(&mut buf).unwrap() {
+                out.push(String::from_utf8(r.unwrap().value.unwrap().to_vec()).unwrap());
+            }
+        }
+    }
+}
+
+async fn transactions(env: &Env) {
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("txn").into();
+    let (id, group) = (env.unique("producer"), env.unique("group"));
+    c.create_topic(&topic, 2, 1, &[]).await.unwrap();
+
+    let mut p = producer(&c, &id, 30).await.unwrap();
+    send(&mut p, &topic, 0, &["a", "b"]).await.unwrap();
+    send(&mut p, &topic, 0, &["c"]).await.unwrap();
+    p.commit(&group, &[offset(&topic, 10, "first")])
+        .await
+        .unwrap();
+    send(&mut p, &topic, 0, &["aborted"]).await.unwrap();
+    p.abort().await.unwrap();
+    send(&mut p, &topic, 0, &["d"]).await.unwrap();
+    p.commit(&group, &[offset(&topic, 20, "second")])
+        .await
+        .unwrap();
+
+    // This one never gets committed: the next producer with the same ID takes over.
+    send(&mut p, &topic, 0, &["zombie"]).await.unwrap();
+    p.flush().await.unwrap();
+    let mut p2 = producer(&c, &id, 30).await.unwrap();
+    let err = p
+        .commit(&group, &[offset(&topic, 30, "zombie")])
+        .await
+        .unwrap_err();
+    assert!(err.is_fenced(), "{err}");
+    send(&mut p2, &topic, 0, &["e"]).await.unwrap();
+    p2.commit(&group, &[]).await.unwrap();
+
+    let committed = c
+        .committed_offsets(&group, &[(&topic, 0), (&topic, 1)])
+        .await
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    let got = &committed[&(topic.to_string(), 0)];
+    assert_eq!((got.offset, got.metadata.as_str()), (20, "second"));
+
+    let mut stream = subscribe(&c, &topic, true);
+    assert_eq!(read(&mut stream, 5).await, ["a", "b", "c", "d", "e"]);
+    let mut stream = subscribe(&c, &topic, false);
+    let all = ["a", "b", "c", "aborted", "d", "zombie", "e"];
+    assert_eq!(read(&mut stream, 7).await, all);
+    assert_eq!(c.list_offset(&topic, 0, EARLIEST, true).await.unwrap(), 0);
+    assert!(c.list_offset(&topic, 0, LATEST, true).await.unwrap() >= 7);
+}
+
+/// An owner that was replaced fails at whatever it does next (V-A1).
+async fn old_producers_cannot_do_anything(env: &Env) {
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("fence").into();
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    for step in 0..4 {
+        let (id, group) = (env.unique("producer"), env.unique("group"));
+        let mut old = producer(&c, &id, 30).await.unwrap();
+        if step >= 1 {
+            send(&mut old, &topic, 0, &["old"]).await.unwrap();
+        }
+        if step >= 2 {
+            old.flush().await.unwrap();
+        }
+        let mut new = producer(&c, &id, 30).await.unwrap();
+        let result = async {
+            if step != 3 {
+                send(&mut old, &topic, 0, &["late"]).await?;
+                old.flush().await?;
+            }
+            old.commit(&group, &[offset(&topic, 99, "")]).await
+        };
+        assert!(result.await.is_err(), "step {step}");
+        new.commit(&group, &[offset(&topic, 1, "")]).await.unwrap();
+        let committed = c.committed_offsets(&group, &[(&topic, 0)]).await.unwrap();
+        assert_eq!(committed[&(topic.to_string(), 0)].offset, 1, "step {step}");
+    }
+    let mut p = producer(&c, &env.unique("producer"), 30).await.unwrap();
+    send(&mut p, &topic, 0, &["end"]).await.unwrap();
+    p.commit("unused", &[]).await.unwrap();
+    assert_eq!(read(&mut subscribe(&c, &topic, true), 1).await, ["end"]);
+}
+
+/// Whoever sees committed offsets, and asks for the end of a partition after that, gets an offset behind all
+/// records of that transaction (V-A2).
+async fn offsets_are_visible_after_the_records(env: &Env) {
+    let c = env.client().await;
+    let reader = env.client().await;
+    let topic: Arc<str> = env.unique("visible").into();
+    let group = env.unique("group");
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let mut p = producer(&c, &env.unique("producer"), 30).await.unwrap();
+    for i in 1..=30 {
+        // The offset in the group is the number of records that were sent.
+        let commit = async {
+            send(&mut p, &topic, 0, &["x"]).await.unwrap();
+            p.commit(&group, &[offset(&topic, i, "")]).await.unwrap();
+        };
+        let watch = async {
+            loop {
+                let seen = reader
+                    .committed_offsets(&group, &[(&topic, 0)])
+                    .await
+                    .unwrap();
+                let seen = seen.get(&(topic.to_string(), 0)).map_or(0, |o| o.offset);
+                let end = reader.list_offset(&topic, 0, LATEST, false).await.unwrap();
+                // Each transaction before the last one has a marker as well.
+                assert!(
+                    end >= seen,
+                    "{seen} committed, but the partition ends at {end}"
+                );
+                if seen == i {
+                    assert!(
+                        end >= 2 * i - 1,
+                        "after transaction {i}, the partition ends at {end}"
+                    );
+                    return;
+                }
+            }
+        };
+        tokio::join!(commit, watch);
+    }
+}
+
+/// If a record was acknowledged before a reader asks, it is not told that there is nothing new (V-A3).
+async fn acknowledged_records_are_returned(env: &Env) {
+    let c = env.client().await;
+    let reader = env.client().await;
+    let topic: Arc<str> = env.unique("ack").into();
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let mut p = Producer::idempotent(c.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    for i in 1..=30 {
+        send(&mut p, &topic, 0, &["x"]).await.unwrap();
+        p.flush().await.unwrap();
+        assert_eq!(
+            reader.list_offset(&topic, 0, LATEST, true).await.unwrap(),
+            i
+        );
+    }
+}
+
+async fn forgotten_transactions_time_out(env: &Env) {
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("timeout").into();
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let mut forgotten = producer(&c, &env.unique("producer"), 2).await.unwrap();
+    send(&mut forgotten, &topic, 0, &["forgotten"])
+        .await
+        .unwrap();
+    forgotten.flush().await.unwrap();
+    let mut p = producer(&c, &env.unique("producer"), 30).await.unwrap();
+    send(&mut p, &topic, 0, &["behind"]).await.unwrap();
+    p.commit("unused", &[]).await.unwrap();
+    assert_eq!(read(&mut subscribe(&c, &topic, true), 1).await, ["behind"]);
+    assert!(forgotten.commit("unused", &[]).await.is_err());
+}
+
+/// Gives each member its name and the number of members.
+struct Names(String, mpsc::UnboundedSender<Option<Bytes>>);
+
+impl Assignor for Names {
+    fn metadata(&mut self) -> Bytes {
+        self.0.clone().into()
+    }
+
+    fn assign(&mut self, members: &[(String, Bytes)]) -> Vec<(String, Bytes)> {
+        let n = members.len();
+        let give = |m: &Bytes| format!("{} of {n}", str::from_utf8(m).unwrap()).into();
+        members
+            .iter()
+            .map(|(id, m)| (id.clone(), give(m)))
+            .collect()
+    }
+
+    fn assigned(&mut self, assignment: Option<Bytes>) {
+        // Nobody listens any more at the end of a test.
+        let _ = self.1.send(assignment);
+    }
+}
+
+struct Members {
+    env: Env,
+    config: GroupConfig,
+    tx: mpsc::UnboundedSender<Option<Bytes>>,
+    rx: mpsc::UnboundedReceiver<Option<Bytes>>,
+}
+
+impl Members {
+    async fn new(env: &Env) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let config = GroupConfig {
+            group: env.unique("group"),
+            protocol: "names".into(),
+            instance_id: None,
+            session_timeout: Duration::from_secs(6),
+            rebalance_timeout: Duration::from_secs(10),
+        };
+        Members {
+            env: env.clone(),
+            config,
+            tx,
+            rx,
+        }
+    }
+
+    fn join(
+        &self,
+        name: &str,
+        instance_id: Option<&str>,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>) {
+        let (stop, stopped) = watch::channel(false);
+        let config = GroupConfig {
+            instance_id: instance_id.map(str::to_string),
+            ..self.config.clone()
+        };
+        let names = Names(name.into(), self.tx.clone());
+        let env = self.env.clone();
+        // Each member needs its own connection: Kafka answers a heartbeat only after a join before it.
+        let run = async move { group::run(env.client().await, config, names, stopped).await };
+        (stop, tokio::spawn(run))
+    }
+
+    /// Waits until all of these assignments were given out, and returns how many others there were.
+    async fn wait_for(&mut self, want: &[&str]) -> usize {
+        let mut want: Vec<_> = want.iter().map(|s| s.as_bytes()).collect();
+        let mut others = 0;
+        while !want.is_empty() {
+            let next = tokio::time::timeout(Duration::from_secs(30), self.rx.recv()).await;
+            let got = next.unwrap_or_else(|_| panic!("missing {want:?}")).unwrap();
+            let before = want.len();
+            want.retain(|w| Some(*w) != got.as_deref());
+            others += usize::from(want.len() == before);
+        }
+        others
+    }
+}
+
+async fn membership(env: &Env) {
+    let mut m = Members::new(env).await;
+    let _a = m.join("a", None);
+    m.wait_for(&["a of 1"]).await;
+    let (stop_b, b) = m.join("b", None);
+    m.wait_for(&["a of 2", "b of 2"]).await;
+    stop_b.send(true).unwrap();
+    b.await.unwrap().unwrap();
+    m.wait_for(&["a of 1"]).await;
+    // This one does not say goodbye.
+    let (_stop, c) = m.join("c", None);
+    m.wait_for(&["a of 2", "c of 2"]).await;
+    c.abort();
+    m.wait_for(&["a of 1"]).await;
+}
+
+async fn static_members_come_back_without_a_rebalance(env: &Env) {
+    let mut m = Members::new(env).await;
+    let _a = m.join("a", Some("1"));
+    m.wait_for(&["a of 1"]).await;
+    let (stop, b) = m.join("b", Some("2"));
+    m.wait_for(&["a of 2", "b of 2"]).await;
+    stop.send(true).unwrap();
+    b.await.unwrap().unwrap();
+    let (_stop, b) = m.join("b", Some("2"));
+    assert_eq!(m.wait_for(&["b of 2"]).await, 0, "others noticed it");
+    // Two at the same time: the second one stays.
+    let (_stop, _b) = m.join("b", Some("2"));
+    m.wait_for(&["b of 2"]).await;
+    let e = b.await.unwrap().unwrap_err();
+    assert_eq!(e.code(), Some(ResponseError::FencedInstanceId));
+}

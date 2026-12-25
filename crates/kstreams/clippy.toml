@@ -1,0 +1,7 @@
+# The rules of the simulation (V-10): time, threads and chance come from the world.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "tokio::time::Instant can be simulated" },
+    { path = "std::time::SystemTime::now", reason = "ask the world" },
+    { path = "std::thread::spawn", reason = "ask the world" },
+    { path = "std::thread::sleep", reason = "tokio::time::sleep can be simulated" },
+]

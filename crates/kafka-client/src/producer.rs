@@ -19,7 +19,7 @@ use kafka_protocol::messages::{
     InitProducerIdRequest, ProduceRequest, ProducerId, TransactionalId, TxnOffsetCommitRequest,
 };
 
-use crate::client::{Client, Coordinator, Lane, request, retry, str_bytes, topic_name};
+use crate::client::{Client, Coordinator, Lane, answer, request, retry, str_bytes, topic_name};
 use crate::compression::KafkaCompression;
 use crate::error::check;
 use crate::records::{BatchBuilder, Stamp};
@@ -172,6 +172,9 @@ impl Producer {
             while self.inflight.len() >= MAX_INFLIGHT {
                 self.inflight.next().await.transpose()?;
             }
+            // Whatever goes wrong: the leader may be another one now (K-10).
+            let (client, names) = (self.client.clone(), Vec::from_iter(topics.keys().cloned()));
+            let forget = move |_: &Error| names.iter().for_each(|t| client.forget_leaders(t));
             let topics = topics
                 .into_iter()
                 .map(|(t, parts)| {
@@ -190,19 +193,21 @@ impl Producer {
                 .with_timeout_ms(PRODUCE_TIMEOUT.as_millis() as i32)
                 .with_topic_data(topics);
             // Sent here and not in the future, so that batches of a partition stay in order.
-            let reply = self
-                .client
-                .conn(leader, Lane::Produce)
-                .await?
-                .send(&req, 9)?;
+            let sent = async {
+                let conn = self.client.conn(leader, Lane::Produce).await?;
+                let reply = conn.send(&req, 9)?;
+                Ok((conn, reply))
+            };
+            let (conn, reply) = sent.await.inspect_err(&forget)?;
             self.inflight.push(Box::pin(async move {
-                let resp = tokio::time::timeout(PRODUCE_TIMEOUT, reply.recv())
-                    .await
-                    .map_err(|_| Error::Timeout("Produce"))??;
-                for p in resp.responses.iter().flat_map(|t| &t.partition_responses) {
-                    check("Produce", p.error_code)?;
-                }
-                Ok(())
+                let result = async {
+                    let resp = answer(&conn, reply, PRODUCE_TIMEOUT).await?;
+                    for p in resp.responses.iter().flat_map(|t| &t.partition_responses) {
+                        check("Produce", p.error_code)?;
+                    }
+                    Ok(())
+                };
+                result.await.inspect_err(forget)
             }));
         }
         Ok(())

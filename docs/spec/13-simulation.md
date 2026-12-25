@@ -1,0 +1,82 @@
+# 13 Simulation
+
+The rules about *why* and *what for* are in [12](12-correctness.md). This is how the simulated world behaves. It
+is in `crates/simulation`.
+
+## One world
+
+**D-1** (done) A run is one tokio runtime with one thread and simulated time. When nobody has anything to do,
+time jumps to the next timer. All randomness comes from one generator per run.
+Checked by `sim.rs::the_same_seed_does_the_same`.
+
+**D-2** (done) An **instance** is a complete `App` with a **host** of its own. All its connections and all its
+object storage go through the host.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
+
+| The host | Effect |
+|---|---|
+| crashes | Nothing gets in or out any more, for good. Requests that are on their way may or may not have an effect. Connections break at once, or are silent as after a power failure |
+| hangs | Nothing gets in or out for some time, then everything goes on |
+| is cut off | The same, but only between it and some brokers |
+
+*Why not stop its tasks:* what a dead instance still computes cannot be seen from outside. Cutting it off has
+the same effect, and needs no way to find all of its tasks.
+
+## Kafka
+
+Three brokers. The client speaks the real protocol with them, on connections that have a delay and keep their
+order. Records are stored as the bytes that the producer has sent.
+
+**D-3** (done) Partitions have a leader each, coordinators are on some broker, and both can move at any time.
+Requests to the wrong broker get the error that Kafka gives. What was acknowledged is never lost, as with
+`acks=all`.
+Checked by `conformance.rs::a_moved_leader_is_found_again`.
+
+**D-4** (done) **Transactions** have the steps of the real ones, because what happens between them matters:
+
+- `EndTxn` is answered when the decision is made. The markers reach each partition and the group later, one by
+  one, in any order. Until then, readers do not get the records, and `OffsetFetch` with `require_stable` asks to
+  try again.
+- `InitProducerId` for an ID with an open transaction aborts that one first, and fences its producer with a new
+  epoch.
+- A transaction that takes too long is aborted by the coordinator.
+- Partitions check the epoch and the sequence numbers of each batch.
+
+Checked by `conformance.rs::simulated_kafka`.
+
+**D-5** (done) **Groups** follow the classic protocol: joining with a member ID, one member that assigns, static
+members that come back without a rebalance, sessions that expire.
+Checked by `conformance.rs::simulated_kafka`.
+
+**D-6** (done) What the client does not use is not there, and leads to an error in the simulation instead of a
+guess.
+No test: `Cluster::fail` ends the run.
+
+**D-7** (done) The test suite for V-13 is in `crates/simulation/src/conformance.rs`. It runs in the simulation
+with every `cargo test`, and against a real broker with `--ignored`.
+Checked by `conformance.rs::simulated_kafka`, `conformance.rs::real_kafka`.
+
+## Object storage
+
+**D-8** (done) All instances share one store in memory. Every request takes some time, sometimes a lot. It can
+fail before it has an effect, or after it.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
+
+## Runs
+
+**D-9** (done) A run has a topology, input, instances and faults, all from its seed. It has two phases:
+
+1. Input arrives while faults happen.
+2. The faults end, crashed instances come back, and all input has to be processed within ten simulated minutes
+   (V-17).
+
+Checked by `sim.rs::output_is_correct_after_any_faults`.
+
+**D-10** (done) Then the committed output is compared with a reference (V-15). Only what does not depend on
+timing can be compared as it is, so topologies are built from operators for which that is known: totals per key,
+and streams whose records do not depend on their order.
+Checked by `sim.rs::output_is_correct_without_faults`.
+
+**D-11** (done) Known bugs for V-20 are in the code of the library, behind the feature `simulation` of the
+`kstreams` crate. Without the feature, they cannot be switched on.
+Checked by `sim.rs::dropping_entries_too_early_is_found`.

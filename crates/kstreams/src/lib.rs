@@ -71,6 +71,9 @@
 //!   sends the records through a topic, so that all records of a key end up in the same task.
 //! - **Topics have types.** Reading or writing a topic with other types does not compile.
 
+// The order of a hash map is different in each run, so nothing may depend on it (V-10).
+#![warn(clippy::iter_over_hash_type)]
+
 // So that the derives work inside of this crate too.
 extern crate self as kstreams;
 
@@ -91,6 +94,7 @@ pub mod testing;
 mod topic;
 mod topology;
 mod value;
+mod world;
 
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use key::{Key, KeySchema};
@@ -113,6 +117,7 @@ pub mod runtime {
     pub use crate::store::{Cache, Slot, StateStore};
     pub use crate::task::{CustomTask, failpoint};
     pub use crate::topology::{NewCustom, NewProcessor, Processor, StoreInfo, SubTopology, Work};
+    pub use crate::world::{Bug, World};
     pub use kafka_client::records::Record as RawRecord;
 }
 

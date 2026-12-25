@@ -15,6 +15,13 @@ Checked by `crash.rs::at_random`.
 same `instance_id` gets its tasks right away.
 No test: the crash tests use it, but do not measure the time.
 
+**R-12** (done) If a second process starts with the same `instance_id`, the first one ends with an error.
+Checked by `conformance.rs::static_members_come_back_without_a_rebalance`, and by the simulation: an instance
+hangs, is replaced, and wakes up again.
+
+*Why:* both used to take the ID from each other forever, and their tasks never got anything done. The simulator
+found it (seed 110).
+
 **R-5** (planned) If the number of partitions of a source has changed, the application does not start, because
 keys would be in the wrong tasks. The error explains the way out. Moving state to a new number of partitions is
 a command (R-9).

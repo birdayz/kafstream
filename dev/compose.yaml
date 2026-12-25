@@ -1,5 +1,5 @@
 # Local stack for development and tests. Everything listens on 127.0.0.1 only.
-#   Kafka API 19092, S3 19000 (console 19001), Lakekeeper 18181
+#   Kafka API 19092 (or KAFKA_PORT), S3 19000 (console 19001), Lakekeeper 18181
 name: kstreams-dev
 
 x-host: &host
@@ -16,8 +16,8 @@ services:
       - --memory=4G
       - --default-log-level=warn
       - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:19092
-    ports: ["127.0.0.1:19092:19092"]
+      - --advertise-kafka-addr=internal://redpanda:9092,external://127.0.0.1:${KAFKA_PORT:-19092}
+    ports: ["127.0.0.1:${KAFKA_PORT:-19092}:19092"]
 
   s3:
     <<: *host

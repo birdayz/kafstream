@@ -37,3 +37,14 @@ checkpoint.
 **K-9** (done) No code from the parts of mimir-rs that come from Grafana Mimir, because those are AGPL. Code
 from franz-go is marked, and its license is included.
 Checked by `LICENSE-franz-go`.
+
+**K-10** (done) After any error of a partition, the client asks for its leader again. A leader that moves, or a
+broker that goes away, costs a task one restart.
+Checked by `conformance.rs::a_moved_leader_is_found_again`.
+
+*Why it is a rule:* the producer once kept the old leader, and its task restarted forever. The simulator found
+it (seed 37).
+
+**K-11** (done) A connection on which an answer does not come in time is closed. If there is an open connection
+to another broker, metadata comes from there.
+Checked by `conformance.rs::a_silent_connection_is_closed`.

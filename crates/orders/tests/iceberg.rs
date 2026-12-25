@@ -73,7 +73,8 @@ fn upserts_survive_crashes() {
             // Every tenth commit is applied.
             let after = if step == "applied" { 1 } else { 1 + round };
             let status = t
-                .run("run", "15")
+                // Usually it crashes long before that.
+                .run("run", "45")
                 .args(["--instance", "a"])
                 .env("KSTREAMS_CRASH", format!("iceberg-{step}:{after}"))
                 .stderr(Stdio::null())

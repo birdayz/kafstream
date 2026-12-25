@@ -1,6 +1,6 @@
 //! Fetches many partitions with few requests and hands each partition its own stream.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,7 +169,7 @@ async fn run(
     mut commands: mpsc::UnboundedReceiver<Command>,
     wake: Arc<Notify>,
 ) {
-    let mut parts: HashMap<Key, Part> = HashMap::new();
+    let mut parts: BTreeMap<Key, Part> = BTreeMap::new();
     let mut busy: HashSet<(i32, u8)> = HashSet::new();
     let mut fetches: FuturesUnordered<BoxFuture<'static, Done>> = FuturesUnordered::new();
     let mut tick = 0;
@@ -207,7 +207,7 @@ async fn run(
 async fn start_fetches(
     client: &Client,
     config: &FetchConfig,
-    parts: &mut HashMap<Key, Part>,
+    parts: &mut BTreeMap<Key, Part>,
     busy: &mut HashSet<(i32, u8)>,
     fetches: &mut FuturesUnordered<BoxFuture<'static, Done>>,
 ) -> Option<Instant> {
@@ -292,12 +292,12 @@ async fn start_fetches(
 async fn finish(
     client: &Client,
     config: &FetchConfig,
-    parts: &mut HashMap<Key, Part>,
+    parts: &mut BTreeMap<Key, Part>,
     done: Done,
     tick: u64,
 ) {
     let mut data: HashMap<Key, PartitionData> = HashMap::new();
-    let mut stale: HashSet<Arc<str>> = HashSet::new();
+    let mut stale: BTreeSet<Arc<str>> = BTreeSet::new();
     match done.result {
         Ok(resp) => {
             for t in resp.responses {

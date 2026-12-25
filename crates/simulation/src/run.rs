@@ -1,0 +1,428 @@
+//! One run: an application, its instances, input and faults, all from one seed.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use kstreams::runtime::{Bug, World, partition_for};
+use kstreams::{App, Config};
+use slatedb::object_store::memory::InMemory;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::app::{INPUTS, Shape};
+use crate::host::Health;
+use crate::kafka::BROKERS;
+use crate::network::Wire;
+use crate::objects::Storage;
+use crate::{Cluster, Host, Sim};
+
+/// All input has to be processed so long after the faults have ended.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+pub const BUGS: [Bug; 4] = [
+    Bug::ProducerFirst,
+    Bug::CommitBeforeStage,
+    Bug::ReadUncommitted,
+    Bug::EvictEarly,
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub bug: Option<Bug>,
+    pub without_faults: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// Number of steps, and their hash.
+    pub trace: (u64, u64),
+    pub simulated: Duration,
+    pub records: usize,
+    pub shape: String,
+}
+
+thread_local! {
+    static PANICS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Panics become errors of a task, and it would start again as if nothing had happened.
+pub fn catch_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICS.with_borrow_mut(|p| p.push(info.to_string()));
+            before(info);
+        }));
+    });
+}
+
+pub fn run(seed: u64, options: &Options) -> Result<Report> {
+    catch_panics();
+    PANICS.with_borrow_mut(Vec::clear);
+    // Some libraries use the generator of the thread.
+    fastrand::seed(seed);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_be_bytes()))
+        .build()?;
+    let result = runtime.block_on(simulate(seed, options));
+    runtime.shutdown_background();
+    let panics = PANICS.with_borrow_mut(std::mem::take);
+    ensure!(panics.is_empty(), "something has panicked: {}", panics[0]);
+    result
+}
+
+struct Runner {
+    sim: Arc<Sim>,
+    cluster: Arc<Cluster>,
+    objects: Arc<InMemory>,
+    shape: Shape,
+    config: Config,
+    bug: Option<Bug>,
+    /// For new slots.
+    slots: AtomicUsize,
+}
+
+struct Instance {
+    /// Stays the same when it is started again, like its instance ID.
+    slot: usize,
+    /// There is another one in its place. If it ends, nobody starts it again.
+    replaced: Arc<AtomicBool>,
+    host: Arc<Host>,
+    stop: watch::Sender<bool>,
+    run: JoinHandle<()>,
+}
+
+impl Runner {
+    fn start(&self, slot: usize) -> Instance {
+        let (n, seed) = {
+            let mut dice = self.sim.dice();
+            (dice.u32(..), dice.u64(..))
+        };
+        let host = Arc::new(Host::new(format!("host-{slot}-{:04x}", n & 0xffff)));
+        let wire = Wire {
+            sim: self.sim.clone(),
+            host: host.clone(),
+            cluster: self.cluster.clone(),
+        };
+        let world = World::simulated(Arc::new(wire), self.sim.clock(), seed).with_bug(self.bug);
+        let storage = Storage {
+            sim: self.sim.clone(),
+            host: host.clone(),
+            shared: self.objects.clone(),
+        };
+        let mut config = self.config.clone();
+        if config.instance_id.is_some() {
+            config.instance_id = Some(format!("instance-{slot}"));
+        }
+        let (stop, mut stopped) = watch::channel(false);
+        let replaced = Arc::new(AtomicBool::new(false));
+        let gone = replaced.clone();
+        let (sim, name, shape) = (self.sim.clone(), host.name.clone(), self.shape.clone());
+        self.sim.log(format_args!("{name}: starts"));
+        let run = tokio::spawn(async move {
+            while !*stopped.borrow() && !gone.load(Relaxed) {
+                let app = App::new(shape.topology(), config.clone())
+                    .world(world.clone())
+                    .object_store(Arc::new(storage.clone()));
+                let mut until = stopped.clone();
+                let stop = async move { drop(until.wait_for(|s| *s).await) };
+                match app.run_until(stop).await {
+                    Ok(()) => sim.log(format_args!("{name}: has stopped")),
+                    Err(e) => sim.log(format_args!("{name}: ends with {e:#}")),
+                }
+                // Like a service manager.
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(1), stopped.wait_for(|s| *s)).await;
+            }
+        });
+        Instance {
+            slot,
+            replaced,
+            host,
+            stop,
+            run,
+        }
+    }
+
+    /// Something happens to one of the instances, or to Kafka.
+    async fn fault(&self, instances: &mut Vec<Instance>) {
+        let (what, i, seconds, broker) = {
+            let mut dice = self.sim.dice();
+            let broker = dice.i32(0..BROKERS);
+            (
+                dice.u8(..12),
+                dice.usize(..instances.len()),
+                dice.f64(),
+                broker,
+            )
+        };
+        let host = instances[i].host.clone();
+        let name = &host.name;
+        match what {
+            0..=3 => {
+                let health = if what < 2 {
+                    Health::Killed
+                } else {
+                    Health::PoweredOff
+                };
+                self.sim.log(format_args!("{name}: {health:?}"));
+                host.set(health);
+                instances[i].run.abort();
+                let slot = instances[i].slot;
+                tokio::time::sleep(Duration::from_secs_f64(seconds * 3.0)).await;
+                instances[i] = self.start(slot);
+            }
+            4..=5 => {
+                let pause = Duration::from_secs_f64(seconds * seconds * 30.0);
+                self.sim.log(format_args!("{name}: hangs for {pause:?}"));
+                host.set(Health::Hanging);
+                let sim = self.sim.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(pause).await;
+                    if host.health() == Health::Hanging {
+                        host.set(Health::Up);
+                        sim.log(format_args!("{}: goes on", host.name));
+                    }
+                });
+            }
+            6 => {
+                self.sim.log(format_args!("{name}: cannot reach {broker}"));
+                host.cut(broker);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs_f64(seconds * 20.0)).await;
+                    host.mend();
+                });
+            }
+            7 => {
+                self.sim.log(format_args!("{name}: is asked to stop"));
+                let _ = instances[i].stop.send(true);
+                let slot = instances[i].slot;
+                if seconds < 0.5 {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), &mut instances[i].run).await;
+                }
+                // The old one may still be there.
+                instances[i] = self.start(slot);
+            }
+            8 => self.cluster.move_leaders(),
+            9 => {
+                self.cluster.stop_broker(broker);
+                let cluster = self.cluster.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs_f64(seconds * 5.0)).await;
+                    cluster.start_brokers();
+                });
+            }
+            10 => {
+                // Somebody thinks that it is gone, but it wakes up again.
+                let pause = Duration::from_secs_f64(seconds * 30.0);
+                self.sim
+                    .log(format_args!("{name}: is replaced, and hangs for {pause:?}"));
+                host.set(Health::Hanging);
+                instances[i].replaced.store(true, Relaxed);
+                instances[i] = self.start(instances[i].slot);
+                let sim = self.sim.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(pause).await;
+                    host.set(Health::Up);
+                    sim.log(format_args!("{}: goes on", host.name));
+                });
+            }
+            _ if instances.len() < 4 => {
+                let slot = self.slots.fetch_add(1, Relaxed);
+                instances.push(self.start(slot));
+            }
+            _ => {
+                let gone = instances.remove(i);
+                self.sim.log(format_args!("{name}: leaves for good"));
+                let _ = gone.stop.send(true);
+            }
+        }
+    }
+
+    /// Records that are committed in the input of a task, but not processed.
+    fn unprocessed(&self) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        for topic in self.shape.sources() {
+            for p in 0..self.cluster.partitions(&topic) {
+                let (committed, end) = self.cluster.progress("app", &topic, p);
+                let at = committed.map_or(0, |c| c.0);
+                let left = self.cluster.read(&topic, p)?;
+                let left = left.iter().filter(|r| r.offset >= at).count();
+                if left > 0 {
+                    all.push(format!("{topic}/{p}: {left} records from {at} to {end}"));
+                }
+            }
+        }
+        if !self.cluster.is_settled() {
+            all.push("open transactions".into());
+        }
+        Ok(all)
+    }
+}
+
+async fn simulate(seed: u64, options: &Options) -> Result<Report> {
+    let sim = Sim::new(seed);
+    if options.without_faults {
+        sim.calm();
+    }
+    let cluster = Cluster::start(sim.clone());
+    let shape = Shape::random(&mut sim.dice());
+    let (partitions, records, seconds, instances, config) = {
+        let mut dice = sim.dice();
+        let mut config = Config::new(Cluster::address(), "unused");
+        config.checkpoint_interval = Duration::from_millis(dice.u64(20..1500));
+        config.apply_every = dice.u64(1..6);
+        if dice.bool() {
+            config.cached_entries = dice.usize(1..8);
+        }
+        if dice.bool() {
+            config.preloaded_entries = dice.usize(0..8);
+        }
+        config.parallel_loads = dice.usize(1..8);
+        config.session_timeout = Duration::from_millis(dice.u64(2000..10_000));
+        config.transaction_timeout = Duration::from_millis(dice.u64(3000..60_000));
+        // Replaced for each instance.
+        config.instance_id = dice.bool().then(String::new);
+        (
+            dice.i32(1..5),
+            dice.usize(1..600),
+            dice.f64() * 40.0 + 1.0,
+            dice.usize(1..4),
+            config,
+        )
+    };
+    let about = format!(
+        "{shape:?}, {partitions} partitions, {records} records in {seconds:.0} s, {instances} instances, \
+         checkpoints every {:?}",
+        config.checkpoint_interval
+    );
+    sim.log(format_args!("{about}"));
+    for topic in &INPUTS[..shape.inputs] {
+        cluster.create_topic(topic, partitions);
+    }
+    let runner = Runner {
+        sim: sim.clone(),
+        cluster: cluster.clone(),
+        objects: Arc::default(),
+        shape: shape.clone(),
+        config,
+        bug: options.bug,
+        slots: AtomicUsize::new(instances),
+    };
+
+    let mut input = Vec::new();
+    let write = async {
+        let pause = Duration::from_secs_f64(seconds / records as f64);
+        while input.len() < records {
+            tokio::time::sleep(sim.delay(pause)).await;
+            let mut dice = sim.dice();
+            let topic = dice.usize(..shape.inputs);
+            let (key, value) = (format!("k{}", dice.u8(..12)), dice.u64(..10_000));
+            drop(dice);
+            let partition = partition_for(key.as_bytes(), partitions as usize) as i32;
+            let bytes = value.to_be_bytes();
+            let (topic_name, now) = (INPUTS[topic], sim.now_ms());
+            cluster.append(
+                topic_name,
+                partition,
+                now,
+                Some(key.as_bytes()),
+                Some(&bytes),
+            );
+            input.push((topic, key, value));
+        }
+    };
+    let mut running: Vec<_> = (0..instances).map(|slot| runner.start(slot)).collect();
+    let chaos = async {
+        if options.without_faults {
+            return std::future::pending().await;
+        }
+        loop {
+            let pause = Duration::from_millis(sim.dice().u64(10..4000));
+            tokio::time::sleep(pause).await;
+            runner.fault(&mut running).await;
+        }
+    };
+    tokio::select! {
+        () = write => {}
+        () = chaos => {}
+    }
+
+    sim.log(format_args!("no more faults"));
+    sim.calm();
+    cluster.start_brokers();
+    if running.is_empty() {
+        running.push(runner.start(0));
+    }
+    for i in &mut running {
+        i.host.mend();
+        if *i.stop.borrow() {
+            // The faults have ended before it was started again.
+            *i = runner.start(i.slot);
+        }
+        match i.host.health() {
+            Health::Up => {}
+            Health::Hanging => i.host.set(Health::Up),
+            Health::Killed | Health::PoweredOff => *i = runner.start(i.slot),
+        }
+    }
+    let calm = Instant::now();
+    loop {
+        let left = runner.unprocessed()?;
+        if left.is_empty() {
+            break;
+        }
+        if calm.elapsed() > PATIENCE {
+            bail!("not done after {PATIENCE:?}: {}; {about}", left.join(", "));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Nothing more may come.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let failures = sim.failures();
+    ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
+    let read = |topic: &str| {
+        let parts = 0..cluster.partitions(topic);
+        let all: Result<Vec<_>> = parts.map(|p| cluster.read(topic, p)).collect();
+        Ok(all?.concat())
+    };
+    shape.check(&input, read).with_context(|| about.clone())?;
+    Ok(Report {
+        trace: sim.trace(),
+        simulated: sim.elapsed(),
+        records: input.len(),
+        shape: about,
+    })
+}
+
+/// Runs seeds on many threads until one fails, and returns the first failure.
+pub fn find_failure(seeds: Range<u64>, options: &Options) -> Option<(u64, anyhow::Error)> {
+    let next = AtomicU64::new(seeds.start);
+    let found = Mutex::new(None);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while found.lock().expect("no panics here").is_none() {
+                    let seed = next.fetch_add(1, Relaxed);
+                    if seed >= seeds.end {
+                        return;
+                    }
+                    if let Err(e) = run(seed, options) {
+                        *found.lock().expect("no panics here") = Some((seed, e));
+                    }
+                }
+            });
+        }
+    });
+    found.into_inner().expect("no panics here")
+}

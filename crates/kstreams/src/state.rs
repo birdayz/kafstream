@@ -30,6 +30,7 @@ use tokio::runtime::Handle;
 use crate::registry::Registry;
 use crate::store::StateStore;
 use crate::topology::StoreInfo;
+use crate::world::World;
 use crate::{Result, Value};
 
 pub use crate::registry::OpenStores;
@@ -164,6 +165,7 @@ pub struct DbOptions {
     pub background: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_id: u64,
+    pub world: World,
 }
 
 #[derive(Clone)]
@@ -186,10 +188,15 @@ impl TaskDb {
             compactor_options: None,
             ..Default::default()
         };
+        let world = options.world;
         let compactor = CompactorBuilder::new(path, store.clone())
             .with_options(CompactorOptions::default())
+            .with_system_clock(world.clock.clone())
+            .with_seed(world.seed())
             .with_runtime(options.background.clone());
         let db = Db::builder(path, store)
+            .with_system_clock(world.clock.clone())
+            .with_seed(world.seed())
             .with_settings(settings)
             .with_compactor_builder(compactor)
             .with_gc_runtime(options.background)
@@ -533,6 +540,7 @@ mod tests {
             background: Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
+            world: World::real(),
         };
         TaskDb::open("db", store.clone(), options).await.unwrap()
     }

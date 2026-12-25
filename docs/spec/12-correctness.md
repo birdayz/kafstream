@@ -81,17 +81,20 @@ run, step by step.** A bug that comes up once in a million runs can be repeated 
 
 ### Architecture
 
-**V-10** (planned) Code gets everything that is not a pure function through a **world**: time, randomness, tasks
+**V-10** (done) Code gets everything that is not a pure function through a **world**: time, randomness, tasks
 and threads, connections and object storage. In production, that is the operating system. `clippy` rejects code
 that takes a shortcut, such as `Instant::now`, `thread::spawn`, or hash maps with a random order.
+No test: `clippy.toml` in both crates, and the lint `iter_over_hash_type`.
 
-**V-11** (planned) This costs nothing that can be measured in production. The world is asked per chunk of
+**V-11** (done) This costs nothing that can be measured in production. The world is asked per chunk of
 records, never per record.
+No test: 8M records took the same number of instructions before and after.
 
-**V-12** (planned) As much as possible is the real code: our tasks, our Kafka client with the real protocol on
+**V-12** (done) As much as possible is the real code: our tasks, our Kafka client with the real protocol on
 simulated connections, and SlateDB. Only what is on the other side of a connection is simulated.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**V-13** (planned) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves
+**V-13** (building) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves
 like them where it matters, and V-A1 to V-A3 are tested on the real ones. The same goes for object storage and
 the catalog.
 
@@ -100,7 +103,7 @@ It only needs what our client uses.
 
 ### Faults
 
-**V-14** (planned) All of these happen, alone and together:
+**V-14** (building) All of these happen, alone and together:
 
 - Instances crash at any point where they wait, hang for any time and continue, start again, and are joined by
   others.
@@ -111,38 +114,44 @@ It only needs what our client uses.
 - Clocks of instances differ, and jump.
 - Input is late, out of order, malformed, without keys, or from the future.
 
+Not there yet: clocks that differ, strange input, and the catalog.
+
 ### What is checked
 
-**V-15** (planned) The committed output, the state and all tables are what a simple reference computes from the
+**V-15** (building) The committed output, the state and all tables are what a simple reference computes from the
 same input: one loop, no tasks, no crashes. Time, lateness and closing of windows are checked against the time
 that the tasks have committed.
 
 **V-16** (planned) Invariants are checked during the run, not only at the end: whatever a reader sees at any
 moment is a state that was committed.
 
-**V-17** (planned) When the faults end, everything is processed within a bounded simulated time. So nothing
-hangs.
+**V-17** (done) When the faults end, everything is processed within a bounded simulated time. So nothing hangs.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
 
 **V-18** (planned) Tasks record the steps of their protocols, with the names of the Lean model. A checker that
 is compiled from the model accepts every recorded run, or shows the first step that the model does not allow.
 This connects the proofs to the code.
 
-**V-19** (planned) Topologies, data and settings are random too, within what is supported. So combinations come
+**V-19** (building) Topologies, data and settings are random too, within what is supported. So combinations come
 up that nobody has thought of, such as a session window behind a join with a cache of three entries.
 
-**V-20** (planned) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6)
-or the wrong question about the end of a partition (T-4). The simulation has to find each of them.
+**V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
+later the wrong question about the end of a partition (T-4). The simulation has to find each of them.
+Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
+`sim.rs::dropping_entries_too_early_is_found`, `sim.rs::taking_over_in_the_wrong_order_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.
 
 ### Using it
 
-**V-22** (planned) `cargo test -p simulation` runs 1,000 seeds, in a few minutes. `dev/simulate.sh` goes on
-until it finds something. A failure prints the seed, and the shortest list of faults that still causes it.
+**V-22** (building) `cargo test -p simulation` runs some hundred seeds, in a minute or two. `dev/simulate.sh`
+runs as many as you like, with new ones each time. A failure prints the seed. Not there yet: the shortest list
+of faults that still causes it.
 
-**V-23** (planned) Each seed runs twice from time to time, and both runs have to be the same, step by step.
+**V-23** (done) Each seed runs twice from time to time, and both runs have to be the same, step by step.
 Otherwise something bypasses the world, and that is a bug too.
+Checked by `sim.rs::the_same_seed_does_the_same`.
 
 **V-24** (planned) Users can do this as well: `kstreams::simulation` runs *their* topology with faults, and
 compares it with `TestDriver`.
@@ -152,8 +161,9 @@ repeat it, and what happens if the process dies at each point where it waits? Th
 and `bruh review` uses it on its own.
 No test: `review.plan` lists it.
 
-**V-26** (building) Until the simulation exists, new code is written for it: `tokio::time` instead of the clock
-of the operating system, no threads of its own, no order that chance decides, and decisions apart from effects.
+**V-26** (done) New code is written for the simulation: `tokio::time` instead of the clock of the operating
+system, no threads of its own, no order that chance decides, and decisions apart from effects.
+No test: `clippy` and reviews.
 
 ### What it does not find
 

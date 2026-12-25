@@ -38,13 +38,14 @@ pub trait Assignor: Send + 'static {
     fn assigned(&mut self, assignment: Option<Bytes>);
 }
 
-/// Stays in the group until `stop` becomes true, then leaves it.
+/// Stays in the group until `stop` becomes true, then leaves it. Ends with an error if somebody else has joined
+/// with the same [`GroupConfig::instance_id`]: taking it back would go on forever.
 pub async fn run(
     client: Client,
     config: GroupConfig,
     mut assignor: impl Assignor,
     mut stop: watch::Receiver<bool>,
-) {
+) -> Result<()> {
     let mut member_id = String::new();
     let mut stopped = std::pin::pin!(async move {
         // An error means that the sender is gone, which is a stop as well.
@@ -58,7 +59,11 @@ pub async fn run(
         };
         match error.code() {
             Some(ResponseError::RebalanceInProgress | ResponseError::MemberIdRequired) => continue,
-            Some(ResponseError::UnknownMemberId | ResponseError::FencedInstanceId) => {
+            Some(ResponseError::FencedInstanceId) => {
+                assignor.assigned(None);
+                return Err(error);
+            }
+            Some(ResponseError::UnknownMemberId) => {
                 member_id.clear();
                 assignor.assigned(None);
             }
@@ -81,6 +86,7 @@ pub async fn run(
             tracing::debug!("leaving group {} failed: {e}", config.group);
         }
     }
+    Ok(())
 }
 
 async fn send<R: Request>(
