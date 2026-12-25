@@ -6,7 +6,6 @@ use std::time::Duration;
 use kafka_client::Client;
 use kafka_client::client::{LATEST, Lane};
 use kafka_client::compression::KafkaCompression;
-use kafka_client::network::Tcp;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use simulation::conformance::{Env, all};
@@ -41,17 +40,43 @@ fn simulated_kafka() {
     }
 }
 
-/// `. dev/env.sh`, then run with `--ignored`.
-#[tokio::test]
-#[ignore = "needs a broker"]
-async fn real_kafka() {
-    let run = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
-    let env = Env {
-        network: Arc::new(Tcp),
-        brokers: std::env::var("KAFKA_BROKERS").unwrap_or("127.0.0.1:19092".into()),
-        run: run.to_string(),
-    };
-    all(env).await;
+/// Against real brokers in containers: run with `--features containers`.
+#[cfg(feature = "containers")]
+mod real {
+    use kafka_client::network::Tcp;
+    use redpanda::redpanda::{Redpanda, RedpandaAsyncExt};
+    use testcontainers_modules::kafka::apache::{KAFKA_PORT, Kafka};
+    use testcontainers_modules::testcontainers::ImageExt;
+    use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
+    use super::*;
+
+    async fn check(brokers: String) {
+        let env = Env {
+            network: Arc::new(Tcp),
+            brokers,
+            run: "real".into(),
+        };
+        all(env).await;
+    }
+
+    #[tokio::test]
+    async fn redpanda() {
+        let broker = Redpanda::default().start().await.unwrap();
+        check(broker.bootstrap_servers().await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn apache_kafka() {
+        // It has one broker, and the defaults are for three.
+        let broker = Kafka::default()
+            .with_tag("4.1.1")
+            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+            .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
+        let broker = broker.start().await.unwrap();
+        let port = broker.get_host_port_ipv4(KAFKA_PORT).await.unwrap();
+        check(format!("127.0.0.1:{port}")).await;
+    }
 }
 
 fn simulated<F: Future<Output = ()>>(

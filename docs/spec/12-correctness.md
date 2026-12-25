@@ -86,17 +86,18 @@ and threads, connections and object storage. In production, that is the operatin
 that takes a shortcut, such as `Instant::now`, `thread::spawn`, or hash maps with a random order.
 No test: `clippy.toml` in both crates, and the lint `iter_over_hash_type`.
 
-**V-11** (done) This costs nothing that can be measured in production. The world is asked per chunk of
-records, never per record.
+**V-11** (done) This costs nothing that can be measured in production. The world is asked per chunk of records,
+never per record.
 No test: 8M records took the same number of instructions before and after.
 
 **V-12** (done) As much as possible is the real code: our tasks, our Kafka client with the real protocol on
 simulated connections, and SlateDB. Only what is on the other side of a connection is simulated.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**V-13** (building) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves
-like them where it matters, and V-A1 to V-A3 are tested on the real ones. The same goes for object storage and
-the catalog.
+**V-13** (done) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves like
+them where it matters, and V-A1 to V-A3 are tested on the real ones. The same goes for object storage (V-A5),
+and later for the catalog.
+Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
 
 *Why our own simulated Kafka:* there is none that can do transactions, groups and faults inside of a simulation.
 It only needs what our client uses.

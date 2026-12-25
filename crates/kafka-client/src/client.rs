@@ -422,14 +422,11 @@ impl Client {
                 r => r?,
             }
         }
-        // Leaders are elected in the background.
-        retry(|| async {
-            for p in 0..partitions {
-                self.leader(topic, p).await?;
-            }
-            Ok(())
-        })
-        .await
+        // Leaders are elected in the background, and Kafka names them before they accept anything (K-12).
+        for p in 0..partitions {
+            self.list_offset(topic, p, LATEST, false).await?;
+        }
+        Ok(())
     }
 
     pub async fn delete_topic(&self, topic: &str) -> Result<()> {

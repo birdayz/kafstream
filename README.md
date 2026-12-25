@@ -56,6 +56,7 @@ assert_eq!(app.received(TOTALS), [("alice".into(), Totals { orders: 1, cents: 50
 | `kstreams-iceberg` | Iceberg sink: appends every change, or keeps one row per key |
 | `kstreams-cli` | The `kstreams` command, which looks into applications and their state |
 | `orders` | Example application, load generator and checker |
+| `simulation` | Runs whole applications with faults in simulated time, repeatable from a seed. `dev/simulate.sh` runs many |
 | `testcontainers-redpanda` | Redpanda module for testcontainers, for tests. To be moved to `testcontainers-modules` |
 
 ## Try it
@@ -75,7 +76,8 @@ kstreams scan order-totals customers --top amount_cents
 uv run --with duckdb dev/iceberg-check.py shop.totals --upsert
 ```
 
-Tests: `cargo test`. With the stack running, `cargo test --release -- --ignored --test-threads 1` also runs
+Tests: `cargo test`. With Docker, `cargo test -p simulation --features containers` checks what we expect from Kafka
+against Redpanda and Apache Kafka. With the stack running, `cargo test --release -- --ignored --test-threads 1` also runs
 those that kill instances, for about seven minutes. The proofs: `cd proofs && lake build`.
 
 ## License

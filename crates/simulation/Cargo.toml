@@ -6,7 +6,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Tests against real brokers, which need Docker.
+containers = ["dep:redpanda", "dep:testcontainers-modules"]
+
 [dependencies]
+redpanda = { package = "testcontainers-redpanda", path = "../testcontainers-redpanda", features = ["redpanda"], optional = true }
+testcontainers-modules = { version = "0.16", features = ["kafka"], optional = true }
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"

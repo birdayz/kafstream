@@ -5063,6 +5063,8 @@ dependencies = [
  "kstreams",
  "slatedb",
  "slatedb-common",
+ "testcontainers-modules",
+ "testcontainers-redpanda",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5414,6 +5416,15 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "testcontainers-modules"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad8f9f4f715e5fdcaf2ddac14ddfd7bec7821abe39def2c39305dd86a143d841"
+dependencies = [
+ "testcontainers",
 ]
 
 [[package]]

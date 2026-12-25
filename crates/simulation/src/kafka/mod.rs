@@ -459,6 +459,13 @@ impl Cluster {
                 return result.with_error_code(E::TopicAlreadyExists.code());
             }
             self.create_topic(&t.name.0, t.num_partitions);
+            // Metadata has the leaders before they know it themselves.
+            let mut state = self.state();
+            for p in state.topics.get_mut(&*t.name.0).into_iter().flatten() {
+                let wait = self.sim.delay(Duration::from_millis(50));
+                p.ready_at = Some(Instant::now() + wait);
+            }
+            drop(state);
             self.log(format_args!(
                 "creates {} with {} partitions",
                 &*t.name.0, t.num_partitions
@@ -478,7 +485,7 @@ impl Cluster {
                     ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
                 parts.push(match state.partition(&t.name.0, p.partition_index) {
                     None => answer.with_error_code(E::UnknownTopicOrPartition.code()),
-                    Some(log) if log.leader != broker => {
+                    Some(log) if !log.is_led_by(broker) => {
                         answer.with_error_code(E::NotLeaderOrFollower.code())
                     }
                     Some(log) => answer.with_offset(match (p.timestamp, req.isolation_level) {
@@ -513,7 +520,7 @@ impl Cluster {
                 };
                 let result = match state.partition(&of.0, of.1) {
                     None => Err(E::UnknownTopicOrPartition),
-                    Some(log) if log.leader != broker => Err(E::NotLeaderOrFollower),
+                    Some(log) if !log.is_led_by(broker) => Err(E::NotLeaderOrFollower),
                     Some(log) => allowed.and_then(|()| log.produce(data, &h)),
                 };
                 if let Err(e) = result {
@@ -563,7 +570,7 @@ impl Cluster {
                 let answer = PartitionData::default().with_partition_index(p.partition);
                 let (log, error) = match state.partition(&t.topic.0, p.partition) {
                     None => (None, Some(E::UnknownTopicOrPartition)),
-                    Some(log) if log.leader != broker => (None, Some(E::NotLeaderOrFollower)),
+                    Some(log) if !log.is_led_by(broker) => (None, Some(E::NotLeaderOrFollower)),
                     Some(log) if p.fetch_offset > log.end => (None, Some(E::OffsetOutOfRange)),
                     Some(log) => (Some(log), None),
                 };

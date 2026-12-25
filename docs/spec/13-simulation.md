@@ -53,8 +53,9 @@ guess.
 No test: `Cluster::fail` ends the run.
 
 **D-7** (done) The test suite for V-13 is in `crates/simulation/src/conformance.rs`. It runs in the simulation
-with every `cargo test`, and against a real broker with `--ignored`.
-Checked by `conformance.rs::simulated_kafka`, `conformance.rs::real_kafka`.
+with every `cargo test`, and with `--features containers` against Redpanda and Apache Kafka, in containers of
+its own.
+Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
 
 ## Object storage
 

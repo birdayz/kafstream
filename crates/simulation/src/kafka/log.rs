@@ -6,6 +6,7 @@ use bytes::{Bytes, BytesMut};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::records::{BatchBuilder, Stamp};
 use kafka_protocol::error::ResponseError as E;
+use tokio::time::Instant;
 
 const CONTROL: u8 = 0x20;
 const TRANSACTIONAL: u8 = 0x10;
@@ -49,6 +50,8 @@ struct ProducerState {
 #[derive(Default)]
 pub struct Partition {
     pub leader: i32,
+    /// The leader refuses everything until then.
+    pub ready_at: Option<Instant>,
     pub batches: Vec<Stored>,
     /// End of the log, with records of open transactions.
     pub end: i64,
@@ -65,6 +68,10 @@ impl Partition {
             leader,
             ..Default::default()
         }
+    }
+
+    pub fn is_led_by(&self, broker: i32) -> bool {
+        self.leader == broker && self.ready_at.is_none_or(|at| at <= Instant::now())
     }
 
     /// Records before this offset are committed or aborted.

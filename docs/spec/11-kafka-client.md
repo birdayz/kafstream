@@ -48,3 +48,9 @@ it (seed 37).
 **K-11** (done) A connection on which an answer does not come in time is closed. If there is an open connection
 to another broker, metadata comes from there.
 Checked by `conformance.rs::a_silent_connection_is_closed`.
+
+**K-12** (done) When creating a topic succeeds, all of its partitions accept records.
+Checked by `conformance.rs::simulated_kafka`, `conformance.rs::apache_kafka`.
+
+*Why it is a rule:* Kafka names a leader some moments before it accepts anything, so the first records failed.
+Redpanda does not do that.
