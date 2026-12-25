@@ -56,6 +56,7 @@ assert_eq!(app.received(TOTALS), [("alice".into(), Totals { orders: 1, cents: 50
 | `kstreams-iceberg` | Iceberg sink: appends every change, or keeps one row per key |
 | `kstreams-cli` | The `kstreams` command, which looks into applications and their state |
 | `orders` | Example application, load generator and checker |
+| `testcontainers-redpanda` | Redpanda module for testcontainers, for tests. To be moved to `testcontainers-modules` |
 
 ## Try it
 

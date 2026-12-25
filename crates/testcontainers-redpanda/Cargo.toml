@@ -1,0 +1,32 @@
+[package]
+name = "testcontainers-redpanda"
+description = "Redpanda module for testcontainers, to be moved to testcontainers-modules"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+publish.workspace = true
+
+# The same name as the crate this module is for, so that it, its documentation and the code that uses it can move
+# there without changes.
+[lib]
+name = "testcontainers_modules"
+
+[features]
+default = ["ring"]
+ring = ["testcontainers/ring"]
+aws-lc-rs = ["testcontainers/aws-lc-rs"]
+ssl = ["testcontainers/ssl"]
+blocking = ["testcontainers/blocking"]
+redpanda = []
+
+[dependencies]
+testcontainers = { version = "0.29.2", default-features = false }
+
+[dev-dependencies]
+bytes = "1"
+futures = "0.3"
+kafka-client = { path = "../kafka-client" }
+rcgen = { version = "0.14.5", default-features = false, features = ["pem", "ring"] }
+reqwest = { version = "0.12.5", default-features = false, features = ["rustls-tls"] }
+testcontainers = { version = "0.29.2", features = ["blocking", "reusable-containers"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
