@@ -1,6 +1,7 @@
 //! Kills instances of the application in every way we can think of, and checks that each order is
 //! still counted exactly once. Needs the stack in `dev/`: `. dev/env.sh`, then run with `--ignored`.
 
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -156,8 +157,14 @@ fn kill_at_random(mut t: Test) {
         if t.random(4) == 0 {
             let pid = instances[i].id().to_string();
             Command::new("kill").args(["-TERM", &pid]).status().unwrap();
-            assert!(instances[i].wait().unwrap().success());
-            stops += 1;
+            let status = instances[i].wait().unwrap();
+            // It may not have come far enough to handle the signal.
+            if status.signal() == Some(15) {
+                kills += 1;
+            } else {
+                assert!(status.success(), "{status}");
+                stops += 1;
+            }
         } else {
             instances[i].kill().unwrap();
             instances[i].wait().unwrap();

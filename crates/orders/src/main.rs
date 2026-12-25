@@ -26,6 +26,7 @@ mod shop {
     pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
 }
 use shop::{Order, Status, Totals};
+use tokio::signal::unix::{SignalKind, signal};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -381,6 +382,9 @@ fn usage() -> (f64, u64) {
 }
 
 async fn run(brokers: &str, args: Run) -> Result<()> {
+    // Before anything else, because without a handler these signals end the process at once.
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let mut config = Config::new(brokers);
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.apply_every = args.apply_every;
@@ -438,13 +442,11 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
     };
     let processed = std::cell::Cell::new(Duration::ZERO);
     let stop = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("signal handler");
         tokio::select! {
             r = end => if let Err::<(), anyhow::Error>(e) = r { eprintln!("cannot see progress: {e:#}") },
             () = time => {}
             () = progress => {}
-            _ = tokio::signal::ctrl_c() => {}
+            _ = interrupt.recv() => {}
             _ = term.recv() => {}
         }
         processed.set(started.elapsed());

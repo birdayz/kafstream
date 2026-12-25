@@ -69,7 +69,7 @@ Each task writes one object per checkpoint. See DESIGN.md for how to get rid of 
 ## Correctness
 
 `crates/orders/tests/crash.rs` ends instances at each step of a checkpoint, kills them at random while two of
-them share the work, and does the same with a repartitioned topology. The last run had 18 crashes, 44 kills
+them share the work, and does the same with a repartitioned topology. The last run had 18 crashes, 41 kills
 and 15 clean stops. In the committed output, the order count of each customer has to go 1, 2, 3, ... without
 a gap or a repetition, for 3M orders per test.
 
