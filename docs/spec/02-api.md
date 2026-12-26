@@ -202,6 +202,41 @@ Checked by `processors.rs::a_processor_has_values_maps_and_shared_state`.
 *Why not a store that takes any key:* the state of another key may be in another task. Kafka Streams returns
 nothing then, and the result is silently wrong.
 
+**A-42** (planned) State that is shared by all keys of a task is a type of its own, next to that of the key:
+
+```rust
+#[derive(Shared)]
+struct Buffer {
+    waiting: Index<Timestamp, User, Event>,
+    total: FixedPartitions<State<u64>>,
+}
+
+impl Processor for Batcher {
+    type State = Cart;    // of the current key
+    type Shared = Buffer; // of the partition, or () for none
+    // ..
+}
+```
+
+It replaces `#[store(per_partition)]` (A-36). A processor stays with state that can be moved to another number
+of partitions ([14](14-repartitioning.md)) **unless it says that it does not want that**, and the compiler
+checks it. A `State` or `Map` in there does not compile. The error names the two ways out, A-43 and A-44.
+
+*Why a type and not an attribute:* a function that is not about a certain key, such as `on_tick` (T-14), then
+has no state of a key that it could use by mistake.
+
+**A-43** (planned) `Index<O, K, V>` has entries in the order of `O`, and each of them belongs to a key. `K` has
+to be the key of the processor, or it does not compile. `process` can change only those of the current key:
+`put(&order, value)` takes no key. It can read all of them, and `on_tick` can also remove all of them. So the
+index is divided like the state of the keys.
+
+*What the compiler cannot see:* whether an index is complete. If it only keeps the ten best, the others are
+gone, and after it is divided there are fewer than ten. The documentation says so.
+
+**A-44** (planned) `FixedPartitions<T>`, with a `State` or a `Map`, is the way out for everything else, such as
+one counter for all keys. The number of partitions can then never be changed without giving up this state. The
+name says what it costs, and is easy to search for.
+
 **A-41** (planned) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
 This needs the time of the task (T-1).
 

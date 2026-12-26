@@ -61,6 +61,7 @@ proof.
 | Alarms | T-8 to T-11 | Each rings once and in order | missing |
 | Table joins | J-3 to J-8 | The result is the function of both sides | missing |
 | Iceberg from all tasks | O-6 to O-13 | One commit decides about everything; tables change together; no file is lost or used twice | missing |
+| Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | missing |
 | Another number of partitions | N-3 to N-9 | Each record counts once, in the order of its writer; a key never has two tasks; a cancellation changes nothing; no dead ends | done |
 | Postgres | O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | missing |
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | missing |

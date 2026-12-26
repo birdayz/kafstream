@@ -93,3 +93,11 @@ headers.
 
 **T-13** (planned) There are no alarms by the real clock. Because of T-3, event time is at most `idle_after`
 behind it when nothing arrives, which is enough for timeouts.
+
+**T-14** (planned) A processor can have a **tick**: `tick_every()` returns a duration, and `on_tick(shared, cx)`
+is called when the time of the task passes a multiple of it. If time jumps over several, it is called once. It
+gets the shared state (A-42) and no state of a key. What it sends has a key, which has to be one of its own
+partition. This is checked by its hash, and is an error of the task otherwise.
+
+*What for:* collecting records and sending them together, or a ranking every ten seconds. Kafka Streams calls it
+`punctuate`.

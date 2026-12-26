@@ -48,7 +48,7 @@ want its own number. The number in the code only counts when the topic is create
 
 - the sub-topology also reads a topic from outside, because all its sources need the same number (M-3). If all
   of them are topics of the application, they change together,
-- it has state that is shared by a partition (A-36), because nobody knows how to divide it,
+- it has state with `FixedPartitions` (A-44). The command names it,
 - another plan is being carried out. There is one at a time for each application.
 
 It recommends a multiple of the old number. Then each new task gets its state from a single old one, and waits
@@ -130,6 +130,10 @@ This is why N-3 waits for tasks that are behind.
 
 **N-11** (planned) The time of a new task (T-1) starts with the lowest time of the old ones that it comes from.
 Alarms (T-9) are state of their key and move with it.
+
+**N-14** (planned) An `Index` (A-43) is divided by the keys of its entries, like the state of those keys. What
+`process` writes to it is part of the proof, because it only depends on the records of the key. What `on_tick`
+(T-14) changes is not, and needs a proof of its own before this is built.
 
 **N-12** (planned) Whoever reads the state from outside (S-10) finds a key in its new task if that has started,
 and in its old one otherwise.
