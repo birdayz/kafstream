@@ -1,6 +1,7 @@
 //! One run: an application, its instances, input and faults, all from one seed.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,9 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-pub const BUGS: [Bug; 6] = [
+pub const BUGS: [Bug; 8] = [
+    Bug::EndFirst,
+    Bug::OwnClock,
     Bug::ProducerFirst,
     Bug::CommitBeforeStage,
     Bug::ReadUncommitted,
@@ -86,6 +89,76 @@ pub fn run(seed: u64, options: &Options) -> Result<Report> {
     result
 }
 
+/// The highest time reached at each processed position, including work lost in a crash. We can only
+/// check this after the run: some of the transactions in the log have not decided yet.
+#[derive(Default)]
+struct Monitor {
+    times: Mutex<BTreeMap<(String, i32), BTreeMap<i64, i64>>>,
+}
+
+impl Monitor {
+    fn note(&self, topic: &str, p: i32, pos: i64, time: i64) {
+        let mut times = self.times.lock().unwrap();
+        let high = times
+            .entry((topic.to_string(), p))
+            .or_default()
+            .entry(pos)
+            .or_default();
+        *high = (*high).max(time);
+    }
+
+    fn check(&self, cluster: &Cluster, shape: &Shape) -> Result<()> {
+        let times = self.times.lock().unwrap();
+        for topic in shape.sources() {
+            for p in 0..cluster.partitions(&topic) {
+                let at = times
+                    .get(&(topic.clone(), p))
+                    .context("no time observations")?;
+                let mut high = 0;
+                let mut observations = at.iter().peekable();
+                // Input timestamps increase per partition. The repartition topic preserves them,
+                // but the writers can interleave them in any order. No record should be late.
+                for (offset, timestamp) in
+                    cluster.records(&topic, p, |r| (r.offset, r.timestamp))?
+                {
+                    while let Some((_, time)) = observations.next_if(|(pos, _)| **pos <= offset) {
+                        high = high.max(*time);
+                    }
+                    ensure!(
+                        high <= timestamp,
+                        "{topic}/{p}: advancing to {high} made a record late at offset {offset}, timestamp {timestamp}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn time_went_back(old: &str, new: &str) -> bool {
+    let source = |meta: &str| {
+        meta.split_once(' ')
+            .unwrap()
+            .0
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+    };
+    committed_time(new) < committed_time(old) || source(new) < source(old)
+}
+
+fn committed_time(meta: &str) -> i64 {
+    meta.strip_prefix("t1:")
+        .unwrap()
+        .split(':')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 struct Runner {
     sim: Arc<Sim>,
     cluster: Arc<Cluster>,
@@ -93,6 +166,7 @@ struct Runner {
     shape: Shape,
     sinks: Arc<Sinks>,
     lake: Option<Arc<Lake>>,
+    times: Arc<Monitor>,
     config: Config,
     bug: Option<Bug>,
     /// What the functions of the user take for a record.
@@ -125,7 +199,31 @@ impl Runner {
             host: host.clone(),
             cluster: self.cluster.clone(),
         };
+        let times = self.times.clone();
+        let cluster = self.cluster.clone();
+        let sim = self.sim.clone();
+        let delay = self.config.idle_after.unwrap().as_millis() as i64;
         let world = World::simulated(Arc::new(wire), self.sim.clock(), seed)
+            .with_time_observer(Arc::new(move |t, p, pos, time| {
+                // Also check empty partitions, where there is no next record to compare with.
+                let upper = if INPUTS.contains(&t) {
+                    sim.now_ms() - delay
+                } else {
+                    (0..cluster.partitions(INPUTS[0]))
+                        .map(|w| {
+                            cluster
+                                .progress("app", INPUTS[0], w)
+                                .0
+                                .map_or(0, |(_, meta)| committed_time(&meta))
+                        })
+                        .min()
+                        .unwrap()
+                };
+                if time > upper {
+                    sim.fail(format!("{t}/{p}: time {time} ahead of {upper}"));
+                }
+                times.note(t, p, pos, time);
+            }))
             .with_bug(self.bug)
             .with_slow(self.slow)
             .with_batch_bytes(self.batch_bytes);
@@ -313,12 +411,19 @@ impl Runner {
     }
 
     /// Records that are committed in the input of a task, but not processed.
-    fn unprocessed(&self) -> Result<Vec<String>> {
+    fn unprocessed(&self, target: i64) -> Result<Vec<String>> {
         let mut all = Vec::new();
         for topic in self.shape.sources() {
-            for p in 0..self.cluster.partitions(&topic) {
+            for p in 0..self.cluster.partitions(INPUTS[0]) {
                 let (committed, end) = self.cluster.progress("app", &topic, p);
-                let at = committed.map_or(0, |c| c.0);
+                let Some((at, meta)) = committed else {
+                    all.push(format!("{topic}/{p}: no commit"));
+                    continue;
+                };
+                let time = committed_time(&meta);
+                if time < target {
+                    all.push(format!("{topic}/{p}: time {time} < {target}"));
+                }
                 let left = self.cluster.read(&topic, p)?;
                 let left = left.iter().filter(|r| r.offset >= at).count();
                 if left > 0 {
@@ -344,6 +449,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         let mut dice = sim.dice();
         let mut config = Config::new(Cluster::address(), "unused");
         config.checkpoint_interval = Duration::from_millis(dice.u64(20..1500));
+        config.idle_after = Some(Duration::from_secs(2));
         config.apply_every = dice.u64(1..6);
         if dice.bool() {
             config.cached_entries = dice.usize(1..8);
@@ -387,6 +493,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         sinks: Arc::default(),
         lake: (options.iceberg || options.iceberg_bug.is_some())
             .then(|| Lake::new(sim.clone(), cluster.clone(), options.iceberg_bug)),
+        times: Arc::default(),
         config,
         bug: options.bug,
         slow,
@@ -405,7 +512,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             drop(dice);
             let partition = partition_for(key.as_bytes(), partitions as usize) as i32;
             let bytes = value.to_be_bytes();
-            let (topic_name, now) = (INPUTS[topic], sim.now_ms());
+            // Exactly on the boundary of T-3: even one millisecond too far can make a record late.
+            let delay = runner.config.idle_after.unwrap().as_millis() as i64;
+            let (topic_name, now) = (INPUTS[topic], sim.now_ms() - delay);
             cluster.append(
                 topic_name,
                 partition,
@@ -451,8 +560,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         }
     }
     let calm = Instant::now();
+    let target = sim.now_ms();
     loop {
-        let left = runner.unprocessed()?;
+        let left = runner.unprocessed(target)?;
         if left.is_empty() {
             break;
         }
@@ -510,6 +620,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     let failures = sim.failures();
     ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
+    if let Err(e) = runner.times.check(&cluster, &shape) {
+        bail!("{e:#}; {about}");
+    }
     Ok(Report {
         trace: sim.trace(),
         simulated: sim.elapsed(),

@@ -9,7 +9,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [02 API](02-api.md) | What users write: streams, tables, types, errors, tests | building |
 | [03 Checkpoints](03-checkpoints.md) | Transactions over state, input and output; takeover | done |
 | [04 State](04-state.md) | Stores, memory, changes between versions, reading from outside | partly |
-| [05 Time](05-time.md) | Event time, idle inputs, ticks, alarms | planned, alarms shelved |
+| [05 Time](05-time.md) | Event time, idle inputs, ticks, alarms | event time done, source order and ticks planned, alarms shelved |
 | [06 Windows](06-windows.md) | Tumbling, hopping, session and calendar windows | planned |
 | [07 Joins](07-joins.md) | Stream and table joins | planned |
 | [08 Outputs](08-outputs.md) | Topics, Iceberg tables, other systems | partly |

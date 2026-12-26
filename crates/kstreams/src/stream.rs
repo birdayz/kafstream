@@ -42,6 +42,7 @@ pub struct Stream<'t, K, V> {
     /// Sources that the records come from.
     roots: Vec<usize>,
     upstream: RefCell<Upstream<'t, V>>,
+    pub(crate) direct: bool,
     end: Option<End<'t>>,
     key: PhantomData<fn() -> K>,
 }
@@ -115,6 +116,7 @@ impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
             topology: self.topology,
             roots: self.roots.clone(),
             upstream: RefCell::new(Upstream::Many(tee)),
+            direct: false,
             end: Some(End::new(self.topology, Location::caller(), None)),
             key: PhantomData,
         }
@@ -142,6 +144,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             topology,
             roots,
             upstream: RefCell::new(Upstream::One(Box::new(attach))),
+            direct: false,
             end,
             key: PhantomData,
         }
@@ -180,6 +183,27 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// starts.
     pub fn ignore(mut self) {
         self.ends_here();
+    }
+
+    /// Takes event time from the value instead of Kafka. Use once, directly after reading an
+    /// outside topic, before cloning the stream. The timestamp travels with the record.
+    #[track_caller]
+    pub fn timestamp_by(self, f: impl Fn(&V) -> Timestamp + Send + Sync + 'static) -> Self {
+        let at = Location::caller();
+        let topology = self.topology;
+        let source = self.roots[0];
+        if !self.direct || !matches!(*self.upstream.borrow(), Upstream::One(_)) {
+            self.topology.problem(format!(
+                "timestamp_by at {at} must come directly after stream"
+            ));
+        }
+        self.then(move |next| {
+            topology.timestamp_by(source, at);
+            Arc::new(move |cx, mut item| {
+                item.timestamp = cx.timestamp_by(|| f(&item.value).as_millis());
+                next(cx, item)
+            })
+        })
     }
 
     /// Keeps the records for which `f` returns true.
@@ -519,13 +543,21 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                     value: states.take(slot),
                     changed: false,
                 };
+                let time = Timestamp::from_millis(cx.time());
                 let mut sent = Ok(());
                 let mut send = |w| {
                     if sent.is_ok() {
                         sent = next(cx, rest.with(w));
                     }
                 };
-                let result = f(&mut state, record, &mut Context { send: &mut send });
+                let result = f(
+                    &mut state,
+                    record,
+                    &mut Context {
+                        send: &mut send,
+                        time,
+                    },
+                );
                 let (states, slot) = cx.store::<S>(store);
                 states.restore(slot, state.value, state.changed);
                 result.and(sent)
@@ -574,14 +606,21 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 record.key().write_part(&mut key);
                 let mut state = P::State::take(&mut Access::new(cx, &stores, &key));
                 *cx.scratch() = key;
+                let time = Timestamp::from_millis(cx.time());
                 let mut sent = Ok(());
                 let mut send = |w| {
                     if sent.is_ok() {
                         sent = next(cx, rest.with(w));
                     }
                 };
-                let result =
-                    processor.process(&mut state, record, &mut Context { send: &mut send });
+                let result = processor.process(
+                    &mut state,
+                    record,
+                    &mut Context {
+                        send: &mut send,
+                        time,
+                    },
+                );
                 state.give_back(&mut Access::new(cx, &stores, &[]));
                 result.and(sent)
             })
@@ -643,9 +682,15 @@ impl<S> DerefMut for State<S> {
 /// What a function in [`Stream::process`] can do besides changing its state.
 pub struct Context<'a, W> {
     pub(crate) send: &'a mut dyn FnMut(W),
+    time: Timestamp,
 }
 
 impl<W> Context<'_, W> {
+    /// Event time of this task, advanced before the current record is processed.
+    pub fn time(&self) -> Timestamp {
+        self.time
+    }
+
     /// Sends a value on, with the key, time and headers of the current record.
     pub fn send(&mut self, value: W) {
         (self.send)(value);

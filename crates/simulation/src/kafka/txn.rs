@@ -198,7 +198,21 @@ impl Cluster {
                     let partition = state.partition(&t, p).expect("topics are not deleted");
                     partition.mark(producer_id, epoch, commit, now);
                 }
-                To::Group(g) => state.group(&g).end_txn(producer_id, epoch, commit),
+                To::Group(g) => {
+                    let group = state.group(&g);
+                    if commit && g == "app" {
+                        for (of, (_, new)) in group.pending_offsets(producer_id) {
+                            if let Some((_, old)) = group.offsets.get(of)
+                                && crate::run::time_went_back(old, new)
+                            {
+                                self.sim.fail(format!(
+                                    "{of:?}: committed time went back from {old} to {new}"
+                                ));
+                            }
+                        }
+                    }
+                    group.end_txn(producer_id, epoch, commit);
+                }
             }
             drop(state);
             self.touch();

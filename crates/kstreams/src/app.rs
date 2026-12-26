@@ -24,12 +24,13 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::Result;
 use crate::assign::assign_tasks;
 use crate::layout::{AppInfo, Layout, open_store};
 use crate::task::{self, RESTART_DELAY};
+use crate::time::Poller;
 use crate::topology::{SubTopology, Topology};
 use crate::world::{Bug, World};
+use crate::{Result, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
 ///
@@ -51,6 +52,8 @@ pub struct Config {
     pub state: String,
     /// Output becomes visible and input counts as processed once per interval.
     pub checkpoint_interval: Duration,
+    /// Allow this much delay before advancing time on a quiet outside topic. None disables this.
+    pub idle_after: Option<Duration>,
     /// Checkpoints between two times that the changes are written to the actual keys of the database.
     /// More of them mean less work for keys that change often, but more to do after a crash.
     pub apply_every: u64,
@@ -84,6 +87,7 @@ impl Config {
             brokers: brokers.into(),
             state: state.into(),
             checkpoint_interval: Duration::from_secs(1),
+            idle_after: Some(Duration::from_secs(30)),
             apply_every: 10,
             cached_entries: 1_000_000,
             preloaded_entries: 1_000_000,
@@ -141,6 +145,7 @@ pub(crate) struct Shared {
     pub world: World,
     pub stats: Arc<Stats>,
     pub membership: Arc<Membership>,
+    pub times: Poller,
 }
 
 const MAX_REBALANCE: Duration = Duration::from_secs(10);
@@ -287,6 +292,7 @@ impl App {
             config,
             world,
             membership: Arc::default(),
+            times: Poller::new(&info),
         });
         let mut running = Running {
             shared: shared.clone(),
@@ -304,10 +310,13 @@ impl App {
         let (leave, left) = watch::channel(false);
         let mut group = tokio::spawn(join_group(shared.clone(), assignor, left));
 
+        let mut times = std::pin::pin!(shared.times.run(&shared, &info));
         let mut stop = std::pin::pin!(stop);
         let result = loop {
             tokio::select! {
+                biased;
                 () = &mut stop => break Ok(()),
+                () = &mut times => unreachable!("polls until the application stops"),
                 r = &mut group => break r?.and_then(|()| bail!("left the group")),
                 Some(tasks) = assignments.recv() => {
                     *owned.lock() = tasks.clone();
@@ -565,6 +574,7 @@ pub struct Stats {
     pub(crate) preloaded: AtomicU64,
     pub(crate) restarts: AtomicU64,
     pub(crate) sink_backlog_bytes: AtomicU64,
+    pub(crate) times: Mutex<BTreeMap<TaskId, Timestamp>>,
     /// Until the changes of a checkpoint are durable.
     pub stage: Histogram,
     /// Until the checkpoint is committed in Kafka.
@@ -590,6 +600,11 @@ pub struct StatsSnapshot {
 }
 
 impl Stats {
+    /// Latest committed event time observed for each task run by this instance.
+    pub fn task_times(&self) -> BTreeMap<TaskId, Timestamp> {
+        self.times.lock().clone()
+    }
+
     pub(crate) fn processed(&self, records: u64, took: Duration) {
         self.input.fetch_add(records, Relaxed);
         self.processing_nanos

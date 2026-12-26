@@ -49,13 +49,16 @@ pub(crate) type Consumer<V> =
 /// Reads a record from a topic and passes it on.
 pub(crate) type Root = Arc<dyn Fn(&mut Cx<'_>, &RawRecord<'_>) -> Result<()> + Send + Sync>;
 
-pub(crate) fn root<V: Value>(topic: Arc<str>, next: Consumer<V>) -> Root {
+pub(crate) fn root<V: Value>(topic: Arc<str>, extract: bool, next: Consumer<V>) -> Root {
     Arc::new(move |cx, r| {
         // A record without a value deletes a key in a table. In a stream it means nothing.
         let Some(raw) = r.value else {
             return Ok(());
         };
         let value = V::read(raw).with_context(|| format!("cannot read a record of {topic}"))?;
+        if !extract {
+            cx.timestamp_by(|| r.timestamp);
+        }
         let item = Item {
             key: r.key,
             value,
@@ -132,9 +135,21 @@ pub(crate) struct Cx<'c> {
     scratch: &'c mut BytesMut,
     /// Only to find out which state is needed. So nothing may leave the task.
     pub look_ahead: bool,
+    extracted: &'c mut Option<i64>,
 }
 
 impl Cx<'_> {
+    pub fn time(&self) -> i64 {
+        self.output.slice.time
+    }
+
+    pub fn timestamp_by(&mut self, f: impl FnOnce() -> i64) -> i64 {
+        // If a key has to be loaded, the retry sees exactly the same timestamp.
+        let timestamp = *self.extracted.get_or_insert_with(f);
+        self.output.slice.record(timestamp);
+        timestamp
+    }
+
     /// The store with that number in the topology, and the place of the current key.
     #[inline]
     pub fn store<S: Value>(&mut self, store: usize) -> (&mut Cache<S>, Slot) {
@@ -289,6 +304,7 @@ pub(crate) struct Graph {
     /// The next one that is prefetched begins another. Not when `at` is 0, because there are chunks without records.
     chunk_is_over: bool,
     timestamp: i64,
+    extracted: Option<i64>,
     scratch: BytesMut,
 }
 
@@ -305,6 +321,7 @@ impl Graph {
             at: 0,
             chunk_is_over: false,
             timestamp: 0,
+            extracted: None,
             scratch: BytesMut::new(),
         }
     }
@@ -329,6 +346,7 @@ impl Graph {
     ) -> Result<Outcome> {
         let from = &self.parts.sources[source];
         let mut cx = Cx {
+            extracted: &mut self.extracted,
             stores: &mut self.stores,
             parts: &self.parts,
             output,
@@ -368,8 +386,10 @@ impl Graph {
         Ok(Outcome::Done)
     }
 
-    fn done_with(&mut self, r: &RawRecord<'_>) {
-        self.timestamp = self.timestamp.max(r.timestamp);
+    fn done_with(&mut self) {
+        if let Some(timestamp) = self.extracted.take() {
+            self.timestamp = self.timestamp.max(timestamp);
+        }
         self.at += 1;
         self.chunk_is_over = true;
     }
@@ -404,7 +424,7 @@ impl TaskProcessor for Graph {
     #[inline]
     fn process(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
         self.run(source, r, output, (false, false))?;
-        self.done_with(r);
+        self.done_with();
         Ok(())
     }
 
@@ -433,11 +453,12 @@ impl TaskProcessor for Graph {
             self.stores.iter_mut().for_each(|s| s.store.commit());
         }
         if look_ahead {
+            self.extracted = None;
             self.at += 1;
             return Ok(true);
         }
         if outcome == Outcome::Done {
-            self.done_with(r);
+            self.done_with();
         }
         Ok(outcome == Outcome::Done)
     }

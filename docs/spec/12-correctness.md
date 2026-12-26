@@ -152,10 +152,11 @@ This connects the proofs to the code.
 up that nobody has thought of, such as a session window behind a join with a cache of three entries.
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
-later the wrong question about the end of a partition (T-4). The simulation has to find each of them.
+using the clock too late (T-3) or asking for the end too early (T-4). The simulation has to find each of them.
 Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
-`sim.rs::taking_over_in_the_wrong_order_is_found`.
+`sim.rs::taking_over_in_the_wrong_order_is_found`, `sim.rs::advancing_by_the_own_clock_is_found`,
+`sim.rs::asking_for_the_end_first_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

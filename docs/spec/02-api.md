@@ -491,8 +491,9 @@ tables have written their changes. `state(store, key)` returns the state of a ke
 Checked by `api.rs::a_table_sends_once_per_checkpoint_or_every_change`,
 `api.rs::key_by_moves_records_to_a_new_key`.
 
-**A-24** (planned) `advance(duration)` lets time pass, as if nothing had arrived. So windows and alarms can be
-tested without waiting.
+**A-24** (done) `advance(duration)` lets time pass without input. Set the starting clock with `TestDriver::at`
+and the allowed delay with `idle_after` (T-8).
+Checked by `time.rs::a_written_topic_waits_for_the_commit_and_the_last_record`.
 
 **A-25** (planned) `restart()` drops everything that is not in a checkpoint and starts the tasks again. So a
 test can check that the types of the state survive being written and read.

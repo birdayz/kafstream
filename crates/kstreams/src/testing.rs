@@ -18,6 +18,7 @@ use crate::output::Output;
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
+use crate::time::{Clock, Mark, Partition, quiet};
 use crate::topology::{StoreInfo, TaskProcessor};
 use crate::world::World;
 use crate::{Headers, Key, Record, SinkRecord, Store, TaskId, Timestamp, Topic, Topology, Value};
@@ -151,12 +152,15 @@ pub struct TestDriver {
     received: HashMap<String, usize>,
     /// Goes on by a millisecond with each record, so that every run of a test is the same.
     now: Timestamp,
+    idle_after: Option<Duration>,
 }
 
 struct Sub {
     processor: Box<dyn TaskProcessor>,
     /// Topics, and how many of their records are processed.
     sources: Vec<(String, usize)>,
+    sinks: Vec<String>,
+    clock: Clock,
     stores: Vec<StoreInfo>,
     output: Output,
     delivered: HashMap<String, Vec<Pending>>,
@@ -173,13 +177,28 @@ struct Raw {
 impl TestDriver {
     #[track_caller]
     pub fn new(topology: Topology) -> Self {
+        Self::at(topology, Timestamp::from_millis(1_800_000_000_000))
+    }
+
+    /// A driver whose simulated clock starts at the given instant.
+    #[track_caller]
+    pub fn at(topology: Topology, start: Timestamp) -> Self {
         let subs = topology.subs().unwrap_or_else(|e| panic!("{e:#}"));
+        let written: std::collections::BTreeSet<_> =
+            subs.iter().flat_map(|s| s.sinks.iter().cloned()).collect();
         let subs = subs.into_iter().map(|s| {
             let processor = (s.processor)(0);
             let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
                 .with_outbox(processor.external_sinks().len());
             Sub {
                 processor,
+                clock: Clock::new(
+                    0,
+                    s.sources
+                        .iter()
+                        .map(|t| Partition::new(0, written.contains(t))),
+                ),
+                sinks: s.sinks,
                 sources: s.sources.into_iter().map(|t| (t, 0)).collect(),
                 stores: s.stores,
                 output,
@@ -190,8 +209,23 @@ impl TestDriver {
             subs: subs.collect(),
             topics: HashMap::new(),
             received: HashMap::new(),
-            now: Timestamp::from_millis(1_800_000_000_000),
+            now: start,
+            idle_after: Some(Duration::from_secs(30)),
         }
+    }
+
+    /// Same as [`Config::idle_after`](crate::Config::idle_after).
+    pub fn idle_after(mut self, idle: Option<Duration>) -> Self {
+        self.idle_after = idle;
+        self
+    }
+
+    /// Lets time pass without records. Takes a checkpoint and propagates time through the topology.
+    #[track_caller]
+    pub fn advance(&mut self, duration: Duration) {
+        self.now = self.now + duration;
+        let time = quiet(self.now.as_millis(), self.idle_after);
+        self.process(true, time);
     }
 
     /// Writes a value to a topic, and processes it.
@@ -315,9 +349,16 @@ impl TestDriver {
 
     #[track_caller]
     fn run(&mut self, checkpoint: bool) {
+        self.process(checkpoint, 0);
+    }
+
+    #[track_caller]
+    fn process(&mut self, checkpoint: bool, outside: i64) {
+        let mut written = HashMap::new();
         for sub in &mut self.subs {
             for (source, (topic, done)) in sub.sources.iter_mut().enumerate() {
                 let records = self.topics.get(topic).map_or(&[][..], |t| t);
+                sub.output.slice = sub.clock.slice(source, self.now.as_millis());
                 for (offset, raw) in records.iter().enumerate().skip(*done) {
                     let record = RawRecord {
                         offset: offset as i64,
@@ -334,9 +375,19 @@ impl TestDriver {
                         prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
                     done.unwrap_or_else(|e| panic!("{e:#}"));
                 }
+                sub.clock.finish(source, sub.output.slice);
                 *done = records.len();
+                if checkpoint {
+                    let end = *done as i64;
+                    let time = written.get(topic.as_str()).copied().unwrap_or(outside);
+                    sub.clock.offer(source, end, Mark { end, time });
+                }
             }
             if checkpoint {
+                for sink in &sub.sinks {
+                    let t = written.entry(sink.as_str()).or_insert(sub.clock.now);
+                    *t = (*t).min(sub.clock.now);
+                }
                 let done = sub.processor.before_checkpoint(&mut sub.output);
                 done.unwrap_or_else(|e| panic!("{e:#}"));
                 for (i, data) in sub.output.take_outbox() {

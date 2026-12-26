@@ -13,7 +13,7 @@ has seen. That has three well-known problems, which T-2 to T-5 avoid:
 
 ## The time of a task
 
-**T-1** (planned) Each task has a **time** in milliseconds since 1970, initially zero. It advances to the lowest
+**T-1** (done) Each task has a **time** in milliseconds since 1970, initially zero. It advances to the lowest
 time of its source partitions. Each partition also starts at zero. Neither time goes back. A crash undoes only
 what was not committed. The statistics show each task's committed time.
 
@@ -27,13 +27,16 @@ upgrade, check the binary version first.
 A new source (S-15) starts at its first available offset and time zero. Like an empty partition, it holds up
 further progress until its time catches up. Its backlog can already be late. The guarantees below are for
 sources present throughout.
+Checked by `task.rs::restores_time_with_the_position_of_each_source`,
+`time.rs::the_slowest_partition_counts_even_when_empty`.
 
-**T-2** (planned) For a partition from outside, take the highest timestamp processed so far, limiting each one
+**T-2** (done) For a partition from outside, take the highest timestamp processed so far, limiting each one
 **once**, to the clock of the instance at the start of its slice (A-51). A future timestamp stays on the record
 but does not keep advancing time. A missing or negative timestamp stays on the record and does not advance time.
 If the clock jumps back, keep the time already reached.
+Checked by `time.rs::time_is_limited_once_and_survives_a_clock_jump`.
 
-**T-3** (planned) For the same partitions, time can also advance without records. Ask the broker for the end,
+**T-3** (done) For the same partitions, time can also advance without records. Ask the broker for the end,
 noting the clock just **before sending** the question. Once the task has processed up to that end, advance to
 the time of the question minus `idle_after` (default 30 s). `None` turns this off.
 
@@ -42,10 +45,12 @@ Silence alone cannot make a record late if Kafka acknowledges it within `idle_af
 or a jump back can break this assumption. An earlier record can still make it late (T-2). See
 `Time.lean::not_late_because_of_quiet` and `Time.lean::own_clock_makes_records_late` for why the time of the
 answer or any later clock reading is unsafe.
+Checked by `sim.rs::advancing_by_the_own_clock_is_found`,
+`time.rs::the_slowest_partition_counts_even_when_empty`.
 
-**T-4** (planned) For a topic written by the application, use **only** the lowest committed time of all its
-writing tasks, even those on other instances. A missing commit counts as zero. Neither a fast writer's records
-nor silence can move it on. The set of writers must stay the same, with no outside writers.
+**T-4** (done) For a topic written by the application, use **only** the lowest committed time of all its writing
+tasks, even those on other instances. A missing commit counts as zero. Neither a fast writer's records nor
+silence can move it on. The set of writers must stay the same, with no outside writers.
 
 Time is always on, even for applications that do not use it. One poller per instance runs every checkpoint
 interval (default once per second), without overlapping rounds:
@@ -65,8 +70,11 @@ order, a commit between the questions can make its records late (`Time.lean::oth
 With this order (V-A2), a record within grace of the writer's previous committed time is still within grace at
 the reader. Proven by `Time.lean::not_late_because_of_others`. `Time.lean::time_moves_on` shows the reader can
 catch up.
+Checked by `time.rs::a_chain_waits_for_every_writer_even_with_idle_time_disabled`,
+`time.rs::a_moving_end_cannot_lead_or_starve_the_reader`, `conformance.rs::ends_include_open_transactions`,
+`sim.rs::asking_for_the_end_first_is_found`.
 
-**T-5** (planned) A normal checkpoint saves time too. State changes or output from a window or tick count as
+**T-5** (done) A normal checkpoint saves time too. State changes or output from a window or tick count as
 progress just like a record: take a normal checkpoint with a new number.
 
 If nothing but time has changed, commit only if task time has advanced. Even a partition that has never had a
@@ -76,6 +84,8 @@ progress from T-4. Use the same producer and one commit at a time. Commit just t
 **without increasing the checkpoint number**. Otherwise recovery would look for a missing redo record. No object
 write, no output and therefore no markers for the next task. Markers alone never trigger a commit. At the
 defaults, 32 quiet tasks cost at most 32 such transactions per 30 s.
+Checked by `sim.rs::an_empty_partition_commits_its_first_position_and_releases_all_readers`,
+`sim.rs::output_is_correct_after_any_faults`.
 
 **T-6** (planned) **Separate step, with M-7.** Choose the smallest timestamp among the next records, rotating on
 ties. For each missing head, wait for a fetch that gives a head or confirms there is nothing readable at its
@@ -89,20 +99,25 @@ This chooses one of the orders allowed by `Events.lean::exactly_once_sources`; i
 
 ## Timestamps
 
-**T-7** (planned) Use the Kafka timestamp unless `stream(topic).timestamp_by(|v| ..)` supplies a `Timestamp`
-from the value. Declare it once at an outside source, before branching. Reject conflicting or later declarations
-at start-up. Extract before ordering and advancing time; decoding errors follow A-20 without advancing time.
-Carry the timestamp through topics. A later change to a record (A-15) does not change the time of its source.
+**T-7** (done) Use the Kafka timestamp unless `stream(topic).timestamp_by(|v| ..)` supplies a `Timestamp` from
+the value. Declare it once at an outside source, before branching. Reject conflicting or later declarations at
+start-up. Extract before ordering and advancing time; decoding errors follow A-20 without advancing time. Carry
+the timestamp through topics. A later change to a record (A-15) does not change the time of its source.
+Checked by `time.rs::a_value_sets_both_the_record_and_the_task_time`,
+`time.rs::a_decoding_error_does_not_advance_time`, `time.rs::two_reads_cannot_disagree_about_the_timestamp`,
+`time.rs::a_timestamp_cannot_be_chosen_after_a_map`, `time.rs::a_written_topic_cannot_choose_another_timestamp`.
 
-**T-8** (planned) Advance time **before** processing each record. `cx.time()` sees that time, also on a retry
-for missing state. Looking ahead and prefetching cannot advance it. For a single-source slice, compute the
-minimum of the other sources once. The default path then adds a few comparisons per record, no clock call or
-allocation. Check instructions and CPU per record before and after (P-1, budget 5%).
+**T-8** (done) Advance time **before** processing each record. `cx.time()` sees that time, also on a retry for
+missing state. Looking ahead and prefetching cannot advance it. For a single-source slice, compute the minimum
+of the other sources once. The default path then adds a few comparisons per record, no clock call or allocation.
+Check instructions and CPU per record before and after (P-1, budget 5%).
 
 `TestDriver` uses the same rules with its own clock (A-22). Allow setting its starting time and `idle_after`.
 Each send advances the clock by a millisecond; an explicit record timestamp does not set the clock.
 `advance(duration)` moves the clock without input, then runs the questions and checkpoints in data-flow order,
 without waiting. At each checkpoint, pass a writer's time on only after its output has been processed.
+Checked by `time.rs::time_moves_before_the_record_and_never_back`,
+`time.rs::a_written_topic_waits_for_the_commit_and_the_last_record`.
 
 ## What is checked
 

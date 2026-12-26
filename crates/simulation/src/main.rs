@@ -24,7 +24,7 @@ struct Cli {
     #[arg(long)]
     iceberg: bool,
     /// Put this known bug into the library: ProducerFirst, CommitBeforeStage, ReadUncommitted, EvictEarly,
-    /// IgnoreMissing, SinkBeforeCommit.
+    /// IgnoreMissing, SinkBeforeCommit, EndFirst, OwnClock.
     #[arg(long)]
     bug: Option<String>,
     /// Go on after a failure.

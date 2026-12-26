@@ -97,6 +97,7 @@ mod store;
 mod stream;
 mod task;
 pub mod testing;
+mod time;
 mod topic;
 mod topology;
 mod value;

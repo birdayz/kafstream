@@ -15,6 +15,7 @@ pub(crate) const BATCH_BYTES: usize = 900 << 10;
 
 #[derive(Default)]
 pub struct Output {
+    pub(crate) slice: crate::time::Slice,
     sinks: Vec<Sink>,
     /// Batches of this size are sent before the next checkpoint.
     batch_bytes: usize,

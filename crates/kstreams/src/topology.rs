@@ -70,6 +70,7 @@ struct SourceDef {
     /// Another source that has to be in the same task, or this one.
     same_as: usize,
     roots: Vec<Root>,
+    timestamp_by: Option<&'static Location<'static>>,
     /// For topics that are created by `key_by`.
     at: Option<&'static Location<'static>>,
 }
@@ -104,7 +105,17 @@ impl Topology {
         let known = b.sources.iter().position(|s| s.topic == topic.name());
         let source = known.unwrap_or_else(|| b.source(topic.name(), topic.name().into(), None));
         drop(b);
-        self.read(source)
+        let mut stream = self.read(source);
+        stream.direct = true;
+        stream
+    }
+
+    pub(crate) fn timestamp_by(&self, source: usize, at: &'static Location<'static>) {
+        let mut b = self.build.borrow_mut();
+        if let Some(other) = b.sources[source].timestamp_by.replace(at) {
+            b.problems
+                .push(format!("two uses of timestamp_by: {other} and {at}"));
+        }
     }
 
     /// What to do with records that cannot be processed. The default is [`OnError::Retry`].
@@ -125,7 +136,11 @@ impl Topology {
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, vec![source], move |next: Consumer<V>| {
             let s = &mut self.build.borrow_mut().sources[source];
-            s.roots.push(graph::root(s.topic.as_str().into(), next));
+            s.roots.push(graph::root(
+                s.topic.as_str().into(),
+                s.timestamp_by.is_some(),
+                next,
+            ));
         })
     }
 
@@ -277,6 +292,7 @@ impl Build {
             topic,
             same_as: self.sources.len(),
             roots: Vec::new(),
+            timestamp_by: None,
             at,
         });
         self.sources.len() - 1
@@ -293,6 +309,16 @@ impl Build {
     fn finish(mut self) -> Result<Vec<SubTopology>> {
         for complete in std::mem::take(&mut self.complete) {
             complete();
+        }
+        for s in &self.sources {
+            if let Some(at) = s.timestamp_by
+                && (s.roots.len() != 1 || self.sinks.iter().any(|out| out.topic == s.topic))
+            {
+                self.problems.push(format!(
+                    "timestamp_by at {at}: read the outside topic {:?} once, before branching",
+                    s.topic
+                ));
+            }
         }
         let mut subs = Vec::new();
         for first in 0..self.sources.len() {

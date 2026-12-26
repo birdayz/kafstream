@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, bail};
 use kafka_client::client::{CommittedOffset, EARLIEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, PartitionStream};
@@ -14,13 +14,14 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::Result;
 use crate::app::{Shared, TaskId};
 use crate::output::Output;
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
+use crate::time::{Clock, Partition, metadata, parse};
 use crate::topology::{SubTopology, TaskProcessor};
 use crate::world::Bug;
+use crate::{Result, Timestamp};
 
 /// Changes that may be in redo records only. All of them have to be read after a crash.
 const MAX_UNAPPLIED: usize = 64 << 20;
@@ -56,6 +57,9 @@ struct Task {
     /// First byte of the database keys of each store.
     store_ids: Vec<u8>,
     sources: Vec<Source>,
+    clock: Clock,
+    committed_time: i64,
+    last_commit: Instant,
     output: Output,
     writer: Option<Writer>,
     /// `None` while a checkpoint is using it.
@@ -134,7 +138,8 @@ async fn run_with(
     (producer, committed): Claimed,
     started: Instant,
 ) -> Result<()> {
-    let epoch = last_checkpoint(&id.sub, &committed)?;
+    let saved_time = last_checkpoint(&id.sub, &committed)?;
+    let epoch = saved_time.epoch;
     let recovered = db.recover(epoch).await?;
     let saved = db.recover_output(epoch).await?;
     let stores = db.open_stores(epoch, &sub.stores).await?;
@@ -205,7 +210,21 @@ async fn run_with(
             &cx,
         )?)
     };
+    let clock = Clock::new(
+        saved_time.time,
+        sub.sources.iter().map(|topic| {
+            let t = saved_time.sources.get(topic).copied().unwrap_or(0);
+            Partition::new(t, cx.times.written(topic))
+        }),
+    );
+    cx.stats
+        .times
+        .lock()
+        .insert(id.clone(), Timestamp::from_millis(clock.now));
     let mut task = Task {
+        clock,
+        committed_time: saved_time.time,
+        last_commit: Instant::now(),
         output: Output::new(sinks)
             .with_batch_bytes(cx.world.batch_bytes)
             .with_outbox(external_count),
@@ -245,6 +264,8 @@ impl Task {
     async fn run(&mut self, stop: &mut watch::Receiver<bool>) -> Result<()> {
         // Spread the checkpoints of the tasks over the interval.
         let interval = self.cx.config.checkpoint_interval;
+        let idle = self.cx.config.idle_after.unwrap_or(interval).max(interval);
+        let mut times = self.cx.times.subscribe(&self.id);
         let offset = interval.mul_f64((self.id.partition as f64 * 0.618).fract());
         let mut timer = tokio::time::interval_at(Instant::now() + offset, interval);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -270,7 +291,16 @@ impl Task {
                     } else if self.unpublished {
                         self.db.publish(self.epoch).await?;
                         self.unpublished = false;
+                    } else if self.clock.now > self.committed_time && self.last_commit.elapsed() >= idle {
+                        self.commit_time()?;
                     }
+                }
+                result = times.changed() => {
+                    result.context("time poller stopped")?;
+                    for (i, mark) in times.borrow_and_update().iter().enumerate() {
+                        self.clock.offer(i, self.sources[i].position, *mark);
+                    }
+                    self.observe();
                 }
                 (source, fetched) = next(&mut self.rest, &mut self.sources), if room => {
                     self.process(source, fetched?).await?;
@@ -304,6 +334,8 @@ impl Task {
     /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
+        let wall = self.cx.world.clock.now().timestamp_millis();
+        let end = self.clock.sources[source].end();
         // Waiting for the state says nothing about how much work a record is.
         let mut waited = Duration::ZERO;
         let limit = match self.cx.world.has(Bug::WholeChunks) {
@@ -326,7 +358,7 @@ impl Task {
             let r = r?;
             if r.offset < position {
                 skip += 1;
-            } else if count == limit {
+            } else if count == limit || r.offset >= end {
                 next = Some(r.offset);
                 break;
             } else {
@@ -352,6 +384,8 @@ impl Task {
         for store in self.processor.stores() {
             store.set_complete(!careful || self.cx.world.has(Bug::IgnoreMissing));
         }
+        let slice = self.clock.slice(source, wall);
+        self.output.slice = slice;
         if careful {
             // Most of what is missing can be loaded at once.
             for r in (records.iter().flat_map(Clone::clone))
@@ -362,6 +396,7 @@ impl Task {
                 self.processor.try_process(source, &r?, output, true)?;
             }
             self.processor.rewind();
+            self.output.slice = slice;
             let before = Instant::now();
             load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
             waited += before.elapsed();
@@ -377,9 +412,19 @@ impl Task {
             } else {
                 self.processor.process(source, &r, output)?;
             }
+            #[cfg(feature = "simulation")]
+            if let Some(observe) = &self.cx.world.observe_time {
+                for (i, s) in self.sources.iter().enumerate() {
+                    let pos = if i == source { r.offset } else { s.position };
+                    observe(&s.topic, self.id.partition, pos, output.slice.time);
+                }
+            }
         }
+        self.clock.finish(source, self.output.slice);
         self.cx.world.work(count).await;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
+        self.clock.reached(source, self.sources[source].position);
+        self.observe();
         self.slice = next_slice(self.slice, count, started.elapsed().saturating_sub(waited));
         self.rest = next.map(|_| (source, fetched));
         // Transaction markers alone are no reason for a checkpoint. In a chain of sub-topologies they
@@ -390,6 +435,49 @@ impl Task {
             // Others want to run too.
             tokio::task::yield_now().await;
         }
+        Ok(())
+    }
+
+    fn observe(&self) {
+        #[cfg(feature = "simulation")]
+        if let Some(observe) = &self.cx.world.observe_time {
+            for s in &self.sources {
+                observe(&s.topic, self.id.partition, s.position, self.clock.now);
+            }
+        }
+    }
+
+    fn offsets(&self) -> Offsets {
+        let time = self.clock.now;
+        let positions = self
+            .sources
+            .iter()
+            .zip(&self.clock.sources)
+            .map(|(s, at)| {
+                (
+                    s.topic.clone(),
+                    s.position,
+                    metadata(self.epoch, &self.id.sub, time, at.time),
+                )
+            })
+            .collect();
+        Offsets {
+            positions,
+            time,
+            partition: self.id.partition,
+            group: self.cx.app_id.clone(),
+        }
+    }
+
+    /// The same checkpoint number: no changes need a redo record (T-5).
+    fn commit_time(&mut self) -> Result<()> {
+        let offsets = self.offsets();
+        let mut producer = self.producer.take().context("checkpoint already running")?;
+        self.last_commit = Instant::now();
+        self.checkpoint = Some(self.cx.io.spawn(async move {
+            offsets.commit(&mut producer).await?;
+            Ok((producer, offsets.time, None))
+        }));
         Ok(())
     }
 
@@ -443,16 +531,8 @@ impl Task {
         stats.applied_keys.fetch_add(applied as u64, Relaxed);
         stats.processed(0, started.elapsed());
 
-        let positions: Vec<_> = self
-            .sources
-            .iter()
-            .map(|s| (s.topic.clone(), s.position))
-            .collect();
-        let (group, sub, partition) = (
-            self.cx.app_id.clone(),
-            self.id.sub.clone(),
-            self.id.partition,
-        );
+        self.last_commit = started;
+        let offsets = self.offsets();
         let mut producer = self.producer.take().context("checkpoint already running")?;
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
@@ -489,17 +569,7 @@ impl Task {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             failpoint("staged");
-            let metadata = metadata(epoch, &sub);
-            let offsets: Vec<_> = positions
-                .iter()
-                .map(|(topic, offset)| OffsetCommit {
-                    topic,
-                    partition,
-                    offset: *offset,
-                    metadata: &metadata,
-                })
-                .collect();
-            producer.commit(&group, &offsets).await?;
+            offsets.commit(&mut producer).await?;
             if commit_first {
                 db.stage_with_output(epoch, &changes, &outbox).await?;
             }
@@ -512,15 +582,24 @@ impl Task {
                 db.apply(epoch, all).await?;
                 failpoint("applied");
             }
-            Ok((producer, all.is_some()))
+            Ok((producer, offsets.time, Some(all.is_some())))
         }));
         Ok(())
     }
 
     fn checkpoint_done(&mut self, done: CheckpointDone) -> Result<()> {
-        let (producer, applied) = done?;
+        let (producer, time, applied) = done?;
+        self.committed_time = time;
+        self.cx
+            .stats
+            .times
+            .lock()
+            .insert(self.id.clone(), Timestamp::from_millis(time));
         self.producer = Some(producer);
         self.checkpoint = None;
+        let Some(applied) = applied else {
+            return Ok(());
+        };
         self.unpublished = true;
         if applied {
             self.applied = self.epoch;
@@ -564,32 +643,53 @@ async fn load_missing(
     Ok(())
 }
 
-/// What a checkpoint writes next to the offsets.
-fn metadata(epoch: u64, sub: &str) -> String {
-    format!("{epoch} {sub}")
+struct Offsets {
+    group: String,
+    partition: i32,
+    time: i64,
+    positions: Vec<(String, i64, String)>,
 }
 
-/// Number of the last checkpoint, from the offsets of all sources of a task. A source that was added later, or
-/// was not there for a while, has an older number or none.
-fn last_checkpoint(sub: &str, committed: &BTreeMap<(String, i32), CommittedOffset>) -> Result<u64> {
-    let mut last = 0;
-    for ((topic, partition), offset) in committed {
-        let parsed =
-            (offset.metadata.split_once(' ')).and_then(|(n, s)| Some((n.parse().ok()?, s)));
-        let (epoch, by): (u64, &str) = parsed.with_context(|| {
-            format!("the offset of {topic}, partition {partition}, was not committed by kstreams")
-        })?;
-        ensure!(
-            by == sub,
-            "{topic}, partition {partition}, was processed by {by:?}, which has checkpoints of its own"
-        );
-        last = last.max(epoch);
+impl Offsets {
+    async fn commit(&self, producer: &mut Producer) -> Result<()> {
+        let offsets: Vec<_> = self
+            .positions
+            .iter()
+            .map(|(topic, offset, metadata)| OffsetCommit {
+                topic,
+                partition: self.partition,
+                offset: *offset,
+                metadata,
+            })
+            .collect();
+        Ok(producer.commit(&self.group, &offsets).await?)
+    }
+}
+
+#[derive(Default)]
+struct Checkpoint {
+    epoch: u64,
+    time: i64,
+    sources: BTreeMap<String, i64>,
+}
+
+/// A source that was absent for a while may have an older checkpoint or none.
+fn last_checkpoint(
+    sub: &str,
+    committed: &BTreeMap<(String, i32), CommittedOffset>,
+) -> Result<Checkpoint> {
+    let mut last = Checkpoint::default();
+    for ((topic, p), c) in committed {
+        let (epoch, time, source) = parse(sub, topic, *p, &c.metadata)?;
+        last.epoch = last.epoch.max(epoch);
+        last.time = last.time.max(time);
+        last.sources.insert(topic.clone(), source);
     }
     Ok(last)
 }
 
-/// The producer comes back, and whether the changes are in the actual keys now.
-type CheckpointDone = Result<(Producer, bool)>;
+/// For an ordinary checkpoint also report whether the database was applied.
+type CheckpointDone = Result<(Producer, i64, Option<bool>)>;
 
 async fn writer_done(writer: &mut Option<Writer>) -> Result<()> {
     match writer {
@@ -670,16 +770,30 @@ mod tests {
 
     #[test]
     fn the_last_checkpoint_does_not_depend_on_the_order_of_topics() {
-        assert_eq!(last_checkpoint("in", &offsets(&[])).unwrap(), 0);
+        assert_eq!(last_checkpoint("in", &offsets(&[])).unwrap().epoch, 0);
         // More than one topic, so that a hash map has many orders.
         let old: Vec<_> = (0..20)
             .map(|i| (format!("t{i}"), format!("{i} in")))
             .collect();
         let old: Vec<_> = old.iter().map(|(t, m)| (&t[..], &m[..])).collect();
         for _ in 0..20 {
-            assert_eq!(last_checkpoint("in", &offsets(&old)).unwrap(), 19);
+            assert_eq!(last_checkpoint("in", &offsets(&old)).unwrap().epoch, 19);
         }
-        assert_eq!(metadata(19, "in"), "19 in");
+        assert_eq!(parse("in", "in", 0, "19 in").unwrap(), (19, 0, 0));
+        assert_eq!(metadata(19, "in", 4, 7), "t1:19:4:7 in");
+    }
+
+    #[test]
+    fn restores_time_with_the_position_of_each_source() {
+        let saved = offsets(&[("a", "t1:5:90:120 a"), ("b", "t1:4:60:60 a"), ("c", "2 a")]);
+        let c = last_checkpoint("a", &saved).unwrap();
+        assert_eq!((c.epoch, c.time), (5, 90));
+        assert_eq!(c.sources["a"], 120);
+        assert_eq!(c.sources["b"], 60);
+        assert_eq!(c.sources["c"], 0);
+        for wrong in ["t1:1:0:-1 a", "t1:4:3 a", "t2:1:2:3 a", "t1:0:1:1 b"] {
+            assert!(last_checkpoint("a", &offsets(&[("a", wrong)])).is_err());
+        }
     }
 
     #[test]

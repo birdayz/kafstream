@@ -12,6 +12,9 @@ use tokio::runtime::{Handle, Runtime};
 use crate::Result;
 use crate::output::BATCH_BYTES;
 
+#[cfg(feature = "simulation")]
+type Observer = Arc<dyn Fn(&str, i32, i64, i64) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct World {
     pub(crate) network: Arc<dyn Network>,
@@ -19,6 +22,8 @@ pub struct World {
     /// The last seed that was handed out, if this is a simulation.
     seeds: Option<Arc<AtomicU64>>,
     bug: Option<Bug>,
+    #[cfg(feature = "simulation")]
+    pub(crate) observe_time: Option<Observer>,
     /// How long the functions of the user take for each record. Simulated time stands still while code runs.
     slow: Duration,
     /// See `Output`.
@@ -43,6 +48,10 @@ pub enum Bug {
     WholeChunks,
     /// A sink sees a batch before the Kafka checkpoint commits.
     SinkBeforeCommit,
+    /// Asks for partition ends before the writers' committed times.
+    EndFirst,
+    /// Uses the clock when the answer arrives instead of when the question was sent.
+    OwnClock,
 }
 
 impl World {
@@ -51,6 +60,8 @@ impl World {
             network: Arc::new(Tcp),
             clock: Arc::new(DefaultSystemClock::new()),
             seeds: None,
+            #[cfg(feature = "simulation")]
+            observe_time: None,
             bug: None,
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
@@ -65,11 +76,19 @@ impl World {
             network,
             clock,
             seeds: Some(Arc::new(AtomicU64::new(seed))),
+            observe_time: None,
             bug: None,
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
             sink_backlog_bytes: 32 << 20,
         }
+    }
+
+    /// Observes an input topic, partition, processed position and task time at every advance.
+    #[cfg(feature = "simulation")]
+    pub fn with_time_observer(mut self, observe: Observer) -> Self {
+        self.observe_time = Some(observe);
+        self
     }
 
     /// Switches on a known bug.

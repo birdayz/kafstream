@@ -266,6 +266,19 @@ impl Cluster {
 
     /// Everything in a partition that is committed.
     pub fn read(&self, topic: &str, partition: i32) -> Result<Vec<Seen>> {
+        self.records(topic, partition, |r| Seen {
+            offset: r.offset,
+            key: r.key.map(<[u8]>::to_vec),
+            value: r.value.map(<[u8]>::to_vec),
+        })
+    }
+
+    pub(crate) fn records<T>(
+        &self,
+        topic: &str,
+        partition: i32,
+        map: impl Fn(kafka_client::records::Record<'_>) -> T,
+    ) -> Result<Vec<T>> {
         let mut state = self.state();
         let p = state
             .partition(topic, partition)
@@ -280,12 +293,7 @@ impl Cluster {
         let (mut all, mut buf) = (Vec::new(), Vec::new());
         for b in committed(batches(data.freeze())?, &aborted)? {
             for r in b.records(&mut buf)? {
-                let r = r?;
-                all.push(Seen {
-                    offset: r.offset,
-                    key: r.key.map(<[u8]>::to_vec),
-                    value: r.value.map(<[u8]>::to_vec),
-                });
+                all.push(map(r?));
             }
         }
         Ok(all)
@@ -321,7 +329,8 @@ impl Cluster {
             .chain(pending.into_iter().flat_map(|id| group.pending_offsets(id)))
             .filter(|((_, p), _)| *p == partition)
             .filter_map(|(_, (_, meta))| {
-                let (epoch, by) = meta.split_once(' ')?;
+                let (fields, by) = meta.split_once(' ')?;
+                let epoch = fields.strip_prefix("t1:")?.split_once(':')?.0;
                 (by == sub).then(|| epoch.parse().expect("checkpoint metadata"))
             })
             .max()

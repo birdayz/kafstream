@@ -1,0 +1,336 @@
+//! The time of a task and the two questions an instance asks Kafka (T-1 to T-5).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use parking_lot::Mutex;
+use tokio::sync::watch;
+
+use crate::app::Shared;
+use crate::layout::AppInfo;
+use crate::world::Bug;
+use crate::{Result, TaskId};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    pub end: i64,
+    pub time: i64,
+}
+
+pub(crate) struct Partition {
+    pub time: i64,
+    written: bool,
+    pending: Option<Mark>,
+    latest: Option<Mark>,
+}
+
+impl Partition {
+    pub fn new(time: i64, written: bool) -> Self {
+        Partition {
+            time,
+            written,
+            pending: None,
+            latest: None,
+        }
+    }
+
+    pub fn end(&self) -> i64 {
+        self.pending.map_or(i64::MAX, |m| m.end)
+    }
+}
+
+pub(crate) struct Clock {
+    pub now: i64,
+    pub sources: Vec<Partition>,
+}
+
+impl Clock {
+    pub fn new(now: i64, sources: impl IntoIterator<Item = Partition>) -> Self {
+        Clock {
+            now,
+            sources: sources.into_iter().collect(),
+        }
+    }
+
+    pub fn offer(&mut self, i: usize, position: i64, mark: Mark) {
+        let source = &mut self.sources[i];
+        if mark.time <= source.time {
+            return;
+        }
+        // Replacing a pending end could keep a reader behind forever.
+        if source.pending.is_none() {
+            source.pending = Some(mark);
+        } else {
+            source.latest = Some(mark);
+        }
+        self.reached(i, position);
+    }
+
+    pub fn reached(&mut self, i: usize, position: i64) {
+        let source = &mut self.sources[i];
+        while let Some(mark) = source.pending
+            && position >= mark.end
+        {
+            source.time = source.time.max(mark.time);
+            source.pending = source.latest.take();
+        }
+        if let Some(lowest) = self.sources.iter().map(|s| s.time).min() {
+            self.now = self.now.max(lowest);
+        }
+    }
+
+    pub fn slice(&self, i: usize, wall: i64) -> Slice {
+        let source = &self.sources[i];
+        let others = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, s)| s.time);
+        Slice {
+            time: self.now,
+            source: source.time,
+            // Records of a written topic never move its time (T-4).
+            limit: if source.written { 0 } else { wall },
+            others: others.min().unwrap_or(i64::MAX),
+        }
+    }
+
+    pub fn finish(&mut self, i: usize, slice: Slice) {
+        self.now = slice.time;
+        self.sources[i].time = slice.source;
+    }
+}
+
+/// During a slice, only one partition can move. Compute the minimum of the others once.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Slice {
+    pub time: i64,
+    source: i64,
+    limit: i64,
+    others: i64,
+}
+
+impl Slice {
+    #[inline]
+    pub fn record(&mut self, timestamp: i64) {
+        self.source = self.source.max(timestamp.min(self.limit));
+        self.time = self.time.max(self.source.min(self.others));
+    }
+}
+
+pub(crate) fn metadata(epoch: u64, sub: &str, time: i64, source: i64) -> String {
+    format!("t1:{epoch}:{time}:{source} {sub}")
+}
+
+pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<(u64, i64, i64)> {
+    let read = || {
+        let (numbers, by) = metadata.split_once(' ')?;
+        let Some(numbers) = numbers.strip_prefix("t1:") else {
+            return Some((numbers.parse().ok()?, 0, 0, by));
+        };
+        let (epoch, rest) = numbers.split_once(':')?;
+        let (time, source) = rest.split_once(':')?;
+        let time: i64 = time.parse().ok()?;
+        let source: i64 = source.parse().ok()?;
+        (time >= 0 && source >= 0).then_some((epoch.parse().ok()?, time, source, by))
+    };
+    let (epoch, time, source, by) = read().with_context(|| {
+        format!("{topic}, partition {p}: unknown checkpoint metadata {metadata:?}")
+    })?;
+    ensure!(
+        by == sub,
+        "{topic}, partition {p}, was processed by {by:?}, which has checkpoints of its own"
+    );
+    Ok((epoch, time, source))
+}
+
+pub(crate) fn quiet(sent: i64, idle: Option<Duration>) -> i64 {
+    idle.map_or(0, |d| {
+        sent.saturating_sub(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .max(0)
+    })
+}
+
+/// A new owner subscribes with a new channel, so an old round cannot reach it.
+pub(crate) struct Poller {
+    written: BTreeSet<String>,
+    tasks: Mutex<BTreeMap<TaskId, watch::Sender<Vec<Mark>>>>,
+}
+
+impl Poller {
+    pub fn new(info: &AppInfo) -> Self {
+        let written = info
+            .subs
+            .iter()
+            .flat_map(|s| s.sinks.iter().cloned())
+            .collect();
+        Self {
+            written,
+            tasks: Mutex::default(),
+        }
+    }
+
+    pub fn written(&self, topic: &str) -> bool {
+        self.written.contains(topic)
+    }
+
+    pub fn subscribe(&self, id: &TaskId) -> watch::Receiver<Vec<Mark>> {
+        let (tx, rx) = watch::channel(Vec::new());
+        self.tasks.lock().insert(id.clone(), tx);
+        rx
+    }
+
+    pub async fn run(&self, cx: &Shared, info: &AppInfo) {
+        let mut timer = tokio::time::interval(cx.config.checkpoint_interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            if let Err(e) = self.round(cx, info).await {
+                tracing::warn!("cannot poll task times: {e:#}");
+            }
+        }
+    }
+
+    async fn round(&self, cx: &Shared, info: &AppInfo) -> Result<()> {
+        let tasks = {
+            let mut tasks = self.tasks.lock();
+            tasks.retain(|_, tx| !tx.is_closed());
+            tasks.clone()
+        };
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut inputs = Vec::new();
+        let mut local = Vec::new();
+        for (id, tx) in &tasks {
+            let sub = info
+                .subs
+                .iter()
+                .find(|s| s.name == id.sub)
+                .expect("local task");
+            inputs.extend(sub.sources.iter().map(|t| (t.as_str(), id.partition)));
+            local.push((tx, sub.sources.len()));
+        }
+        let early = if cx.world.has(Bug::EndFirst) {
+            let sent = cx.world.clock.now().timestamp_millis();
+            let ends = cx.client.end_offsets(&inputs).await?;
+            // Exercise a slow answer: writers can finish a checkpoint in the gap.
+            tokio::time::sleep(cx.config.checkpoint_interval).await;
+            Some((sent, ends))
+        } else {
+            None
+        };
+        // The second question must start after the first answer. See Time.other_order_makes_records_late.
+        let times = writer_times(cx, info, &inputs).await?;
+        let (sent, ends) = match early {
+            Some(pair) => pair,
+            None => {
+                let sent = cx.world.clock.now().timestamp_millis();
+                (sent, cx.client.end_offsets(&inputs).await?)
+            }
+        };
+        let at = if cx.world.has(Bug::OwnClock) {
+            cx.world.clock.now().timestamp_millis()
+        } else {
+            sent
+        };
+        let outside = quiet(at, cx.config.idle_after);
+        let mut marks = inputs.into_iter().map(|(topic, p)| Mark {
+            end: ends[&(topic.to_string(), p)],
+            time: times.get(topic).copied().unwrap_or(outside),
+        });
+        for (tx, n) in local {
+            let _ = tx.send(marks.by_ref().take(n).collect());
+        }
+        Ok(())
+    }
+}
+
+/// A topic may have several writing sub-topologies. Every partition of every writer counts.
+async fn writer_times<'a>(
+    cx: &Shared,
+    info: &'a AppInfo,
+    inputs: &[(&str, i32)],
+) -> Result<BTreeMap<&'a str, i64>> {
+    let topics: BTreeSet<_> = inputs.iter().map(|(t, _)| *t).collect();
+    let writers: Vec<_> = info
+        .subs
+        .iter()
+        .filter(|s| s.sinks.iter().any(|t| topics.contains(t.as_str())))
+        .collect();
+    let mut parts = Vec::new();
+    for sub in &writers {
+        for topic in &sub.sources {
+            parts.extend((0..sub.partitions).map(|p| (topic.as_str(), p)));
+        }
+    }
+    let mut times = BTreeMap::new();
+    if parts.is_empty() {
+        return Ok(times);
+    }
+    let saved = cx
+        .client
+        .latest_committed_offsets(&cx.app_id, &parts)
+        .await?;
+    for sub in writers {
+        let mut lowest = i64::MAX;
+        for p in 0..sub.partitions {
+            let mut time = 0;
+            for topic in &sub.sources {
+                if let Some(c) = saved.get(&(topic.clone(), p)) {
+                    time = time.max(parse(&sub.name, topic, p, &c.metadata)?.1);
+                }
+            }
+            lowest = lowest.min(time);
+        }
+        for topic in &sub.sinks {
+            let t = times.entry(topic.as_str()).or_insert(lowest);
+            *t = (*t).min(lowest);
+        }
+    }
+    Ok(times)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_is_limited_once_and_survives_a_clock_jump() {
+        let mut clock = Clock::new(0, [Partition::new(0, false)]);
+        for (now, timestamp, want) in [(7, 100, 7), (3, 10, 7), (11, 0, 7), (15, 12, 12)] {
+            let mut slice = clock.slice(0, now);
+            slice.record(timestamp);
+            assert_eq!(slice.time, want);
+            clock.finish(0, slice);
+        }
+    }
+
+    #[test]
+    fn a_moving_end_cannot_lead_or_starve_the_reader() {
+        let mut clock = Clock::new(0, [Partition::new(0, true)]);
+        for n in 1..=4 {
+            clock.offer(
+                0,
+                0,
+                Mark {
+                    end: 2 * n,
+                    time: 10 * n,
+                },
+            );
+        }
+        let mut slice = clock.slice(0, 100);
+        slice.record(99);
+        clock.finish(0, slice);
+        clock.reached(0, 1);
+        assert_eq!(clock.now, 0);
+        clock.reached(0, 2);
+        assert_eq!(clock.now, 10);
+        clock.reached(0, 7);
+        assert_eq!(clock.now, 10);
+        clock.reached(0, 8);
+        assert_eq!(clock.now, 40);
+    }
+}

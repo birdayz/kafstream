@@ -70,6 +70,78 @@ fn state_that_is_missing_without_a_word_is_found() {
 }
 
 #[test]
+fn asking_for_the_end_first_is_found() {
+    time_bug(Bug::EndFirst);
+}
+
+#[test]
+fn advancing_by_the_own_clock_is_found() {
+    time_bug(Bug::OwnClock);
+}
+
+fn time_bug(bug: Bug) {
+    let options = Options {
+        bug: Some(bug),
+        ..Default::default()
+    };
+    let (seed, e) = find_failure(0..500, &options).expect("time must skip an unread record");
+    assert!(
+        e.to_string().contains("made a record late")
+            && (bug != Bug::EndFirst || e.to_string().starts_with("app-moved-repartition/")),
+        "seed {seed}: {e:#}"
+    );
+}
+
+#[test]
+fn an_empty_partition_commits_its_first_position_and_releases_all_readers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        const IN: Topic<String, u64> = Topic::new("in");
+        let sim = Sim::new(1);
+        sim.calm();
+        let start = sim.now_ms();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 32);
+        for p in 0..31 {
+            cluster.append("in", p, start, Some(b"key"), Some(&1u64.to_be_bytes()));
+        }
+        let wire = Wire {
+            sim: sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: cluster.clone(),
+        };
+        let world = World::simulated(Arc::new(wire), sim.clock(), 1);
+        let t = Topology::new("app");
+        t.stream(IN)
+            .key_by("moved", |_| "key".to_string())
+            .count("counts");
+        let app = App::new(t, Config::new(Cluster::address(), "unused"))
+            .world(world)
+            .object_store(Arc::new(InMemory::new()));
+        let stats = app.stats();
+        tokio::spawn(app.run_until(std::future::pending()));
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let times = stats.task_times();
+            if times.len() == 64 && times.values().all(|t| t.as_millis() > start) {
+                break;
+            }
+            assert!(sim.elapsed() < Duration::from_secs(100), "stuck: {times:?}");
+        }
+        let (offset, metadata) = cluster.progress("app", "in", 31).0.unwrap();
+        assert_eq!(offset, 0);
+        assert!(metadata.starts_with("t1:0:"), "{metadata}");
+        assert_eq!(stats.snapshot().input, 62);
+        assert!(sim.failures().is_empty());
+    });
+    runtime.shutdown_background();
+}
+
+#[test]
 fn writing_before_kafka_commits_is_found() {
     let options = Options {
         bug: Some(Bug::SinkBeforeCommit),
