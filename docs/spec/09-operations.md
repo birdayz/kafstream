@@ -28,8 +28,7 @@ state sizes and requests to object storage.
 ## Changing the number of partitions
 
 A key is in partition `hash % partitions` (M-8). With another number it is in another task, and its state is
-not. What can be done about it depends on who writes the topic. All of this is one piece of work for later,
-together with other things about how keys are spread over tasks.
+not. What can be done about it depends on who writes the topic.
 
 **R-5** (planned) If the number of partitions of a source has changed, and its sub-topology has stores, the
 application does not start. The error suggests a `key_by` before the state. Without stores, more partitions just
@@ -43,11 +42,8 @@ do not add partitions to a topic that a store reads directly.
 times. For a while, records of one key arrive in the old and in the new partition, so two tasks have state for
 it.
 
-**R-13** (planned) A topic that the application writes itself (A-12) can get another number of partitions, with
-`kstreams repartition` (R-9). The tasks that write to it switch to a new topic at a checkpoint. The tasks that
-read it finish the old one, and their state is divided among the new tasks by the hash of the key. State that is
-shared by a partition (A-36) cannot be divided, so the command refuses to do it unless that state is built
-again.
+**R-13** (planned) A topic that the application writes itself (A-12) can get another number of partitions while
+the application runs. How is in [14](14-repartitioning.md).
 
 **R-14** (open) How many partitions such a topic has at first. Today as many as its source, so a small input
 topic limits the number of tasks for good. More would be better, once a task does not cost requests of its own
@@ -66,7 +62,7 @@ the application runs.
 | `scan APP STORE [--prefix P] [--top FIELD]` | Entries, as a table or JSON lines | done |
 | `sql APP QUERY` | SQL over all stores of an application | planned |
 | `reset APP` | Forgets offsets and state, to process everything again | planned |
-| `repartition APP N` | Moves the state to a new number of partitions | planned |
+| `repartition APP TOPIC N` | Another number of partitions for a topic of the application, while it runs ([14](14-repartitioning.md)) | planned |
 
 **R-7** (done) Keys and values are shown and parsed by their types. Keys with several parts are written with `/`
 in between.
@@ -75,7 +71,7 @@ Checked by `key.rs::tools_can_show_and_parse_keys`.
 **R-8** (planned) Every command has `--output json`, with a stable format. Commands that delete something ask
 first, or need `--yes`.
 
-**R-9** (planned) `reset` and `repartition` refuse to work while an instance is running.
+**R-9** (planned) `reset` refuses to work while an instance is running.
 
 ## Skill for coding agents
 

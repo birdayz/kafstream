@@ -4,6 +4,7 @@ import KStreams.Join
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
+import KStreams.Repartition
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -92,5 +93,17 @@ namespace KStreams
 #guard_msgs in #print axioms Loading.call_ends
 /-- info: 'KStreams.Loading.ignored_errors_are_wrong' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Loading.ignored_errors_are_wrong
+/-- info: 'KStreams.Repartition.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Repartition.exactly_once
+/-- info: 'KStreams.Repartition.one_task_per_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Repartition.one_task_per_key
+/-- info: 'KStreams.Repartition.cancelled_changes_nothing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Repartition.cancelled_changes_nothing
+/-- info: 'KStreams.Repartition.way_forward' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Repartition.way_forward
+/-- info: 'KStreams.Repartition.other_order_loses_records' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Repartition.other_order_loses_records
+/-- info: 'KStreams.Repartition.copy_in_advance' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Repartition.copy_in_advance
 
 end KStreams

@@ -56,6 +56,21 @@ For a task that chooses what comes next, such as one with several sources (`Even
 | `exactly_once_sources` | From each source, the first records up to the committed offset are processed, once and in order |
 | `any_source_can_go_on` | No source has to wait for another |
 
+For another number of partitions while the application runs (`Repartition.lean`), with any number of old and new
+partitions, tasks and topics:
+
+| Theorem | Meaning |
+|---|---|
+| `exactly_once` | At any moment, the state of a key has the first records that each writer has sent for it, once and in order |
+| `one_task_per_key` | When the new task of a key has started, the old one is completely done |
+| `cancelled_changes_nothing` | After a cancellation, no writer has switched, and the new topics are empty |
+| `way_forward` | Once the switch has begun, it can always be completed, also after the old state is deleted |
+| `other_order_loses_records` | Asking for the end of a partition before looking at the writers loses records |
+| `copy_in_advance` | The state can be copied while the old task still changes it |
+
+It takes from the other proofs that a single task is exactly-once. It assumes that the writing tasks stay the same
+meanwhile (N-3), and V-A2.
+
 For the stores of a task, when versions of an application come and go (`Stores.lean`):
 
 | Theorem | Meaning |

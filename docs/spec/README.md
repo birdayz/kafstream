@@ -17,6 +17,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [10 Performance](10-performance.md) | Budgets, how we measure, what comes next | partly |
 | [12 Correctness](12-correctness.md) | Proofs, simulation, and what each part has to guarantee | partly |
 | [13 Simulation](13-simulation.md) | The simulated world: Kafka, storage, faults | building |
+| [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | planned, proven |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities
