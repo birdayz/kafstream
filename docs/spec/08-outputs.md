@@ -271,12 +271,16 @@ broken. Checked by `postgres.rs::append_upsert_and_progress_are_atomic`.
 ## Postgres
 
 **O-28** (done) The Postgres sink stores the encoded key and value as bytes, and the record time as
-milliseconds. A table removes a row for a deletion. A stream preserves the order of its rows within a task. The
-destination name and application ID scope the progress row, together with the sub-topology and partition. Only
-this sink may change its destination rows and progress. Use a Postgres primary that makes successful commits
-durable, also across failover. To read latency, the orders tool uses a separate connection and measures the time
-from the Kafka timestamp until it first sees each append row. The polling interval is part of that measurement;
-each row is sampled at most once.
+milliseconds. A table removes a row for a deletion. A stream keys append rows by `(writer, checkpoint,
+ordinal)`. The checkpoint is the last one in the write, and the ordinal starts at one and counts rows in that
+write in task order.
+
+The application, destination, sub-topology and partition are stored in the progress row. The writer number is
+assigned when that row is first inserted, in the same transaction. Concurrent owners use the same number, and a
+number is not reused even if its progress row is deleted. Only this sink may change its destination rows and
+progress. To reset a destination, stop its writers and remove its rows and progress together. Do not reset the
+writer sequence while any append rows remain. Use a Postgres primary that makes successful commits durable, also
+across failover.
 Checked by `postgres.rs::append_upsert_and_progress_are_atomic`.
 
 **O-21** (done) `to_sink` with a Postgres destination is exactly-once. The rows of a checkpoint are part of the

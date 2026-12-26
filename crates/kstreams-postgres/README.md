@@ -14,9 +14,21 @@ t.stream(ORDERS).count("customers").to_sink("totals", db.table("totals").await?)
 ```
 
 Postgres stores the kstreams binary `key` and `value` and the input or table-change time in `event_time`
-(milliseconds since 1970). The table has at most one row per key. Append rows are ordered by `checkpoint,
-ordinal` within each `(application, task, partition)`. Do not modify the destination or progress from another
-application. Atomic writes across separate sinks are not supported.
+(milliseconds since 1970). A table has one row per key. A stream keys append rows by `(writer, checkpoint,
+ordinal)`, where `checkpoint` is the last checkpoint of the write and `ordinal` starts at one in each write.
+The task identity is in `kstreams_progress`; join it by the writer number to read the application, task and
+partition of each row:
+
+```sql
+SELECT p.application, p.task, p.partition, h.checkpoint, h.ordinal, h.key, h.value, h.event_time
+FROM order_history h JOIN kstreams_progress p USING (writer)
+ORDER BY p.application, p.task, p.partition, h.checkpoint, h.ordinal;
+```
+
+Only the sink may modify its rows and progress. To reset a destination, stop all its writers and remove
+both its rows and its progress rows in one transaction. Do not reset the writer sequence or drop the shared
+progress table while any append rows remain, including in other destinations. Old development tables are
+not migrated; recreate them and their progress together. Atomic writes across separate sinks are not supported.
 
 ## Visibility latency
 
@@ -25,9 +37,10 @@ application. Atomic writes across separate sinks are not supported.
 3. Generate orders while both are running, for example `orders gen --rate 1000`.
 
 Use the same `--app` and `--postgres-table` for run and latency (defaults: `order-totals` and `orders_history`).
-The reader skips rows already visible at start. It samples each newly visible append row once, polls every
-20 ms and prints the row count, p50, p99 and max. This includes polling and query time. The generator and
-reader need synchronized clocks if they run on different machines. The Kafka comparison is
+The reader starts at each task's committed progress and polls every 20 ms. It samples up to 16 timestamps
+from each newly visible batch, including the first and last row, and estimates row-weighted p50, p99 and max.
+This includes polling and query time; the tool reports query time separately. The generator and reader need
+synchronized clocks if they run on different machines. The Kafka comparison is
 `orders latency --output totals --seconds 20`; `--emit every` keeps one row per processed order in both.
 
 ## Batch comparison

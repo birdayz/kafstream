@@ -19,6 +19,14 @@ CPU per record needs a reason in the commit message.
 | Join with a table in memory | not built | 1 us |
 | Input to committed output, checkpoints of 100 ms, p50 | 0.3 s | 0.2 s |
 
+**P-7** (done) The orders tool estimates Postgres visibility latency from the Kafka timestamps of append rows.
+On a separate connection it skips already visible batches, then polls committed task progress every 20 ms. Each
+poll samples up to 16 rows per newly visible batch in the same snapshot. The samples span the batch from first
+to last row and count in proportion to the rows they represent. The estimate includes polling and query time;
+query time is also reported on its own.
+Checked by `postgres_latency.rs::samples_only_new_committed_batches` and
+`postgres_latency.rs::quantiles_count_the_rows_each_sample_represents`.
+
 ## Principles
 
 **P-5** (done) The size of the chunks in which records are processed does not change the result.

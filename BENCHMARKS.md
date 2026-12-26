@@ -103,6 +103,30 @@ Three brokers of each with replication 3, on the same machine, were too much for
 of 2.8 cores at 250 ms. With `key_by` and transactions, both fell behind by seconds, and tasks on Redpanda had to start again.
 This has to be repeated on real machines.
 
+## Postgres append layout
+
+Postgres 17.12 on tmpfs with `fsync=on` and `synchronous_commit=on`. A prepared `pgbench` script compares
+and advances progress and inserts 400 append rows in one transaction. Each of 32 clients does 40 transactions,
+for 512,000 rows per run, with an 8-byte key, a 64-byte value and 30-byte application and task names. Three
+interleaved runs per layout, machine load 95–112. CPU is the database container's CPU time, not wall time.
+WAL bytes and sync counts are deltas from `pg_stat_wal`, and index sizes are from `pg_indexes_size`.
+
+| Append layout | WAL B/row | Index B/row | Heap B/row | Postgres CPU µs/row | Commits/s | WAL syncs/s |
+|---|---:|---:|---:|---:|---|---|
+| Text identity in the row and primary key | 479.7–480.0 | 206.3–206.4 | 204.9–205.0 | 13.29–13.47 | 265 / 286 / 420 | 252 / 283 / 415 |
+| Writer ID in the primary key, text identity still in the row | 347.1–347.6 | 71.0–71.1 | 215.7 | 8.01–8.22 | 604 / 528 / 644 | 458 / 435 / 537 |
+| Writer ID in the row and primary key | 279.1 | 71.0–71.1 | 141.3–141.4 | 7.23–7.47 | 565 / 666 / 684 | 485 / 552 / 577 |
+
+The narrow key avoids most of the index cost. Storing the task identity only in the progress row cuts WAL by
+another 68 bytes per append row. The timings are for this SQL workload, not end-to-end orders latency.
+
+On the same-size fixture, one poll with 400 newly visible rows from each of 32 writers returned 12,800 rows
+from the old reader versus 512 from the sampler, 25 times fewer. Server execution without JIT was only a little
+faster for the sampler with writer IDs (3.2–4.1 ms versus 5.0–5.6 ms for the old reader). These are EXPLAIN times
+without result transfer. With JIT on, Postgres overestimated the sampler's recursive query and compiled it at
+each poll (390–405 ms for that sampler), so the separate measurement connection disables JIT. This fixture
+does not explain the old reader's long queries under load.
+
 ## Correctness
 
 `crates/orders/tests/crash.rs` ends instances at each step of a checkpoint, kills them at random while two of

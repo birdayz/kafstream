@@ -57,6 +57,7 @@ impl Postgres {
             "CREATE TABLE IF NOT EXISTS {PROGRESS} (
                 application text NOT NULL, destination text NOT NULL, task text NOT NULL,
                 partition int NOT NULL, checkpoint bigint NOT NULL,
+                writer int GENERATED ALWAYS AS IDENTITY (NO CYCLE) UNIQUE,
                 PRIMARY KEY (application, destination, task, partition)
             );"
         ))
@@ -64,10 +65,9 @@ impl Postgres {
         let columns = if table {
             "key bytea PRIMARY KEY, value bytea NOT NULL, event_time bigint NOT NULL"
         } else {
-            "application text NOT NULL, task text NOT NULL, partition int NOT NULL,
-             checkpoint bigint NOT NULL, ordinal bigint NOT NULL,
+            "writer int NOT NULL, checkpoint bigint NOT NULL, ordinal bigint NOT NULL,
              key bytea NOT NULL, value bytea NOT NULL, event_time bigint NOT NULL,
-             PRIMARY KEY (application, task, partition, checkpoint, ordinal)"
+             PRIMARY KEY (writer, checkpoint, ordinal)"
         };
         tx.batch_execute(&format!(
             "CREATE TABLE IF NOT EXISTS {relation} ({columns})"
@@ -75,9 +75,9 @@ impl Postgres {
         .await?;
         tx.commit().await?;
         let append = format!(
-            "INSERT INTO {relation} (application, task, partition, checkpoint, ordinal, key, value, event_time)
-             SELECT $1, $2, $3, $4, ordinal, key, value, event_time
-             FROM UNNEST($5::bytea[], $6::bytea[], $7::bigint[]) WITH ORDINALITY AS r(key, value, event_time, ordinal)"
+            "INSERT INTO {relation} (writer, checkpoint, ordinal, key, value, event_time)
+             SELECT $1, $2, ordinal, key, value, event_time
+             FROM UNNEST($3::bytea[], $4::bytea[], $5::bigint[]) WITH ORDINALITY AS r(key, value, event_time, ordinal)"
         );
         let upsert = format!(
             "INSERT INTO {relation} (key, value, event_time)
@@ -97,50 +97,7 @@ impl Postgres {
             types: PhantomData,
         })
     }
-
-    /// First-observed latency can be sampled without relying on a global row sequence. Each task has
-    /// its own cursor; another task's transaction can commit while this one is still open.
-    pub async fn visible_times(&self, name: &str, cursor: &mut StreamCursor) -> Result<Vec<i64>> {
-        let client = self.pool.get().await?;
-        let relation = relation(name)?;
-        let (tasks, parts, positions): (Vec<_>, Vec<_>, Vec<_>) = cursor
-            .0
-            .iter()
-            .map(|((task, part), n)| (task.as_str(), *part, *n))
-            .collect();
-        let rows = client.query(&format!(
-            "SELECT p.task, p.partition, p.checkpoint, r.event_time
-             FROM {PROGRESS} p
-             LEFT JOIN UNNEST($3::text[], $4::int[], $5::bigint[]) AS c(task, partition, checkpoint)
-               ON c.task = p.task AND c.partition = p.partition
-             JOIN {relation} r ON (r.application, r.task, r.partition) = (p.application, p.task, p.partition)
-               AND r.checkpoint > COALESCE(c.checkpoint, 0) AND r.checkpoint <= p.checkpoint
-             WHERE p.application = $1 AND p.destination = $2 AND p.checkpoint > COALESCE(c.checkpoint, 0)"
-        ), &[&self.application, &name, &tasks, &parts, &positions]).await?;
-        let mut times = Vec::with_capacity(rows.len());
-        for row in rows {
-            let (task, part, epoch, at) = (row.get(0), row.get(1), row.get(2), row.get(3));
-            cursor.0.insert((task, part), epoch);
-            times.push(at);
-        }
-        Ok(times)
-    }
-
-    /// Starts reading after everything already visible.
-    pub async fn stream_end(&self, name: &str) -> Result<StreamCursor> {
-        let client = self.pool.get().await?;
-        let rows = client.query(&format!("SELECT task, partition, checkpoint FROM {PROGRESS} WHERE application=$1 AND destination=$2"), &[&self.application, &name]).await?;
-        Ok(StreamCursor(
-            rows.iter()
-                .map(|r| ((r.get(0), r.get(1)), r.get(2)))
-                .collect(),
-        ))
-    }
 }
-
-/// Read position of each task in a Postgres append destination. Default starts at the beginning.
-#[derive(Default)]
-pub struct StreamCursor(BTreeMap<(String, i32), i64>);
 
 /// A typed destination, created by [`Postgres::table`] or [`Postgres::stream`].
 pub struct PostgresSink<K, V> {
@@ -231,19 +188,20 @@ impl<K: Key, V: Value> SinkWriter for PostgresWriter<K, V> {
         if from == 0 {
             tx.execute(
                 &format!(
-                    "INSERT INTO {PROGRESS} VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING"
+                    "INSERT INTO {PROGRESS} (application, destination, task, partition, checkpoint)
+                     VALUES ($1, $2, $3, $4, 0) ON CONFLICT (application, destination, task, partition) DO NOTHING"
                 ),
                 args,
             )
             .await?;
         }
-        let matched = tx.execute(&format!(
-            "UPDATE {PROGRESS} SET checkpoint=$6 WHERE application=$1 AND destination=$2 AND task=$3 AND partition=$4 AND checkpoint=$5"
+        let matched = tx.query_opt(&format!(
+            "UPDATE {PROGRESS} SET checkpoint=$6 WHERE application=$1 AND destination=$2 AND task=$3 AND partition=$4 AND checkpoint=$5 RETURNING writer"
         ), &[args[0], args[1], args[2], args[3], &from, &to]).await?;
-        if matched == 0 {
+        let Some(matched) = matched else {
             tx.rollback().await?;
             return Ok(Written::Stale);
-        }
+        };
         let (mut keys, mut values, mut times, mut deletes) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut encoded = BytesMut::new();
@@ -289,11 +247,9 @@ impl<K: Key, V: Value> SinkWriter for PostgresWriter<K, V> {
                 tx.execute(&sql, &[&keys, &values, &times]).await?;
             } else {
                 let sql = tx.prepare_cached(&target.append).await?;
-                tx.execute(
-                    &sql,
-                    &[args[0], args[2], args[3], &to, &keys, &values, &times],
-                )
-                .await?;
+                let writer: i32 = matched.get(0);
+                tx.execute(&sql, &[&writer, &to, &keys, &values, &times])
+                    .await?;
             }
         }
         tx.commit().await?;

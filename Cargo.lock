@@ -3783,7 +3783,9 @@ dependencies = [
  "prost-build",
  "protox",
  "serde_json",
+ "testcontainers-modules",
  "tokio",
+ "tokio-postgres",
  "tracing-subscriber",
 ]
 

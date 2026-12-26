@@ -8,7 +8,7 @@ use kstreams_postgres::Postgres;
 use testcontainers_modules::postgres::Postgres as Image;
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use tokio_postgres::NoTls;
+use tokio_postgres::{Client, NoTls};
 
 fn item(key: &str, value: Option<u64>, at: i64) -> SinkRecord<String, u64> {
     SinkRecord {
@@ -16,6 +16,18 @@ fn item(key: &str, value: Option<u64>, at: i64) -> SinkRecord<String, u64> {
         value,
         timestamp: Timestamp::from_millis(at),
     }
+}
+
+async fn event_times(client: &Client, partition: i32, checkpoint: i64) -> Result<Vec<i64>> {
+    let rows = client
+        .query(
+            "SELECT h.event_time FROM history h JOIN kstreams_progress p USING (writer)
+         WHERE p.application='test' AND p.destination='history' AND p.task='input'
+           AND p.partition=$1 AND h.checkpoint=$2 ORDER BY h.ordinal",
+            &[&partition, &checkpoint],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
 #[tokio::test]
@@ -33,10 +45,15 @@ async fn append_upsert_and_progress_are_atomic() -> Result<()> {
     let first = task("history", 1);
     let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
     let driver = tokio::spawn(connection);
+    let key: String = client.query_one(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='history'::regclass AND contype='p'",
+        &[],
+    ).await?.get(0);
+    assert_eq!(key, "PRIMARY KEY (writer, checkpoint, ordinal)");
     let read = || async {
         let rows = client
             .query(
-                "SELECT key, value, event_time FROM history ORDER BY checkpoint, ordinal",
+                "SELECT key, value, event_time FROM history ORDER BY writer, checkpoint, ordinal",
                 &[],
             )
             .await?;
@@ -56,15 +73,17 @@ async fn append_upsert_and_progress_are_atomic() -> Result<()> {
     assert!(writer.write(10, 11, &[item("b", None, 132)]).await.is_err());
     assert_eq!(writer.position().await?, 10);
 
-    let mut before = db.stream_end("history").await?;
-    let mut second = stream.open(task("history", 2).owner().await?).await?;
-    assert_eq!(second.write(0, 7, &b).await?, Written::Applied);
-    assert_eq!(db.visible_times("history", &mut before).await?, [131]);
-    assert!(db.visible_times("history", &mut before).await?.is_empty());
+    let second_task = task("history", 2);
+    let mut second = stream.open(second_task.owner().await?).await?;
+    let mut rival = stream.open(second_task.owner().await?).await?;
+    let (a2, b2) = tokio::join!(biased; second.write(0, 7, &b), rival.write(0, 7, &b));
+    assert!(matches!(
+        (a2?, b2?),
+        (Written::Applied, Written::Stale) | (Written::Stale, Written::Applied)
+    ));
+    assert_eq!(event_times(&client, 2, 7).await?, [131]);
     assert_eq!(writer.write(10, 14, &a).await?, Written::Applied);
-    let mut times = db.visible_times("history", &mut before).await?;
-    times.sort_unstable();
-    assert_eq!(times, [123, 125]);
+    assert_eq!(event_times(&client, 1, 14).await?, [123, 125]);
 
     let mut second_owner = stream.open(first.owner().await?).await?;
     // Cancel a request after it has moved progress inside a transaction, but before the rows can
@@ -101,7 +120,25 @@ async fn append_upsert_and_progress_are_atomic() -> Result<()> {
     // Once the cancelled transaction resolves, a retry catches up once.
     let _ = writer.write(14, 17, &b).await?;
     assert_eq!(writer.position().await?, 17);
-    assert_eq!(db.visible_times("history", &mut before).await?, [131]);
+    assert_eq!(event_times(&client, 1, 17).await?, [131]);
+    let writers: i64 = client
+        .query_one("SELECT count(DISTINCT writer) FROM history", &[])
+        .await?
+        .get(0);
+    assert_eq!(writers, 2);
+
+    // Leave old rows behind to make sure that a deleted writer number is not reused.
+    let old: i32 = client.query_one(
+        "DELETE FROM kstreams_progress WHERE application='test' AND destination='history' AND partition=2 RETURNING writer",
+        &[],
+    ).await?.get(0);
+    assert_eq!(second.write(0, 7, &b).await?, Written::Applied);
+    let new: i32 = client.query_one(
+        "SELECT writer FROM kstreams_progress WHERE application='test' AND destination='history' AND partition=2",
+        &[],
+    ).await?.get(0);
+    assert_ne!(old, new);
+    assert_eq!(event_times(&client, 2, 7).await?, [131]);
 
     let mut totals = table.open(task("totals", 1).owner().await?).await?;
     assert_eq!(totals.write(0, 4, &a).await?, Written::Applied);

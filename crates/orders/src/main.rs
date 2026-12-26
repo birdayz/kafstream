@@ -23,6 +23,7 @@ use kstreams::{App, Config, Topic, Topology};
 use kstreams_iceberg::IcebergSink;
 use prost::Message;
 
+mod postgres_latency;
 mod shop {
     include!(concat!(env!("OUT_DIR"), "/shop.v1.rs"));
     pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
@@ -260,7 +261,7 @@ fn main() -> Result<()> {
                 app,
                 iceberg,
             } => match postgres {
-                Some(url) => postgres_latency(&url, &app, &postgres_table, seconds).await,
+                Some(url) => postgres_latency::measure(&url, &app, &postgres_table, seconds).await,
                 None if iceberg.iceberg.is_some() => {
                     iceberg_latency(&cli.brokers, &output, iceberg, seconds).await
                 }
@@ -726,40 +727,6 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
         orders.records,
         want.len()
     );
-    Ok(())
-}
-
-async fn postgres_latency(url: &str, app: &str, table: &str, seconds: u64) -> Result<()> {
-    let db = kstreams_postgres::Postgres::new(url, app)?;
-    let mut cursor = db.stream_end(table).await?;
-    let histogram = kstreams::Histogram::default();
-    let mut count = 0u64;
-    let poll = async {
-        let mut timer = tokio::time::interval(Duration::from_millis(20));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            timer.tick().await;
-            let visible = db.visible_times(table, &mut cursor).await?;
-            let now = now_ms();
-            count += visible.len() as u64;
-            for at in visible {
-                histogram.record(Duration::from_millis(now.saturating_sub(at).max(0) as u64));
-            }
-        }
-        #[allow(unreachable_code)]
-        anyhow::Ok(())
-    };
-    if let Ok(result) = tokio::time::timeout(Duration::from_secs(seconds), poll).await {
-        result?;
-    }
-    let q = |q| histogram.quantile(q);
-    println!(
-        "input to visible Postgres row (20 ms poll, {count} rows): p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
-        q(0.5),
-        q(0.99),
-        q(1.0)
-    );
-    anyhow::ensure!(count > 0, "no new rows observed");
     Ok(())
 }
 
