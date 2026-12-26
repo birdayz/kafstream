@@ -122,6 +122,9 @@ For rules of the specification that are not built yet:
 |---|---|
 | `Time.lean`: `not_late_because_of_others` | A record does not become late because another partition is faster (T-4) |
 | `Time.lean`: `not_late_because_of_quiet` | A quiet topic makes nothing late, even if the task hangs (T-3) |
+| `TaskTime.lean`: `outside_source`, `written_source` | No other source can make the record late by advancing the minimum |
+| `TaskTime.lean`: `committed_time` | Committed time never goes back, also through takeover and time-only commits |
+| `TaskTime.lean`: `quiet_offer`, `quiet_chain` | After the last record, a lower bound from outside can pass through any number of layers |
 | `Join.lean`: `complete` | A join of streams loses no pair by forgetting old records (J-10) |
 
 For a topology (`Network.lean`):

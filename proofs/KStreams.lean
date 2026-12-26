@@ -7,6 +7,7 @@ import KStreams.Aggregate
 import KStreams.Changelog
 import KStreams.Example
 import KStreams.Time
+import KStreams.TaskTime
 import KStreams.Join
 import KStreams.Events
 import KStreams.Stores

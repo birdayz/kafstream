@@ -255,8 +255,8 @@ theorem time_moves_on {writers grace : Nat} {w : World} {m : Nat} (hm : ∀ u, u
 
 /-! ## Topics from outside that are quiet (T-3)
 
-The task asks the broker for new records. If the answer is that there are none, everything that was written
-before the *question was sent* has been read. So the time may go to that moment, minus `idle`. -/
+The task asks for the end of the partition. When it has processed up to that end, it has read everything
+written before the *question was sent*. Only then can it use that moment, minus `idle`. -/
 
 structure Quiet where
   /-- When a record was written by the real clock, and its timestamp. -/
@@ -264,8 +264,8 @@ structure Quiet where
   clock : Nat
   pos : Nat
   now : Nat
-  /-- When the question was sent, and if the answer was that there is nothing new. -/
-  question : Option (Nat × Bool)
+  /-- When the question was sent, and the end if the broker has answered. -/
+  question : Option (Nat × Option Nat)
 
 section
 variable (idle grace : Nat) (hasty : Bool)
@@ -275,15 +275,15 @@ inductive QuietStep : Quiet → Quiet → Prop
   /-- Somebody writes a record that is at most `idle + grace` old. -/
   | append (q : Quiet) (ts : Nat) : q.clock ≤ ts + idle + grace →
     QuietStep q { q with log := q.log ++ [(q.clock, ts)] }
-  | ask (q : Quiet) : QuietStep q { q with question := some (q.clock, false) }
-  | answer (q : Quiet) (s : Nat) : q.question = some (s, false) → q.pos = q.log.length →
-    QuietStep q { q with question := some (s, true) }
+  | ask (q : Quiet) : QuietStep q { q with question := some (q.clock, none) }
+  | answer (q : Quiet) (s : Nat) : q.question = some (s, none) →
+    QuietStep q { q with question := some (s, some q.log.length) }
   | read (q : Quiet) (r : Nat × Nat) : q.log[q.pos]? = some r → QuietStep q { q with pos := q.pos + 1 }
   /-- Any time after the answer was sent. -/
-  | advance (q : Quiet) (s : Nat) : q.question = some (s, true) →
+  | advance (q : Quiet) (s n : Nat) : q.question = some (s, some n) → n ≤ q.pos →
     QuietStep q { q with now := max q.now (s - idle), question := none }
   /-- Wrong, and only possible if `hasty` is set: the own clock instead of the time of the question. -/
-  | advanceByClock (q : Quiet) (s : Nat) : hasty = true → q.question = some (s, true) →
+  | advanceByClock (q : Quiet) (s n : Nat) : hasty = true → q.question = some (s, some n) → n ≤ q.pos →
     QuietStep q { q with now := max q.now (q.clock - idle) }
 
 inductive QuietReachable : Quiet → Prop
@@ -295,14 +295,15 @@ structure QuietInv (idle grace : Nat) (q : Quiet) : Prop where
   delay : ∀ r ∈ q.log, r.1 ≤ r.2 + idle + grace
   now : q.now ≤ q.clock - idle ∧ ∀ (i : Nat) (r : Nat × Nat), q.pos ≤ i → q.log[i]? = some r → q.now ≤ r.1 - idle
   sent : ∀ s b, q.question = some (s, b) → s ≤ q.clock
-  answered : ∀ s, q.question = some (s, true) → ∀ (i : Nat) (r : Nat × Nat), q.pos ≤ i → q.log[i]? = some r → s ≤ r.1
+  answered : ∀ s n, q.question = some (s, some n) →
+    ∀ (i : Nat) (r : Nat × Nat), n ≤ i → q.log[i]? = some r → s ≤ r.1
 
 theorem QuietReachable.inv {idle grace : Nat} {q : Quiet} (h : QuietReachable idle grace false q) :
     QuietInv idle grace q := by
   induction h with
   | initial =>
     exact ⟨fun _ h => (by cases h), ⟨Nat.zero_le _, fun _ _ _ h => by cases h⟩, fun _ _ h => (by cases h),
-      fun _ h => by cases h⟩
+      fun _ _ h => by cases h⟩
   | @step q q' _ hs ih =>
     cases hs with
     | tick =>
@@ -325,28 +326,28 @@ theorem QuietReachable.inv {idle grace : Nat} {q : Quiet} (h : QuietReachable id
         rcases old hr with hr | rfl
         · exact ih.now.2 i r hi hr
         · exact ih.now.1
-      · intro s hq i r hi hr
+      · intro s n hq i r hi hr
         rcases old hr with hr | rfl
-        · exact ih.answered s hq i r hi hr
-        · exact ih.sent s true hq
+        · exact ih.answered s n hq i r hi hr
+        · exact ih.sent s (some n) hq
     | ask =>
-      refine ⟨ih.delay, ih.now, ?_, fun _ h => by cases h⟩
+      refine ⟨ih.delay, ih.now, ?_, fun _ _ h => by cases h⟩
       intro s b h; cases h; exact Nat.le_refl _
-    | answer s hq hp =>
+    | answer s hq =>
       refine ⟨ih.delay, ih.now, ?_, ?_⟩
-      · intro s' b h; cases h; exact ih.sent s false hq
-      · intro s' _ i r hi hr
-        rw [List.getElem?_eq_none (hp ▸ hi)] at hr; cases hr
+      · intro s' b h; cases h; exact ih.sent s none hq
+      · intro s' n hn; cases hn
+        intro i r hi hr; rw [List.getElem?_eq_none hi] at hr; cases hr
     | read r hr =>
       exact ⟨ih.delay, ⟨ih.now.1, fun i r hi => ih.now.2 i r (Nat.le_of_succ_le hi)⟩, ih.sent,
-        fun s hq i r hi => ih.answered s hq i r (Nat.le_of_succ_le hi)⟩
-    | advance s hq =>
-      have h1 := ih.sent s true hq
-      refine ⟨ih.delay, ⟨?_, ?_⟩, fun _ _ h => (by cases h), fun _ h => by cases h⟩
+        ih.answered⟩
+    | advance s n hq hn =>
+      have h1 := ih.sent s (some n) hq
+      refine ⟨ih.delay, ⟨?_, ?_⟩, fun _ _ h => (by cases h), fun _ _ h => by cases h⟩
       · exact Nat.max_le.mpr ⟨ih.now.1, Nat.sub_le_sub_right h1 _⟩
       · intro i r hi hr
-        exact Nat.max_le.mpr ⟨ih.now.2 i r hi hr, Nat.sub_le_sub_right (ih.answered s hq i r hi hr) _⟩
-    | advanceByClock _ hh => cases hh
+        exact Nat.max_le.mpr ⟨ih.now.2 i r hi hr, Nat.sub_le_sub_right (ih.answered s n hq i r (Nat.le_trans hn hi) hr) _⟩
+    | advanceByClock _ _ hh => cases hh
 
 /-- **A quiet topic does not make records late** that reach Kafka at most `idle + grace` after their timestamp,
 however long the task hangs or is cut off from the broker. -/
@@ -361,10 +362,10 @@ theorem own_clock_makes_records_late :
     ∃ q r, QuietReachable 0 0 true q ∧ q.log[q.pos]? = some r ∧ ¬ q.now ≤ r.2 + 0 := by
   have h1 := QuietReachable.initial (idle := 0) (grace := 0) (hasty := true)
   have h2 := h1.step (.ask _)
-  have h3 := h2.step (.answer _ 0 rfl rfl)
+  have h3 := h2.step (.answer _ 0 rfl)
   have h4 := h3.step (.append _ 0 (by decide))
   have h5 := h4.step (.tick _)
-  have h6 := h5.step (.advanceByClock _ 0 rfl rfl)
+  have h6 := h5.step (.advanceByClock _ 0 0 rfl rfl (Nat.le_refl _))
   exact ⟨_, (0, 0), h6, rfl, by decide⟩
 
 end KStreams.Time

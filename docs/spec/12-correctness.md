@@ -45,6 +45,7 @@ proof.
 | Cache of the state | S-3 | Entries that were dropped come back with the same value | done |
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
+| Time of a task | T-1 to T-5 | The minimum is safe, committed time never goes back, and quiet chains can advance | done |
 | Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | missing, needed for joins |
@@ -82,6 +83,7 @@ proof.
 | V-A5 | Object storage | What was written can be read right away. "Create if it does not exist" has one winner. So has "replace if the content is still the same"; whether it was something else in between cannot be told |
 | V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
 | V-A7 | Exactly-once sink | A write changes rows and progress together only if the expected progress matches; a later position request sees a committed write. Checked for Postgres by `postgres.rs::append_upsert_and_progress_are_atomic`. |
+| V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction |
 
 ## Deterministic simulation
 

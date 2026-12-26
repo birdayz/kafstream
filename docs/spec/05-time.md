@@ -21,7 +21,8 @@ Each input offset has metadata `t1:checkpoint:task_time:partition_time sub-topol
 when the checkpoint **starts**, not when it finishes (C-4). After takeover (C-6), restore the greatest
 checkpoint number and task time, and each partition's own time with its own offset. Read the old `checkpoint
 sub-topology` with both times zero. Reject a wrong name or unknown format. Old binaries cannot read the new
-format: stop them before upgrading.
+format: stop them before upgrading. If one says that the offset “was not committed by kstreams” after the
+upgrade, check the binary version first.
 
 A new source (S-15) starts at its first available offset and time zero. Like an empty partition, it holds up
 further progress until its time catches up. Its backlog can already be late. The guarantees below are for
@@ -39,18 +40,19 @@ the time of the question minus `idle_after` (default 30 s). `None` turns this of
 Silence alone cannot make a record late if Kafka acknowledges it within `idle_after` plus grace of its timestamp
 (V-A3). This assumes the question's clock is no later than the time of a subsequent acknowledgement. Clock skew
 or a jump back can break this assumption. An earlier record can still make it late (T-2). See
-`Time.lean::not_late_because_of_quiet` for an empty answer and `Time.lean::own_clock_makes_records_late` for why
-the time of the answer or any later clock reading is unsafe.
+`Time.lean::not_late_because_of_quiet` and `Time.lean::own_clock_makes_records_late` for why the time of the
+answer or any later clock reading is unsafe.
 
 **T-4** (planned) For a topic written by the application, use **only** the lowest committed time of all its
 writing tasks, even those on other instances. A missing commit counts as zero. Neither a fast writer's records
 nor silence can move it on. The set of writers must stay the same, with no outside writers.
 
-One poller per instance runs every checkpoint interval (default 1 s), without overlapping rounds:
+Time is always on, even for applications that do not use it. One poller per instance runs every checkpoint
+interval (default once per second), without overlapping rounds:
 
-1. Read the input offsets of all writers needed by local tasks in one stable `OffsetFetch` for the group. Await
-   the answer and compute the minima. If a writer's commit is pending, use its last known committed time or
-   zero.
+1. Read the input offsets of all writers needed by local tasks in one `OffsetFetch` for the group. Unlike
+   takeover, this does not wait for pending commits (V-A8). An older committed time is safe because it cannot be
+   higher. Await the answer and compute the minima.
 2. Only then pass those minima to the function that asks for the ends of the local input partitions (one
    `ListOffsets` per leader, latest, read uncommitted). Include T-3 in the same requests. With 32 tasks and
    three leaders this is four requests per round before retries, three without writers.
@@ -64,12 +66,16 @@ With this order (V-A2), a record within grace of the writer's previous committed
 the reader. Proven by `Time.lean::not_late_because_of_others`. `Time.lean::time_moves_on` shows the reader can
 catch up.
 
-**T-5** (planned) A normal checkpoint saves time too. Without new records, commit only if task time has
-advanced. Check every `idle_after`, but no faster than the checkpoint interval. For `None`, check every
-checkpoint interval for progress from T-4. Use the same producer and one commit at a time. Commit just the input
-offsets and metadata, **without increasing the checkpoint number**. Otherwise recovery would look for a missing
-redo record. No object write, no output and therefore no markers for the next task. Markers alone never trigger
-a commit. At the defaults, 32 quiet tasks cost at most 32 such transactions per 30 s.
+**T-5** (planned) A normal checkpoint saves time too. State changes or output from a window or tick count as
+progress just like a record: take a normal checkpoint with a new number.
+
+If nothing but time has changed, commit only if task time has advanced. Even a partition that has never had a
+record commits its first position with its time. Otherwise the tasks after it could wait forever. Check every
+`idle_after`, but no faster than the checkpoint interval. For `None`, check every checkpoint interval for
+progress from T-4. Use the same producer and one commit at a time. Commit just the input offsets and metadata,
+**without increasing the checkpoint number**. Otherwise recovery would look for a missing redo record. No object
+write, no output and therefore no markers for the next task. Markers alone never trigger a commit. At the
+defaults, 32 quiet tasks cost at most 32 such transactions per 30 s.
 
 **T-6** (planned) **Separate step, with M-7.** Choose the smallest timestamp among the next records, rotating on
 ties. For each missing head, wait for a fetch that gives a head or confirms there is nothing readable at its
@@ -98,11 +104,11 @@ Each send advances the clock by a millisecond; an explicit record timestamp does
 `advance(duration)` moves the clock without input, then runs the questions and checkpoints in data-flow order,
 without waiting. At each checkpoint, pass a writer's time on only after its output has been processed.
 
-## What is left to prove
+## What is checked
 
-In Lean: T-3 with the end read later, the minimum across sources with T-2 and T-4, and monotone committed time
-through concurrent processing, time-only commits and takeover (T-1, T-5). Show that every quiet chain can
-advance. T-6 needs its own order and progress proof.
+The minimum over the sources, commits during processing, takeover and progress after the last record are proven
+by `TaskTime.lean::outside_source`, `TaskTime.lean::written_source`, `TaskTime.lean::committed_time`,
+`TaskTime.lean::quiet_offer` and `TaskTime.lean::quiet_chain`. T-6 needs its own order and progress proof.
 
 In simulation: check every advance against unread records, including transactions that commit later. Check
 progress within a bound after faults and input stop, and catch both bugs from `Time.lean` (V-20).

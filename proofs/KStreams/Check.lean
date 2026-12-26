@@ -1,5 +1,6 @@
 import KStreams.Example
 import KStreams.Time
+import KStreams.TaskTime
 import KStreams.Join
 import KStreams.Events
 import KStreams.Stores
@@ -59,6 +60,16 @@ namespace KStreams
 #guard_msgs in #print axioms Time.not_late_because_of_quiet
 /-- info: 'KStreams.Time.own_clock_makes_records_late' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Time.own_clock_makes_records_late
+/-- info: 'KStreams.Time.outside_source' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.outside_source
+/-- info: 'KStreams.Time.written_source' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.written_source
+/-- info: 'KStreams.Time.committed_time' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Time.committed_time
+/-- info: 'KStreams.Time.quiet_chain' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Time.quiet_chain
+/-- info: 'KStreams.Time.quiet_offer' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Time.quiet_offer
 /-- info: 'KStreams.Join.complete' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Join.complete
 /-- info: 'KStreams.Join.mem_pairs' depends on axioms: [propext, Quot.sound] -/
