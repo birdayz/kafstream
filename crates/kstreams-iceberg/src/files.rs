@@ -24,16 +24,50 @@ use crate::{REQUEST_TIMEOUT, request, unique};
 /// Rows that are encoded at once.
 pub(crate) const BATCH_ROWS: usize = 32 << 10;
 const MAX_BYTES: usize = 128 << 20;
+const ROW_GROUP_BYTES: usize = 15 << 20;
+pub(crate) const BATCH_BYTES: usize = 4 << 20;
 
 pub(crate) type Writer =
     DataFileWriter<ParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>;
 
-async fn new_writer(table: &Table) -> Result<Writer> {
-    let properties = WriterProperties::builder()
+fn properties() -> WriterProperties {
+    WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .build();
+        .set_max_row_group_bytes(Some(ROW_GROUP_BYTES))
+        .build()
+}
+
+// Parquet can overshoot its target by the size of one input batch. A merge can read
+// a batch of very wide rows, so limit the bytes as well as the number of rows.
+fn pieces(batch: RecordBatch) -> Result<Vec<RecordBatch>> {
+    if batch.get_array_memory_size() <= BATCH_BYTES {
+        return Ok(vec![batch]);
+    }
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < batch.num_rows() {
+        let mut n = batch.num_rows() - at;
+        loop {
+            let part = batch.slice(at, n);
+            let sizes = part
+                .columns()
+                .iter()
+                .map(|c| c.to_data().get_slice_memory_size());
+            let size = sizes.sum::<Result<usize, _>>()?;
+            if n == 1 || size <= BATCH_BYTES {
+                parts.push(part);
+                at += n;
+                break;
+            }
+            n = n.div_ceil(2);
+        }
+    }
+    Ok(parts)
+}
+
+async fn new_writer(table: &Table) -> Result<Writer> {
     let files = RollingFileWriterBuilder::new(
-        ParquetWriterBuilder::new(properties, table.metadata().current_schema().clone()),
+        ParquetWriterBuilder::new(properties(), table.metadata().current_schema().clone()),
         MAX_BYTES,
         table.file_io().clone(),
         DefaultLocationGenerator::new(table.metadata())?,
@@ -54,12 +88,17 @@ pub(crate) async fn write(
         Some(w) => w,
         None => writer.insert(new_writer(table).await?),
     };
-    request("writing a Parquet batch timed out", writer.write(rows)).await
+    // A write or close can send more than one part. OpenDAL's TimeoutLayer limits
+    // each part separately, inside RetryLayer. Do not time out the entire operation.
+    for batch in pieces(rows)? {
+        writer.write(batch).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn close(writer: Option<Writer>) -> Result<Vec<DataFile>> {
     match writer {
-        Some(mut w) => request("closing a Parquet file timed out", w.close()).await,
+        Some(mut w) => Ok(w.close().await?),
         None => Ok(Vec::new()),
     }
 }
@@ -108,4 +147,54 @@ pub(crate) async fn read(
         Some(names) => ProjectionMask::columns(builder.parquet_schema(), names.iter().copied()),
     };
     Ok(builder.with_projection(projection).build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, BinaryArray};
+    use futures::future::BoxFuture;
+    use parquet::arrow::{AsyncArrowWriter, async_writer::AsyncFileWriter};
+
+    #[derive(Default)]
+    struct Uploads(Vec<usize>);
+
+    impl AsyncFileWriter for Uploads {
+        fn write(&mut self, data: bytes::Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
+            self.0.push(data.len());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn complete(&mut self) -> BoxFuture<'_, parquet::errors::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn large_files_upload_as_they_grow() -> Result<()> {
+        let mut rng = fastrand::Rng::with_seed(1);
+        let values = BinaryArray::from_iter_values((0..BATCH_ROWS).map(|_| {
+            let mut value = [0; 1024];
+            rng.fill(&mut value);
+            value
+        }));
+        let batch = RecordBatch::try_from_iter([("payload", Arc::new(values) as ArrayRef)])?;
+        let mut writer =
+            AsyncArrowWriter::try_new(Uploads::default(), batch.schema(), Some(properties()))?;
+        for _ in 0..4 {
+            for part in pieces(batch.clone())? {
+                writer.write(&part).await?;
+            }
+        }
+        writer.finish().await?;
+        let sizes = writer.into_inner().0;
+        let (last, parts) = sizes.split_last().unwrap();
+        // S3 can keep the previous part until it has more data. Closing may send both.
+        let close = last + parts.last().unwrap();
+        println!("Parquet writes: {sizes:?}, at most {close} bytes at close");
+        assert!(parts.iter().sum::<usize>() > 96 << 20);
+        assert!(parts.iter().all(|n| *n <= 32 << 20));
+        assert!(close <= 32 << 20);
+        Ok(())
+    }
 }

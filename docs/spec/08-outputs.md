@@ -85,8 +85,12 @@ request to the catalog or storage can time out, not the whole job. A commit goes
 waiting, and a retry of the group with the same rows uses the same data files. The next call of `position`
 continues a rebuild, then checks that the table is still at the same position and base. At most two tasks of a
 sink rebuild at once. They read only the four columns of the index.
-Checked by `tests.rs::a_late_commit_can_win_or_lose`, `tests.rs::slow_commits_and_rebuilds_finish` and
-`tests.rs::a_cancelled_write_cannot_block_the_committer`.
+
+A task need not keep a whole Parquet file in memory or send it all at the end. A row group has a target of 15
+MiB. Even with the last part that object storage may still have buffered, one call should send at most about 32
+MiB. A single row can be larger.
+Checked by `files.rs::large_files_upload_as_they_grow`, `tests.rs::a_late_commit_can_win_or_lose`,
+`tests.rs::slow_commits_and_rebuilds_finish` and `tests.rs::a_cancelled_write_cannot_block_the_committer`.
 
 *How:* iceberg-rust 0.11 can read deletion vectors but not commit them. So we write the manifests with the
 library, and send the commit to the REST catalog ourselves. Files of attempts that did not work stay in the

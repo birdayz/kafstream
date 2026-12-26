@@ -32,7 +32,8 @@ pub trait Catalog: Send + Sync + 'static {
         version: FormatVersion,
     ) -> Result<()>;
 
-    /// The table as it is now, with new credentials for its files.
+    /// The table as it is now, with new credentials for its files. The file writer must
+    /// time out individual uploads, as OpenDAL does for the REST catalog.
     async fn load(&self, table: &TableIdent) -> Result<Table>;
 
     /// Does all updates or none, and only if the table fulfills the requirements. After an error, they may still have

@@ -10,7 +10,7 @@ use kstreams::bytes::BytesMut;
 use kstreams::{Key, SinkRecord, SinkTask, SinkWriter, Value, Written};
 
 use crate::committer::{Data, Found, Handle, Outcome, Request, Shape, Ticket, shape};
-use crate::files::{BATCH_ROWS, close, write};
+use crate::files::{BATCH_BYTES, BATCH_ROWS, close, write};
 use crate::index::Index;
 use crate::rows::{Origin, Rows};
 use crate::unique;
@@ -100,6 +100,7 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
         let (mut key, mut value) = (BytesMut::new(), BytesMut::new());
         let (mut writer, mut batches, mut size) = (None, Vec::new(), 0);
         let own_file = self.index.is_some();
+        let mut batch_bytes = 0;
         for (row, item) in (0..).zip(items) {
             if own_file && item.value.is_none() {
                 continue;
@@ -115,10 +116,12 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
                 checkpoint: to,
                 row,
             };
+            batch_bytes += key.len() + value.len();
             let value = item.value.as_ref().map(|_| &value[..]);
             self.rows
                 .push(from, item.timestamp.as_millis(), &key, value)?;
-            if self.rows.len() >= BATCH_ROWS {
+            if self.rows.len() >= BATCH_ROWS || batch_bytes >= BATCH_BYTES {
+                batch_bytes = 0;
                 batches.push(self.rows.finish()?);
                 size += batches.last().map_or(0, RecordBatch::get_array_memory_size);
             }
