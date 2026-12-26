@@ -21,6 +21,7 @@ kstreams-postgres = { path = "../kstreams-postgres" }
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 prost = "0.14"
+serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

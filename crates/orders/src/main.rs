@@ -2,11 +2,12 @@
 //!
 //! `gen` writes orders, `run` processes them and `check` proves that each one was counted exactly once.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use ::iceberg::{Catalog, TableIdent};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kafka_client::Client;
@@ -95,6 +96,9 @@ enum Command {
         postgres_table: String,
         #[arg(long, default_value = "order-totals")]
         app: String,
+        /// Until the table has them that is written from `output`.
+        #[command(flatten)]
+        iceberg: Iceberg,
         #[arg(long, default_value_t = 20)]
         seconds: u64,
     },
@@ -254,8 +258,12 @@ fn main() -> Result<()> {
                 postgres,
                 postgres_table,
                 app,
+                iceberg,
             } => match postgres {
                 Some(url) => postgres_latency(&url, &app, &postgres_table, seconds).await,
+                None if iceberg.iceberg.is_some() => {
+                    iceberg_latency(&cli.brokers, &output, iceberg, seconds).await
+                }
                 None => latency(&cli.brokers, &output, seconds).await,
             },
             Command::Drop { topics } => {
@@ -599,18 +607,18 @@ fn expected(orders: &Orders) -> HashMap<String, (u64, i64)> {
 }
 
 /// Reads the table with iceberg-rust, which has its own implementation of deletion vectors.
-async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
-    use ::iceberg::{Catalog, CatalogBuilder, TableIdent};
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::Int64Type;
-    use futures::TryStreamExt;
+async fn connect_catalog(iceberg: &Iceberg) -> Result<(impl ::iceberg::Catalog, TableIdent)> {
+    use ::iceberg::CatalogBuilder;
     use iceberg_catalog_rest::{
         REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
     };
-    let name = iceberg.iceberg.context("--iceberg is missing")?;
+    let name = iceberg.iceberg.as_ref().context("--iceberg is missing")?;
     let properties = HashMap::from([
-        (REST_CATALOG_PROP_URI.to_string(), iceberg.catalog),
-        (REST_CATALOG_PROP_WAREHOUSE.to_string(), iceberg.warehouse),
+        (REST_CATALOG_PROP_URI.to_string(), iceberg.catalog.clone()),
+        (
+            REST_CATALOG_PROP_WAREHOUSE.to_string(),
+            iceberg.warehouse.clone(),
+        ),
         (
             "header.X-Iceberg-Access-Delegation".to_string(),
             "vended-credentials".to_string(),
@@ -621,9 +629,15 @@ async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
         .with_storage_factory(Arc::new(storage))
         .load("check", properties)
         .await?;
-    let table = catalog
-        .load_table(&TableIdent::from_strs(name.split('.'))?)
-        .await?;
+    Ok((catalog, TableIdent::from_strs(name.split('.'))?))
+}
+
+async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use futures::TryStreamExt;
+    let (catalog, name) = connect_catalog(&iceberg).await?;
+    let table = catalog.load_table(&name).await?;
     let scan = table
         .scan()
         .select(["_key", "orders", "amount_cents"])
@@ -746,6 +760,72 @@ async fn postgres_latency(url: &str, app: &str, table: &str, seconds: u64) -> Re
         q(1.0)
     );
     anyhow::ensure!(count > 0, "no new rows observed");
+    Ok(())
+}
+
+/// The table says up to which offsets it has the topic, and the topic has the times.
+async fn iceberg_latency(brokers: &str, topic: &str, iceberg: Iceberg, seconds: u64) -> Result<()> {
+    let (catalog, name) = connect_catalog(&iceberg).await?;
+    let property = format!("kstreams.offsets.{topic}");
+    let position = async || -> Result<HashMap<i32, i64>> {
+        let table = catalog.load_table(&name).await?;
+        let saved = table.metadata().properties().get(&property);
+        Ok(serde_json::from_str(
+            saved.context("not written from this topic")?,
+        )?)
+    };
+    let client = Client::connect(brokers, "orders-latency").await?;
+    let fetcher = Fetcher::new(client.clone(), FetchConfig::default());
+    let n = client
+        .partition_count(topic)
+        .await?
+        .context("no such topic")?;
+    let waiting = Arc::new(Mutex::new(vec![VecDeque::new(); n as usize]));
+    let mut readers = tokio::task::JoinSet::new();
+    for p in 0..n {
+        let end = client.list_offset(topic, p, LATEST, true).await?;
+        let mut stream = fetcher.subscribe(topic, p, end);
+        let waiting = waiting.clone();
+        readers.spawn(async move {
+            let mut buf = Vec::new();
+            loop {
+                for b in stream.recv().await?.batches()? {
+                    let times: Result<Vec<_>, _> = (b.records(&mut buf)?)
+                        .map(|r| r.map(|r| (r.offset, r.timestamp)))
+                        .collect();
+                    waiting.lock().expect("no panics")[p as usize].extend(times?);
+                }
+            }
+            #[allow(unreachable_code)]
+            anyhow::Ok(())
+        });
+    }
+    let histogram = kstreams::Histogram::default();
+    let mut count = 0;
+    let until = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let position = position().await?;
+        let now = now_ms();
+        for (p, times) in (0..).zip(waiting.lock().expect("no panics").iter_mut()) {
+            let end = position.get(&p).copied().unwrap_or(0);
+            while let Some((_, at)) = times.pop_front_if(|(offset, _)| *offset < end) {
+                histogram.record(Duration::from_millis((now - at).max(0) as u64));
+                count += 1;
+            }
+        }
+        if let Some(r) = readers.try_join_next() {
+            r??;
+        }
+    }
+    let q = |q| histogram.quantile(q);
+    println!(
+        "input to Iceberg table (20 ms poll, {count} rows): p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        q(0.5),
+        q(0.99),
+        q(1.0)
+    );
+    ensure!(count > 0, "no new rows observed");
     Ok(())
 }
 
