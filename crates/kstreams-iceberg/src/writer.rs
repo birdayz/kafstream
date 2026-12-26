@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 use kstreams::bytes::BytesMut;
 use kstreams::{Key, SinkRecord, SinkTask, SinkWriter, Value, Written};
 
-use crate::committer::{Data, Handle, Outcome, Request, Ticket};
+use crate::committer::{Data, Handle, Outcome, Request, Shape, Ticket, shape};
 use crate::files::{BATCH_ROWS, close, write};
 use crate::index::Index;
 use crate::rows::{Origin, Rows};
@@ -26,6 +26,7 @@ pub struct IcebergWriter<K, V> {
     /// If the table has one row per key.
     index: Option<Index>,
     checkpoint: Option<u64>,
+    shape: Option<Shape>,
     /// The committer waits for us.
     ticket: Option<Ticket>,
     in_time: bool,
@@ -44,17 +45,22 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
             name: task.id.to_string(),
             partition: task.id.partition,
             rows,
-            index: cached_keys.map(|n| Index::new(task.storage, task.id.partition, n)),
+            index: cached_keys.map(|n| Index::new(task.storage, &task.id, n)),
             ticket: None,
             checkpoint: None,
+            shape: None,
             in_time: false,
             types: PhantomData,
         }
     }
 
     /// All values, with places in this order. A row without a value is only there in a history.
-    async fn encode(&mut self, to: u64, items: &[SinkRecord<K, V>]) -> Result<Data> {
-        let table = self.committer.table()?;
+    async fn encode(
+        &mut self,
+        table: &iceberg::table::Table,
+        to: u64,
+        items: &[SinkRecord<K, V>],
+    ) -> Result<Data> {
         // What an attempt that was dropped has left behind.
         let _ = self.rows.finish()?;
         let (mut key, mut value) = (BytesMut::new(), BytesMut::new());
@@ -84,7 +90,7 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
             }
             if own_file || size >= OWN_FILE {
                 for batch in batches.drain(..) {
-                    write(&mut writer, &table, batch).await?;
+                    write(&mut writer, table, batch).await?;
                 }
             }
         }
@@ -94,7 +100,7 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
             return Ok(Data::Rows(batches));
         }
         for batch in batches {
-            write(&mut writer, &table, batch).await?;
+            write(&mut writer, table, batch).await?;
         }
         Ok(Data::Files {
             added: close(writer).await?,
@@ -116,6 +122,7 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
         if let Some(index) = &mut self.index {
             index.follow(&found).await?;
         }
+        self.shape = Some(shape(&found.table));
         self.checkpoint = Some(found.position.checkpoint);
         Ok(found.position.checkpoint)
     }
@@ -137,7 +144,11 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
         }
         self.checkpoint = None;
         let attempt = unique().simple().to_string();
-        let mut data = self.encode(to, items).await?;
+        let table = self.committer.table()?;
+        if self.shape != Some(shape(&table)) {
+            return Ok(Written::Stale);
+        }
+        let mut data = self.encode(&table, to, items).await?;
         let mut saved = None;
         if let (Some(index), Data::Files { added, .. }) = (&mut self.index, &mut data) {
             let mut key = BytesMut::new();
@@ -145,22 +156,25 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
                 item.key.write(&mut key);
                 (key.split().freeze(), item.value.is_some())
             });
-            let (rows, table) = (&self.rows, self.committer.table()?);
-            let (mut changes, all) = index
+            let Some((mut changes, all)) = index
                 .prepare(
                     keys.collect(),
                     std::mem::take(added),
                     &table,
-                    rows,
+                    &self.rows,
                     &self.committer,
                 )
-                .await?;
+                .await?
+            else {
+                return Ok(Written::Stale);
+            };
             index.save(&attempt, from, &mut changes).await?;
             saved = Some(changes);
             data = all;
         }
         let request = Request {
             task: self.name.clone(),
+            shape: shape(&table),
             from,
             to,
             attempt: attempt.clone(),

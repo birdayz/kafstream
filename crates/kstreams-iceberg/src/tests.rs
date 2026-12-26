@@ -179,6 +179,11 @@ async fn a_large_history_batch_has_its_own_file() -> Result<()> {
 
 #[tokio::test]
 async fn deleting_and_reinserting_beyond_the_cache() -> Result<()> {
+    beyond_the_cache(true).await?;
+    beyond_the_cache(false).await
+}
+
+async fn beyond_the_cache(refresh: bool) -> Result<()> {
     let c = Arc::new(MemoryCatalog::default());
     let sink = sink(c.clone(), true);
     let mut w = open(&sink, &task(0), 0).await?;
@@ -217,7 +222,9 @@ async fn deleting_and_reinserting_beyond_the_cache() -> Result<()> {
         ),
     ] {
         assert_eq!(w.write(from, from + 1, &batch).await?, Written::Applied);
-        assert_eq!(w.position().await?, from + 1);
+        if refresh {
+            assert_eq!(w.position().await?, from + 1);
+        }
         assert_eq!(counts(&c).await?, ((from + 1) as usize, files));
         assert_eq!(items(&c).await?, expected);
     }
@@ -228,6 +235,86 @@ async fn deleting_and_reinserting_beyond_the_cache() -> Result<()> {
         Written::Applied
     );
     assert_eq!(items(&c).await?, [row("c", 6), row("a", 8)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_merge_sees_the_last_commit() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = sink(c.clone(), true);
+    let mut w = open(&sink, &task(0), 0).await?;
+    // Like the engine, do not call position() between successful writes.
+    let first = [row("a", 1), row("b", 2), row("c", 3), row("d", 4)];
+    assert_eq!(w.write(0, 1, &first).await?, Written::Applied);
+    assert_eq!(w.write(1, 2, &[row("a", 5)]).await?, Written::Applied);
+    let next = [row("b", 6), row("c", 7)];
+    assert_eq!(w.write(2, 3, &next).await?, Written::Applied);
+    assert_eq!(counts(&c).await?, (3, 3));
+    assert_eq!(
+        items(&c).await?,
+        [row("d", 4), row("a", 5), row("b", 6), row("c", 7)]
+    );
+    assert_eq!(w.write(3, 4, &[row("a", 0)]).await?, Written::Applied);
+    assert_eq!(items(&c).await?, [row("d", 4), row("b", 6), row("c", 7)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_merge_needs_matching_deletions() -> Result<()> {
+    use crate::committer::{Data, Outcome, Request, shape};
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = sink(c.clone(), true);
+    let owner = task(0).owner().await?;
+    let mut w = sink.open(owner.clone()).await?;
+    assert_eq!(w.position().await?, 0);
+    let first = [row("a", 1), row("b", 2), row("c", 3), row("d", 4)];
+    assert_eq!(w.write(0, 1, &first).await?, Written::Applied);
+    let first_file = Snapshots::default()
+        .content(&table(&c).await?)
+        .await?
+        .data
+        .into_keys()
+        .next()
+        .unwrap();
+    assert_eq!(w.write(1, 2, &[row("a", 5)]).await?, Written::Applied);
+    external(&c, true).await?;
+    let next = [row("b", 6), row("c", 7)];
+    // The cached table is behind the index, and the current table has another base.
+    assert_eq!(w.write(2, 3, &next).await?, Written::Stale);
+    assert!(owner.storage.scan(b"a").await?.next().await?.is_none());
+    assert_eq!(w.position().await?, 2);
+    let current = table(&c).await?;
+    let merged = Snapshots::default()
+        .content(&current)
+        .await?
+        .data
+        .into_keys()
+        .next()
+        .unwrap();
+    assert_ne!(merged, first_file);
+    // Even if preparation failed to notice a wrong vector, the commit must reject it.
+    let request = Request {
+        task: owner.id.to_string(),
+        from: 2,
+        to: 3,
+        shape: shape(&current),
+        base: current.metadata().current_snapshot_id(),
+        attempt: "bad".to_string(),
+        urgent: true,
+        data: Data::Files {
+            added: Vec::new(),
+            deleted: [(merged.clone(), [1_u64].into_iter().collect())].into(),
+            removed: [(merged, 2)].into(),
+        },
+    };
+    let handle = sink.committer.lock().unwrap().upgrade().unwrap();
+    assert_eq!(handle.commit(request, None).await?, Outcome::WrongIndex);
+    assert_eq!(counts(&c).await?, (3, 1));
+    assert_eq!(w.write(2, 3, &next).await?, Written::Applied);
+    assert_eq!(
+        items(&c).await?,
+        [row("d", 4), row("a", 5), row("b", 6), row("c", 7)]
+    );
     Ok(())
 }
 

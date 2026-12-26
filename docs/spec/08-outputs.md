@@ -100,9 +100,11 @@ Proven by `SharedSink.lean::right_index`, `SharedSink.lean::index_follows`.
 Checked by `tests.rs::saved_attempt_can_win_after_takeover`.
 
 **O-12** (done) Tasks merge their own small files, and those with many deleted rows, as part of a commit with
-new data.
-Checked by `tests.rs::merging_small_files_keeps_the_order` and
-`tests.rs::deleting_and_reinserting_beyond_the_cache`.
+new data. A merge reads the deletion vectors at the attempt and base of the index. Before it commits, it checks
+that the current deletions and those of this batch account for all rows it left out, and no others. Files are
+only committed to the same table and schema they were written for.
+Checked by `tests.rs::a_merge_sees_the_last_commit`, `tests.rs::a_merge_needs_matching_deletions`,
+`tests.rs::merging_small_files_keeps_the_order` and `tests.rs::deleting_and_reinserting_beyond_the_cache`.
 
 *What it costs:* one file for each task that has changes, in each commit. With 32 tasks and a `freshness` of 10
 s, that are up to 3 per second. A longer time makes fewer and larger ones.

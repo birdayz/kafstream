@@ -75,12 +75,20 @@ pub(crate) struct Found {
     pub base: i64,
 }
 
+pub(crate) type Shape = (uuid::Uuid, i32);
+
+pub(crate) fn shape(table: &Table) -> Shape {
+    let meta = table.metadata();
+    (meta.uuid(), meta.current_schema_id())
+}
+
 pub(crate) enum Data {
     Rows(Vec<RecordBatch>),
     Files {
         added: Vec<DataFile>,
         deleted: BTreeMap<String, RoaringTreemap>,
-        removed: HashSet<String>,
+        /// How many rows the merge left out of each file, including this batch.
+        removed: BTreeMap<String, u64>,
     },
 }
 
@@ -94,6 +102,7 @@ pub(crate) enum Outcome {
 
 pub(crate) struct Request {
     pub task: String,
+    pub shape: Shape,
     pub from: u64,
     pub to: u64,
     pub attempt: String,
@@ -104,12 +113,18 @@ pub(crate) struct Request {
     pub urgent: bool,
 }
 
+type Deleted = HashMap<String, Arc<RoaringTreemap>>;
+
+struct Merge {
+    task: String,
+    attempt: String,
+    base: i64,
+    paths: Vec<String>,
+}
+
 enum Message {
     Find(String, Instant, oneshot::Sender<Result<Found>>),
-    Deleted(
-        Vec<String>,
-        oneshot::Sender<Result<HashMap<String, Arc<RoaringTreemap>>>>,
-    ),
+    Deleted(Merge, oneshot::Sender<Result<Option<Deleted>>>),
     Commit(Waiting),
 }
 
@@ -144,6 +159,9 @@ pub(crate) struct Handle {
     pub property: String,
     send: mpsc::UnboundedSender<Message>,
     gate: watch::Receiver<Gate>,
+    /// Last loaded, possibly *before* our last commit. Supplies credentials and locations;
+    /// the writer checks the schema and the committer checks it again before committing.
+    /// Never use it to decide the position of a task or which rows to merge.
     table: watch::Receiver<Option<Table>>,
     preparing: Arc<Preparing>,
 }
@@ -188,9 +206,18 @@ impl Handle {
     /// Which rows of these data files are deleted.
     pub async fn deleted(
         &self,
+        task: &str,
+        attempt: &str,
+        base: i64,
         paths: Vec<String>,
-    ) -> Result<HashMap<String, Arc<RoaringTreemap>>> {
-        self.ask(|reply| Message::Deleted(paths, reply)).await?
+    ) -> Result<Option<Deleted>> {
+        let merge = Merge {
+            task: task.to_string(),
+            attempt: attempt.to_string(),
+            base,
+            paths,
+        };
+        self.ask(|reply| Message::Deleted(merge, reply)).await?
     }
 
     /// The ticket is given back when the request is on its way.
@@ -280,9 +307,9 @@ impl Committer {
                     let _ = reply.send(result.context("loading the table timed out").flatten());
                 }
             }
-            Message::Deleted(paths, reply) => {
+            Message::Deleted(merge, reply) => {
                 if !reply.is_closed() {
-                    let result = tokio::time::timeout(TIMEOUT, self.deleted(paths)).await;
+                    let result = tokio::time::timeout(TIMEOUT, self.deleted(merge)).await;
                     let _ = reply.send(
                         result
                             .context("loading deletion vectors timed out")
@@ -308,18 +335,29 @@ impl Committer {
         })
     }
 
-    async fn deleted(
-        &mut self,
-        paths: Vec<String>,
-    ) -> Result<HashMap<String, Arc<RoaringTreemap>>> {
-        let table = self.table()?;
+    async fn deleted(&mut self, merge: Merge) -> Result<Option<Deleted>> {
+        // A task owns every row in the files it merges. So its attempt and the base
+        // determine their deletion vectors, even if other tasks have committed since.
+        let fits = |table: &Table, property: &str| -> Result<bool> {
+            let progress = Progress::of(table, property)?;
+            let attempt = progress.tasks.get(&merge.task).map_or("", |p| &p.attempt);
+            Ok(progress.base == merge.base && attempt == merge.attempt)
+        };
+        let mut table = self.table()?;
+        if !fits(&table, &self.property)? {
+            self.load().await?;
+            table = self.table()?;
+            if !fits(&table, &self.property)? {
+                return Ok(None);
+            }
+        }
         let content = self.snapshots.content(&table).await?;
         let mut found = HashMap::new();
-        for path in paths {
+        for path in merge.paths {
             let rows = self.snapshots.deleted(&table, &content, &path).await?;
             found.insert(path, rows);
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     fn table(&self) -> Result<Table> {
@@ -445,8 +483,14 @@ impl Committer {
             deleted, removed, ..
         } = data
         {
-            if !removed.iter().all(|path| content.data.contains_key(path)) {
-                return Ok(false);
+            for (path, count) in removed {
+                if !content.data.contains_key(path) {
+                    return Ok(false);
+                }
+                let old = self.snapshots.deleted(table, content, path).await?;
+                if old.len() + deleted.get(path).map_or(0, RoaringTreemap::len) != *count {
+                    return Ok(false);
+                }
             }
             for (path, rows) in deleted {
                 let old = self.snapshots.deleted(table, content, path).await?;
@@ -481,7 +525,10 @@ impl Committer {
             let at = progress.tasks.get(&r.task).cloned().unwrap_or_default();
             let answer = if at.attempt == r.attempt {
                 Ok(Outcome::Applied)
-            } else if at.checkpoint != r.from || r.base.is_some_and(|b| b != progress.base) {
+            } else if shape(&table) != r.shape
+                || at.checkpoint != r.from
+                || r.base.is_some_and(|b| b != progress.base)
+            {
                 Ok(Outcome::Stale)
             } else if !tasks.insert(r.task.clone()) {
                 Err(anyhow!("another writer has a request for {}", r.task))
@@ -522,7 +569,7 @@ impl Committer {
                     removed,
                 } => {
                     change.added.extend(added.iter().cloned());
-                    change.removed.extend(removed.iter().cloned());
+                    change.removed.extend(removed.keys().cloned());
                     for (path, rows) in deleted {
                         *change.deleted.entry(path.clone()).or_default() |= rows;
                     }
@@ -555,6 +602,8 @@ impl Committer {
         let (requirements, updates) =
             (self.snapshots.prepare(&table, &content, id, change)).await?;
         let name = &self.target.table;
+        // Even a lost response may have advanced the table. The next find must reload.
+        self.loaded = None;
         self.target
             .catalog
             .commit(name, requirements, updates)

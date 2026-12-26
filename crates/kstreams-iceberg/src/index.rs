@@ -2,7 +2,7 @@
 //!
 //! Proven in `proofs/KStreams/SharedSink.lean`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::cast::AsArray;
@@ -127,6 +127,7 @@ struct FileChange {
 
 pub(crate) struct Index {
     storage: SinkStorage,
+    task: String,
     partition: i32,
     /// What the memory fits to. `None` if nobody knows.
     state: Option<State>,
@@ -148,10 +149,11 @@ fn attempt_key(attempt: &str, chunk: usize) -> Bytes {
 }
 
 impl Index {
-    pub fn new(storage: SinkStorage, partition: i32, capacity: usize) -> Self {
+    pub fn new(storage: SinkStorage, id: &kstreams::TaskId, capacity: usize) -> Self {
         Index {
             storage,
-            partition,
+            task: id.to_string(),
+            partition: id.partition,
             state: None,
             files: BTreeMap::new(),
             recent: Recent::new(capacity),
@@ -332,7 +334,7 @@ impl Index {
         table: &Table,
         rows: &Rows,
         committer: &Handle,
-    ) -> Result<(Changes, Data)> {
+    ) -> Result<Option<(Changes, Data)>> {
         let state = self.state.clone().context("no index yet")?;
         let (keys, values): (Vec<_>, Vec<_>) = items.into_iter().unzip();
         let mut old = self.locations(&keys).await?;
@@ -368,16 +370,27 @@ impl Index {
         }
 
         let mut added = added;
-        let mut removed = HashSet::new();
+        let deleted: BTreeMap<_, _> = deleted
+            .into_iter()
+            .map(|(number, rows)| (files[&number].path.clone(), rows))
+            .collect();
+        let mut removed = BTreeMap::new();
         if !merged.is_empty() {
             let paths = merged.iter().map(|n| files[n].path.clone()).collect();
-            let gone = committer.deleted(paths).await?;
+            let Some(gone) = committer
+                .deleted(&self.task, &state.attempt, state.base, paths)
+                .await?
+            else {
+                return Ok(None);
+            };
             let mut writer = None;
             let mut keys = Vec::new();
             for number in &merged {
                 let file = files.remove(number).context("unknown file")?;
                 let mut gone = (*gone[&file.path]).clone();
-                gone |= deleted.remove(number).unwrap_or_default();
+                if let Some(new) = deleted.get(&file.path) {
+                    gone |= new;
+                }
                 for batch in live_rows(table, &file, &gone, rows).await? {
                     let batch = batch?;
                     let names = column(&batch, "_key")?.as_string::<i32>();
@@ -385,7 +398,7 @@ impl Index {
                     keys.extend(names.map(|k| Bytes::copy_from_slice(k.as_bytes())));
                     write(&mut writer, table, batch).await?;
                 }
-                removed.insert(file.path);
+                removed.insert(file.path, gone.len());
             }
             let new = close(writer).await?;
             let mut places = add(&mut files, &new);
@@ -395,12 +408,9 @@ impl Index {
             }
             added.extend(new);
         }
-        let deleted = deleted
-            .into_iter()
-            .map(|(number, rows)| (files[&number].path.clone(), rows));
         let data = Data::Files {
             added,
-            deleted: deleted.collect(),
+            deleted,
             removed,
         };
         let numbers: BTreeSet<u32> = files.keys().chain(self.files.keys()).copied().collect();
@@ -419,7 +429,7 @@ impl Index {
                 })
                 .collect(),
         };
-        Ok((changes, data))
+        Ok(Some((changes, data)))
     }
 
     /// Builds the index from the rows of this partition, if it is lost or somebody else has changed the table.
