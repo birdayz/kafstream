@@ -42,6 +42,8 @@ impl Env {
 
 pub async fn all(env: Env) {
     transactions(&env).await;
+    pending_offsets_are_not_visible(&env).await;
+    ends_include_open_transactions(&env).await;
     old_producers_cannot_do_anything(&env).await;
     offsets_are_visible_after_the_records(&env).await;
     acknowledged_records_are_returned(&env).await;
@@ -142,6 +144,104 @@ async fn transactions(env: &Env) {
     assert_eq!(read(&mut stream, 7).await, all);
     assert_eq!(c.list_offset(&topic, 0, EARLIEST, true).await.unwrap(), 0);
     assert!(c.list_offset(&topic, 0, LATEST, true).await.unwrap() >= 7);
+}
+
+/// The time poller sees the previous commit without waiting for EndTxn (V-A8).
+async fn pending_offsets_are_not_visible(env: &Env) {
+    let c = env.client().await;
+    let topic = env.unique("pending");
+    let group = env.unique("group");
+    c.create_topic(&topic, 2, 1, &[]).await.unwrap();
+    let partitions = [(topic.as_str(), 0), (topic.as_str(), 1)];
+    let mut p = producer(&c, &env.unique("producer"), 60).await.unwrap();
+    p.commit(&group, &[offset(&topic, 10, "old")])
+        .await
+        .unwrap();
+    let before = c.committed_offsets(&group, &partitions).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let old = &before[&(topic.clone(), 0)];
+    assert_eq!((old.offset, old.metadata.as_str()), (10, "old"));
+
+    // Only metadata changes on partition 0. Partition 1 has no prior commit.
+    let first = OffsetCommit {
+        partition: 1,
+        ..offset(&topic, 20, "first")
+    };
+    p.stage_offsets(&group, &[offset(&topic, 10, "new"), first])
+        .await
+        .unwrap();
+    let pending = c
+        .latest_committed_offsets(&group, &partitions)
+        .await
+        .unwrap();
+    assert_eq!(pending, before);
+    p.commit(&group, &[]).await.unwrap();
+
+    // Wait for the coordinator to finish applying the commit before comparing reads.
+    let after = c.committed_offsets(&group, &partitions).await.unwrap();
+    let new = &after[&(topic.clone(), 0)];
+    assert_eq!((new.offset, new.metadata.as_str()), (10, "new"));
+    let first = &after[&(topic.clone(), 1)];
+    assert_eq!((first.offset, first.metadata.as_str()), (20, "first"));
+    assert_eq!(
+        c.latest_committed_offsets(&group, &partitions)
+            .await
+            .unwrap(),
+        after
+    );
+}
+
+/// The poller needs the high watermark, not the last stable offset (T-4).
+async fn ends_include_open_transactions(env: &Env) {
+    let c = env.client().await;
+    let a: Arc<str> = env.unique("ends").into();
+    let b: Arc<str> = env.unique("other").into();
+    c.create_topic(&a, 2, 1, &[]).await.unwrap();
+    c.create_topic(&b, 1, 1, &[]).await.unwrap();
+    let empty = c.list_offset(&a, 1, LATEST, false).await.unwrap();
+    let mut p = producer(&c, &env.unique("producer"), 30).await.unwrap();
+    send(&mut p, &a, 0, &["x", "y"]).await.unwrap();
+    send(&mut p, &b, 0, &["z"]).await.unwrap();
+    p.flush().await.unwrap();
+    let partitions = [(a.as_ref(), 1), (b.as_ref(), 0), (a.as_ref(), 0)];
+    let ends = c.end_offsets(&partitions).await.unwrap();
+    assert_eq!(ends.len(), partitions.len());
+    assert_eq!(ends[&(a.to_string(), 1)], empty);
+    for (topic, partition) in partitions {
+        let single = c
+            .list_offset(topic, partition, LATEST, false)
+            .await
+            .unwrap();
+        assert_eq!(ends[&(topic.to_string(), partition)], single);
+    }
+
+    // An end is an offset, not a record count. Redpanda writes a control record
+    // at the start of a transaction. Read the actual offsets of the data records.
+    for (topic, values) in [(&a, &["x", "y"][..]), (&b, &["z"][..])] {
+        let stable = c.list_offset(topic, 0, LATEST, true).await.unwrap();
+        let end = ends[&(topic.to_string(), 0)];
+        let mut stream = subscribe(&c, topic, false);
+        let mut expected = values.iter();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buf = Vec::new();
+            while !expected.as_slice().is_empty() {
+                for batch in stream.recv().await.unwrap().batches().unwrap() {
+                    for record in batch.records(&mut buf).unwrap() {
+                        let r = record.unwrap();
+                        assert_eq!(r.value.unwrap(), expected.next().unwrap().as_bytes());
+                        assert!(
+                            stable <= r.offset && r.offset < end,
+                            "{topic}: stable {stable}, record {}, end {end}",
+                            r.offset
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    p.abort().await.unwrap();
 }
 
 /// An owner that was replaced fails at whatever it does next (V-A1).

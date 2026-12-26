@@ -266,15 +266,9 @@ impl Producer {
     /// Commits the transaction together with the input offsets.
     pub async fn commit(&mut self, group: &str, offsets: &[OffsetCommit<'_>]) -> Result<()> {
         self.flush().await?;
-        let txn_id = self
-            .txn_id
-            .clone()
-            .ok_or_else(|| Error::protocol("not transactional"))?;
-        if !offsets.is_empty() {
-            self.txn_open = true;
-            self.commit_offsets(&txn_id, group, offsets).await?;
-        }
+        self.stage_offsets(group, offsets).await?;
         if self.txn_open {
+            let txn_id = self.txn_id.clone().expect("transactional producer");
             self.end_txn(&txn_id, true).await?;
         }
         Ok(())
@@ -289,12 +283,17 @@ impl Producer {
         }
     }
 
-    async fn commit_offsets(
-        &mut self,
-        txn_id: &str,
-        group: &str,
-        offsets: &[OffsetCommit<'_>],
-    ) -> Result<()> {
+    /// For conformance tests: stop after TxnOffsetCommit, before EndTxn.
+    #[doc(hidden)]
+    pub async fn stage_offsets(&mut self, group: &str, offsets: &[OffsetCommit<'_>]) -> Result<()> {
+        let txn_id = self
+            .txn_id
+            .as_deref()
+            .ok_or_else(|| Error::protocol("not transactional"))?;
+        if offsets.is_empty() {
+            return Ok(());
+        }
+        self.txn_open = true;
         let req = AddOffsetsToTxnRequest::default()
             .with_transactional_id(TransactionalId(str_bytes(txn_id)))
             .with_producer_id(ProducerId(self.producer_id))

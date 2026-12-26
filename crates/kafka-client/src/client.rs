@@ -1,6 +1,6 @@
 //! Cluster metadata, connection pool and coordinator lookup.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -343,11 +343,99 @@ impl Client {
         .await
     }
 
+    /// High watermarks, including open transactions (T-3, T-4). One request per leader.
+    pub async fn end_offsets(
+        &self,
+        partitions: &[(&str, i32)],
+    ) -> Result<BTreeMap<(String, i32), i64>> {
+        retry(|| async {
+            let mut leaders: BTreeMap<i32, BTreeMap<&str, BTreeSet<i32>>> = BTreeMap::new();
+            for &(topic, partition) in partitions {
+                let leader = self.leader(topic, partition).await?;
+                leaders
+                    .entry(leader)
+                    .or_default()
+                    .entry(topic)
+                    .or_default()
+                    .insert(partition);
+            }
+            let mut ends = BTreeMap::new();
+            for (leader, mut pending) in leaders {
+                let topics = pending
+                    .iter()
+                    .map(|(topic, ps)| {
+                        let partitions = ps
+                            .iter()
+                            .map(|&p| {
+                                ListOffsetsPartition::default()
+                                    .with_partition_index(p)
+                                    .with_timestamp(LATEST)
+                            })
+                            .collect();
+                        ListOffsetsTopic::default()
+                            .with_name(topic_name(topic))
+                            .with_partitions(partitions)
+                    })
+                    .collect();
+                let req = ListOffsetsRequest::default()
+                    .with_replica_id((-1).into())
+                    .with_isolation_level(0)
+                    .with_topics(topics);
+                let result =
+                    async { request(&*self.conn(leader, Lane::Control).await?, &req, 5).await };
+                let resp = result.await.inspect_err(|_| {
+                    for topic in pending.keys() {
+                        self.forget_leaders(topic);
+                    }
+                })?;
+                for t in resp.topics {
+                    let topic = t.name.0.as_str();
+                    for p in t.partitions {
+                        check("ListOffsets", p.error_code)
+                            .inspect_err(|_| self.forget_leaders(topic))?;
+                        if p.offset < 0
+                            || !pending
+                                .get_mut(topic)
+                                .is_some_and(|ps| ps.remove(&p.partition_index))
+                        {
+                            return Err(Error::protocol("invalid ListOffsets response"));
+                        }
+                        ends.insert((topic.to_string(), p.partition_index), p.offset);
+                    }
+                }
+                if pending.values().any(|ps| !ps.is_empty()) {
+                    return Err(Error::protocol("incomplete ListOffsets response"));
+                }
+            }
+            Ok(ends)
+        })
+        .await
+    }
+
     /// Committed offsets of a group. Waits for open transactions that contain offsets.
     pub async fn committed_offsets(
         &self,
         group: &str,
         partitions: &[(&str, i32)],
+    ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
+        self.fetch_offsets(group, partitions, true).await
+    }
+
+    /// For time polling, not takeover: returns the last committed offsets and metadata
+    /// without waiting for pending transactions (V-A8).
+    pub async fn latest_committed_offsets(
+        &self,
+        group: &str,
+        partitions: &[(&str, i32)],
+    ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
+        self.fetch_offsets(group, partitions, false).await
+    }
+
+    async fn fetch_offsets(
+        &self,
+        group: &str,
+        partitions: &[(&str, i32)],
+        require_stable: bool,
     ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
         let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for (t, p) in partitions {
@@ -364,7 +452,7 @@ impl Client {
         let req = OffsetFetchRequest::default()
             .with_group_id(GroupId(str_bytes(group)))
             .with_topics(Some(topics))
-            .with_require_stable(true);
+            .with_require_stable(require_stable);
         let resp = self
             .coordinator_request((Coordinator::Group, group), "OffsetFetch", &req, 7, |r| {
                 let mut parts = r.topics.iter().flat_map(|t| &t.partitions);
