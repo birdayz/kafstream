@@ -262,7 +262,8 @@ impl App {
         let io_client = connect(io.handle.clone()).await?;
         let cache = FoyerCacheOptions {
             max_capacity: config.block_cache_bytes,
-            ..Default::default()
+            // The default is the number of CPUs, and the simulation has to do the same on every machine.
+            shards: 16,
         };
         let mut fetch = config.fetch.clone();
         fetch.read_committed &= !world.has(Bug::ReadUncommitted);
