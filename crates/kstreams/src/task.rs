@@ -240,13 +240,12 @@ async fn run_with(
         None
     } else {
         Some(Writer::start(
-            &cx.io,
             db.clone(),
             id.clone(),
             epoch,
             bindings,
             saved,
-            cx.stats.clone(),
+            &cx,
         )?)
     };
     let mut task = Task {

@@ -45,6 +45,7 @@ const COMMITTED: &[u8] = &[META, b'c'];
 const REDO: &[u8] = &[META, b'r'];
 const OUTBOX: &[u8] = &[META, b'q'];
 const STORES: &[u8] = &[META, b's'];
+const SINKS: &[u8] = &[META, b'k'];
 const REDO_CHUNK: usize = 1 << 20;
 
 fn outbox_key(epoch: u64, name: &str, chunk: usize) -> Bytes {
@@ -468,6 +469,10 @@ impl TaskDb {
 
     /// Reads a whole store in large pieces, which is much faster than one key at a time.
     pub async fn scan(&self, store: u8) -> Result<DbIterator> {
+        self.scan_prefix(&[store]).await
+    }
+
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<DbIterator> {
         let options = ScanOptions {
             read_ahead_bytes: 4 << 20,
             max_fetch_tasks: 4,
@@ -476,7 +481,7 @@ impl TaskDb {
         };
         Ok(self
             .db
-            .scan_prefix_with_options([store], .., &options)
+            .scan_prefix_with_options(prefix, .., &options)
             .await?)
     }
 
@@ -484,8 +489,81 @@ impl TaskDb {
         Ok(self.db.flush().await?)
     }
 
+    /// Another owner has taken over, or it was closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.db.status().close_reason.is_some()
+    }
+
     pub async fn close(self) -> Result<()> {
         Ok(self.db.close().await?)
+    }
+}
+
+/// Keys and values that a sink remembers for a task (O-29 in `docs/spec`). They are in the database of the task, and
+/// only its newest owner can write them. They are not part of the checkpoints: which of the changes count is for the
+/// sink to find out.
+#[derive(Clone)]
+pub struct SinkStorage {
+    db: TaskDb,
+    prefix: Bytes,
+}
+
+impl SinkStorage {
+    pub(crate) fn new(db: TaskDb, sink: &str) -> Self {
+        let prefix = [SINKS, sink.as_bytes(), &[0]].concat().into();
+        SinkStorage { db, prefix }
+    }
+
+    fn key(&self, key: &[u8]) -> Bytes {
+        [&self.prefix[..], key].concat().into()
+    }
+
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.db.get(&self.key(key)).await
+    }
+
+    /// All entries with keys that start like this, in their order.
+    pub async fn scan(&self, start: &[u8]) -> Result<SinkEntries> {
+        Ok(SinkEntries {
+            entries: self.db.scan_prefix(&self.key(start)).await?,
+            prefix: self.prefix.len(),
+        })
+    }
+
+    /// Changes everything or nothing. It is durable after `flush`, or earlier, and never before what was written before it.
+    pub async fn write(
+        &self,
+        changes: impl IntoIterator<Item = (Bytes, Option<Bytes>)>,
+    ) -> Result<()> {
+        let mut batch = WriteBatch::new();
+        for (key, value) in changes {
+            match value {
+                Some(value) => batch.put_bytes(self.key(&key), value),
+                None => batch.delete(self.key(&key)),
+            }
+        }
+        if !batch.is_empty() {
+            self.db.db.write(batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Waits until everything that was written is durable. Fails if the task has another owner.
+    pub async fn flush(&self) -> Result<()> {
+        self.db.flush().await
+    }
+}
+
+pub struct SinkEntries {
+    entries: DbIterator,
+    prefix: usize,
+}
+
+impl SinkEntries {
+    /// The next key and its value.
+    pub async fn next(&mut self) -> Result<Option<(Bytes, Bytes)>> {
+        let next = self.entries.next().await?;
+        Ok(next.map(|kv| (kv.key.slice(self.prefix..), kv.value)))
     }
 }
 
@@ -772,6 +850,42 @@ mod tests {
         let db = open(&store).await;
         assert!(db.recover_output(2).await.unwrap().is_empty());
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_storage_of_a_sink_belongs_to_the_newest_owner() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let put = |k: &'static str, v: &'static str| (Bytes::from(k), Some(Bytes::from(v)));
+        let first = open(&store).await;
+        let (a, b) = (
+            SinkStorage::new(first.clone(), "a"),
+            SinkStorage::new(first.clone(), "ab"),
+        );
+        a.write([put("x1", "1"), put("x2", "2"), put("y", "3")])
+            .await
+            .unwrap();
+        b.write([put("x3", "other")]).await.unwrap();
+        a.flush().await.unwrap();
+        // The next owner has everything that was durable, and locks out the first.
+        let second = open(&store).await;
+        let a2 = SinkStorage::new(second.clone(), "a");
+        a2.write([(Bytes::from("x1"), None)]).await.unwrap();
+        assert_eq!(a2.get(b"x1").await.unwrap(), None);
+        assert_eq!(a2.get(b"x2").await.unwrap().unwrap(), "2");
+        let mut found = Vec::new();
+        let mut entries = a2.scan(b"x").await.unwrap();
+        while let Some((k, v)) = entries.next().await.unwrap() {
+            found.push((k, v));
+        }
+        assert_eq!(found, [("x2".into(), "2".into())]);
+        let late = async {
+            a.write([put("x2", "late")]).await?;
+            a.flush().await
+        };
+        assert!(late.await.is_err());
+        assert!(first.is_closed() && !second.is_closed());
+        assert_eq!(a2.get(b"x2").await.unwrap().unwrap(), "2");
+        second.close().await.unwrap();
     }
 
     /// A key that is written in one checkpoint and deleted in a later one, both not applied.

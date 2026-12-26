@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use kstreams::{ExactlyOnceSink, SinkRecord, TaskId, Written};
+use kstreams::{ExactlyOnceSink, SinkRecord, SinkTask, SinkWriter, TaskId, Written};
 
 use crate::kafka::Seen;
 use crate::{Cluster, Host, Sim};
@@ -35,6 +35,7 @@ impl Sinks {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SimSink {
     pub host: Arc<Host>,
     pub sim: Arc<Sim>,
@@ -58,11 +59,44 @@ impl SimSink {
     }
 }
 
+pub(crate) struct SimWriter {
+    sink: SimSink,
+    task: TaskId,
+}
+
 impl ExactlyOnceSink for SimSink {
     type Item = SinkRecord<String, u64>;
+    type Writer = SimWriter;
 
-    async fn position(&self, task: &TaskId) -> Result<u64> {
+    async fn open(&self, task: SinkTask) -> Result<SimWriter> {
         self.request().await?;
+        Ok(SimWriter {
+            sink: self.clone(),
+            task: task.id,
+        })
+    }
+}
+
+impl SinkWriter for SimWriter {
+    type Item = SinkRecord<String, u64>;
+
+    async fn position(&mut self) -> Result<u64> {
+        self.sink.request().await?;
+        self.sink.position(&self.task)
+    }
+
+    async fn ready(&mut self) {
+        let wait = self.sink.sim.dice().u64(0..500);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+
+    async fn write(&mut self, from: u64, to: u64, items: &[Self::Item]) -> Result<Written> {
+        self.sink.write(&self.task, from, to, items).await
+    }
+}
+
+impl SimSink {
+    fn position(&self, task: &TaskId) -> Result<u64> {
         let map = self.sinks.0.lock().unwrap();
         Ok(map
             .get(&(self.name.clone(), task.clone()))
@@ -74,7 +108,7 @@ impl ExactlyOnceSink for SimSink {
         task: &TaskId,
         from: u64,
         to: u64,
-        items: &[Self::Item],
+        items: &[SinkRecord<String, u64>],
     ) -> Result<Written> {
         self.request().await?;
         {

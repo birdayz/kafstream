@@ -6,11 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use anyhow::{Context, ensure};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use kstreams::bytes::BytesMut;
-use kstreams::{ExactlyOnceSink, Key, Result, SinkRecord, TaskId, Value, Written};
+use kstreams::{
+    ExactlyOnceSink, Key, Result, SinkRecord, SinkTask, SinkWriter, TaskId, Value, Written,
+};
 use tokio_postgres::NoTls;
 
 const PROGRESS: &str = "kstreams_progress";
@@ -83,12 +86,14 @@ impl Postgres {
         );
         let delete = format!("DELETE FROM {relation} WHERE key = ANY($1::bytea[])");
         Ok(PostgresSink {
-            db: self.clone(),
-            name: name.into(),
-            table,
-            append,
-            upsert,
-            delete,
+            target: Arc::new(Target {
+                db: self.clone(),
+                name: name.into(),
+                table,
+                append,
+                upsert,
+                delete,
+            }),
             types: PhantomData,
         })
     }
@@ -139,50 +144,75 @@ pub struct StreamCursor(BTreeMap<(String, i32), i64>);
 
 /// A typed destination, created by [`Postgres::table`] or [`Postgres::stream`].
 pub struct PostgresSink<K, V> {
+    target: Arc<Target>,
+    types: PhantomData<fn() -> (K, V)>,
+}
+
+/// Writes what one task sends.
+pub struct PostgresWriter<K, V> {
+    target: Arc<Target>,
+    task: TaskId,
+    types: PhantomData<fn() -> (K, V)>,
+}
+
+struct Target {
     db: Postgres,
     name: String,
     table: bool,
     append: String,
     upsert: String,
     delete: String,
-    types: PhantomData<fn() -> (K, V)>,
 }
 
 impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
     type Item = SinkRecord<K, V>;
+    type Writer = PostgresWriter<K, V>;
+
+    async fn open(&self, task: SinkTask) -> Result<Self::Writer> {
+        Ok(PostgresWriter {
+            target: self.target.clone(),
+            task: task.id,
+            types: PhantomData,
+        })
+    }
 
     fn validate_binding(&self, application: &str, name: &str, table: bool) -> Result<()> {
+        let Target {
+            db,
+            name: destination,
+            table: is_table,
+            ..
+        } = &*self.target;
         ensure!(
-            application == self.db.application,
+            application == db.application,
             "the Postgres application must be {application:?}"
         );
         ensure!(
-            name == self.name,
-            "the Postgres destination is {:?}",
-            self.name
+            name == destination,
+            "the Postgres destination is {destination:?}"
         );
         ensure!(
-            table == self.table,
+            table == *is_table,
             "bind a Postgres table to a table, or a Postgres stream to a stream"
         );
         Ok(())
     }
+}
 
-    async fn position(&self, task: &TaskId) -> Result<u64> {
-        let client = self.db.pool.get().await?;
+impl<K: Key, V: Value> SinkWriter for PostgresWriter<K, V> {
+    type Item = SinkRecord<K, V>;
+
+    async fn position(&mut self) -> Result<u64> {
+        let (to, task) = (&*self.target, &self.task);
+        let client = to.db.pool.get().await?;
         let row = client.query_opt(&format!(
             "SELECT checkpoint FROM {PROGRESS} WHERE application=$1 AND destination=$2 AND task=$3 AND partition=$4"
-        ), &[&self.db.application, &self.name, &task.sub, &task.partition]).await?;
+        ), &[&to.db.application, &to.name, &task.sub, &task.partition]).await?;
         Ok(row.map_or(0, |row| row.get::<_, i64>(0)).try_into()?)
     }
 
-    async fn write(
-        &self,
-        task: &TaskId,
-        from: u64,
-        to: u64,
-        items: &[Self::Item],
-    ) -> Result<Written> {
+    async fn write(&mut self, from: u64, to: u64, items: &[Self::Item]) -> Result<Written> {
+        let (target, task) = (&*self.target, &self.task);
         ensure!(from < to, "sink checkpoint must advance: {from} -> {to}");
         let from: i64 = from
             .try_into()
@@ -190,10 +220,14 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
         let to: i64 = to
             .try_into()
             .context("sink checkpoint does not fit in bigint")?;
-        let mut client = self.db.pool.get().await?;
+        let mut client = target.db.pool.get().await?;
         let tx = client.transaction().await?;
-        let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-            &[&self.db.application, &self.name, &task.sub, &task.partition];
+        let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+            &target.db.application,
+            &target.name,
+            &task.sub,
+            &task.partition,
+        ];
         if from == 0 {
             tx.execute(
                 &format!(
@@ -213,7 +247,7 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
         let (mut keys, mut values, mut times, mut deletes) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut encoded = BytesMut::new();
-        if self.table {
+        if target.table {
             // Direct users of the contract may supply more than one change of a key.
             let mut rows = BTreeMap::new();
             for row in items {
@@ -232,7 +266,7 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
             }
             if !deletes.is_empty() {
                 let deleted: Vec<&[u8]> = deletes.iter().map(|b| &b[..]).collect();
-                let sql = tx.prepare_cached(&self.delete).await?;
+                let sql = tx.prepare_cached(&target.delete).await?;
                 tx.execute(&sql, &[&deleted]).await?;
             }
         } else {
@@ -250,11 +284,11 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
         if !keys.is_empty() {
             let keys: Vec<&[u8]> = keys.iter().map(|b| &b[..]).collect();
             let values: Vec<&[u8]> = values.iter().map(|b| &b[..]).collect();
-            if self.table {
-                let sql = tx.prepare_cached(&self.upsert).await?;
+            if target.table {
+                let sql = tx.prepare_cached(&target.upsert).await?;
                 tx.execute(&sql, &[&keys, &values, &times]).await?;
             } else {
-                let sql = tx.prepare_cached(&self.append).await?;
+                let sql = tx.prepare_cached(&target.append).await?;
                 tx.execute(
                     &sql,
                     &[args[0], args[2], args[3], &to, &keys, &values, &times],

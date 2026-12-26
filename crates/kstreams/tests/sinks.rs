@@ -1,16 +1,27 @@
 use kstreams::testing::TestDriver;
-use kstreams::{ExactlyOnceSink, Result, SinkRecord, TaskId, Topic, Topology, Written};
+use kstreams::{
+    ExactlyOnceSink, Result, SinkRecord, SinkTask, SinkWriter, Topic, Topology, Written,
+};
 
 struct NeverCalled;
 
 impl ExactlyOnceSink for NeverCalled {
     type Item = SinkRecord<String, u64>;
+    type Writer = NeverCalled;
 
-    async fn position(&self, _: &TaskId) -> Result<u64> {
+    async fn open(&self, _: SinkTask) -> Result<NeverCalled> {
+        panic!("the test driver does not connect to a real sink");
+    }
+}
+
+impl SinkWriter for NeverCalled {
+    type Item = SinkRecord<String, u64>;
+
+    async fn position(&mut self) -> Result<u64> {
         panic!("the test driver does not connect to a real sink");
     }
 
-    async fn write(&self, _: &TaskId, _: u64, _: u64, _: &[Self::Item]) -> Result<Written> {
+    async fn write(&mut self, _: u64, _: u64, _: &[Self::Item]) -> Result<Written> {
         panic!("the test driver does not connect to a real sink");
     }
 }

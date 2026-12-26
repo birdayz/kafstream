@@ -12,8 +12,8 @@ use futures::future::BoxFuture;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::app::Stats;
-use crate::state::TaskDb;
+use crate::app::{Shared, Stats};
+use crate::state::{SinkStorage, TaskDb};
 use crate::{Key, Result, TaskId, Timestamp, Value, ValueSchema};
 
 /// The outcome of comparing the progress and writing a batch.
@@ -24,24 +24,23 @@ pub enum Written {
     Stale,
 }
 
-/// A durable destination. `position` and `write` must see the same progress, including when many
-/// owners are trying to write at once. A successful write atomically changes both rows and progress.
-/// Dropping the future or getting an error does not imply the write did not happen.
+/// What a sink gets when a task starts.
+#[derive(Clone)]
+pub struct SinkTask {
+    pub application: Arc<str>,
+    /// The name in `to_sink`.
+    pub sink: Arc<str>,
+    pub id: TaskId,
+    pub storage: SinkStorage,
+}
+
+/// A durable destination (O-16 in `docs/spec`). It makes a writer for each task.
 pub trait ExactlyOnceSink: Send + Sync + 'static {
     type Item: Value;
+    type Writer: SinkWriter<Item = Self::Item>;
 
-    /// The last position written for this task, or zero if it has no progress yet.
-    fn position(&self, task: &TaskId) -> impl Future<Output = Result<u64>> + Send;
-
-    /// If the position is `from`, writes all items and the position `to` in one step. `to > from`.
-    /// Otherwise does nothing and returns `Stale`.
-    fn write(
-        &self,
-        task: &TaskId,
-        from: u64,
-        to: u64,
-        items: &[Self::Item],
-    ) -> impl Future<Output = Result<Written>> + Send;
+    /// A task starts. The writer is dropped when the task ends or moves to another instance.
+    fn open(&self, task: SinkTask) -> impl Future<Output = Result<Self::Writer>> + Send;
 
     /// A connector may check that its own durable identity and write mode match the topology.
     fn validate_binding(&self, _application: &str, _name: &str, _table: bool) -> Result<()> {
@@ -51,6 +50,39 @@ pub trait ExactlyOnceSink: Send + Sync + 'static {
     /// Target size in encoded bytes. The engine never splits a checkpoint to stay below it.
     fn batch_bytes(&self) -> usize {
         4 << 20
+    }
+
+    /// How long `open`, `position` and `write` may take. After that, their futures are dropped.
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+}
+
+/// Writes what a task sends to a sink.
+///
+/// `position` and `write` must see the same progress, also when several owners of the task are writing at once. A
+/// successful write changes both rows and progress in one step. If a future is dropped or returns an error, nobody
+/// knows whether the write has happened, so `position` is called next.
+pub trait SinkWriter: Send + 'static {
+    type Item: Value;
+
+    /// The last position written for this task, or zero if it has no progress yet.
+    fn position(&mut self) -> impl Future<Output = Result<u64>> + Send;
+
+    /// If the position is `from`, writes all items and the position `to` in one step. `to > from`.
+    /// Otherwise does nothing and returns `Stale`.
+    fn write(
+        &mut self,
+        from: u64,
+        to: u64,
+        items: &[Self::Item],
+    ) -> impl Future<Output = Result<Written>> + Send;
+
+    /// Waits until it is a good time for a batch, if each write is expensive. It is called when there is something to
+    /// write, and the batch gets everything that is there when it returns. It is only a hint: if a lot is waiting, the
+    /// future is dropped and `write` is called anyway.
+    fn ready(&mut self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
     }
 }
 
@@ -162,40 +194,60 @@ pub(crate) fn decode<K: Key, V: Value>(
 }
 
 trait Destination: Send + Sync {
-    fn position<'a>(&'a self, task: &'a TaskId) -> BoxFuture<'a, Result<u64>>;
+    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Delivery>>>;
+    fn batch_bytes(&self) -> usize;
+    fn timeout(&self) -> Duration;
+}
+
+/// A [`SinkWriter`] without its types.
+trait Delivery: Send {
+    fn position(&mut self) -> BoxFuture<'_, Result<u64>>;
     fn write<'a>(
-        &'a self,
-        task: &'a TaskId,
+        &'a mut self,
         from: u64,
         to: u64,
         batches: &'a [Pending],
     ) -> BoxFuture<'a, Result<Written>>;
-    fn batch_bytes(&self) -> usize;
+    fn ready(&mut self) -> BoxFuture<'_, ()>;
 }
 
+/// A sink or a writer, and whether only the last value of each key counts.
 struct Typed<K, V, S>(S, bool, std::marker::PhantomData<fn() -> (K, V)>);
 
 impl<K: Key, V: Value, S: ExactlyOnceSink<Item = SinkRecord<K, V>>> Destination for Typed<K, V, S> {
-    fn position<'a>(&'a self, task: &'a TaskId) -> BoxFuture<'a, Result<u64>> {
-        Box::pin(self.0.position(task))
-    }
-
-    fn write<'a>(
-        &'a self,
-        task: &'a TaskId,
-        from: u64,
-        to: u64,
-        batches: &'a [Pending],
-    ) -> BoxFuture<'a, Result<Written>> {
+    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Delivery>>> {
         Box::pin(async move {
-            self.0
-                .write(task, from, to, &decode(batches, self.1)?)
-                .await
+            let writer = self.0.open(task).await?;
+            let typed: Typed<K, V, _> = Typed(writer, self.1, std::marker::PhantomData);
+            Ok(Box::new(typed) as Box<dyn Delivery>)
         })
     }
 
     fn batch_bytes(&self) -> usize {
         self.0.batch_bytes()
+    }
+
+    fn timeout(&self) -> Duration {
+        self.0.timeout()
+    }
+}
+
+impl<K: Key, V: Value, W: SinkWriter<Item = SinkRecord<K, V>>> Delivery for Typed<K, V, W> {
+    fn position(&mut self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(self.0.position())
+    }
+
+    fn write<'a>(
+        &'a mut self,
+        from: u64,
+        to: u64,
+        batches: &'a [Pending],
+    ) -> BoxFuture<'a, Result<Written>> {
+        Box::pin(async move { self.0.write(from, to, &decode(batches, self.1)?).await })
+    }
+
+    fn ready(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(self.0.ready())
     }
 }
 
@@ -231,6 +283,9 @@ pub(crate) struct Pending {
 pub(crate) struct Backlog {
     pub bytes: AtomicUsize,
     pub changed: Notify,
+    more: Notify,
+    /// From here on, sinks do not wait for a good time any more.
+    urgent: usize,
     stats: Arc<Stats>,
 }
 
@@ -238,6 +293,19 @@ impl Backlog {
     pub fn add(&self, n: usize) {
         self.bytes.fetch_add(n, Relaxed);
         self.stats.sink_backlog_bytes.fetch_add(n as u64, Relaxed);
+        self.more.notify_waiters();
+    }
+
+    /// Waits until so much is there that it has to be written.
+    async fn urgent(&self) {
+        loop {
+            let mut more = std::pin::pin!(self.more.notified());
+            more.as_mut().enable();
+            if self.bytes.load(Relaxed) >= self.urgent {
+                return;
+            }
+            more.await;
+        }
     }
 
     fn remove(&self, n: usize) {
@@ -263,18 +331,19 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub fn start(
-        io: &tokio::runtime::Handle,
         db: TaskDb,
         id: TaskId,
         committed: u64,
         sinks: Vec<Binding>,
         mut saved: BTreeMap<String, Vec<Pending>>,
-        stats: Arc<Stats>,
+        cx: &Shared,
     ) -> Result<Self> {
         let backlog = Arc::new(Backlog {
             bytes: AtomicUsize::new(0),
             changed: Notify::new(),
-            stats,
+            more: Notify::new(),
+            urgent: cx.world.sink_backlog_bytes / 2,
+            stats: cx.stats.clone(),
         });
         let mut send = Vec::new();
         let mut writes = Vec::new();
@@ -283,9 +352,15 @@ impl Writer {
             backlog.add(queue.iter().map(|p| p.data.len()).sum());
             let (tx, rx) = mpsc::unbounded_channel();
             send.push(tx);
+            let task = SinkTask {
+                application: cx.app_id.as_str().into(),
+                sink: binding.name.clone(),
+                id: id.clone(),
+                storage: SinkStorage::new(db.clone(), &binding.name),
+            };
             writes.push(deliver(
                 db.clone(),
-                id.clone(),
+                task,
                 committed,
                 binding,
                 VecDeque::from(queue),
@@ -298,7 +373,7 @@ impl Writer {
             "{id}: pending output for sinks not in the topology: {:?}",
             saved.keys().collect::<Vec<_>>()
         );
-        let join = io.spawn(async move {
+        let join = cx.sinks.spawn(async move {
             futures::future::try_join_all(writes).await?;
             Ok(())
         });
@@ -349,14 +424,29 @@ fn batch_size(queue: &VecDeque<Pending>, limit: usize) -> usize {
 
 async fn deliver(
     db: TaskDb,
-    id: TaskId,
+    task: SinkTask,
     committed: u64,
     sink: Binding,
     mut queue: VecDeque<Pending>,
     mut incoming: mpsc::UnboundedReceiver<Pending>,
     backlog: Arc<Backlog>,
 ) -> Result<()> {
-    const TIMEOUT: Duration = Duration::from_secs(10);
+    let (id, name) = (task.id.clone(), sink.name.clone());
+    let limit = sink.destination.timeout();
+    // It is tried again after a while, unless there is another owner by now.
+    let failed = async |what: String| -> Result<()> {
+        tracing::warn!("{id}: sink {name:?}: {what}");
+        ensure!(!db.is_closed(), "{id}: the state is closed");
+        tokio::time::sleep(crate::task::RESTART_DELAY).await;
+        Ok(())
+    };
+    let mut writer = loop {
+        match tokio::time::timeout(limit, sink.destination.open(task.clone())).await {
+            Ok(Ok(writer)) => break writer,
+            Ok(Err(e)) => failed(format!("cannot open: {e:#}")).await?,
+            Err(e) => failed(format!("cannot open: {e}")).await?,
+        }
+    };
     let mut known = None;
     let mut checked = false;
     loop {
@@ -365,11 +455,10 @@ async fn deliver(
         }
         let from = match known {
             Some(n) => n,
-            None => match tokio::time::timeout(TIMEOUT, sink.destination.position(&id)).await {
+            None => match tokio::time::timeout(limit, writer.position()).await {
                 Ok(Ok(n)) => n,
-                failed => {
-                    tracing::warn!("{id}: position of sink {:?}: {failed:?}", sink.name);
-                    tokio::time::sleep(crate::task::RESTART_DELAY).await;
+                error => {
+                    failed(format!("no position: {error:?}")).await?;
                     continue;
                 }
             },
@@ -377,9 +466,8 @@ async fn deliver(
         // Otherwise everything up to there would count as written, and get lost.
         ensure!(
             checked || from <= committed,
-            "{id}: the sink {:?} is at checkpoint {from}, but the task has only committed {committed}. If the \
-             state of the application was reset, reset the destination too, or give the sink a new name",
-            sink.name
+            "{id}: the sink {name:?} is at checkpoint {from}, but the task has only committed {committed}. If the \
+             state of the application was reset, reset the destination too, or give the sink a new name"
         );
         checked = true;
         while let Ok(p) = incoming.try_recv() {
@@ -388,9 +476,9 @@ async fn deliver(
         let mut freed = 0;
         while queue.front().is_some_and(|p| p.epoch <= from) {
             let p = queue.pop_front().expect("front exists");
-            db.forget_output(&sink.name, &p)
+            db.forget_output(&name, &p)
                 .await
-                .with_context(|| format!("{id}: clean up sink {:?}", sink.name))?;
+                .with_context(|| format!("{id}: clean up sink {name:?}"))?;
             freed += p.data.len();
         }
         if freed != 0 {
@@ -399,24 +487,29 @@ async fn deliver(
         known = Some(from);
         if queue.is_empty() {
             match incoming.recv().await {
-                Some(p) => {
-                    queue.push_back(p);
-                    continue;
-                }
+                Some(p) => queue.push_back(p),
                 None => return Ok(()),
             }
+            // It may be from before the position.
+            continue;
+        }
+        tokio::select! {
+            biased;
+            () = backlog.urgent() => {}
+            () = writer.ready() => {}
+        }
+        while let Ok(p) = incoming.try_recv() {
+            queue.push_back(p);
         }
         let n = batch_size(&queue, sink.destination.batch_bytes());
         let batches = &queue.make_contiguous()[..n];
         let to = batches.last().expect("one checkpoint").epoch;
-        match tokio::time::timeout(TIMEOUT, sink.destination.write(&id, from, to, batches)).await {
+        match tokio::time::timeout(limit, writer.write(from, to, batches)).await {
             Ok(Ok(Written::Applied)) => known = Some(to),
             Ok(Ok(Written::Stale)) => known = None,
-            failed => {
-                let name = &sink.name;
-                tracing::warn!("{id}: sink {name:?} {from} -> {to}: {failed:?}");
+            error => {
                 known = None;
-                tokio::time::sleep(crate::task::RESTART_DELAY).await;
+                failed(format!("{from} -> {to}: {error:?}")).await?;
             }
         }
     }

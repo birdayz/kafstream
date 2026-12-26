@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use kstreams::runtime::World;
 use kstreams::{
-    App, Config, ExactlyOnceSink, Result, SinkRecord, TaskId, Topic, Topology, Written,
+    App, Config, ExactlyOnceSink, Result, SinkRecord, SinkTask, SinkWriter, Topic, Topology,
+    Written,
 };
 use simulation::network::Wire;
 use simulation::{Cluster, Host, Sim};
@@ -15,6 +16,8 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Destination {
+    /// It never says that it is a good time to write.
+    reluctant: bool,
     ready: AtomicBool,
     opened: Notify,
     state: Mutex<(u64, Vec<u64>)>,
@@ -25,12 +28,27 @@ struct Gate(Arc<Destination>);
 
 impl ExactlyOnceSink for Gate {
     type Item = SinkRecord<String, u64>;
+    type Writer = Gate;
 
-    async fn position(&self, _: &TaskId) -> Result<u64> {
+    async fn open(&self, _: SinkTask) -> Result<Gate> {
+        Ok(self.clone())
+    }
+}
+
+impl SinkWriter for Gate {
+    type Item = SinkRecord<String, u64>;
+
+    async fn position(&mut self) -> Result<u64> {
         Ok(self.0.state.lock().unwrap().0)
     }
 
-    async fn write(&self, _: &TaskId, from: u64, to: u64, items: &[Self::Item]) -> Result<Written> {
+    async fn ready(&mut self) {
+        if self.0.reluctant {
+            std::future::pending().await
+        }
+    }
+
+    async fn write(&mut self, from: u64, to: u64, items: &[Self::Item]) -> Result<Written> {
         if !self.0.ready.load(Relaxed) {
             self.0.opened.notified().await;
         }
@@ -127,5 +145,19 @@ async fn a_sink_that_is_ahead_is_an_error() {
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert!(stats.snapshot().restarts > 0);
     assert_eq!(*gate.0.state.lock().unwrap(), (1_000, Vec::new()));
+    run.abort();
+}
+
+/// A sink can wait for a good time, but only until too much is waiting.
+#[tokio::test(start_paused = true)]
+async fn a_sink_cannot_wait_forever() {
+    let gate = Gate(Arc::new(Destination {
+        reluctant: true,
+        ready: AtomicBool::new(true),
+        ..Default::default()
+    }));
+    let run = tokio::spawn(app(&gate).run_until(std::future::pending()));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(gate.0.state.lock().unwrap().1.len(), RECORDS as usize);
     run.abort();
 }

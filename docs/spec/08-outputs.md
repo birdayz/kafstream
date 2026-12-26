@@ -137,8 +137,8 @@ not be deleted while somebody reads them.
 in a crate of its own. If it needs more, the interface gets something that makes sense for any sink, and never a
 special case for one system.
 
-**O-16** (building) An `ExactlyOnceSink` makes a writer for each task. The writer has two functions that matter.
-If the system can write rows and a number in one step, this is all that exactly-once needs:
+**O-16** (done) An `ExactlyOnceSink` makes a writer for each task. The writer has two functions that matter. If
+the system can write rows and a number in one step, this is all that exactly-once needs:
 
 ```rust
 trait ExactlyOnceSink {
@@ -206,18 +206,20 @@ slow.
   again, and the task stops reading when too much is waiting (O-23). To hold up only the key instead is shelved
   (B-1).
 
-**O-31** (building) **When to write.** `ready` is for systems where each write is expensive, such as Iceberg. It
-is only called when there is something to write, and the batch gets everything that is there when it returns. It
-is a hint: if half of what may wait (O-23) is there, the engine writes without waiting for it. `timeout` says
-how long a call may take, 10 s by default. After that the engine drops the call and asks for the position.
+**O-31** (done) **When to write.** `ready` is for systems where each write is expensive, such as Iceberg. It is
+only called when there is something to write, and the batch gets everything that is there when it returns. It is
+a hint: if half of what may wait (O-23) is there, the engine writes without waiting for it. `timeout` says how
+long a call may take, 10 s by default. After that the engine drops the call and asks for the position.
+Checked by `sink.rs::a_sink_cannot_wait_forever`.
 
-**O-29** (building) **Storage for sinks.** A sink that has to remember something, such as where its rows are,
-gets a small storage for each task, with keys and values. Changes that are written together are saved together,
-in the order in which they were written, and `flush` waits until they are durable. It is in the database of the
-task, so it moves along with it, and only the newest owner can write (V-A4).
+**O-29** (done) **Storage for sinks.** A sink that has to remember something, such as where its rows are, gets a
+small storage for each task, with keys and values. Changes that are written together are saved together, in the
+order in which they were written, and `flush` waits until they are durable. It is in the database of the task,
+so it moves along with it, and only the newest owner can write (V-A4).
 
 It is not part of the checkpoints, because it is about the other system and not about the input. Which of its
 changes count is for the sink to find out, for example with the number that it finds there. O-11 shows how.
+Checked by `state.rs::the_storage_of_a_sink_belongs_to_the_newest_owner`.
 
 **O-24** (planned) Everything else is an `AtLeastOnceSink`, with one function:
 

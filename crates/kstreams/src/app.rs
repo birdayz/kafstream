@@ -134,6 +134,8 @@ pub(crate) struct Shared {
     pub io: Handle,
     /// For compactions.
     pub background: Handle,
+    /// For what sinks do, which may need a lot of time.
+    pub sinks: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_ids: AtomicU64,
     pub world: World,
@@ -259,6 +261,7 @@ impl App {
 
         let io = world.threads("kstreams-io", 2)?;
         let background = world.threads("kstreams-bg", 2)?;
+        let sinks = world.threads("kstreams-sinks", 2)?;
         let io_client = connect(io.handle.clone()).await?;
         let cache = FoyerCacheOptions {
             max_capacity: config.block_cache_bytes,
@@ -277,6 +280,7 @@ impl App {
             partitions,
             io: io.handle.clone(),
             background: background.handle.clone(),
+            sinks: sinks.handle.clone(),
             block_cache: Arc::new(FoyerCache::new_with_opts(cache)),
             block_cache_ids: AtomicU64::new(0),
             stats,

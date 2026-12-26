@@ -4,84 +4,133 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
 use kafka_client::compression::KafkaCompression;
 use kafka_client::records::{Record as RawRecord, Stamp, batches};
+use slatedb::db_cache::foyer::FoyerCache;
+use slatedb::object_store::ObjectStore;
+use slatedb::object_store::memory::InMemory;
 
 use crate::output::Output;
-use crate::sink::{Pending, decode};
+use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
+use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
 use crate::topology::{StoreInfo, TaskProcessor, Work};
-use crate::{Headers, Key, Record, SinkRecord, Store, Timestamp, Topic, Topology, Value};
+use crate::world::World;
+use crate::{Headers, Key, Record, SinkRecord, Store, TaskId, Timestamp, Topic, Topology, Value};
+
+/// A task that can change its owner, to test sinks.
+pub struct TestTask {
+    application: Arc<str>,
+    sink: Arc<str>,
+    id: TaskId,
+    objects: Arc<dyn ObjectStore>,
+}
+
+impl TestTask {
+    /// `sink` is the name in `to_sink`.
+    pub fn new(application: &str, sink: &str, id: TaskId) -> Self {
+        TestTask {
+            application: application.into(),
+            sink: sink.into(),
+            id,
+            objects: Arc::new(InMemory::new()),
+        }
+    }
+
+    /// The task starts somewhere else. The storage of the owners before is locked.
+    pub async fn owner(&self) -> crate::Result<SinkTask> {
+        let options = DbOptions {
+            background: tokio::runtime::Handle::current(),
+            block_cache: Arc::new(FoyerCache::new()),
+            block_cache_id: 0,
+            world: World::real(),
+        };
+        let db = TaskDb::open("task", self.objects.clone(), options).await?;
+        Ok(SinkTask {
+            application: self.application.clone(),
+            sink: self.sink.clone(),
+            id: self.id.clone(),
+            storage: SinkStorage::new(db, &self.sink),
+        })
+    }
+}
 
 /// Checks a sink using a fresh task and an independent reader of its append output.
 /// The test writes two batches, cancels an attempt, discards an answer, and races two owners.
 /// An empty `read` result must mean that no rows for this test have been written yet.
 pub async fn check_sink<S, F>(
     sink: &S,
-    task: &crate::TaskId,
+    task: &TestTask,
     first: &[S::Item],
     second: &[S::Item],
     read: impl Fn() -> F,
 ) -> crate::Result<()>
 where
-    S: crate::ExactlyOnceSink,
+    S: ExactlyOnceSink,
     S::Item: PartialEq,
     F: Future<Output = crate::Result<Vec<S::Item>>>,
 {
     use crate::Written::{Applied, Stale};
     use anyhow::ensure;
 
+    let mut old = sink.open(task.owner().await?).await?;
     ensure!(
-        sink.position(task).await? == 0 && read().await?.is_empty(),
+        old.position().await? == 0 && read().await?.is_empty(),
         "the sink test needs a fresh task"
     );
     ensure!(
         !first.is_empty() && !second.is_empty(),
         "the sink test needs two nonempty batches"
     );
+    let mut new = sink.open(task.owner().await?).await?;
+    ensure!(new.position().await? == 0, "nothing was written yet");
     {
-        let write = sink.write(task, 0, 3, first);
+        let write = new.write(0, 3, first);
         tokio::pin!(write);
         // If pending, this drops the attempt without needing to predict whether it commits.
         let _ = futures::poll!(write.as_mut());
     }
-    let (a, b) = tokio::join!(biased; sink.write(task, 0, 3, first), sink.write(task, 0, 3, first));
+    if new.position().await? == 0 {
+        // The old owner may get an error, because its storage is locked.
+        let (a, b) = tokio::join!(biased; old.write(0, 3, first), new.write(0, 3, first));
+        ensure!(
+            !matches!((a, b?), (Ok(Applied), Applied)),
+            "both owners wrote the batch"
+        );
+    }
     ensure!(
-        matches!(
-            (a?, b?),
-            (Applied, Stale) | (Stale, Applied) | (Stale, Stale)
-        ),
-        "both owners wrote the batch"
-    );
-    ensure!(
-        sink.position(task).await? == 3 && read().await? == first,
+        new.position().await? == 3 && read().await? == first,
         "the first batch is not atomic or was repeated"
     );
     // The writer loses the answer and asks the destination where to start again.
-    let _ = sink.write(task, 3, 10, second).await;
-    let from = sink.position(task).await?;
-    match from {
+    let _ = new.write(3, 10, second).await;
+    match new.position().await? {
         3 => ensure!(
-            sink.write(task, 3, 10, second).await? == Applied,
+            new.write(3, 10, second).await? == Applied,
             "could not retry the lost answer"
         ),
         10 => {}
-        _ => anyhow::bail!("unexpected position {from} after the lost answer"),
+        from => anyhow::bail!("unexpected position {from} after the lost answer"),
     }
     ensure!(
-        sink.write(task, 3, 10, second).await? == Stale,
+        !matches!(old.write(3, 10, second).await, Ok(Applied)),
         "an old owner wrote the second batch again"
     );
     ensure!(
-        sink.write(task, 0, 3, first).await? == Stale,
+        !matches!(old.write(0, 3, first).await, Ok(Applied)),
         "an old owner moved the sink backwards"
+    );
+    ensure!(
+        new.write(0, 3, first).await? == Stale,
+        "an old batch was written again"
     );
     let all = read().await?;
     ensure!(
-        sink.position(task).await? == 10
+        new.position().await? == 10
             && all.len() == first.len() + second.len()
             && &all[..first.len()] == first
             && &all[first.len()..] == second,
