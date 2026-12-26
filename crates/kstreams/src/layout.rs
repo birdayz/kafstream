@@ -26,6 +26,10 @@ pub struct AppInfo {
     pub subs: Vec<SubInfo>,
     /// Topics that any version has read, and the sub-topology that did it.
     pub topics: BTreeMap<String, String>,
+    /// Stores that any version has had, as `<sub-topology>/<store>`, and the number of partitions that their keys
+    /// are divided into.
+    #[serde(default)]
+    pub stores: BTreeMap<String, i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,8 +54,32 @@ impl SubInfo {
 }
 
 impl AppInfo {
+    pub(crate) fn new(
+        app_id: &str,
+        subs: &[SubTopology],
+        partitions: impl Fn(&SubTopology) -> i32,
+    ) -> Self {
+        let infos: Vec<_> = subs
+            .iter()
+            .map(|s| SubInfo::new(s, partitions(s)))
+            .collect();
+        let stores = infos.iter().flat_map(|s| {
+            let names = s
+                .stores
+                .iter()
+                .map(|store| format!("{}/{}", s.name, store.name));
+            names.map(|name| (name, s.partitions))
+        });
+        AppInfo {
+            app_id: app_id.to_string(),
+            topics: AppInfo::topics(subs),
+            stores: stores.collect(),
+            subs: infos,
+        }
+    }
+
     /// Which sub-topology reads which topic. Custom work keeps track of its progress on its own.
-    pub(crate) fn topics(subs: &[SubTopology]) -> BTreeMap<String, String> {
+    fn topics(subs: &[SubTopology]) -> BTreeMap<String, String> {
         let tasks = subs.iter().filter(|s| matches!(s.work, Work::Process(_)));
         let topics = tasks.flat_map(|s| s.sources.iter().map(|t| (t.clone(), s.name.clone())));
         topics.collect()
@@ -66,6 +94,16 @@ impl AppInfo {
                 known == sub,
                 "the topic {topic} was processed together with others as {sub:?}, and would now be part of \
                  {known:?}. Tasks cannot be merged or split later, so this needs a new application ID"
+            );
+        }
+        for (store, &count) in &before.stores {
+            let known = *now.stores.entry(store.clone()).or_insert(count);
+            ensure!(
+                known == count,
+                "the state of the store {store:?} is divided into {count} partitions, but its source topics now \
+                 have {known}. Most keys would be in another partition than their state. Go back to {count} \
+                 partitions, or give the store a new name to start with an empty one. With a `key_by` before the \
+                 state, its number of partitions does not depend on the source any more"
             );
         }
         Ok(now)
@@ -192,14 +230,17 @@ mod tests {
 
     /// Starts a version of an application.
     async fn start(objects: &dyn ObjectStore, build: impl FnOnce(&Topology)) -> Result<()> {
+        start_with(objects, 1, build).await
+    }
+
+    async fn start_with(
+        objects: &dyn ObjectStore,
+        partitions: i32,
+        build: impl FnOnce(&Topology),
+    ) -> Result<()> {
         let t = Topology::new("app");
         build(&t);
-        let subs = t.subs()?;
-        let info = AppInfo {
-            app_id: "app".into(),
-            subs: subs.iter().map(|s| SubInfo::new(s, 1)).collect(),
-            topics: AppInfo::topics(&subs),
-        };
+        let info = AppInfo::new("app", &t.subs()?, |_| partitions);
         Layout::new("app").save(objects, &info, Vec::new()).await
     }
 
@@ -232,6 +273,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// With another number of partitions, a key would be in another task than its state.
+    #[tokio::test]
+    async fn state_keeps_its_number_of_partitions() {
+        let objects = InMemory::new();
+        let count = |name: &'static str| move |t: &Topology| drop(t.stream(A).count(name));
+        let stateless = |t: &Topology| t.stream(A).to(B);
+        start_with(&objects, 4, count("a")).await.unwrap();
+        start_with(&objects, 4, count("a")).await.unwrap();
+        for n in [2, 8] {
+            let error = start_with(&objects, n, count("a")).await.unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("divided into 4") && error.contains(&format!("have {n}")));
+        }
+        // Without state it does not matter. But the old state is still divided as before.
+        start_with(&objects, 8, stateless).await.unwrap();
+        assert!(start_with(&objects, 8, count("a")).await.is_err());
+        start_with(&objects, 8, count("b")).await.unwrap();
+        assert!(start_with(&objects, 4, count("b")).await.is_err());
+        start_with(&objects, 4, count("a")).await.unwrap();
     }
 
     /// Lets others go first at every operation, so that everything that can overlap does.

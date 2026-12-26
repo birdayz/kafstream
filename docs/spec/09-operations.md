@@ -59,13 +59,17 @@ state sizes and requests to object storage.
 A key is in partition `hash % partitions` (M-8). With another number it is in another task, and its state is
 not. What can be done about it depends on who writes the topic.
 
-**R-5** (planned) If the number of partitions of a source has changed, and its sub-topology has stores, the
-application does not start. The error suggests a `key_by` before the state. Without stores, more partitions just
-mean more tasks. The order of the records of a key is then lost for a moment, because some are in the old
-partition and some in the new one.
+**R-5** (done) If the number of partitions of a source has changed, and its sub-topology has stores, the
+application does not start. The error names the store and both numbers, and says what can be done: go back to
+the old number, give the store a new name to start with an empty one, or put a `key_by` before the state. The
+number is remembered for each store that any version has had, also if a version in between did not have it.
 
-*Until it is built:* the application starts, and keys that have moved begin with empty state, without a word. So
-do not add partitions to a topic that a store reads directly.
+Without stores, more partitions just mean more tasks. The order of the records of a key is then lost for a
+moment, because some are in the old partition and some in the new one.
+Checked by `layout.rs::state_keeps_its_number_of_partitions`.
+
+*What it does not see:* an application that is running looks at the number only when it starts. Until then,
+nobody reads the new partitions. Nothing is lost if it is started again before Kafka deletes the records.
 
 *Why state on a topic from outside cannot simply be moved:* its producers notice the new number at different
 times. For a while, records of one key arrive in the old and in the new partition, so two tasks have state for

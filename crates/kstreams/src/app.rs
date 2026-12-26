@@ -25,7 +25,7 @@ use tokio::time::Instant;
 
 use crate::Result;
 use crate::assign::assign_tasks;
-use crate::layout::{AppInfo, Layout, SubInfo, open_store};
+use crate::layout::{AppInfo, Layout, open_store};
 use crate::task::{self, CustomTask, RESTART_DELAY};
 use crate::topology::{SubTopology, Topology, Work};
 use crate::world::{Bug, World};
@@ -237,14 +237,7 @@ impl App {
         let client = connect(Handle::current()).await?;
         let partitions = prepare_topics(&client, &subs, config.replication).await?;
         let layout = Layout::new(&app_id);
-        let info = AppInfo {
-            app_id: app_id.clone(),
-            subs: subs
-                .iter()
-                .map(|s| SubInfo::new(s, task_count(s, &partitions)))
-                .collect(),
-            topics: AppInfo::topics(&subs),
-        };
+        let info = AppInfo::new(&app_id, &subs, |s| task_count(s, &partitions));
         layout.save(&*store, &info, descriptors).await?;
         let tasks: Vec<TaskId> = info
             .subs
