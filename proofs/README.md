@@ -71,6 +71,15 @@ partitions, tasks and topics:
 It takes from the other proofs that a single task is exactly-once. It assumes that the writing tasks stay the same
 meanwhile (N-3), and V-A2.
 
+For exactly-once into another system (`Sink.lean`), with any number of owners that write at any time and never know
+whether it has worked:
+
+| Theorem | Meaning |
+|---|---|
+| `exactly_once` | The other system has the rows of the first checkpoints, once and in order, and its number says how many |
+| `way_forward` | One write is always enough to catch up |
+| `careless_writes_twice` | Without comparing the number, rows are written twice |
+
 For the stores of a task, when versions of an application come and go (`Stores.lean`):
 
 | Theorem | Meaning |

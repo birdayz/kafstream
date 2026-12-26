@@ -12,4 +12,5 @@ import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
 import KStreams.Repartition
+import KStreams.Sink
 import KStreams.Check

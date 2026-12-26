@@ -109,18 +109,49 @@ possible, but a snapshot per second makes tables slow to read.
 
 ## Other systems
 
-**O-16** (planned) The same two steps are a public trait, for databases and others:
+**O-16** (planned) A sink for another system is a type of the user with two functions. If the system has
+transactions, or any other way to write rows and a number in one step, this is all that exactly-once needs:
 
 ```rust
-trait Output<K, V> {
-    /// Writes records such that nobody can see them. Returns what is needed to publish them.
-    async fn prepare(&mut self, records: Vec<Record<K, V>>) -> Result<Prepared>;
-    /// Makes them visible. May be called again for the same `prepared`.
-    async fn publish(&mut self, prepared: Prepared) -> Result<()>;
+trait Sink {
+    type Item: Value;
+
+    /// The number that was written last for this task, 0 if there is none.
+    async fn position(&self, task: &TaskId) -> Result<u64>;
+
+    /// Writes the items and the number `to` in one step, if the number is still `from`. Otherwise it writes nothing.
+    async fn write(&self, task: &TaskId, from: u64, to: u64, items: &[Self::Item]) -> Result<Written>;
 }
 ```
 
-`Prepared` is part of the checkpoint. A system that can do both steps is exactly-once.
+The engine does the rest. Items are part of the checkpoint, and are written after its Kafka commit. After an
+error or a crash, it asks for the position and goes on from there. It deletes items when the position says that
+they have arrived. `write` may get the items of several checkpoints at once, if the system was slow.
+
+The sink has to promise three things: a write happens completely or not at all, only if the number is `from`,
+and `position` sees it from then on. Then every item arrives once and in order, whatever crashes, and however
+many old owners still try. Proven by `Sink.lean::exactly_once`, `Sink.lean::way_forward`.
+`Sink.lean::careless_writes_twice` shows why the number has to be compared.
+
+*Why no two-phase commit:* there, the other system has to keep something prepared until it hears the decision.
+If that never comes, it holds locks, or gives up and data is lost. Here the decision has been made before the
+system hears of it, and what is prepared is in our own state. So one step is enough, and most systems can do it.
+
+**O-24** (planned) **Versions instead of a transaction.** A system that cannot write several rows in one step,
+but compares a version for each row, such as Elasticsearch or DynamoDB, implements `put(key, value, version)`.
+It must ignore a version that is not higher than the one it has. This is for tables only: each row ends up with
+its newest value and never goes back. But for a moment a reader can see some rows of a checkpoint without the
+others.
+
+**O-25** (planned) **Calls.** A system that can do neither, such as a mail service, implements `call(id, item)`.
+The `id` is the same each time. It is exactly-once if the service recognizes it, and at least once otherwise.
+Nothing can do better: if the answer gets lost, nobody knows whether it has happened. These sinks get a topic in
+front of them, which is created like that of `key_by`, so that a slow service holds up nobody. `.direct()`
+leaves it out.
+
+**O-26** (planned) `testing::check_sink(sink)` tries a sink against the real system: the same write twice,
+answers that get lost, old owners, several at once, and cancellation in the middle. It fails if one of the
+promises is broken. A sink that has not passed it should not be called exactly-once.
 
 ## Postgres
 
