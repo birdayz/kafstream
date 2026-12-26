@@ -109,9 +109,8 @@ possible, but a snapshot per second makes tables slow to read.
 
 ## Other systems
 
-**O-16** (planned) There are two traits for sinks into other systems, and their names say what one gets. The
-first one has two functions. If the system has transactions, or any other way to write rows and a number in one
-step, this is all that exactly-once needs:
+**O-16** (done) An `ExactlyOnceSink` has two functions for delivery. If the system can write rows and a
+number in one step, this is all that exactly-once needs:
 
 ```rust
 trait ExactlyOnceSink {
@@ -125,9 +124,24 @@ trait ExactlyOnceSink {
 }
 ```
 
-The engine does the rest. Items are part of the checkpoint, and are written after its Kafka commit. After an
-error or a crash, it asks for the position and goes on from there. It deletes items when the position says that
-they have arrived. `write` may get the items of several checkpoints at once, if the system was slow.
+The engine does the rest. Items are part of the checkpoint, and are written after its Kafka commit. Their
+redo keys stay in the task database when the rest of the checkpoint is applied. Recovery drops the items of
+uncommitted checkpoints. The writer asks for the position when it starts and after a missed comparison,
+error or timeout. It deletes only the items covered by the reported position or a successful write.
+Processing does not wait for sink requests. A batch can cover several whole committed checkpoints, and a
+checkpoint without items needs no write. The number `to` is the epoch of the last checkpoint with items in
+that batch. The position starts at zero even if there were already checkpoints before this sink was added.
+Stopping a task does not wait for the sink to catch up. The next owner delivers what is still waiting.
+The progress at the destination must belong to this same application, task and named sink. A Postgres
+binding checks that its application, destination name and write mode match the topology at start-up.
+Checked by `state.rs::outbox_survives_apply_and_discards_uncommitted_checkpoints`,
+`sim.rs::output_is_correct_after_any_faults`, and `sim.rs::writing_before_kafka_commits_is_found`.
+
+The name in `to_sink` is unique in the topology and part of the saved data. Do not reuse it for another
+destination or change the item format while old items can still be waiting. Start-up refuses to run a task
+with items for a missing sink.
+Adding sinks to an existing application does not send its older data. Do not run older binaries that do
+not support this protocol alongside a version that uses it.
 
 The sink has to promise three things: a write happens completely or not at all, only if the number is `from`,
 and `position` sees it from then on. Then every item arrives once and in order, whatever crashes, and however
@@ -138,12 +152,12 @@ many old owners still try. Proven by `Sink.lean::exactly_once`, `Sink.lean::way_
 If that never comes, it holds locks, or gives up and data is lost. Here the decision has been made before the
 system hears of it, and what is prepared is in our own state. So one step is enough, and most systems can do it.
 
-**O-27** (planned) **Sinks always write batches.** There is no function for a single item. A batch is what has
+**O-27** (building) **Sinks always write batches.** There is no function for a single item. A batch is what has
 piled up, up to a limit that the sink sets, and never waits for more. So it gets larger when the other system is
 slow.
 
 - An exactly-once sink gets whole checkpoints, one or several. For a table, only the newest value of each key is
-  left.
+  left. Checked by `sink.rs::whole_checkpoints_and_latest_table_values`.
 - For the others, a batch has **at most one item of each key**. So they can all be written at the same time,
   some may fail, and the order within a key is still right. An item that fails is tried again, and only later
   items of its key wait for it (B-1).
@@ -174,40 +188,55 @@ Without either, an item can arrive twice after a crash. Nothing can do better: i
 knows whether it has happened. These sinks get a topic in front of them, which is created like that of `key_by`,
 so that a slow service holds up nobody. `.direct()` leaves it out.
 
-**O-25** (planned) `to(..)` takes topics and exactly-once sinks. For the others there is `to_at_least_once(..)`.
-So nobody leaves exactly-once without writing it down, and the compiler checks it.
+**O-25** (done) `to(..)` takes topics. `to_sink(name, sink)` takes exactly-once sinks with the key and value
+types of the stream or table. For the others there will be `to_at_least_once(..)`. So nobody leaves
+exactly-once without writing it down, and the compiler checks it.
+Checked by `sinks.rs::driver_captures_sinks_without_connections`.
 
-**O-26** (planned) `testing::check_sink(sink)` tries a sink against the real system: the same write twice,
+**O-26** (done) `testing::check_sink(sink)` tries a sink against the real system: the same write twice,
 answers that get lost, old owners, several at once, and cancellation in the middle. It fails if one of the
-promises is broken.
+promises is broken. Checked by `postgres.rs::append_upsert_and_progress_are_atomic`.
 
 ## Postgres
 
-**O-21** (planned) `to(postgres table)` is exactly-once. The rows of a checkpoint are part of the checkpoint
+**O-28** (done) The Postgres sink stores the encoded key and value as bytes, and the record time as
+milliseconds. A table removes a row for a deletion. A stream preserves the order of its rows within a task.
+The destination name and application ID scope the progress row, together with the sub-topology and partition.
+Only this sink may change its destination rows and progress. Use a Postgres primary that makes successful
+commits durable, also across failover. To read latency, the orders tool uses a separate
+connection and measures the time from the Kafka timestamp until it first sees each append row. The polling
+interval is part of that measurement; each row is sampled at most once.
+Checked by `postgres.rs::append_upsert_and_progress_are_atomic`.
+
+**O-21** (done) `to_sink` with a Postgres destination is exactly-once. The rows of a checkpoint are part of the checkpoint
 (O-16). After the Kafka commit they are written in one transaction of the database, together with the number of
 the checkpoint:
 
 ```sql
 BEGIN;
 UPDATE kstreams_progress SET checkpoint = 17
- WHERE application = 'shop' AND task = 'orders/3' AND checkpoint = 16;
+ WHERE application = 'shop' AND destination = 'totals' AND task = 'orders'
+   AND partition = 3 AND checkpoint = 16;
 -- no row changed: somebody else has written it already, so roll back and look
-INSERT INTO totals ... ON CONFLICT (customer) DO UPDATE ...;
+INSERT INTO totals ... ON CONFLICT (key) DO UPDATE ...;
 COMMIT;
 ```
 
 If a task crashes before that, the next owner finds the rows in the checkpoint and writes them. An old owner
 that wakes up changes nothing, because the number has moved on.
+Checked by `postgres.rs::append_upsert_and_progress_are_atomic`.
 
 *Why not the Kafka offsets in the database:* then the database would decide what counts, and Kafka about the
 state and all other outputs. Two decisions can differ after a crash. *Why no two-phase commit:* `PREPARE
 TRANSACTION` is off by default, and one that is forgotten holds locks and keeps `VACUUM` from cleaning up. *Why
 upserts alone are not enough:* an old owner could replace a new value with an older one.
 
-**O-22** (planned) A table writes one row per key, a stream appends. The primary key of a table has to be the
-key of the stream, so that only one task writes a row. All tables that a task writes in one database change
-together.
+**O-22** (building) A table writes one row per key, a stream appends. The primary key of a table has to be the
+key of the stream, so that only one task writes a row. Atomic writes across separate sinks are planned.
 
-**O-23** (planned) If the database is slow or away, processing goes on and the rows wait in the state. Several
+**O-23** (done) If the database is slow or away, processing goes on and the rows wait in the state. Several
 checkpoints are then written in one transaction, for a table only the newest value of each key. The lag is
-visible in the statistics. If too much is waiting, the task stops reading.
+visible in the statistics. If 32 MiB of buffered, staged or committed items are waiting, the task stops
+processing more input until the sink catches up. The current slice and its checkpoint can exceed this limit.
+Checked by `sink.rs::a_full_outbox_pauses_only_until_the_sink_catches_up` and
+`sink.rs::whole_checkpoints_and_latest_table_values`.

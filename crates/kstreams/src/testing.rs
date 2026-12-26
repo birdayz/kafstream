@@ -3,6 +3,7 @@
 //! See the [crate documentation](crate) for an example.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -10,9 +11,84 @@ use kafka_client::compression::KafkaCompression;
 use kafka_client::records::{Record as RawRecord, Stamp, batches};
 
 use crate::output::Output;
+use crate::sink::{Pending, decode};
 use crate::store::Cache;
 use crate::topology::{StoreInfo, TaskProcessor, Work};
-use crate::{Headers, Key, Record, Store, Timestamp, Topic, Topology, Value};
+use crate::{Headers, Key, Record, SinkRecord, Store, Timestamp, Topic, Topology, Value};
+
+/// Checks a sink using a fresh task and an independent reader of its append output.
+/// The test writes two batches, cancels an attempt, discards an answer, and races two owners.
+/// An empty `read` result must mean that no rows for this test have been written yet.
+pub async fn check_sink<S, F>(
+    sink: &S,
+    task: &crate::TaskId,
+    first: &[S::Item],
+    second: &[S::Item],
+    read: impl Fn() -> F,
+) -> crate::Result<()>
+where
+    S: crate::ExactlyOnceSink,
+    S::Item: PartialEq,
+    F: Future<Output = crate::Result<Vec<S::Item>>>,
+{
+    use crate::Written::{Applied, Stale};
+    use anyhow::ensure;
+
+    ensure!(
+        sink.position(task).await? == 0 && read().await?.is_empty(),
+        "the sink test needs a fresh task"
+    );
+    ensure!(
+        !first.is_empty() && !second.is_empty(),
+        "the sink test needs two nonempty batches"
+    );
+    {
+        let write = sink.write(task, 0, 3, first);
+        tokio::pin!(write);
+        // If pending, this drops the attempt without needing to predict whether it commits.
+        let _ = futures::poll!(write.as_mut());
+    }
+    let (a, b) = tokio::join!(biased; sink.write(task, 0, 3, first), sink.write(task, 0, 3, first));
+    ensure!(
+        matches!(
+            (a?, b?),
+            (Applied, Stale) | (Stale, Applied) | (Stale, Stale)
+        ),
+        "both owners wrote the batch"
+    );
+    ensure!(
+        sink.position(task).await? == 3 && read().await? == first,
+        "the first batch is not atomic or was repeated"
+    );
+    // The writer loses the answer and asks the destination where to start again.
+    let _ = sink.write(task, 3, 10, second).await;
+    let from = sink.position(task).await?;
+    match from {
+        3 => ensure!(
+            sink.write(task, 3, 10, second).await? == Applied,
+            "could not retry the lost answer"
+        ),
+        10 => {}
+        _ => anyhow::bail!("unexpected position {from} after the lost answer"),
+    }
+    ensure!(
+        sink.write(task, 3, 10, second).await? == Stale,
+        "an old owner wrote the second batch again"
+    );
+    ensure!(
+        sink.write(task, 0, 3, first).await? == Stale,
+        "an old owner moved the sink backwards"
+    );
+    let all = read().await?;
+    ensure!(
+        sink.position(task).await? == 10
+            && all.len() == first.len() + second.len()
+            && &all[..first.len()] == first
+            && &all[first.len()..] == second,
+        "the final position and rows disagree"
+    );
+    Ok(())
+}
 
 /// Processes records one after the other, right when they are sent.
 ///
@@ -34,6 +110,7 @@ struct Sub {
     sources: Vec<(String, usize)>,
     stores: Vec<StoreInfo>,
     output: Output,
+    delivered: HashMap<String, Vec<Pending>>,
 }
 
 #[derive(Clone)]
@@ -49,12 +126,18 @@ impl TestDriver {
     pub fn new(topology: Topology) -> Self {
         let subs = topology.subs().unwrap_or_else(|e| panic!("{e:#}"));
         let subs = subs.into_iter().filter_map(|s| match s.work {
-            Work::Process(new) => Some(Sub {
-                processor: new(0),
-                sources: s.sources.into_iter().map(|t| (t, 0)).collect(),
-                stores: s.stores,
-                output: Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1))),
-            }),
+            Work::Process(new) => {
+                let processor = new(0);
+                let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
+                    .with_outbox(processor.external_sinks().len());
+                Some(Sub {
+                    processor,
+                    sources: s.sources.into_iter().map(|t| (t, 0)).collect(),
+                    stores: s.stores,
+                    output,
+                    delivered: HashMap::new(),
+                })
+            }
             Work::Custom(_) => None,
         });
         TestDriver {
@@ -132,6 +215,33 @@ impl TestDriver {
         all[seen..].iter().map(record).collect()
     }
 
+    /// Takes a checkpoint and returns the items sent to a named sink since the last call.
+    /// Real sinks are never opened. For a table this returns at most one change per key per checkpoint.
+    #[track_caller]
+    pub fn received_sink<K: Key, V: Value>(&mut self, name: &str) -> Vec<SinkRecord<K, V>> {
+        self.run(true);
+        let mut found = false;
+        let mut items = Vec::new();
+        for sub in &mut self.subs {
+            if let Some(binding) = sub
+                .processor
+                .external_sinks()
+                .iter()
+                .find(|b| b.name.as_ref() == name)
+            {
+                found = true;
+                if let Some(batches) = sub.delivered.remove(name) {
+                    items.extend(batches.iter().flat_map(|b| {
+                        decode::<K, V>(std::slice::from_ref(b), binding.table)
+                            .unwrap_or_else(|e| panic!("sink {name:?}: {e:#}"))
+                    }));
+                }
+            }
+        }
+        assert!(found, "there is no sink {name:?}");
+        items
+    }
+
     /// The state of a key.
     #[track_caller]
     pub fn state<K: Key, V: Value + Clone>(
@@ -183,6 +293,13 @@ impl TestDriver {
             if checkpoint {
                 let done = sub.processor.before_checkpoint(&mut sub.output);
                 done.unwrap_or_else(|e| panic!("{e:#}"));
+                for (i, data) in sub.output.take_outbox() {
+                    let sink = &sub.processor.external_sinks()[i];
+                    sub.delivered
+                        .entry(sink.name.to_string())
+                        .or_default()
+                        .push(Pending { epoch: 0, data });
+                }
                 for store in sub.processor.stores() {
                     store.collect_changes(0, 0, &mut Default::default());
                 }

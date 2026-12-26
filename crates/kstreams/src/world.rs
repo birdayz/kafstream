@@ -23,6 +23,7 @@ pub struct World {
     slow: Duration,
     /// See `Output`.
     pub(crate) batch_bytes: usize,
+    pub(crate) sink_backlog_bytes: usize,
 }
 
 /// Bugs that the simulation has to find (V-20).
@@ -40,6 +41,8 @@ pub enum Bug {
     IgnoreMissing,
     /// A checkpoint has to wait until a whole chunk is processed.
     WholeChunks,
+    /// A sink sees a batch before the Kafka checkpoint commits.
+    SinkBeforeCommit,
 }
 
 impl World {
@@ -51,6 +54,7 @@ impl World {
             bug: None,
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
+            sink_backlog_bytes: 32 << 20,
         }
     }
 
@@ -64,6 +68,7 @@ impl World {
             bug: None,
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
+            sink_backlog_bytes: 32 << 20,
         }
     }
 
@@ -85,6 +90,13 @@ impl World {
     #[cfg(feature = "simulation")]
     pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
         self.batch_bytes = bytes;
+        self
+    }
+
+    /// Use a small outbox in a simulation without sending large records.
+    #[cfg(feature = "simulation")]
+    pub fn with_sink_backlog_bytes(mut self, bytes: usize) -> Self {
+        self.sink_backlog_bytes = bytes.max(1);
         self
     }
 

@@ -70,6 +70,17 @@ fn state_that_is_missing_without_a_word_is_found() {
 }
 
 #[test]
+fn writing_before_kafka_commits_is_found() {
+    let options = Options {
+        bug: Some(Bug::SinkBeforeCommit),
+        without_faults: true,
+    };
+    let (_, error) =
+        find_failure(0..50, &options).expect("the sink must not see an uncommitted checkpoint");
+    assert!(error.to_string().contains("before Kafka"), "{error:#}");
+}
+
+#[test]
 #[ignore = "takes many seeds, see dev/simulate.sh"]
 fn taking_over_in_the_wrong_order_is_found() {
     is_found(Bug::ProducerFirst, 10_000);

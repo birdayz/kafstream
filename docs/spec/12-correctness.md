@@ -82,6 +82,7 @@ proof.
 | V-A4 | SlateDB | Only the newest writer makes anything durable, and writes become durable in their order |
 | V-A5 | Object storage | What was written can be read right away. "Create if it does not exist" has one winner. So has "replace if the content is still the same"; whether it was something else in between cannot be told |
 | V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
+| V-A7 | Exactly-once sink | A write changes rows and progress together only if the expected progress matches; a later position request sees a committed write. Checked for Postgres by `postgres.rs::append_upsert_and_progress_are_atomic`. |
 
 ## Deterministic simulation
 
@@ -125,6 +126,8 @@ It only needs what our client uses.
 - Object storage fails, throttles, and is slow for single requests.
 - Clocks of instances differ, and jump.
 - Input is late, out of order, malformed, without keys, or from the future.
+
+Exactly-once sink requests can be slow, fail before a write, or lose the answer after a write.
 
 Not there yet: clocks that differ, strange input, and the catalog.
 

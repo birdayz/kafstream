@@ -1,0 +1,17 @@
+[package]
+name = "kstreams-postgres"
+description = "Exactly-once Postgres sinks for kstreams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+deadpool-postgres = "0.14"
+kstreams = { path = "../kstreams" }
+tokio-postgres = "0.7"
+
+[dev-dependencies]
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
+tokio = { version = "1", features = ["full"] }

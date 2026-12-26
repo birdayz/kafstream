@@ -87,6 +87,7 @@ mod output;
 mod processor;
 mod record;
 mod registry;
+mod sink;
 mod split;
 pub mod state;
 mod store;
@@ -103,6 +104,7 @@ pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Split, Stores};
 pub use processor::{Map, Processor, Stores};
 pub use record::{Headers, Record, Timestamp};
+pub use sink::{ExactlyOnceSink, SinkRecord, Written};
 pub use split::Split;
 pub use stream::{Context, State, Stream, Table};
 pub use topic::{Store, Topic};
@@ -118,6 +120,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Parts for building connectors such as `kstreams-iceberg`. Applications do not need them.
 pub mod runtime {
     pub use crate::output::{Output, partition_for};
+    pub use crate::sink::Binding;
     pub use crate::store::{Cache, Slot, StateStore};
     pub use crate::task::{CustomTask, failpoint};
     pub use crate::topology::{

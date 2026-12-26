@@ -567,6 +567,7 @@ pub struct Stats {
     pub(crate) loaded: AtomicU64,
     pub(crate) preloaded: AtomicU64,
     pub(crate) restarts: AtomicU64,
+    pub(crate) sink_backlog_bytes: AtomicU64,
     /// Until the changes of a checkpoint are durable.
     pub stage: Histogram,
     /// Until the checkpoint is committed in Kafka.
@@ -587,6 +588,8 @@ pub struct StatsSnapshot {
     /// All at once when a task started.
     pub preloaded: u64,
     pub restarts: u64,
+    /// Bytes of staged or committed sink output not yet acknowledged, for local tasks.
+    pub sink_backlog_bytes: u64,
 }
 
 impl Stats {
@@ -610,6 +613,7 @@ impl Stats {
             loaded: self.loaded.load(Relaxed),
             preloaded: self.preloaded.load(Relaxed),
             restarts: self.restarts.load(Relaxed),
+            sink_backlog_bytes: self.sink_backlog_bytes.load(Relaxed),
         }
     }
 }

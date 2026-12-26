@@ -13,10 +13,13 @@ use crate::graph::{
     self, Consumer, Graph, Parts, Policy, Root, SourcePart, StoreKind, StorePart, Tee,
 };
 use crate::output::Output;
+use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
 use crate::stream::Stream;
 use crate::task::CustomTask;
-use crate::{Key, KeySchema, Result, Store, Topic, Value, ValueSchema};
+use crate::{
+    ExactlyOnceSink, Key, KeySchema, Result, SinkRecord, Store, Topic, Value, ValueSchema,
+};
 
 /// What an application does. See the [crate documentation](crate) for an example.
 pub struct Topology {
@@ -50,6 +53,7 @@ struct Build {
     sources: Vec<SourceDef>,
     stores: Vec<StoreDef>,
     sinks: Vec<SinkDef>,
+    external: Vec<(usize, Binding, &'static Location<'static>)>,
     custom: Vec<SubTopology>,
     on_error: OnError,
     /// What has to be done when all operators are known.
@@ -192,6 +196,7 @@ impl Topology {
                 new: || Box::new(Cache::<V>::new()),
                 flush: graph::flush::<V>,
                 sinks: Vec::new(),
+                external: Vec::new(),
             },
             at,
         });
@@ -204,6 +209,37 @@ impl Topology {
 
     pub(crate) fn send_on_checkpoint(&self, store: usize, sink: usize) {
         self.build.borrow_mut().stores[store].part.sinks.push(sink);
+    }
+
+    pub(crate) fn external_sink<K: Key, V: Value>(
+        &self,
+        source: usize,
+        name: &str,
+        table: bool,
+        sink: impl ExactlyOnceSink<Item = SinkRecord<K, V>>,
+        at: &'static Location<'static>,
+    ) -> usize {
+        let mut b = self.build.borrow_mut();
+        if name.is_empty() || name.contains('\0') {
+            b.problems.push(format!("invalid sink name {name:?}: {at}"));
+        }
+        if let Some((_, _, other)) = b.external.iter().find(|(_, b, _)| b.name.as_ref() == name) {
+            let problem = format!("two sinks have the name {name:?}: {other} and {at}");
+            b.problems.push(problem);
+        }
+        if let Err(e) = sink.validate_binding(&self.app_id, name, table) {
+            b.problems.push(format!("sink {name:?}: {e:#}: {at}"));
+        }
+        b.external
+            .push((source, Binding::new(name, table, sink), at));
+        b.external.len() - 1
+    }
+
+    pub(crate) fn send_external_on_checkpoint(&self, store: usize, sink: usize) {
+        self.build.borrow_mut().stores[store]
+            .part
+            .external
+            .push(sink);
     }
 
     /// Both sources have to be in the same task.
@@ -313,6 +349,14 @@ impl Build {
         for (local, global) in stores.iter().enumerate() {
             store_at[*global] = local;
         }
+        let mut external_at = vec![OTHER; self.external.len()];
+        let mut external = Vec::new();
+        for (global, (source, sink, _)) in self.external.iter().enumerate() {
+            if member(self, *source) {
+                external_at[global] = external.len();
+                external.push(sink.clone());
+            }
+        }
         let parts = Parts {
             sources: sources
                 .iter()
@@ -330,11 +374,14 @@ impl Build {
                 .map(|&s| {
                     let mut part = self.stores[s].part.clone();
                     part.sinks.iter_mut().for_each(|s| *s = sink_at[*s]);
+                    part.external.iter_mut().for_each(|s| *s = external_at[*s]);
                     part
                 })
                 .collect(),
             store_at,
             sink_at,
+            external,
+            external_at,
             on_error,
         };
         let parts = Arc::new(parts);
@@ -375,6 +422,11 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
 
 /// The work of one task. Each task has its own instance, so there is no need for locks.
 pub trait TaskProcessor: Send {
+    #[doc(hidden)]
+    fn external_sinks(&self) -> &[Binding] {
+        &[]
+    }
+
     fn stores(&mut self) -> Vec<&mut dyn StateStore> {
         Vec::new()
     }

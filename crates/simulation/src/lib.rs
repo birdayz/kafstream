@@ -8,6 +8,7 @@ pub mod network;
 pub mod objects;
 pub mod run;
 pub mod sim;
+mod sink;
 
 pub use host::Host;
 pub use kafka::Cluster;

@@ -17,6 +17,7 @@ iceberg-storage-opendal = "0.11"
 kafka-client = { path = "../kafka-client" }
 kstreams = { path = "../kstreams" }
 kstreams-iceberg = { path = "../kstreams-iceberg" }
+kstreams-postgres = { path = "../kstreams-postgres" }
 libc = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 prost = "0.14"

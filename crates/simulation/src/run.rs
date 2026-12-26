@@ -19,17 +19,19 @@ use crate::host::Health;
 use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::Storage;
+use crate::sink::{SimSink, Sinks};
 use crate::{Cluster, Host, Sim};
 
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-pub const BUGS: [Bug; 5] = [
+pub const BUGS: [Bug; 6] = [
     Bug::ProducerFirst,
     Bug::CommitBeforeStage,
     Bug::ReadUncommitted,
     Bug::EvictEarly,
     Bug::IgnoreMissing,
+    Bug::SinkBeforeCommit,
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +87,7 @@ struct Runner {
     cluster: Arc<Cluster>,
     objects: Arc<InMemory>,
     shape: Shape,
+    sinks: Arc<Sinks>,
     config: Config,
     bug: Option<Bug>,
     /// What the functions of the user take for a record.
@@ -135,11 +138,24 @@ impl Runner {
         let gone = replaced.clone();
         let (sim, name, shape) = (self.sim.clone(), host.name.clone(), self.shape.clone());
         self.sim.log(format_args!("{name}: starts"));
+        let (sinks, cluster, for_sink) = (self.sinks.clone(), self.cluster.clone(), host.clone());
         let run = tokio::spawn(async move {
             while !*stopped.borrow() && !gone.load(Relaxed) {
-                let app = App::new(shape.topology(), config.clone())
-                    .world(world.clone())
-                    .object_store(Arc::new(storage.clone()));
+                let app = App::new(
+                    shape.topology_with_sinks(|name, table| {
+                        Some(SimSink {
+                            host: for_sink.clone(),
+                            sim: sim.clone(),
+                            cluster: cluster.clone(),
+                            sinks: sinks.clone(),
+                            name: name.into(),
+                            table,
+                        })
+                    }),
+                    config.clone(),
+                )
+                .world(world.clone())
+                .object_store(Arc::new(storage.clone()));
                 let mut until = stopped.clone();
                 let stop = async move { drop(until.wait_for(|s| *s).await) };
                 match app.run_until(stop).await {
@@ -328,6 +344,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         cluster: cluster.clone(),
         objects: Arc::default(),
         shape: shape.clone(),
+        sinks: Arc::default(),
         config,
         bug: options.bug,
         slow,
@@ -412,6 +429,32 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         Ok(all?.concat())
     };
     shape.check(&input, read).with_context(|| about.clone())?;
+    loop {
+        let check = shape.check(&input, |topic| match shape.external(topic) {
+            Some(false) => {
+                for p in 0..cluster.partitions(topic) {
+                    let got = runner.sinks.read(topic, Some(p));
+                    let kafka = cluster.read(topic, p)?;
+                    ensure!(
+                        got.iter()
+                            .map(|r| (&r.key, &r.value))
+                            .eq(kafka.iter().map(|r| (&r.key, &r.value))),
+                        "sink {topic}/{p} differs from Kafka in content or order"
+                    );
+                }
+                Ok(runner.sinks.read(topic, None))
+            }
+            Some(true) => Ok(runner.sinks.read(topic, None)),
+            None => read(topic),
+        });
+        match check {
+            Ok(()) => break,
+            Err(e) if calm.elapsed() > PATIENCE => return Err(e.context(about)),
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    let failures = sim.failures();
+    ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
     Ok(Report {
         trace: sim.trace(),
         simulated: sim.elapsed(),

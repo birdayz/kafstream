@@ -8,6 +8,7 @@ use kstreams::testing::TestDriver;
 use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology};
 
 use crate::kafka::Seen;
+use crate::sink::SimSink;
 
 pub type In = Topic<String, u64>;
 
@@ -122,6 +123,7 @@ pub struct Shape {
     moves: bool,
     after: Vec<Step>,
     ends: Vec<End>,
+    external: u8,
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
@@ -166,10 +168,18 @@ impl Shape {
             moves: random.bool(),
             after: steps(random),
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
+            external: random.u8(..8),
         }
     }
 
     pub fn topology(&self) -> Topology {
+        self.topology_with_sinks(|_, _| None)
+    }
+
+    pub(crate) fn topology_with_sinks(
+        &self,
+        external: impl Fn(&str, bool) -> Option<SimSink>,
+    ) -> Topology {
         let t = Topology::new("app");
         t.on_error(OnError::dead_letters(DEAD));
         let mut s = t.stream(In::new(INPUTS[0]));
@@ -184,26 +194,49 @@ impl Shape {
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
             let (s, out, store) = (s.clone(), In::named(self.output(i)), STORES[i]);
+            let stream = |s: Stream<'_, String, u64>| {
+                if self.sends_external(i)
+                    && let Some(sink) = external(out.name(), false)
+                {
+                    s.clone().to_sink(out.name(), sink);
+                }
+                s.to(out);
+            };
+            let table = |t: kstreams::Table<'_, String, u64>| {
+                if self.sends_external(i)
+                    && let Some(sink) = external(out.name(), true)
+                {
+                    t.to_sink(out.name(), sink);
+                }
+                t.to(out);
+            };
             match end {
-                End::Stream => s.to(out),
-                End::CountChanges => s.count(store).changes().to(out),
-                End::Process => s
-                    .process(store, |n: &mut State<u64>, _, cx| {
-                        let now = n.unwrap_or(0) + 1;
-                        **n = Some(now);
-                        cx.send(now);
-                        Ok(())
-                    })
-                    .to(out),
-                End::Buckets => s.process_as(store, Buckets).to(out),
-                End::Count => s.count(store).to(out),
-                End::Sum => s.reduce(store, |a, b| a.wrapping_add(b)).to(out),
-                End::Max => s.reduce(store, u64::max).to(out),
+                End::Stream => stream(s),
+                End::CountChanges => stream(s.count(store).changes()),
+                End::Process => stream(s.process(store, |n: &mut State<u64>, _, cx| {
+                    let now = n.unwrap_or(0) + 1;
+                    **n = Some(now);
+                    cx.send(now);
+                    Ok(())
+                })),
+                End::Buckets => stream(s.process_as(store, Buckets)),
+                End::Count => table(s.count(store)),
+                End::Sum => table(s.reduce(store, |a, b| a.wrapping_add(b))),
+                End::Max => table(s.reduce(store, u64::max)),
             }
         }
         // All of its uses were clones.
         s.ignore();
         t
+    }
+
+    fn sends_external(&self, i: usize) -> bool {
+        self.external & (1 << i) != 0
+    }
+
+    pub(crate) fn external(&self, name: &str) -> Option<bool> {
+        let i: usize = name.strip_prefix("out-")?.parse().ok()?;
+        self.sends_external(i).then(|| self.ends[i].is_table())
     }
 
     fn output(&self, i: usize) -> String {
