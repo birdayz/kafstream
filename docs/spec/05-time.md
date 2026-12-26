@@ -162,11 +162,108 @@ headers.
 **T-13** (planned) There are no alarms by the real clock. In quiet times with T-3 enabled, allow for polling,
 processing and commits along the whole path in addition to `idle_after`.
 
-**T-14** (planned) A processor can have a **tick**: `tick_every()` returns a duration, and `on_tick(state, cx)`
-is called when the time of the task passes a multiple of it. If time jumps over several, it is called once. It
-can use the fields that are `per_partition` (A-36). There is no current key, so those of a key are not
-available. What it sends has a key, which has to be one of its own partition. This is checked by its hash, and
-is an error of the task otherwise.
+## Ticks
 
-*What for:* collecting records and sending them together, or a ranking every ten seconds. Kafka Streams calls it
-`punctuate`.
+**T-14** (planned) A tick is a call to a `Processor` for the whole partition, for example to send the current
+ranking every ten seconds. It follows task time, not a timer on the instance. These two methods are optional:
+
+```rust
+fn tick_every(&self) -> Option<Duration> { None }
+
+fn on_tick(
+    &self,
+    state: &mut PartitionOf<Self::State>,
+    cx: &mut TickContext<'_, Self::Key, Self::Out>,
+) -> Result<()> { Ok(()) }
+```
+
+Read `tick_every` once when building the topology. `None` turns ticks off. For `Some(d)`, require a positive
+whole number of milliseconds that fits in `i64`. Reject anything else at start-up, naming the processor and its
+place. One schedule per processor step per task, even if its output branches. There is no tick on a closure.
+
+### State without a current key
+
+`PartitionOf<S>` is the associated type `S::Partition` of `Stores`. The derive (A-36) gives it just the
+`#[store(per_partition)]` fields of `S`, with the same names, visibility and types, or `()` if there are none.
+These are the **same stores** that `process` uses, not copies or new stores. No change to their names or
+encoding. `process` still takes the whole struct. No second declaration as in the shelved A-42.
+
+```rust
+#[derive(Json, serde::Serialize, serde::Deserialize)]
+struct Leader { name: String, points: u64 }
+
+#[derive(Stores)]
+struct Scores {
+    own: State<u64>,
+    #[store(per_partition)]
+    best: State<Leader>,
+}
+
+// Inside a Processor with State = Scores, Key = String and Out = u64:
+fn tick_every(&self) -> Option<Duration> { Some(Duration::from_secs(10)) }
+
+fn on_tick(&self, scores: &mut PartitionOf<Scores>, cx: &mut TickContext<'_, String, u64>) -> Result<()> {
+    if let Some(leader) = scores.best.as_ref() {
+        cx.send(leader.name.clone(), leader.points);
+    }
+    Ok(())
+}
+```
+
+`scores.own` does not compile. Do not construct dummy fields with a made-up key. A tick may run before the first
+record, so even the shared fields must be loaded without a record.
+
+### When it runs
+
+For one advance of task time from `a` to `b`, call each processor with `a / d < b / d` once (integer division).
+Zero is the origin, not a tick. With ten seconds, 9 to 10 ticks, 10 to 19 does not, and 19 to 43 ticks once.
+`cx.time()` is **43**, not 20 or 40. There is no attempt to replay the skipped multiples.
+
+- For a record, advance after obtaining its timestamp (T-7), then run the ticks **before** processing that
+  record. A record exactly on a boundary thus comes after the flush. The first record can jump straight from
+  zero to today.
+- Without a record, run the ticks as soon as the task applies an end it has reached (T-3, T-4), even in the
+  middle of a chunk. Apply all eligible pairs of one poll result together, and likewise all pairs released by
+  one position change. Compare the old and final task times once. A task that cannot advance does not tick.
+- Run due steps upstream first, breaking ties by the order in which the steps were added to the topology. Finish
+  the downstream work of each send before the next tick. Thus a downstream tick sees what an upstream tick just
+  sent. Ticks are due even if a filter lets no records through. No recursion: a send is not a new input to the
+  task clock.
+
+### Output and failures
+
+`cx.send(key, value)` continues after the processor, with the new task time, no headers and the given key.
+Unlike `process`, there is no key to inherit. Check each key **before** forwarding: hash its Kafka bytes
+(`Key::write`, M-8) with the number of partitions of the task's **inputs** (M-3), not of a later destination.
+Reject a missing key or another partition. Report the processor, time, expected partition, actual partition if
+any and partition count. A subsequent `key_by` works as usual.
+
+A tick and all its downstream work are one call for A-37. The key of a send can be absent from the prefetched
+keys. On missing state discard the whole call's changes and sends, load what is missing and retry at the same
+time. Neither lookahead nor a retry of the record counts as another tick. A bad key, an error returned by
+`on_tick` or a downstream error during a tick fails the task, even with skip or dead letters (A-20): there is no
+input record to put aside. Like `process`, the function must have no outside effects (M-11).
+
+### Commit and replay
+
+A checkpoint can start only between complete advances, never between the time change, its ticks and the record
+that caused it. A checkpoint already in flight still contains the earlier snapshot. If a tick changes state or
+sends anything, even without input, take a **normal** checkpoint at the next opportunity (T-5), also on a clean
+stop. A tick that does neither permits a time-only commit. Do not force one transaction per tick.
+
+The committed task time is the cursor. Restore it with the state and offsets (T-1), without ticking on restore.
+A committed crossing cannot fire again. An uncommitted call can run again; the next advance may be a different
+jump, so only the calls along the committed history count. A new or changed schedule also starts from the
+restored time, without catching up on the past.
+
+`TestDriver` uses the same order on `send` and `advance` (T-8). A jump with `advance` is not a loop of timers.
+Run resulting ticks and include their changes and sends in the checkpoint before passing the writer's time on.
+The driver has one partition; test wrong partitions with several in simulation.
+
+`StatsSnapshot::ticks` counts successful processor ticks on this instance, including no-ops, not multiples
+skipped, lookahead or failed attempts. Like processed records, it measures work, not durability: work lost on
+restart may count again. It does not increase the input record count.
+
+Without ticks, keep the existing slice loop: no per-record schedule check, allocation, division, extra clock
+call, timer, poll or store. Choose the path once per slice. Measure it with P-1. With ticks, cost depends on the
+number of due processors and their work, never on the number of multiples skipped.
