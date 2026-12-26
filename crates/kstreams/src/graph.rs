@@ -195,6 +195,7 @@ impl Cx<'_> {
         }
     }
 
+    #[inline]
     pub fn send_to<V: Value>(&mut self, sink: usize, key: &impl Key, item: Item<'_, V>) {
         let mut buf = std::mem::take(self.scratch);
         buf.clear();

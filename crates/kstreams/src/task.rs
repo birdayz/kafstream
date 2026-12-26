@@ -243,6 +243,7 @@ async fn run_with(
             &cx.io,
             db.clone(),
             id.clone(),
+            epoch,
             bindings,
             saved,
             cx.stats.clone(),

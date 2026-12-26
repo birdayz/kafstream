@@ -44,10 +44,11 @@ impl ExactlyOnceSink for Gate {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_full_outbox_pauses_only_until_the_sink_catches_up() {
-    const INPUT: Topic<String, u64> = Topic::new("in");
-    const RECORDS: u64 = 200;
+const INPUT: Topic<String, u64> = Topic::new("in");
+const RECORDS: u64 = 200;
+
+/// An application that has `RECORDS` to send to this destination.
+fn app(gate: &Gate) -> App {
     let sim = Sim::new(1);
     sim.calm();
     let cluster = Cluster::start(sim.clone());
@@ -63,14 +64,19 @@ async fn a_full_outbox_pauses_only_until_the_sink_catches_up() {
     let world = World::simulated(Arc::new(wire), sim.clock(), 1)
         .with_slow(Duration::from_millis(1))
         .with_sink_backlog_bytes(1);
-    let gate = Gate(Arc::default());
     let topology = Topology::new("app");
     topology.stream(INPUT).to_sink("blocked", gate.clone());
     let mut config = Config::new(Cluster::address(), "unused");
     config.checkpoint_interval = Duration::from_millis(100);
-    let app = App::new(topology, config)
+    App::new(topology, config)
         .world(world)
-        .object_store(Arc::new(InMemory::new()));
+        .object_store(Arc::new(InMemory::new()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_outbox_pauses_only_until_the_sink_catches_up() {
+    let gate = Gate(Arc::default());
+    let app = app(&gate);
     let stats = app.stats();
     let run = tokio::spawn(app.run_until(std::future::pending()));
     let until = |check: fn(&Destination, &kstreams::Stats) -> bool| {
@@ -106,5 +112,20 @@ async fn a_full_outbox_pauses_only_until_the_sink_catches_up() {
     let state = gate.0.state.lock().unwrap();
     assert!(state.1.iter().copied().eq(0..RECORDS));
     assert_eq!(stats.snapshot().input, RECORDS);
+    run.abort();
+}
+
+/// The state was reset, but not the destination. Its number says that new items have already arrived.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_is_ahead_is_an_error() {
+    let gate = Gate(Arc::default());
+    gate.0.ready.store(true, Relaxed);
+    gate.0.state.lock().unwrap().0 = 1_000;
+    let app = app(&gate);
+    let stats = app.stats();
+    let run = tokio::spawn(app.run_until(std::future::pending()));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(stats.snapshot().restarts > 0);
+    assert_eq!(*gate.0.state.lock().unwrap(), (1_000, Vec::new()));
     run.abort();
 }

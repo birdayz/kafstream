@@ -744,7 +744,6 @@ mod tests {
         assert!(db.recover(7).await.is_err());
     }
 
-    /// A key that is written in one checkpoint and deleted in a later one, both not applied.
     #[tokio::test]
     async fn outbox_survives_apply_and_discards_uncommitted_checkpoints() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -775,6 +774,7 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    /// A key that is written in one checkpoint and deleted in a later one, both not applied.
     #[tokio::test]
     async fn deleted_keys_stay_deleted() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

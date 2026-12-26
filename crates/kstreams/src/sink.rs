@@ -266,6 +266,7 @@ impl Writer {
         io: &tokio::runtime::Handle,
         db: TaskDb,
         id: TaskId,
+        committed: u64,
         sinks: Vec<Binding>,
         mut saved: BTreeMap<String, Vec<Pending>>,
         stats: Arc<Stats>,
@@ -285,6 +286,7 @@ impl Writer {
             writes.push(deliver(
                 db.clone(),
                 id.clone(),
+                committed,
                 binding,
                 VecDeque::from(queue),
                 rx,
@@ -348,6 +350,7 @@ fn batch_size(queue: &VecDeque<Pending>, limit: usize) -> usize {
 async fn deliver(
     db: TaskDb,
     id: TaskId,
+    committed: u64,
     sink: Binding,
     mut queue: VecDeque<Pending>,
     mut incoming: mpsc::UnboundedReceiver<Pending>,
@@ -355,6 +358,7 @@ async fn deliver(
 ) -> Result<()> {
     const TIMEOUT: Duration = Duration::from_secs(10);
     let mut known = None;
+    let mut checked = false;
     loop {
         while let Ok(p) = incoming.try_recv() {
             queue.push_back(p);
@@ -370,6 +374,14 @@ async fn deliver(
                 }
             },
         };
+        // Otherwise everything up to there would count as written, and get lost.
+        ensure!(
+            checked || from <= committed,
+            "{id}: the sink {:?} is at checkpoint {from}, but the task has only committed {committed}. If the \
+             state of the application was reset, reset the destination too, or give the sink a new name",
+            sink.name
+        );
+        checked = true;
         while let Ok(p) = incoming.try_recv() {
             queue.push_back(p);
         }
