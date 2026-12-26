@@ -3,6 +3,8 @@
 #   dev/simulate.sh [COUNT] [FIRST SEED]
 set -eu
 cd "$(dirname "$0")/.."
+# A run that ends in the middle of a read from storage keeps its runtime, and its two open files.
+ulimit -n "$(ulimit -Hn)"
 count=${1:-20000}
 seed=${2:-$(date +%s)}
 cargo test --profile sim -p simulation --test sim -- --ignored
