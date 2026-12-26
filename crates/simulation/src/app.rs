@@ -125,6 +125,7 @@ pub struct Shape {
     after: Vec<Step>,
     ends: Vec<End>,
     external: u8,
+    pub(crate) period: Option<i64>,
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
@@ -175,6 +176,7 @@ impl Shape {
             after: steps(random),
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
             external: random.u8(..8),
+            period: random.bool().then(|| random.i64(200..4000)),
         }
     }
 
@@ -191,6 +193,9 @@ impl Shape {
         let mut s = t.stream(In::new(INPUTS[0]));
         if self.inputs > 1 {
             s = s.merge(t.stream(In::new(INPUTS[1])));
+        }
+        if let Some(period) = self.period {
+            crate::ticks::branch(s.clone(), period);
         }
         s = apply(s, &self.before);
         if self.moves {

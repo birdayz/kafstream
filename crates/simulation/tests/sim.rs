@@ -70,6 +70,19 @@ fn state_that_is_missing_without_a_word_is_found() {
 }
 
 #[test]
+fn a_forgotten_idle_tick_is_found() {
+    let options = Options {
+        bug: Some(Bug::ForgetIdleTick),
+        ..Default::default()
+    };
+    let (seed, e) = find_failure(0..500, &options).expect("must miss a tick");
+    assert!(
+        format!("{e:#}").contains("wrong ticks"),
+        "seed {seed}: {e:#}"
+    );
+}
+
+#[test]
 fn asking_for_the_end_first_is_found() {
     time_bug(Bug::EndFirst);
 }

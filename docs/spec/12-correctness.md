@@ -137,7 +137,9 @@ Not there yet: clocks that differ, and strange input.
 
 **V-15** (building) The committed output, the state and all tables are what a simple reference computes from the
 same input: one loop, no tasks, no crashes. Time, lateness and closing of windows are checked against the time
-that the tasks have committed.
+that the tasks have committed. For ticks, keep the advances and input keys between snapshots in the simulation.
+Replay only those whose transaction the coordinator commits. A checkpoint’s final time alone cannot distinguish
+one jump from several. Compare the output, including keys, times and order, when all markers are visible.
 
 **V-16** (planned) Invariants are checked during the run, not only at the end: whatever a reader sees at any
 moment is a state that was committed.
@@ -157,7 +159,7 @@ using the clock too late (T-3) or asking for the end too early (T-4). The simula
 Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
 `sim.rs::taking_over_in_the_wrong_order_is_found`, `sim.rs::advancing_by_the_own_clock_is_found`,
-`sim.rs::asking_for_the_end_first_is_found`.
+`sim.rs::asking_for_the_end_first_is_found`, `sim.rs::a_forgotten_idle_tick_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

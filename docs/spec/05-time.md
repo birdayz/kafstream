@@ -164,7 +164,7 @@ processing and commits along the whole path in addition to `idle_after`.
 
 ## Ticks
 
-**T-14** (planned) A tick is a call to a `Processor` for the whole partition, for example to send the current
+**T-14** (done) A tick is a call to a `Processor` for the whole partition, for example to send the current
 ranking every ten seconds. It follows task time, not a timer on the instance. These two methods are optional:
 
 ```rust
@@ -180,6 +180,14 @@ fn on_tick(
 Read `tick_every` once when building the topology. `None` turns ticks off. For `Some(d)`, require a positive
 whole number of milliseconds that fits in `i64`. Reject anything else at start-up, naming the processor and its
 place. One schedule per processor step per task, even if its output branches. There is no tick on a closure.
+
+Proven by `Ticks.lean::exactly_once`, `Ticks.lean::time_only`.
+Checked by `ticks.rs::a_tick_precedes_the_boundary_record_and_a_jump_ticks_once`,
+`ticks.rs::upstream_ticks_run_first_even_when_a_filter_keeps_nothing`,
+`ticks.rs::a_tick_error_is_not_a_bad_record`, `ticks.rs::invalid_periods_are_rejected_at_startup`,
+`ticks.rs::a_foreign_key_stops_only_the_offending_partition`,
+`ticks.rs::idle_ticks_only_need_a_redo_number_for_state_or_output`, `sim.rs::output_is_correct_after_any_faults`
+and `sim.rs::a_forgotten_idle_tick_is_found`.
 
 ### State without a current key
 
@@ -254,7 +262,7 @@ stop. A tick that does neither permits a time-only commit. Do not force one tran
 The committed task time is the cursor. Restore it with the state and offsets (T-1), without ticking on restore.
 A committed crossing cannot fire again. An uncommitted call can run again; the next advance may be a different
 jump, so only the calls along the committed history count. A new or changed schedule also starts from the
-restored time, without catching up on the past. Proven by `Ticks.lean::exactly_once`, `Ticks.lean::time_only`.
+restored time, without catching up on the past.
 
 `TestDriver` uses the same order on `send` and `advance` (T-8). A jump with `advance` is not a loop of timers.
 Run resulting ticks and include their changes and sends in the checkpoint before passing the writer's time on.

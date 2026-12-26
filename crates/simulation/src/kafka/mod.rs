@@ -49,6 +49,7 @@ use txn::Txn;
 pub const BROKERS: i32 = 3;
 
 pub struct Cluster {
+    pub(crate) histories: crate::ticks::Histories,
     sim: Arc<Sim>,
     state: Mutex<State>,
     /// Changes with everything that somebody may wait for.
@@ -117,6 +118,7 @@ impl Cluster {
             ..Default::default()
         };
         let cluster = Arc::new(Cluster {
+            histories: Default::default(),
             sim,
             state: Mutex::new(state),
             changed: watch::Sender::new(0),

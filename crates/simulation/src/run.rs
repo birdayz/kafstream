@@ -28,7 +28,8 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-pub const BUGS: [Bug; 8] = [
+pub const BUGS: [Bug; 9] = [
+    Bug::ForgetIdleTick,
     Bug::EndFirst,
     Bug::OwnClock,
     Bug::ProducerFirst,
@@ -149,7 +150,7 @@ pub(crate) fn time_went_back(old: &str, new: &str) -> bool {
     committed_time(new) < committed_time(old) || source(new) < source(old)
 }
 
-fn committed_time(meta: &str) -> i64 {
+pub(crate) fn committed_time(meta: &str) -> i64 {
     meta.strip_prefix("t1:")
         .unwrap()
         .split(':')
@@ -227,6 +228,16 @@ impl Runner {
             .with_bug(self.bug)
             .with_slow(self.slow)
             .with_batch_bytes(self.batch_bytes);
+        let world = if self.shape.period.is_some() {
+            let cluster = self.cluster.clone();
+            world.with_checkpoint_observer(Arc::new(move |producer, partition, source, times| {
+                if INPUTS.contains(&source) {
+                    cluster.histories.stage(producer, partition, times);
+                }
+            }))
+        } else {
+            world
+        };
         let storage = Storage {
             sim: self.sim.clone(),
             host: host.clone(),
@@ -570,6 +581,10 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             bail!("not done after {PATIENCE:?}: {}; {about}", left.join(", "));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Compare while all transaction markers (including output) are visible.
+    if let Some(period) = shape.period {
+        crate::ticks::check(&cluster, period).with_context(|| about.clone())?;
     }
     // Nothing more may come.
     tokio::time::sleep(Duration::from_secs(3)).await;

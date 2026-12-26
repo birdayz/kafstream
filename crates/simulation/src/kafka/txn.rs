@@ -201,6 +201,7 @@ impl Cluster {
                 To::Group(g) => {
                     let group = state.group(&g);
                     if commit && g == "app" {
+                        self.histories.commit((producer_id, epoch));
                         for (of, (_, new)) in group.pending_offsets(producer_id) {
                             if let Some((_, old)) = group.offsets.get(of)
                                 && crate::run::time_went_back(old, new)
