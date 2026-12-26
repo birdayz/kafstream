@@ -107,7 +107,7 @@ Checked by `sim.rs::output_is_correct_after_any_faults`.
 
 **V-13** (done) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves like
 them where it matters, and V-A1 to V-A3 are tested on the real ones. The same goes for object storage (V-A5),
-and later for the catalog.
+and for the catalog (V-28).
 Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
 
 *Why our own simulated Kafka:* there is none that can do transactions, groups and faults inside of a simulation.
@@ -128,7 +128,7 @@ It only needs what our client uses.
 
 Exactly-once sink requests can be slow, fail before a write, or lose the answer after a write.
 
-Not there yet: clocks that differ, strange input, and the catalog.
+Not there yet: clocks that differ, and strange input.
 
 ### What is checked
 
@@ -179,6 +179,36 @@ No test: `review.plan` lists it.
 **V-26** (done) New code is written for the simulation: `tokio::time` instead of the clock of the operating
 system, no threads of its own, no order that chance decides, and decisions apart from effects.
 No test: `clippy` and reviews.
+
+### Iceberg
+
+**V-28** (done) Runs of the Iceberg sink use the real sink, file formats and reader. The catalog and table files
+can be slow or fail. A commit can reach the catalog even after the caller has timed out. The catalog suite
+checks V-A6 against both the memory and REST catalogs: creation can be repeated, a rejected commit has no
+effect, a snapshot and properties change together, and only one of two commits for the same old snapshot can
+win.
+Checked by `iceberg.rs::tables_are_correct_after_any_faults`, `conformance.rs::memory_catalog` and
+`conformance.rs::lakekeeper`.
+
+**V-29** (done) The Iceberg oracle checks every published snapshot, not just the final one. If a table gets more
+than 100 of them in a run, it only looks at the positions in all of them, and reads the rows of every tenth and
+of the last. The rows for a task must match its whole decided Kafka checkpoints through the position in that
+version of the table. The position can only go forward. A history is in order in each partition; a current table
+has one row per key and only its newest value. The final rows must also match the reference for the generated
+shape. Files can be merged by other programs and the sink's index can be lost during the run.
+Checked by `iceberg.rs::tables_are_correct_after_any_faults` and `iceberg.rs::the_same_seed_does_the_same`.
+
+**V-30** (done) Tests of the Iceberg oracle turn on one known bug at a time: forget an attempt that can still
+commit, skip the comparison with the table version, save the attempt only after a commit, ignore another
+program's snapshot, replace an old deletion vector instead of adding to it, and merge files using an out-of-date
+deletion vector. Forgetting an attempt does not make the table wrong, because the index is built again. It is
+found by another rule: as long as nobody else changes the table and the storage of the sink is not lost, the
+index of the owner never has to be built again (O-11). The count that a commit compares after a merge (O-12) is
+only a second line of defence: without it, nothing may be found.
+Checked by `iceberg.rs::an_attempt_saved_too_late_is_found`, `iceberg.rs::ignored_changes_by_others_are_found`,
+`iceberg.rs::lost_deletions_are_found`, `iceberg.rs::a_merge_with_old_deletions_is_found`,
+`iceberg.rs::a_forgotten_attempt_is_found`, `iceberg.rs::a_commit_without_the_version_is_found` and
+`iceberg.rs::merges_do_not_rely_on_the_count`.
 
 ### What it does not find
 

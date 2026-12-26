@@ -129,6 +129,8 @@ pub(crate) struct Index {
     storage: SinkStorage,
     task: String,
     partition: i32,
+    #[cfg(feature = "simulation")]
+    simulation: Option<std::sync::Arc<crate::simulation::Settings>>,
     /// What the memory fits to. `None` if nobody knows.
     state: Option<State>,
     files: BTreeMap<u32, File>,
@@ -149,11 +151,20 @@ fn attempt_key(attempt: &str, chunk: usize) -> Bytes {
 }
 
 impl Index {
-    pub fn new(storage: SinkStorage, id: &kstreams::TaskId, capacity: usize) -> Self {
+    pub fn new(
+        storage: SinkStorage,
+        id: &kstreams::TaskId,
+        capacity: usize,
+        #[cfg(feature = "simulation")] simulation: Option<
+            std::sync::Arc<crate::simulation::Settings>,
+        >,
+    ) -> Self {
         Index {
             storage,
             task: id.to_string(),
             partition: id.partition,
+            #[cfg(feature = "simulation")]
+            simulation,
             state: None,
             files: BTreeMap::new(),
             recent: Recent::new(capacity),
@@ -184,15 +195,39 @@ impl Index {
                 } else {
                     self.storage.write(keys.iter().map(done)).await?;
                 }
-            } else if Changes::decode(bytes)?.from < at.checkpoint {
-                // It cannot work any more. Any other one still can, even if its owner is long gone.
-                self.storage.write(keys.iter().map(done)).await?;
+            } else {
+                let from = Changes::decode(bytes)?.from;
+                #[cfg(feature = "simulation")]
+                if let Some(sim) = &self.simulation
+                    && sim.bug == Some(crate::simulation::Bug::ForgetAttempts)
+                    && from >= at.checkpoint
+                {
+                    self.storage.write(keys.iter().map(done)).await?;
+                    continue;
+                }
+                if from < at.checkpoint {
+                    // It cannot work any more. Any other one still can, even if its owner is long gone.
+                    self.storage.write(keys.iter().map(done)).await?;
+                }
             }
         }
         let fits = |s: &State| s.attempt == at.attempt && s.base == base;
+        #[cfg(feature = "simulation")]
+        let lost_track = state
+            .as_ref()
+            .filter(|s| s.base == base && !fits(s))
+            .map(|s| format!("it is at {:?}, the table at {at:?}", s.attempt));
         let state = match state.filter(fits) {
             Some(state) => state,
             None => {
+                // An old owner that wakes up does not have to read the table: it cannot use the index any more.
+                self.distrust().await?;
+                self.storage.flush().await?;
+                #[cfg(feature = "simulation")]
+                if let (Some(sim), Some(what)) = (&self.simulation, lost_track) {
+                    let task = self.task.clone();
+                    (sim.observe)(crate::simulation::Event::LostTrack { task, what });
+                }
                 let _permit = rebuilds.acquire().await?;
                 self.rebuild(found).await?
             }
@@ -234,7 +269,12 @@ impl Index {
             (attempt_key(attempt, i), Some(chunk))
         });
         self.storage.write(chunks).await?;
-        self.storage.flush().await
+        self.storage.flush().await?;
+        #[cfg(feature = "simulation")]
+        if let Some(sim) = &self.simulation {
+            (sim.observe)(crate::simulation::Event::Saved(attempt.to_string()));
+        }
+        Ok(())
     }
 
     /// The attempt is in the table, and it was made from the current index. In one step, so it does not have to be durable:
@@ -353,7 +393,10 @@ impl Index {
                 .context("the index points to an unknown file")?;
             file.deleted += rows.len();
         }
-        let merged = choose_files_to_merge(&files);
+        let limit = MAX_SMALL_FILES;
+        #[cfg(feature = "simulation")]
+        let limit = self.simulation.as_ref().map_or(limit, |s| s.small_files);
+        let merged = choose_files_to_merge(&files, limit);
 
         let mut next = files.last_key_value().map_or(0, |(n, _)| n + 1);
         let mut add = |files: &mut BTreeMap<u32, File>, new: &[DataFile]| {
@@ -447,7 +490,6 @@ impl Index {
 
     /// Builds the index from the rows of this partition, if it is lost or somebody else has changed the table.
     async fn rebuild(&mut self, found: &Found) -> Result<State> {
-        self.distrust().await?;
         for kind in [FILE, ROW] {
             let mut entries = self.storage.scan(&[kind]).await?;
             let mut old = Vec::new();
@@ -491,9 +533,7 @@ impl Index {
         let mut newest: BTreeMap<Bytes, ((i64, i64), Location)> = BTreeMap::new();
         let mut surplus = Vec::new();
         let mut files = Vec::new();
-        let mut data: Vec<_> = content.data.values().collect();
-        data.sort_unstable_by_key(|f| f.file_path());
-        for f in data {
+        for f in content.data.values() {
             if !may_have(f, partition, self.partition) {
                 continue;
             }
@@ -583,13 +623,13 @@ fn may_have(f: &DataFile, field: i32, partition: i32) -> bool {
 }
 
 /// Small ones if there are many, and those where most rows are deleted.
-fn choose_files_to_merge(files: &BTreeMap<u32, File>) -> Vec<u32> {
+fn choose_files_to_merge(files: &BTreeMap<u32, File>, small_limit: usize) -> Vec<u32> {
     let own = || files.iter().filter(|(_, f)| !f.shared);
     let small: Vec<u32> = own()
         .filter(|(_, f)| f.live_bytes() < SMALL_FILE)
         .map(|(n, _)| *n)
         .collect();
-    if small.len() >= MAX_SMALL_FILES {
+    if small.len() >= small_limit {
         return small;
     }
     own()

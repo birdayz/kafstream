@@ -1,6 +1,6 @@
 //! Snapshots that add and remove data files and deletion vectors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,14 +25,14 @@ pub(crate) struct Change {
     /// Rows to delete, by the path of their data file.
     pub deleted: BTreeMap<String, RoaringTreemap>,
     /// Paths of data files to remove. Their deletion vectors go with them.
-    pub removed: HashSet<String>,
+    pub removed: BTreeSet<String>,
     pub properties: HashMap<String, String>,
 }
 
 /// The files of a snapshot.
 #[derive(Default)]
 pub(crate) struct Content {
-    pub data: HashMap<String, DataFile>,
+    pub data: BTreeMap<String, DataFile>,
     /// The entry of the deletion vector of a data file.
     pub vectors: HashMap<String, DataFile>,
 }
@@ -40,6 +40,8 @@ pub(crate) struct Content {
 /// Makes snapshots. Remembers what does not change, because most of it is part of many snapshots.
 #[derive(Default)]
 pub(crate) struct Snapshots {
+    #[cfg(feature = "simulation")]
+    pub bug: Option<crate::simulation::Bug>,
     manifests: HashMap<String, Arc<Manifest>>,
     /// By the path of the data file, with the place where it is saved.
     vectors: HashMap<String, (Place, Arc<RoaringTreemap>)>,
@@ -64,6 +66,12 @@ pub(crate) fn new_snapshot_id(table: &Table) -> i64 {
 }
 
 impl Snapshots {
+    #[cfg(feature = "simulation")]
+    pub fn with_bug(mut self, bug: Option<crate::simulation::Bug>) -> Self {
+        self.bug = bug;
+        self
+    }
+
     pub async fn content(&mut self, table: &Table) -> Result<Content> {
         let mut content = Content::default();
         for file in manifests(table).await? {
@@ -129,6 +137,14 @@ impl Snapshots {
                 current_schema_id: metadata.current_schema_id(),
             },
         ];
+        #[cfg(feature = "simulation")]
+        let requirements = requirements
+            .into_iter()
+            .filter(|r| {
+                self.bug != Some(crate::simulation::Bug::NoVersionCheck)
+                    || !matches!(r, TableRequirement::RefSnapshotIdMatch { .. })
+            })
+            .collect();
         let snapshot = self.write(table, content, id, &change).await?;
         let updates = vec![
             TableUpdate::AddSnapshot { snapshot },
@@ -164,11 +180,18 @@ impl Snapshots {
         for (path, new) in &change.deleted {
             if !change.removed.contains(path) {
                 let old = self.deleted(table, content, path).await?;
-                vectors.push((path.as_str(), &*old | new));
+                let rows = &*old | new;
+                #[cfg(feature = "simulation")]
+                let rows = if self.bug == Some(crate::simulation::Bug::ReplaceDeleteVector) {
+                    new.clone()
+                } else {
+                    rows
+                };
+                vectors.push((path.as_str(), rows));
             }
         }
         let added_deletes = deletes::write(table, &vectors).await?;
-        let has_new_vector: HashSet<&str> = vectors.iter().map(|v| v.0).collect();
+        let has_new_vector: BTreeSet<&str> = vectors.iter().map(|v| v.0).collect();
         for (entry, (path, rows)) in added_deletes.iter().zip(&vectors) {
             // Forgotten again if the commit does not work.
             let known = (place(entry), Arc::new(rows.clone()));
@@ -177,7 +200,7 @@ impl Snapshots {
 
         let mut files = Files::new(table, id);
         let mut list = Vec::new();
-        let mut live = HashSet::new();
+        let mut live = BTreeSet::new();
         let mut totals = Totals::default();
         for file in manifests(table).await? {
             let manifest = self.manifest(table, &file).await?;
@@ -309,10 +332,16 @@ async fn manifests(table: &Table) -> Result<Vec<ManifestFile>> {
 }
 
 /// The only use of the clock. It is just for people who look at the snapshots.
+#[cfg(not(feature = "simulation"))]
 fn now_ms() -> i64 {
     std::time::UNIX_EPOCH
         .elapsed()
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(feature = "simulation")]
+fn now_ms() -> i64 {
+    0
 }
 
 /// Creates the manifests of a snapshot.

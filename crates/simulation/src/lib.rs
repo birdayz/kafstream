@@ -3,6 +3,7 @@
 pub mod app;
 pub mod conformance;
 pub mod host;
+mod iceberg;
 pub mod kafka;
 pub mod network;
 pub mod objects;

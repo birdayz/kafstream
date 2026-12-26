@@ -74,6 +74,7 @@ fn writing_before_kafka_commits_is_found() {
     let options = Options {
         bug: Some(Bug::SinkBeforeCommit),
         without_faults: true,
+        ..Default::default()
     };
     let (_, error) =
         find_failure(0..50, &options).expect("the sink must not see an uncommitted checkpoint");

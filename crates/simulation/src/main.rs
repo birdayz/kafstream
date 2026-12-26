@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use simulation::run::{BUGS, Options, run};
+use simulation::run::{BUGS, IcebergBug, Options, run};
 
 #[derive(Parser)]
 struct Cli {
@@ -20,6 +20,9 @@ struct Cli {
     twice: bool,
     #[arg(long)]
     without_faults: bool,
+    /// Write to Iceberg tables instead of the simulated sink.
+    #[arg(long)]
+    iceberg: bool,
     /// Put this known bug into the library: ProducerFirst, CommitBeforeStage, ReadUncommitted, EvictEarly,
     /// IgnoreMissing, SinkBeforeCommit.
     #[arg(long)]
@@ -40,7 +43,21 @@ fn main() -> Result<()> {
             .init();
     }
     let cli = Cli::parse();
+    let iceberg_bug = cli.bug.as_ref().and_then(|name| {
+        [
+            IcebergBug::ForgetAttempts,
+            IcebergBug::NoVersionCheck,
+            IcebergBug::SaveAfterCommit,
+            IcebergBug::IgnoreExternal,
+            IcebergBug::ReplaceDeleteVector,
+            IcebergBug::OutdatedMerge,
+            IcebergBug::NoMergeCountCheck,
+        ]
+        .into_iter()
+        .find(|b| format!("{b:?}") == *name)
+    });
     let bug = match &cli.bug {
+        _ if iceberg_bug.is_some() => None,
         None => None,
         Some(name) => {
             let bug = BUGS.into_iter().find(|b| format!("{b:?}") == *name);
@@ -50,6 +67,8 @@ fn main() -> Result<()> {
     let options = Options {
         without_faults: cli.without_faults,
         bug,
+        iceberg: cli.iceberg,
+        iceberg_bug,
     };
     let (next, failed, steps, simulated) = Default::default();
     let (next, failed, steps, simulated): (AtomicU64, AtomicU64, AtomicU64, AtomicU64) =

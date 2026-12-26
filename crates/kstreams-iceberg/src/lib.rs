@@ -29,14 +29,20 @@
 //! How far each task is, is saved in a property of the table, in the same commit as the data. So the table itself knows
 //! what it contains, and nothing else decides about that. See `docs/spec/08-outputs.md`.
 
+#![warn(clippy::disallowed_methods, clippy::iter_over_hash_type)]
+
 mod catalog;
 mod commit;
 mod committer;
+#[cfg(test)]
+mod conformance;
 mod deletes;
 mod files;
 mod index;
 mod memory;
 mod rows;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 #[cfg(test)]
 mod tests;
 mod writer;
@@ -67,6 +73,8 @@ pub struct Iceberg {
     catalog: Option<Arc<dyn Catalog>>,
     freshness: Duration,
     cached_keys: usize,
+    #[cfg(feature = "simulation")]
+    simulation: Option<Arc<simulation::Settings>>,
 }
 
 impl Iceberg {
@@ -83,6 +91,8 @@ impl Iceberg {
             catalog: None,
             freshness: Duration::from_secs(10),
             cached_keys: 100_000,
+            #[cfg(feature = "simulation")]
+            simulation: None,
         }
     }
 
@@ -112,6 +122,12 @@ impl Iceberg {
     /// Others are loaded when they are needed.
     pub fn cached_keys(mut self, keys: usize) -> Self {
         self.cached_keys = keys;
+        self
+    }
+
+    #[cfg(feature = "simulation")]
+    pub fn simulation(mut self, settings: simulation::Settings) -> Self {
+        self.simulation = Some(Arc::new(settings));
         self
     }
 
@@ -161,6 +177,8 @@ impl Iceberg {
             schema: Rows::new(&message, upsert)?.iceberg_schema()?,
             upsert,
             freshness: self.freshness,
+            #[cfg(feature = "simulation")]
+            simulation: self.simulation.clone(),
         };
         Ok(IcebergSink {
             target,

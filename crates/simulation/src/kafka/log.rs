@@ -74,6 +74,10 @@ impl Partition {
         self.leader == broker && self.ready_at.is_none_or(|at| at <= Instant::now())
     }
 
+    pub fn open_start(&self, producer: i64) -> Option<i64> {
+        self.open.get(&producer).copied()
+    }
+
     /// Records before this offset are committed or aborted.
     pub fn stable_end(&self) -> i64 {
         self.open.values().copied().min().unwrap_or(self.end)

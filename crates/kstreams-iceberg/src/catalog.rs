@@ -98,6 +98,10 @@ impl Connected {
             .load("kstreams", properties.clone())
             .await?;
         let mut headers = HeaderMap::new();
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "the order of headers does not matter"
+        )]
         for (k, v) in properties {
             if let Some(name) = k.strip_prefix("header.") {
                 headers.insert(HeaderName::try_from(name)?, HeaderValue::from_str(v)?);

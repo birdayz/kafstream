@@ -7,6 +7,7 @@ use fastrand::Rng;
 use kstreams::testing::TestDriver;
 use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology};
 
+use crate::iceberg;
 use crate::kafka::Seen;
 use crate::sink::SimSink;
 
@@ -151,6 +152,11 @@ fn apply<'t>(mut s: Stream<'t, String, u64>, steps: &[Step]) -> Stream<'t, Strin
     s
 }
 
+pub(crate) enum Destination {
+    Sim(SimSink),
+    Iceberg(Box<iceberg::Target>),
+}
+
 impl Shape {
     pub fn random(random: &mut Rng) -> Self {
         let end = |random: &mut Rng| match random.u8(..8) {
@@ -178,7 +184,7 @@ impl Shape {
 
     pub(crate) fn topology_with_sinks(
         &self,
-        external: impl Fn(&str, bool) -> Option<SimSink>,
+        external: impl Fn(&str, bool) -> Option<Destination>,
     ) -> Topology {
         let t = Topology::new("app");
         t.on_error(OnError::dead_letters(DEAD));
@@ -198,7 +204,10 @@ impl Shape {
                 if self.sends_external(i)
                     && let Some(sink) = external(out.name(), false)
                 {
-                    s.clone().to_sink(out.name(), sink);
+                    match sink {
+                        Destination::Sim(sink) => s.clone().to_sink(out.name(), sink),
+                        Destination::Iceberg(sink) => s.clone().to_sink(out.name(), *sink),
+                    }
                 }
                 s.to(out);
             };
@@ -206,7 +215,10 @@ impl Shape {
                 if self.sends_external(i)
                     && let Some(sink) = external(out.name(), true)
                 {
-                    t.to_sink(out.name(), sink);
+                    match sink {
+                        Destination::Sim(sink) => t.to_sink(out.name(), sink),
+                        Destination::Iceberg(sink) => t.to_sink(out.name(), *sink),
+                    }
                 }
                 t.to(out);
             };
@@ -237,6 +249,14 @@ impl Shape {
     pub(crate) fn external(&self, name: &str) -> Option<bool> {
         let i: usize = name.strip_prefix("out-")?.parse().ok()?;
         self.sends_external(i).then(|| self.ends[i].is_table())
+    }
+
+    pub(crate) fn external_outputs(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.ends
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.sends_external(*i))
+            .map(|(i, end)| (self.output(i), end.is_table()))
     }
 
     fn output(&self, i: usize) -> String {

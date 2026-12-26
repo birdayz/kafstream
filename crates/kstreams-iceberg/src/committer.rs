@@ -33,6 +33,8 @@ pub(crate) struct Target {
     pub schema: Schema,
     pub upsert: bool,
     pub freshness: Duration,
+    #[cfg(feature = "simulation")]
+    pub simulation: Option<Arc<crate::simulation::Settings>>,
 }
 
 /// A property of the table, for each sink.
@@ -53,14 +55,14 @@ pub(crate) struct Position {
 }
 
 impl Progress {
-    fn of(table: &Table, property: &str) -> Result<Self> {
+    fn of(table: &Table, property: &str, notice_external: bool) -> Result<Self> {
         let properties = table.metadata().properties();
         let mut progress: Progress = match properties.get(property) {
             None => Self::default(),
             Some(json) => serde_json::from_str(json).context("progress in the table property")?,
         };
         let current = table.metadata().current_snapshot_id().unwrap_or(0);
-        if current != progress.snapshot {
+        if notice_external && current != progress.snapshot {
             progress.base = current;
         }
         Ok(progress)
@@ -157,6 +159,8 @@ impl Drop for Ticket {
 pub(crate) struct Handle {
     pub property: String,
     pub rebuilds: tokio::sync::Semaphore,
+    #[cfg(feature = "simulation")]
+    pub simulation: Option<Arc<crate::simulation::Settings>>,
     send: mpsc::UnboundedSender<Message>,
     gate: watch::Receiver<Gate>,
     /// Last loaded, possibly *before* our last commit. Supplies credentials and locations;
@@ -174,6 +178,11 @@ impl Handle {
         let (gate, gate_) = watch::channel(Gate { due, busy: false });
         let (table, table_) = watch::channel(None);
         let preparing = Arc::<Preparing>::default();
+        #[cfg(feature = "simulation")]
+        let simulation = target.simulation.clone();
+        let snapshots = Snapshots::default();
+        #[cfg(feature = "simulation")]
+        let snapshots = snapshots.with_bug(simulation.as_ref().and_then(|s| s.bug));
         let committer = Committer {
             target,
             property: property.clone(),
@@ -182,12 +191,14 @@ impl Handle {
             table,
             gate,
             preparing: preparing.clone(),
-            snapshots: Snapshots::default(),
+            snapshots,
         };
         tokio::spawn(committer.run(receive));
         Handle {
             property,
             rebuilds: tokio::sync::Semaphore::new(2),
+            #[cfg(feature = "simulation")]
+            simulation,
             send,
             gate: gate_,
             table: table_,
@@ -277,6 +288,22 @@ struct Committer {
 }
 
 impl Committer {
+    #[cfg(feature = "simulation")]
+    fn bug(&self, bug: crate::simulation::Bug) -> bool {
+        self.target
+            .simulation
+            .as_ref()
+            .is_some_and(|s| s.bug == Some(bug))
+    }
+
+    fn notice_external(&self) -> bool {
+        #[cfg(feature = "simulation")]
+        if self.bug(crate::simulation::Bug::IgnoreExternal) {
+            return false;
+        }
+        true
+    }
+
     async fn run(mut self, mut receive: mpsc::UnboundedReceiver<Message>) {
         while let Some(message) = receive.recv().await {
             if let Some(first) = self.answer(message).await {
@@ -315,7 +342,7 @@ impl Committer {
             self.load().await?;
         }
         let table = self.table()?;
-        let mut progress = Progress::of(&table, &self.property)?;
+        let mut progress = Progress::of(&table, &self.property, self.notice_external())?;
         Ok(Found {
             position: progress.tasks.remove(task).unwrap_or_default(),
             base: progress.base,
@@ -326,13 +353,18 @@ impl Committer {
     async fn deleted(&mut self, merge: Merge) -> Result<Option<Deleted>> {
         // A task owns every row in the files it merges. So its attempt and the base
         // determine their deletion vectors, even if other tasks have committed since.
+        let notice = self.notice_external();
         let fits = |table: &Table, property: &str| -> Result<bool> {
-            let progress = Progress::of(table, property)?;
+            let progress = Progress::of(table, property, notice)?;
             let attempt = progress.tasks.get(&merge.task).map_or("", |p| &p.attempt);
             Ok(progress.base == merge.base && attempt == merge.attempt)
         };
         let mut table = self.table()?;
-        if !fits(&table, &self.property)? {
+        #[cfg(not(feature = "simulation"))]
+        let check_base = true;
+        #[cfg(feature = "simulation")]
+        let check_base = !self.bug(crate::simulation::Bug::OutdatedMerge);
+        if check_base && !fits(&table, &self.property)? {
             self.load().await?;
             table = self.table()?;
             if !fits(&table, &self.property)? {
@@ -388,7 +420,8 @@ impl Committer {
             if let Some(other) = metadata
                 .properties()
                 .keys()
-                .find(|k| k.starts_with(PREFIX) && **k != self.property)
+                .filter(|k| k.starts_with(PREFIX) && **k != self.property)
+                .min()
             {
                 let (app, sink) = other[PREFIX.len()..].split_once('.').unwrap_or((other, ""));
                 let app = app.replace("%2E", ".").replace("%25", "%");
@@ -487,6 +520,12 @@ impl Committer {
                 if !content.data.contains_key(path) {
                     return Ok(false);
                 }
+                #[cfg(feature = "simulation")]
+                if self.bug(crate::simulation::Bug::OutdatedMerge)
+                    || self.bug(crate::simulation::Bug::NoMergeCountCheck)
+                {
+                    continue;
+                }
                 let old = self.snapshots.deleted(table, content, path).await?;
                 if old.len() + deleted.get(path).map_or(0, RoaringTreemap::len) != *count {
                     return Ok(false);
@@ -515,7 +554,7 @@ impl Committer {
     ) -> Result<()> {
         self.load().await?;
         let table = self.table()?;
-        let mut progress = Progress::of(&table, &self.property)?;
+        let mut progress = Progress::of(&table, &self.property, self.notice_external())?;
         // Keep one request per task. If two owners raced, the later request gets a turn.
         let mut tasks = HashSet::new();
         for (r, reply) in std::mem::take(group).into_iter().rev() {

@@ -43,8 +43,18 @@ impl Catalog for MemoryCatalog {
                 .schema(schema)
                 .format_version(version)
                 .build();
-            let made = TableMetadataBuilder::from_table_creation(creation)?.build()?;
-            tables.insert(table.clone(), made.metadata);
+            let builder = TableMetadataBuilder::from_table_creation(creation)?;
+            #[cfg(feature = "simulation")]
+            let builder = builder.assign_uuid(crate::unique());
+            let metadata = builder.build()?.metadata;
+            #[cfg(feature = "simulation")]
+            let metadata = {
+                // The builder has no setter for the creation time.
+                let mut metadata = serde_json::to_value(metadata)?;
+                metadata["last-updated-ms"] = 0.into();
+                serde_json::from_value(metadata)?
+            };
+            tables.insert(table.clone(), metadata);
         }
         Ok(())
     }

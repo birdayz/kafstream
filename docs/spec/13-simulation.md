@@ -63,6 +63,19 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `confo
 fail before it has an effect, or after it.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
+## Iceberg
+
+The server is the in-memory catalog with in-memory table files. An instance reaches both services through its
+host. The request can fail before reaching the server. After a catalog commit has been sent, it can reach the
+server independently of the caller: a timeout, lost answer, or takeover does not cancel it. The catalog checks
+the requirements at the time it applies the update. The observer reads directly on the server side; its reads
+are not subject to client faults.
+
+Another program can publish a snapshot with the same rows, or put live rows from several tasks in one file. It
+leaves the sink's table properties unchanged, and races with commits by the sink. Losing the local index is
+represented by clearing the sink storage through the current owner, before the next request for its position.
+Neither operation changes what the application owes the sink.
+
 ## Runs
 
 **D-9** (done) A run has a topology, input, instances and faults, all from its seed. It has two phases:

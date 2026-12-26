@@ -5173,6 +5173,7 @@ name = "simulation"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "arrow-array",
  "async-trait",
  "bytes",
  "chrono",
@@ -5180,9 +5181,14 @@ dependencies = [
  "crc32c",
  "fastrand",
  "futures",
+ "iceberg",
  "kafka-client",
  "kafka-protocol",
  "kstreams",
+ "kstreams-iceberg",
+ "prost-reflect",
+ "serde",
+ "serde_json",
  "slatedb",
  "slatedb-common",
  "testcontainers-modules",
@@ -5190,6 +5196,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "typetag",
 ]
 
 [[package]]

@@ -151,6 +151,18 @@ impl Cluster {
             Phase::Done(same) if same == commit => return Ok(()),
             _ => return Err(E::InvalidTxnState),
         }
+        if commit && state.decided.is_some() && id.starts_with("app-") {
+            match state.decided(&state.txns[id]) {
+                Ok(rows) => state
+                    .decided
+                    .as_mut()
+                    .expect("keeping decisions")
+                    .extend(rows),
+                Err(e) => self
+                    .sim
+                    .fail(format!("txn {id}: cannot archive checkpoint: {e:#}")),
+            }
+        }
         drop(state);
         let what = if commit { "commit" } else { "abort" };
         self.log(format_args!("txn {id}: {what}"));

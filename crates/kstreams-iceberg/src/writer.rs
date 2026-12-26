@@ -44,11 +44,19 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
         cached_keys: Option<usize>,
     ) -> Self {
         IcebergWriter {
-            committer,
+            committer: committer.clone(),
             name: task.id.to_string(),
             partition: task.id.partition,
             rows,
-            index: cached_keys.map(|n| Index::new(task.storage, &task.id, n)),
+            index: cached_keys.map(|n| {
+                Index::new(
+                    task.storage,
+                    &task.id,
+                    n,
+                    #[cfg(feature = "simulation")]
+                    committer.simulation.clone(),
+                )
+            }),
             following: None,
             ticket: None,
             checkpoint: None,
@@ -195,6 +203,14 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
         }
         let mut data = self.encode(&table, to, items).await?;
         let mut saved = None;
+        #[cfg(not(feature = "simulation"))]
+        let save_before = true;
+        #[cfg(feature = "simulation")]
+        let save_before = !self
+            .committer
+            .simulation
+            .as_ref()
+            .is_some_and(|s| s.bug == Some(crate::simulation::Bug::SaveAfterCommit));
         if let (Some(index), Data::Files { added, .. }) = (&mut self.index, &mut data) {
             let mut key = BytesMut::new();
             let keys = items.iter().map(|item| {
@@ -213,8 +229,10 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
             else {
                 return Ok(Written::Stale);
             };
-            index.save(&attempt, from, &mut changes).await?;
-            tracing::trace!(name: "iceberg-staged", %attempt, from, to);
+            if save_before {
+                index.save(&attempt, from, &mut changes).await?;
+                tracing::trace!(name: "iceberg-staged", %attempt, from, to);
+            }
             saved = Some(changes);
             data = all;
         }
@@ -230,7 +248,10 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
         };
         match self.committer.commit(request, ticket).await? {
             Outcome::Applied => {
-                if let (Some(index), Some(saved)) = (&mut self.index, saved) {
+                if let (Some(index), Some(mut saved)) = (&mut self.index, saved) {
+                    if !save_before {
+                        index.save(&attempt, from, &mut saved).await?;
+                    }
                     index.finish(&attempt, saved).await?;
                     tracing::trace!(name: "iceberg-applied", %attempt, to);
                 }
@@ -239,6 +260,11 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
             }
             Outcome::Stale => Ok(Written::Stale),
             Outcome::WrongIndex => {
+                #[cfg(feature = "simulation")]
+                if let Some(sim) = &self.committer.simulation {
+                    let (task, what) = (self.name.clone(), "the commit refuses it".to_string());
+                    (sim.observe)(crate::simulation::Event::LostTrack { task, what });
+                }
                 if let Some(index) = &mut self.index {
                     index.distrust().await?;
                 }

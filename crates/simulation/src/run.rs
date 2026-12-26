@@ -14,13 +14,15 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::app::{INPUTS, Shape};
+use crate::app::{Destination, INPUTS, Shape};
 use crate::host::Health;
+use crate::iceberg::{ENDPOINTS, Lake};
 use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::Storage;
 use crate::sink::{SimSink, Sinks};
 use crate::{Cluster, Host, Sim};
+pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -38,6 +40,8 @@ pub const BUGS: [Bug; 6] = [
 pub struct Options {
     pub bug: Option<Bug>,
     pub without_faults: bool,
+    pub iceberg: bool,
+    pub iceberg_bug: Option<IcebergBug>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,7 @@ struct Runner {
     objects: Arc<InMemory>,
     shape: Shape,
     sinks: Arc<Sinks>,
+    lake: Option<Arc<Lake>>,
     config: Config,
     bug: Option<Bug>,
     /// What the functions of the user take for a record.
@@ -139,18 +144,26 @@ impl Runner {
         let (sim, name, shape) = (self.sim.clone(), host.name.clone(), self.shape.clone());
         self.sim.log(format_args!("{name}: starts"));
         let (sinks, cluster, for_sink) = (self.sinks.clone(), self.cluster.clone(), host.clone());
+        let lake = self.lake.clone();
         let run = tokio::spawn(async move {
             while !*stopped.borrow() && !gone.load(Relaxed) {
                 let app = App::new(
                     shape.topology_with_sinks(|name, table| {
-                        Some(SimSink {
+                        if let Some(lake) = &lake {
+                            return Some(Destination::Iceberg(Box::new(lake.sink(
+                                for_sink.clone(),
+                                name,
+                                table,
+                            ))));
+                        }
+                        Some(Destination::Sim(SimSink {
                             host: for_sink.clone(),
                             sim: sim.clone(),
                             cluster: cluster.clone(),
                             sinks: sinks.clone(),
                             name: name.into(),
                             table,
-                        })
+                        }))
                     }),
                     config.clone(),
                 )
@@ -177,12 +190,12 @@ impl Runner {
     }
 
     /// Something happens to one of the instances, or to Kafka.
-    async fn fault(&self, instances: &mut Vec<Instance>) {
+    async fn fault(&self, instances: &mut Vec<Instance>) -> Result<()> {
         let (what, i, seconds, broker) = {
             let mut dice = self.sim.dice();
             let broker = dice.i32(0..BROKERS);
             (
-                dice.u8(..12),
+                dice.u8(..if self.lake.is_some() { 15 } else { 12 }),
                 dice.usize(..instances.len()),
                 dice.f64(),
                 broker,
@@ -218,8 +231,14 @@ impl Runner {
                 });
             }
             6 => {
-                self.sim.log(format_args!("{name}: cannot reach {broker}"));
-                host.cut(broker);
+                let endpoint = if self.lake.is_some() {
+                    self.sim.dice().i32(0..ENDPOINTS)
+                } else {
+                    broker
+                };
+                self.sim
+                    .log(format_args!("{name}: cannot reach {endpoint}"));
+                host.cut(endpoint);
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs_f64(seconds * 20.0)).await;
                     host.mend();
@@ -260,6 +279,23 @@ impl Runner {
                     sim.log(format_args!("{}: goes on", host.name));
                 });
             }
+            12..=14 => {
+                let lake = self.lake.as_ref().expect("Iceberg faults");
+                let names: Vec<_> = self
+                    .shape
+                    .external_outputs()
+                    .filter(|(_, table)| what != 14 || *table)
+                    .collect();
+                if !names.is_empty() {
+                    let i = self.sim.dice().usize(..names.len());
+                    let name = &names[i].0;
+                    if what == 14 {
+                        lake.lose(name);
+                    } else {
+                        lake.external(name, what == 12).await?;
+                    }
+                }
+            }
             _ if instances.len() < 4 => {
                 let slot = self.slots.fetch_add(1, Relaxed);
                 instances.push(self.start(slot));
@@ -270,6 +306,10 @@ impl Runner {
                 let _ = gone.stop.send(true);
             }
         }
+        if let Some(lake) = &self.lake {
+            lake.check().await?;
+        }
+        Ok(())
     }
 
     /// Records that are committed in the input of a task, but not processed.
@@ -345,6 +385,8 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         objects: Arc::default(),
         shape: shape.clone(),
         sinks: Arc::default(),
+        lake: (options.iceberg || options.iceberg_bug.is_some())
+            .then(|| Lake::new(sim.clone(), cluster.clone(), options.iceberg_bug)),
         config,
         bug: options.bug,
         slow,
@@ -377,17 +419,17 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     let mut running: Vec<_> = (0..instances).map(|slot| runner.start(slot)).collect();
     let chaos = async {
         if options.without_faults {
-            return std::future::pending().await;
+            return std::future::pending::<Result<()>>().await;
         }
         loop {
             let pause = Duration::from_millis(sim.dice().u64(10..4000));
             tokio::time::sleep(pause).await;
-            runner.fault(&mut running).await;
+            runner.fault(&mut running).await?;
         }
     };
     tokio::select! {
         () = write => {}
-        () = chaos => {}
+        fault = chaos => { fault?; }
     }
 
     sim.log(format_args!("no more faults"));
@@ -430,6 +472,19 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     };
     shape.check(&input, read).with_context(|| about.clone())?;
     loop {
+        if let Some(lake) = &runner.lake {
+            lake.check().await?;
+            if lake.caught_up(shape.external_outputs().map(|(name, _)| name)) {
+                lake.check_last().await?;
+                break;
+            }
+            ensure!(
+                calm.elapsed() <= PATIENCE,
+                "Iceberg did not catch up after {PATIENCE:?}; {about}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
         let check = shape.check(&input, |topic| match shape.external(topic) {
             Some(false) => {
                 for p in 0..cluster.partitions(topic) {

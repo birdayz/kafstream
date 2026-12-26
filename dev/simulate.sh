@@ -7,5 +7,6 @@ cd "$(dirname "$0")/.."
 ulimit -n "$(ulimit -Hn)"
 count=${1:-20000}
 seed=${2:-$(date +%s)}
-cargo test --profile sim -p simulation --test sim -- --ignored
-exec cargo run --profile sim -p simulation -- --seed "$seed" --count "$count" --threads "$(nproc)"
+cargo test --profile sim -p simulation --test sim --test iceberg -- --ignored
+cargo run --profile sim -p simulation -- --seed "$seed" --count "$count" --threads "$(nproc)"
+exec cargo run --profile sim -p simulation -- --iceberg --seed "$seed" --count "$((count / 4))" --threads "$(nproc)"

@@ -1,5 +1,6 @@
 //! A Kafka cluster, as far as our client uses one.
 
+mod decided;
 mod group;
 mod log;
 mod txn;
@@ -61,6 +62,7 @@ pub struct State {
     txns: BTreeMap<String, Txn>,
     groups: BTreeMap<String, Group>,
     next_producer_id: i64,
+    decided: Option<decided::Archive>,
     /// Added to the numbers of coordinators, so they can move.
     shift: i32,
     /// Without those that are down.
