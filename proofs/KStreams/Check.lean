@@ -6,6 +6,7 @@ import KStreams.Stores
 import KStreams.Loading
 import KStreams.Repartition
 import KStreams.Sink
+import KStreams.Parking
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -112,5 +113,11 @@ namespace KStreams
 #guard_msgs in #print axioms Sink.way_forward
 /-- info: 'KStreams.Sink.careless_writes_twice' does not depend on any axioms -/
 #guard_msgs in #print axioms Sink.careless_writes_twice
+/-- info: 'KStreams.Parking.in_order' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Parking.in_order
+/-- info: 'KStreams.Parking.nobody_waits_for_others' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Parking.nobody_waits_for_others
+/-- info: 'KStreams.Parking.careless_changes_the_order' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Parking.careless_changes_the_order
 
 end KStreams

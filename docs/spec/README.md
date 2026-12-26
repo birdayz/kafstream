@@ -18,6 +18,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [12 Correctness](12-correctness.md) | Proofs, simulation, and what each part has to guarantee | partly |
 | [13 Simulation](13-simulation.md) | The simulated world: Kafka, storage, faults | building |
 | [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | planned, proven |
+| [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | planned, proven |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities

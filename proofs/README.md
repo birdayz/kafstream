@@ -71,6 +71,14 @@ partitions, tasks and topics:
 It takes from the other proofs that a single task is exactly-once. It assumes that the writing tasks stay the same
 meanwhile (N-3), and V-A2.
 
+For parking a key whose record cannot be processed (`Parking.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `in_order` | For each key, the first of its records are processed, in their order, and the others are still there |
+| `nobody_waits_for_others` | The task can always read all of its input, and complete each key whose own records are fine, however many others are stuck |
+| `careless_changes_the_order` | Processing a record while an older one of its key is parked turns their order round |
+
 For exactly-once into another system (`Sink.lean`), with any number of owners that write at any time and never know
 whether it has worked:
 

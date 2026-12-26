@@ -63,6 +63,7 @@ proof.
 | Iceberg from all tasks | O-6 to O-13 | One commit decides about everything; tables change together; no file is lost or used twice | missing |
 | Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | missing |
 | Another number of partitions | N-3 to N-9 | Each record counts once, in the order of its writer; a key never has two tasks; a cancellation changes nothing; no dead ends | done |
+| Parking a key | B-1, B-2, B-4 | The records of a key stay in order; no key waits for another | done |
 | Sinks with a number | O-16, O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | done |
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | missing |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |

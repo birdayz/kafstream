@@ -138,6 +138,19 @@ many old owners still try. Proven by `Sink.lean::exactly_once`, `Sink.lean::way_
 If that never comes, it holds locks, or gives up and data is lost. Here the decision has been made before the
 system hears of it, and what is prepared is in our own state. So one step is enough, and most systems can do it.
 
+**O-27** (planned) **Sinks always write batches.** There is no function for a single item. A batch is what has
+piled up, up to a limit that the sink sets, and never waits for more. So it gets larger when the other system is
+slow.
+
+- An exactly-once sink gets whole checkpoints, one or several. For a table, only the newest value of each key is
+  left.
+- For the others, a batch has **at most one item of each key**. So they can all be written at the same time,
+  some may fail, and the order within a key is still right. An item that fails is tried again, and only later
+  items of its key wait for it (B-1).
+- An exactly-once sink can answer that it refuses some items, such as a row that breaks a constraint, and has
+  written nothing. Their keys are then parked. That is a checkpoint of its own, **before** the rest is written.
+  Otherwise the number of the sink would say that the refused items have arrived.
+
 **O-24** (planned) Everything else is an `AtLeastOnceSink`, with one function:
 
 ```rust
