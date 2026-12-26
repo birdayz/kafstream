@@ -22,6 +22,13 @@ hangs, is replaced, and wakes up again.
 *Why:* both used to take the ID from each other forever, and their tasks never got anything done. The simulator
 found it (seed 110).
 
+**R-15** (planned) If a task has input but has not finished a slice (A-51) for 5 minutes, that is visible in the
+statistics and in the log. It is only started again if the configuration says so, because slow code looks the
+same as code that hangs.
+
+*Why it needs a rule:* the membership in the consumer group does not depend on the processing, so nobody else
+notices.
+
 **R-6** (planned) Statistics are available as Prometheus metrics: records, lag, checkpoint times, late records,
 state sizes and requests to object storage.
 

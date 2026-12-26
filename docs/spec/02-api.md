@@ -294,6 +294,15 @@ the state, or the other data has to come through a topic and a join ([07](07-joi
 **A-50** (planned) `record.id()` is the topic, partition and offset of a record. It is the same whenever the
 record is processed again, so a service can use it to recognize a request that it has seen.
 
+**A-51** (planned) **Slices.** What Kafka returns is processed in slices, and between two of them the task can
+take a checkpoint, stop, or let time move on. The engine measures how long they take and chooses their size,
+such that one takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. However
+slow it is, there is a checkpoint after each slice, and a crash or a transaction that times out never throws the
+task back to the same place forever.
+
+A slice is also what a `BatchProcessor` gets (A-45), and the same measure limits the batches of sinks (O-27).
+There is one unit of work, and a `Processor` for single records is a loop over it.
+
 *What for collecting over time:* a batch ends with the chunk. Who wants to collect for ten seconds needs state
 for it, an `Index` (A-43) and a tick (T-14).
 
