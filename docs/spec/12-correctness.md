@@ -51,10 +51,16 @@ proof.
 | Iceberg sink of today | O-3 to O-5 | Each row once; one row per key; the index matches the table | **missing, the code exists** |
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
-| Windows | W-5 to W-10 | Each window has the records that are not late, closes once, and is final | missing |
+| Windows | W-5 to W-10 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time | missing |
+| Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | missing |
+| Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
+| Sending less often | A-31 | The last value of each key is sent in the end | missing |
+| Top of a table | A-33 | The right entries, once all tasks have caught up | missing |
+| Dropping repeated records | A-34 | The first one stays, others within the time go | missing |
 | Alarms | T-8 to T-11 | Each rings once and in order | missing |
 | Table joins | J-3 to J-8 | The result is the function of both sides | missing |
 | Iceberg from all tasks | O-6 to O-13 | One commit decides about everything; tables change together; no file is lost or used twice | missing |
+| Postgres | O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | missing |
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | missing |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |

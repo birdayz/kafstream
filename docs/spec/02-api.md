@@ -147,6 +147,66 @@ Checked by `api.rs::a_table_sends_once_per_checkpoint_or_every_change`, `Changel
 
 *Why no option for it:* the names say what happens. Most users want the first, which saves a lot of records.
 
+## Own aggregations
+
+**A-28** (planned) An aggregation that is used more than once, or has settings of its own, is a type:
+
+```rust
+trait Aggregate<In> {
+    /// What is kept for each key.
+    type State: Value + Default;
+    /// What comes out.
+    type Out;
+    fn add(&self, state: &mut Self::State, input: In);
+    /// Joins the state with that of later records.
+    fn merge(&self, state: &mut Self::State, later: Self::State);
+    fn result(&self, state: &Self::State) -> Self::Out;
+}
+```
+
+`aggregate_with(store, aggregation)` uses it. State and result are different types, so an average keeps sum and
+count, and sends a number. `Out` can be anything, and has to be a `Value` only if it goes to a topic. All types
+are the user's, with whatever bytes their `Value` writes.
+
+*Why closures stay:* they are enough most of the time, and work for logic that cannot be merged. `merge` is what
+the engine needs for sessions (W-3), for changes without the old value (S-19) and for A-32. *Why the state does
+not implement the trait itself:* then `TopK { k: 10 }` had no place for its settings, and two aggregations could
+not share a state.
+
+**A-29** (planned) How the records are split must not matter: adding all of them gives the same state as adding
+some, adding the others to an empty state, and merging both. `testing::check_aggregate(aggregation, inputs)`
+tries all splits, and shows the shortest one that gives something else. If the order of records from different
+partitions must not matter either, `check_any_order` tries that as well.
+
+*Why it needs a test:* the compiler cannot see it, and a wrong `merge` gives numbers that are slightly wrong,
+only sometimes. Averaging two averages is the usual mistake.
+
+**A-30** (planned) `count()`, `sum(f)`, `avg(f)`, `min(f)`, `max(f)` and `largest(n, f)` are ready-made. They
+use the same trait and nothing else, so the types of users can do all that these can. A sum that overflows is an
+error of the record (A-20).
+
+**A-31** (planned) `to(..).every(duration)` sends the newest value of each changed key at most that often, while
+the state is still saved with every checkpoint. Which keys have not been sent yet is part of the checkpoint.
+Otherwise a key that does not change again after a crash would stay outdated for good.
+
+**A-32** (planned) If the key changes before an aggregation that can be merged, each task first adds up what it
+has for a key, and sends that once per checkpoint. It stops doing so while it saves little, because most keys
+come up only once. The result is the same, except for the order of records from different tasks, which M-6 does
+not promise anyway.
+
+**A-33** (planned) `table.top(store, n, by)` is the table of the `n` entries of a table with the highest `by`.
+Each task ranks its own keys, and a single task ranks those lists. A list replaces the one before it from the
+same task, so values may also shrink. It is right as soon as all tasks have caught up. While they have not, it
+can mix different checkpoints. The top of a window with `closed()` is always exact, apart from records after
+that.
+
+*Why it is correct:* each key is in one task, with its complete value. An entry that is among the first `n` of
+all is also among the first `n` of its task. This does not hold for counts that are incomplete, so it is not an
+aggregation as in A-28.
+
+**A-34** (planned) `dedupe_by(store, keep, |v| id)` drops a record if one with the same key and ID was there
+within `keep`. Without it, two records in Kafka are two records.
+
 ## Errors
 
 **A-20** (done) A record that cannot be decoded, or for which a function returns an error, is handled as the

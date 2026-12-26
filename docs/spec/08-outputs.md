@@ -121,3 +121,34 @@ trait Output<K, V> {
 ```
 
 `Prepared` is part of the checkpoint. A system that can do both steps is exactly-once.
+
+## Postgres
+
+**O-21** (planned) `to(postgres table)` is exactly-once. The rows of a checkpoint are part of the checkpoint
+(O-16). After the Kafka commit they are written in one transaction of the database, together with the number of
+the checkpoint:
+
+```sql
+BEGIN;
+UPDATE kstreams_progress SET checkpoint = 17
+ WHERE application = 'shop' AND task = 'orders/3' AND checkpoint = 16;
+-- no row changed: somebody else has written it already, so roll back and look
+INSERT INTO totals ... ON CONFLICT (customer) DO UPDATE ...;
+COMMIT;
+```
+
+If a task crashes before that, the next owner finds the rows in the checkpoint and writes them. An old owner
+that wakes up changes nothing, because the number has moved on.
+
+*Why not the Kafka offsets in the database:* then the database would decide what counts, and Kafka about the
+state and all other outputs. Two decisions can differ after a crash. *Why no two-phase commit:* `PREPARE
+TRANSACTION` is off by default, and one that is forgotten holds locks and keeps `VACUUM` from cleaning up. *Why
+upserts alone are not enough:* an old owner could replace a new value with an older one.
+
+**O-22** (planned) A table writes one row per key, a stream appends. The primary key of a table has to be the
+key of the stream, so that only one task writes a row. All tables that a task writes in one database change
+together.
+
+**O-23** (planned) If the database is slow or away, processing goes on and the rows wait in the state. Several
+checkpoints are then written in one transaction, for a table only the newest value of each key. The lag is
+visible in the statistics. If too much is waiting, the task stops reading.

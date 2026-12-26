@@ -28,6 +28,21 @@ got to them are loaded right away.
 **S-13** (open) SlateDB has write buffers for each database, so memory grows with the number of tasks. How much,
 and what a limit per instance would look like, is not measured yet.
 
+**S-19** (planned) If the state of a key is not in memory, and the aggregation can be merged (A-28), the change
+is written without reading the old state: "+120" instead of a new total. The parts are merged when somebody
+reads the key, and in compactions. With `changes()` the old state is always read, because each new value is
+sent.
+
+A change is applied once: together with it, in one atomic write, the database notes the checkpoint it belongs
+to. Writing a total twice does no harm, adding twice does.
+
+**S-20** (planned) `#[derive(Fixed)]` stores a struct of numbers with its fields one after the other, in 2 ns
+instead of 23 for protobuf and 61 for JSON. Fields cannot be added later. For state that is read and written a
+lot, with keys that rarely repeat.
+
+**S-21** (open) State with many entries per key, such as a list or map that is read and written in parts. Until
+then, the state of a key has to stay small, because it is read and written as a whole.
+
 ## Changes between versions
 
 Stores are found by name, so everything without a name can change freely. During an update, instances of the old
