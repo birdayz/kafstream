@@ -11,6 +11,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::app::{Shared, Stats};
 use crate::state::{SinkStorage, TaskDb};
@@ -52,7 +53,8 @@ pub trait ExactlyOnceSink: Send + Sync + 'static {
         4 << 20
     }
 
-    /// How long `open`, `position` and `write` may take. After that, their futures are dropped.
+    /// How long `open`, `position` and initially `write` may take. After that, their futures are dropped.
+    /// A retry of a single checkpoint can take longer (O-32).
     fn timeout(&self) -> Duration {
         Duration::from_secs(10)
     }
@@ -79,7 +81,7 @@ pub trait SinkWriter: Send + 'static {
     ) -> impl Future<Output = Result<Written>> + Send;
 
     /// Waits until it is a good time for a batch, if each write is expensive. It is called when there is something to
-    /// write, and the batch gets everything that is there when it returns. It is only a hint: if a lot is waiting, the
+    /// write, and the batch takes what is there when it returns, up to its limits. If a lot is waiting, the
     /// future is dropped and `write` is called anyway.
     fn ready(&mut self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
@@ -410,10 +412,11 @@ impl Drop for Writer {
     }
 }
 
-fn batch_size(queue: &VecDeque<Pending>, limit: usize) -> usize {
+fn batch_size(queue: &VecDeque<Pending>, limit: usize, checkpoints: usize) -> usize {
     let mut bytes = 0usize;
     queue
         .iter()
+        .take(checkpoints)
         .take_while(|p| {
             let fits = bytes == 0 || bytes.saturating_add(p.data.len()) <= limit;
             bytes += p.data.len();
@@ -433,6 +436,9 @@ async fn deliver(
 ) -> Result<()> {
     let (id, name) = (task.id.clone(), sink.name.clone());
     let limit = sink.destination.timeout();
+    let max_write_limit = limit.max(Duration::from_secs(600));
+    let mut write_limit = limit;
+    let mut checkpoint_limit = usize::MAX;
     // It is tried again after a while, unless there is another owner by now.
     let failed = async |what: String| -> Result<()> {
         tracing::warn!("{id}: sink {name:?}: {what}");
@@ -501,15 +507,43 @@ async fn deliver(
         while let Ok(p) = incoming.try_recv() {
             queue.push_back(p);
         }
-        let n = batch_size(&queue, sink.destination.batch_bytes());
+        let next = batch_size(
+            &queue,
+            sink.destination.batch_bytes(),
+            checkpoint_limit.saturating_add(1),
+        );
+        let capped = next > checkpoint_limit;
+        let n = next.min(checkpoint_limit);
         let batches = &queue.make_contiguous()[..n];
         let to = batches.last().expect("one checkpoint").epoch;
-        match tokio::time::timeout(limit, writer.write(from, to, batches)).await {
-            Ok(Ok(Written::Applied)) => known = Some(to),
+        let started = Instant::now();
+        match tokio::time::timeout(write_limit, writer.write(from, to, batches)).await {
+            Ok(Ok(Written::Applied)) => {
+                known = Some(to);
+                let elapsed = started.elapsed();
+                if elapsed < write_limit / 2 {
+                    checkpoint_limit = checkpoint_limit.saturating_mul(2);
+                    if elapsed < limit / 2 {
+                        write_limit = limit;
+                    }
+                } else if capped {
+                    write_limit = write_limit.saturating_mul(2).min(max_write_limit);
+                }
+            }
             Ok(Ok(Written::Stale)) => known = None,
-            error => {
+            Ok(Err(error)) => {
                 known = None;
-                failed(format!("{from} -> {to}: {error:?}")).await?;
+                failed(format!("{from} -> {to}: {error:#}")).await?;
+            }
+            Err(error) => {
+                known = None;
+                checkpoint_limit = (n / 2).max(1);
+                if n == 1 {
+                    write_limit = write_limit.saturating_mul(2).min(max_write_limit);
+                }
+                failed(format!(
+                    "{from} -> {to}: {error}; next write at most {checkpoint_limit} checkpoints in {write_limit:?}"
+                )).await?;
             }
         }
     }
@@ -549,8 +583,9 @@ mod tests {
         assert_eq!(decode::<String, u64>(&batches, false).unwrap().len(), 4);
         let limit = batches.iter().map(|b| b.data.len()).sum::<usize>();
         let queue = VecDeque::from(batches);
-        assert_eq!(batch_size(&queue, 0), 1);
-        assert_eq!(batch_size(&queue, limit - 1), 1);
-        assert_eq!(batch_size(&queue, limit), 2);
+        assert_eq!(batch_size(&queue, 0, usize::MAX), 1);
+        assert_eq!(batch_size(&queue, limit - 1, usize::MAX), 1);
+        assert_eq!(batch_size(&queue, limit, usize::MAX), 2);
+        assert_eq!(batch_size(&queue, limit, 1), 1);
     }
 }

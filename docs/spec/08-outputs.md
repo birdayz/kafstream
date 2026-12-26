@@ -194,8 +194,7 @@ If that never comes, it holds locks, or gives up and data is lost. Here the deci
 system hears of it, and what is prepared is in our own state. So one step is enough, and most systems can do it.
 
 **O-27** (building) **Sinks always write batches.** There is no function for a single item. A batch is what has
-piled up, up to a limit that the sink sets, and never waits for more. So it gets larger when the other system is
-slow.
+piled up, subject to the sink's byte limit and O-32, and never waits for more.
 
 - An exactly-once sink gets whole checkpoints, one or several. For a table, only the newest value of each key is
   left. Checked by `sink.rs::whole_checkpoints_and_latest_table_values`.
@@ -207,10 +206,26 @@ slow.
   (B-1).
 
 **O-31** (done) **When to write.** `ready` is for systems where each write is expensive, such as Iceberg. It is
-only called when there is something to write, and the batch gets everything that is there when it returns. It is
-a hint: if half of what may wait (O-23) is there, the engine writes without waiting for it. `timeout` says how
-long a call may take, 10 s by default. After that the engine drops the call and asks for the position.
+only called when there is something to write, and the batch takes what is there when it returns, up to its
+limits. It is a hint: if half of what may wait (O-23) is there, the engine writes without waiting for it.
+`timeout` says how long `open`, `position` and initially `write` may take, 10 s by default. After a write
+timeout the engine drops the call and asks for the position.
 Checked by `sink.rs::a_sink_cannot_wait_forever`.
+
+**O-32** (done) The writer finds a batch size that gets through and does not stay at a small size when it could
+write more. It never splits a checkpoint or changes the byte limit.
+
+- A timeout halves the number of checkpoints in the attempted batch, rounded down, for the next cap. If there
+  was only one, the cap is one and its time limit doubles. The log shows the next limits.
+- An applied write that takes less than half its current time limit doubles the cap. If it also took less than
+  half the configured limit, the writer goes back to the configured limit.
+- A slower applied write doubles the time limit if the batch was held back by the checkpoint cap. An error or
+  stale reply does not change the limits.
+
+The time limit grows at most to ten minutes, unless the sink already set a larger limit. The writer still
+retries and logs every timeout at the maximum. `open` and `position` keep their configured limit.
+Checked by `sink.rs::times_out_then_drains_whole_checkpoints`, `sink.rs::one_slow_checkpoint_gets_more_time`,
+`sink.rs::batches_grow_again_when_the_sink_recovers` and `sink.rs::high_fixed_cost_does_not_keep_batches_small`.
 
 **O-29** (done) **Storage for sinks.** A sink that has to remember something, such as where its rows are, gets a
 small storage for each task, with keys and values. Changes that are written together are saved together, in the
