@@ -24,18 +24,23 @@ Checked by `assign.rs::more_instances_than_tasks`.
 *Why:* it works with every broker, and a rebalance does not stop our tasks (R-2). That is the main thing that
 the newer protocols are better at.
 
-**K-13** (open) **Newer group protocols.** Looked at in December 2026:
+**K-13** (open) **Keep the classic group as the default.** Our comparison on Kafka 4.4.0 is in [the KIP-1071
+experiment](../kip-1071.md). Both protocols moved the minimum number of tasks in that workload. Streams did not
+assign a task to two members at once, but it usually had longer gaps on a scale-up. We can tolerate overlapping
+owners (C-7), and Streams does not give us a correctness benefit.
 
-- `consumer` (KIP-848): the broker assigns partitions, and clients cannot choose how. Our tasks need the same
-  partition of several topics, and should not move without need. Redpanda has it, switched off by default and
-  without static membership.
-- `streams` (KIP-1071): the broker knows sub-topologies and assigns tasks. That is what we need. But in Kafka
-  4.3 there is no static membership (R-4), and an application that reads a new topic has to start with a new
-  group. Repartitioning (14) would be such a change as well. Redpanda does not mention it.
+- Kafka 4.4.0 accepts a Streams `instance.id`. A member can leave at epoch -2 and another member can come back
+  with its assignment. A newcomer cannot take an unreleased instance ID from the old member, unlike our classic
+  use of static membership (R-12).
+- A Streams group cannot accept a changed source or add a new repartition generation (N-3). Kafka 4.4.0 replies
+  `INVALID_REQUEST` (42), `Topology updates are not supported yet.` A fresh group can describe either topology,
+  including both generations if they are declared from the start.
+- Redpanda v26.3.2, with its standard settings, advertises neither StreamsGroupHeartbeat (88) nor
+  ConsumerGroupHeartbeat (68). It closes the connection if sent a valid version-zero request for 68. The
+  consumer protocol (KIP-848) assigns partitions rather than our co-partitioned tasks anyway.
 
-If these limits go away, `streams` is the one to use, with the classic protocol for brokers without it. Nothing
-else has to change for that: offsets are committed without being a member in all three, and what protects us
-from old owners are transactional IDs (C-6).
+Offsets for our tasks do not depend on group membership. A future change of group protocol would still use
+transactional IDs to fence old owners (C-6).
 
 **K-6** (done) Each task has a transactional producer. All of them share the connections.
 Checked by `crash.rs::at_random`.
