@@ -27,7 +27,8 @@ built. If the code does something else than a rule says, one of them is wrong an
 
 ## Order of work
 
-API, simulation, time and windows, joins, Iceberg outputs, one redo object per instance.
+API, simulation, time and windows, joins, Iceberg outputs, one redo object per instance, changing the number of
+partitions.
 
 ## Rules
 
