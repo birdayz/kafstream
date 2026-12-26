@@ -71,7 +71,7 @@ do not add partitions to a topic that a store reads directly.
 times. For a while, records of one key arrive in the old and in the new partition, so two tasks have state for
 it.
 
-**R-13** (planned) A topic that the application writes itself (A-12) can get another number of partitions while
+**R-13** (shelved) A topic that the application writes itself (A-12) can get another number of partitions while
 the application runs. How is in [14](14-repartitioning.md).
 
 **R-14** (open) How many partitions such a topic has at first. Today as many as its source, so a small input
@@ -91,7 +91,7 @@ the application runs.
 | `scan APP STORE [--prefix P] [--top FIELD]` | Entries, as a table or JSON lines | done |
 | `sql APP QUERY` | SQL over all stores of an application | planned |
 | `reset APP` | Forgets offsets and state, to process everything again | planned |
-| `repartition APP TOPIC N` | Another number of partitions for a topic of the application, while it runs ([14](14-repartitioning.md)) | planned |
+| `repartition APP TOPIC N` | Another number of partitions for a topic of the application, while it runs ([14](14-repartitioning.md)) | shelved |
 
 **R-7** (done) Keys and values are shown and parsed by their types. Keys with several parts are written with `/`
 in between.

@@ -73,7 +73,7 @@ orders.process(OPEN, on_order).on_alarm(|open, alarm, cx| {
 })
 ```
 
-**T-9** (planned) Each key of a `process` step has at most one alarm. `cx.wake_at(time)` sets or replaces it,
+**T-9** (shelved) Each key of a `process` step has at most one alarm. `cx.wake_at(time)` sets or replaces it,
 `cx.no_alarm()` removes it.
 
 In a `Processor` (A-35), it is a field of the type `Alarm` in the state, with `set(time)` and `clear()`, and
@@ -82,22 +82,23 @@ In a `Processor` (A-35), it is a field of the type `Alarm` in the state, with `s
 *Why only one:* the state knows what comes next, so the function sets the next alarm when one has rung. Several
 per key need names, and rules about what happens to the others.
 
-**T-10** (planned) An alarm rings once, when the time of the task has reached it. If several are due, they ring
+**T-10** (shelved) An alarm rings once, when the time of the task has reached it. If several are due, they ring
 in the order of their times, then of their keys. One in the past rings before the next record.
 
-**T-11** (planned) Alarms are state: part of the checkpoint, and exactly-once like everything else. Deleting the
+**T-11** (shelved) Alarms are state: part of the checkpoint, and exactly-once like everything else. Deleting the
 state of a key does not delete its alarm.
 
-**T-12** (planned) Records that are sent when an alarm rings have the time of the alarm, the key, and no
+**T-12** (shelved) Records that are sent when an alarm rings have the time of the alarm, the key, and no
 headers.
 
 **T-13** (planned) There are no alarms by the real clock. Because of T-3, event time is at most `idle_after`
 behind it when nothing arrives, which is enough for timeouts.
 
-**T-14** (planned) A processor can have a **tick**: `tick_every()` returns a duration, and `on_tick(shared, cx)`
+**T-14** (planned) A processor can have a **tick**: `tick_every()` returns a duration, and `on_tick(state, cx)`
 is called when the time of the task passes a multiple of it. If time jumps over several, it is called once. It
-gets the shared state (A-42) and no state of a key. What it sends has a key, which has to be one of its own
-partition. This is checked by its hash, and is an error of the task otherwise.
+can use the fields that are `per_partition` (A-36). There is no current key, so those of a key are not
+available. What it sends has a key, which has to be one of its own partition. This is checked by its hash, and
+is an error of the task otherwise.
 
 *What for:* collecting records and sending them together, or a ranking every ten seconds. Kafka Streams calls it
 `punctuate`.

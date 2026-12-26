@@ -1,15 +1,18 @@
 # 15 Blocking
 
+**Shelved:** nobody is going to build this now (see [Order of work](README.md#order-of-work)). Until then,
+`on_error` (A-20) decides about a record that cannot be processed. Only B-9 is an open question that stays.
+
 A consumer of Kafka commits one number for a partition: everything before it is done. So one record that cannot
 be processed holds up all behind it, also those that have nothing to do with it. But the order only matters for
 records of the same key. This application has state that is committed together with the offset, so it can say
 "everything before this number, except these".
 
-**B-1** (planned) **Only the key waits.** If a record cannot be processed now, it is **parked** in the state,
+**B-1** (shelved) **Only the key waits.** If a record cannot be processed now, it is **parked** in the state,
 and the task goes on with the next one. Later records of the same key are parked behind it. Everything a key has
 to wait for is its own.
 
-**B-2** (planned) Parked records are part of the checkpoint, like all state. So nothing is lost, they move with
+**B-2** (shelved) Parked records are part of the checkpoint, like all state. So nothing is lost, they move with
 their task, also to another number of partitions (N-7), and each still counts once, in the order of its key.
 Proven by `Parking.lean::in_order`, `Parking.lean::nobody_waits_for_others`.
 
@@ -18,7 +21,7 @@ A record is never processed while an older one of its key is parked, even if it 
 
 ## Why a record is parked
 
-**B-3** (planned)
+**B-3** (shelved)
 
 | Reason | How it goes on |
 |---|---|
@@ -30,26 +33,26 @@ This is `OnError::Park`, and becomes the default instead of `Retry` (A-20), whic
 record without a key cannot be parked, because nobody knows which others are behind it. It is handled as `Retry`
 says.
 
-**B-4** (planned) A key is tried again on its own, whatever other keys do. When its first record is through, the
+**B-4** (shelved) A key is tried again on its own, whatever other keys do. When its first record is through, the
 others follow at once.
 
-**B-5** (planned) There is a limit for the records that a task may park, 10,000 by default. If it is reached,
+**B-5** (shelved) There is a limit for the records that a task may park, 10,000 by default. If it is reached,
 the task stops reading. Then it is not a single record that is wrong, but a service that is away or an error in
 the code, and parking the whole topic does not help.
 
 ## What it means for others
 
-**B-6** (planned) The time of the task (T-1) does not wait for parked records. When they are processed, they are
+**B-6** (shelved) The time of the task (T-1) does not wait for parked records. When they are processed, they are
 late and correct the windows that they belong to (W-5). `closed()` may have sent its value by then, and the
 statistics count that (W-7).
 
 *Why not wait:* then one record would hold up all windows of the partition, and of all tasks behind it.
 
-**B-7** (planned) State that is shared by a partition (A-42) sees the records in the order in which they are
+**B-7** (shelved) State that is shared by a partition (A-42) sees the records in the order in which they are
 processed. The order between keys can then be another one than in the topic. It was chance before, as soon as
 there is more than one source (M-7).
 
-**B-8** (planned) It must not go unnoticed. The number of parked keys and the age of the oldest one are in the
+**B-8** (shelved) It must not go unnoticed. The number of parked keys and the age of the oldest one are in the
 statistics and in `kstreams show`. `kstreams parked APP` lists them with their errors, `kstreams parked APP KEY
 --retry` tries one now, and `--drop` sends its first record to the dead letters, so that the others can go on.
 

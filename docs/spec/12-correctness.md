@@ -58,10 +58,10 @@ proof.
 | Sending less often | A-31 | The last value of each key is sent in the end | missing |
 | Top of a table | A-33 | The right entries, once all tasks have caught up | missing |
 | Dropping repeated records | A-34 | The first one stays, others within the time go | missing |
-| Alarms | T-8 to T-11 | Each rings once and in order | missing |
+| Alarms | T-8 to T-11 | Each rings once and in order | shelved |
 | Table joins | J-3 to J-8 | The result is the function of both sides | missing |
 | Iceberg from all tasks | O-6 to O-13 | One commit decides about everything; tables change together; no file is lost or used twice | missing |
-| Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | missing |
+| Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | shelved |
 | Another number of partitions | N-3 to N-9 | Each record counts once, in the order of its writer; a key never has two tasks; a cancellation changes nothing; no dead ends | done |
 | Who works on a task | R-16, R-18 | Instances do not lock each other out forever; the one that the group has chosen gets the task | done |
 | Parking a key | B-1, B-2, B-4 | The records of a key stay in order; no key waits for another | done |

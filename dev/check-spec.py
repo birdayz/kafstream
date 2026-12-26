@@ -29,7 +29,7 @@ for path in sorted((root / "docs/spec").glob("*.md")):
             problems.append(f"{path.name}: {name} is used twice")
         rules[name] = state
         status[state] += 1
-        if state not in ("done", "unproven", "building", "planned", "open"):
+        if state not in ("done", "unproven", "building", "planned", "shelved", "open"):
             problems.append(f"{path.name}: {name} has the unknown status {state}")
         checked = re.findall(r"(?:Checked|Proven) by ([^\n]*(?:\n(?!\n)[^\n]*)*)", block)
         names = re.findall(r"`([^`]+)`", " ".join(checked))

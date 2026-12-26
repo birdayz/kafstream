@@ -202,7 +202,7 @@ Checked by `processors.rs::a_processor_has_values_maps_and_shared_state`.
 *Why not a store that takes any key:* the state of another key may be in another task. Kafka Streams returns
 nothing then, and the result is silently wrong.
 
-**A-42** (planned) State that is shared by all keys of a task is a type of its own, next to that of the key:
+**A-42** (shelved) State that is shared by all keys of a task is a type of its own, next to that of the key:
 
 ```rust
 #[derive(Shared)]
@@ -225,7 +225,7 @@ checks it. A `State` or `Map` in there does not compile. The error names the two
 *Why a type and not an attribute:* a function that is not about a certain key, such as `on_tick` (T-14), then
 has no state of a key that it could use by mistake.
 
-**A-43** (planned) `Index<O, K, V>` has entries in the order of `O`, and each of them belongs to a key. `K` has
+**A-43** (shelved) `Index<O, K, V>` has entries in the order of `O`, and each of them belongs to a key. `K` has
 to be the key of the processor, or it does not compile. `process` can change only those of the current key:
 `put(&order, value)` takes no key. It can read all of them, and `on_tick` can also remove all of them. So the
 index is divided like the state of the keys.
@@ -233,7 +233,7 @@ index is divided like the state of the keys.
 *What the compiler cannot see:* whether an index is complete. If it only keeps the ten best, the others are
 gone, and after it is divided there are fewer than ten. The documentation says so.
 
-**A-44** (planned) `FixedPartitions<T>`, with a `State` or a `Map`, is the way out for everything else, such as
+**A-44** (shelved) `FixedPartitions<T>`, with a `State` or a `Map`, is the way out for everything else, such as
 one counter for all keys. The number of partitions can then never be changed without giving up this state. The
 name says what it costs, and is easy to search for.
 
@@ -243,7 +243,7 @@ The engine works in chunks already: it reads, decodes and loads state for many r
 user code do the same, where a call costs more than what it does for one record: a request to another service, a
 model, or a computation over columns.
 
-**A-45** (planned) A `BatchProcessor` gets what is there, up to a number of records that it chooses. **It never
+**A-45** (shelved) A `BatchProcessor` gets what is there, up to a number of records that it chooses. **It never
 waits for more**, so it adds no latency, and batches get larger under load. It sees all records of the batch at
 once, and then the state of each key that is in it:
 
@@ -260,18 +260,18 @@ State and output belong to the key of the group. So this stays with state that c
 computation is over all keys. Everything else is as for a `Processor`: state that is missing (A-37), shared
 state, alarms.
 
-**A-46** (planned) Where a batch ends is chance: it depends on load, crashes and partitions. So the result must
+**A-46** (shelved) Where a batch ends is chance: it depends on load, crashes and partitions. So the result must
 not depend on it. `testing::check_batches(processor, records)` tries different cuts and shows one that gives
 something else. The simulation cuts at random.
 
-**A-47** (planned) If a batch fails, its records are processed one by one, so that `Skip` and `DeadLetters`
+**A-47** (shelved) If a batch fails, its records are processed one by one, so that `Skip` and `DeadLetters`
 (A-20) only take the one that is to blame.
 
-**A-48** (planned) `lookup(max, async |batch| ..)` asks another service for many records at once, and adds the
+**A-48** (shelved) `lookup(max, async |batch| ..)` asks another service for many records at once, and adds the
 answers to them. The order stays. It may be asked again for the same records after a crash, so it is only for
 questions, and not for changes.
 
-**A-49** (planned) A processor can ask another service in the middle of a function: `cx.lookup(&self.devices,
+**A-49** (shelved) A processor can ask another service in the middle of a function: `cx.lookup(&self.devices,
 &id)?`. It works like state that is not in memory (A-37), without `async`: if the answer is not there, the call
 is dropped, the answer is fetched, and the function runs again. Because the functions run ahead for the whole
 chunk, most questions of a chunk are sent together. The service is a type of the user:
@@ -291,7 +291,7 @@ be open.
 The result still counts once. But a replay may get other answers. If that matters, the answer has to be saved in
 the state, or the other data has to come through a topic and a join ([07](07-joins.md)).
 
-**A-50** (planned) `record.id()` is the topic, partition and offset of a record. It is the same whenever the
+**A-50** (shelved) `record.id()` is the topic, partition and offset of a record. It is the same whenever the
 record is processed again, so a service can use it to recognize a request that it has seen.
 
 **A-51** (done) **Slices.** What Kafka returns is processed in slices, and between two of them the task can take
@@ -299,8 +299,7 @@ a checkpoint, or stop. The engine measures how long the functions take and choos
 takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. Waiting for state does
 not count, because it takes the same time for many keys. The first slice of a task has 64 records.
 
-A slice will also be what a `BatchProcessor` gets (A-45), and the same measure will limit the batches of sinks
-(O-27). There is one unit of work, and a `Processor` for single records is a loop over it.
+The same measure will limit the batches of sinks (O-27).
 Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`.
 
 *Why:* a chunk can have thousands of records. With code that needs 50 ms for each, there would be minutes
@@ -308,9 +307,9 @@ without a checkpoint, all of that would be done again after a crash, and a trans
 It would not go on forever, though: the simulation has tried.
 
 *What for collecting over time:* a batch ends with the chunk. Who wants to collect for ten seconds needs state
-for it, an `Index` (A-43) and a tick (T-14).
+of the partition for it (A-36) and a tick (T-14).
 
-**A-41** (planned) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
+**A-41** (shelved) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
 This needs the time of the task (T-1).
 
 **A-37** (done) Reading state looks as if everything were in memory: `map.get(&key)?`, without `async`. If

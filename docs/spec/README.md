@@ -9,7 +9,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [02 API](02-api.md) | What users write: streams, tables, types, errors, tests | building |
 | [03 Checkpoints](03-checkpoints.md) | Transactions over state, input and output; takeover | done |
 | [04 State](04-state.md) | Stores, memory, changes between versions, reading from outside | partly |
-| [05 Time](05-time.md) | Event time, idle inputs, alarms | planned |
+| [05 Time](05-time.md) | Event time, idle inputs, ticks, alarms | planned, alarms shelved |
 | [06 Windows](06-windows.md) | Tumbling, hopping, session and calendar windows | planned |
 | [07 Joins](07-joins.md) | Stream and table joins | planned |
 | [08 Outputs](08-outputs.md) | Topics, Iceberg tables, other systems | partly |
@@ -17,8 +17,8 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [10 Performance](10-performance.md) | Budgets, how we measure, what comes next | partly |
 | [12 Correctness](12-correctness.md) | Proofs, simulation, and what each part has to guarantee | partly |
 | [13 Simulation](13-simulation.md) | The simulated world: Kafka, storage, faults | building |
-| [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | planned, proven |
-| [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | planned, proven |
+| [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | shelved, proven |
+| [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | shelved, proven |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities
@@ -29,8 +29,20 @@ built. If the code does something else than a rule says, one of them is wrong an
 
 ## Order of work
 
-API, simulation, time and windows, joins, Iceberg outputs, one redo object per instance, changing the number of
-partitions.
+1. The application refuses to start if a source of a store has another number of partitions than before (R-5).
+2. The time of a task (T-1 to T-8), also in the `TestDriver`.
+3. Ticks, with state of the partition (T-14).
+4. Windows with count, sum and average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to
+   A-30).
+5. Sinks: topics, Iceberg, Postgres, and others at least once (O-\*).
+
+After that: joins, and one redo object per instance (C-8).
+
+**Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
+([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),
+the types that keep state movable for that (A-42 to A-44), alarms per key (T-9 to T-12), and batches and lookups
+(A-45 to A-50). *Why:* most applications do without, and it makes everything else harder to build. Until
+somebody needs it, a partition is the unit, as in Kafka Streams.
 
 ## Rules
 
@@ -40,6 +52,8 @@ Each rule has an ID that never changes, and a status:
 - **unproven**: built and tested, but the proof that [12](12-correctness.md) requires is missing.
 - **building**: specified, and the code is being written.
 - **planned**: specified, no code yet.
+- **shelved**: an idea that has been thought through, but nobody is going to build it now. Other rules must not
+  depend on it.
 - **open**: not decided. The text says what the options are.
 
 `dev/check-spec.py` checks that IDs are unique, and that the tests and theorems behind the `done` rules exist.
