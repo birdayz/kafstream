@@ -29,14 +29,19 @@ built. If the code does something else than a rule says, one of them is wrong an
 
 ## Order of work
 
-1. The application refuses to start if a source of a store has another number of partitions than before (R-5).
-2. The time of a task (T-1 to T-8), also in the `TestDriver`.
-3. Ticks, with state of the partition (T-14).
-4. Windows with count, sum and average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to
-   A-30).
-5. Sinks: topics, Iceberg, Postgres, and others at least once (O-\*).
+Done: the application refuses to start if a source has another number of partitions than before (R-5). The time
+of a task (T-1 to T-8) and ticks (T-14) are built on a branch, which still has to be reviewed and merged.
 
-After that: joins, and one redo object per instance (C-8).
+To do, in this order:
+
+1. **Postgres has real columns.** Today it stores keys and values as raw bytes (O-28). What goes into the sink
+   must have the correct type for Postgres: the compiler checks that each field can be written (`ToSql`), and at
+   start-up the sink checks that it fits the column.
+2. **Iceberg takes more than protobuf.** Today it does not take values with `#[derive(Json)]` (O-14).
+3. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
+   average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to A-30). Then joins (J-\*).
+
+After that: sinks that write at least once (O-24), and one redo object per instance (C-8).
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),
