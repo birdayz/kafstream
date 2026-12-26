@@ -67,7 +67,9 @@ struct Task {
     checkpoint: Option<JoinHandle<CheckpointDone>>,
     /// Number of the last checkpoint that was started.
     epoch: u64,
-    /// There are records that no checkpoint covers yet.
+    #[cfg(feature = "simulation")]
+    advances: crate::world::Advances,
+    /// Records or tick effects that no checkpoint covers yet.
     progressed: bool,
     /// Readers do not know yet that the last checkpoint is committed.
     unpublished: bool,
@@ -236,6 +238,8 @@ async fn run_with(
         producer: Some(producer),
         checkpoint: None,
         epoch,
+        #[cfg(feature = "simulation")]
+        advances: Vec::new(),
         progressed: false,
         unpublished: false,
         applied: epoch,
@@ -297,10 +301,11 @@ impl Task {
                 }
                 result = times.changed() => {
                     result.context("time poller stopped")?;
+                    let before = self.clock.now;
                     for (i, mark) in times.borrow_and_update().iter().enumerate() {
                         self.clock.offer(i, self.sources[i].position, *mark);
                     }
-                    self.observe();
+                    self.idle_advance(before).await?;
                 }
                 (source, fetched) = next(&mut self.rest, &mut self.sources), if room => {
                     self.process(source, fetched?).await?;
@@ -344,10 +349,10 @@ impl Task {
         };
         let batches = fetched.batches()?;
         let position = self.sources[source].position;
-        self.buffers
-            .resize_with(batches.len().max(self.buffers.len()), Vec::new);
+        let mut buffers = std::mem::take(&mut self.buffers);
+        buffers.resize_with(batches.len().max(buffers.len()), Vec::new);
         let mut records = Vec::with_capacity(batches.len());
-        for (batch, buf) in batches.iter().zip(&mut self.buffers) {
+        for (batch, buf) in batches.iter().zip(&mut buffers) {
             records.push(batch.records(buf)?);
         }
         // A batch may start before the position, if we continue in the middle of it.
@@ -401,30 +406,19 @@ impl Task {
             load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
             waited += before.elapsed();
         }
-        for r in records.into_iter().flatten().skip(skip).take(count) {
-            let (r, output) = (r?, &mut self.output);
-            if careful {
-                while !self.processor.try_process(source, &r, output, false)? {
-                    let before = Instant::now();
-                    load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
-                    waited += before.elapsed();
-                }
-            } else {
-                self.processor.process(source, &r, output)?;
-            }
-            #[cfg(feature = "simulation")]
-            if let Some(observe) = &self.cx.world.observe_time {
-                for (i, s) in self.sources.iter().enumerate() {
-                    let pos = if i == source { r.offset } else { s.position };
-                    observe(&s.topic, self.id.partition, pos, output.slice.time);
-                }
-            }
-        }
+        let records = records.into_iter().flatten().skip(skip).take(count);
+        waited += if self.processor.has_ticks() {
+            self.records::<true>(source, records, careful).await?
+        } else {
+            self.records::<false>(source, records, careful).await?
+        };
+        self.buffers = buffers;
         self.clock.finish(source, self.output.slice);
         self.cx.world.work(count).await;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
+        let before = self.clock.now;
         self.clock.reached(source, self.sources[source].position);
-        self.observe();
+        waited += self.idle_advance(before).await?;
         self.slice = next_slice(self.slice, count, started.elapsed().saturating_sub(waited));
         self.rest = next.map(|_| (source, fetched));
         // Transaction markers alone are no reason for a checkpoint. In a chain of sub-topologies they
@@ -438,6 +432,89 @@ impl Task {
         Ok(())
     }
 
+    async fn idle_advance(&mut self, before: i64) -> Result<Duration> {
+        self.observe();
+        if self.clock.now == before {
+            return Ok(Duration::ZERO);
+        }
+        #[cfg(feature = "simulation")]
+        if self.cx.world.observe_checkpoint.is_some() {
+            self.advances.push((self.clock.now, None));
+        }
+        if !self.processor.has_ticks() || self.cx.world.has(Bug::ForgetIdleTick) {
+            return Ok(Duration::ZERO);
+        }
+        self.output.slice.time = self.clock.now;
+        self.ticks(before).await
+    }
+
+    async fn ticks(&mut self, before: i64) -> Result<Duration> {
+        let mut start = 0;
+        let mut waited = Duration::ZERO;
+        while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
+            let partitions = self.cx.partitions[&self.sources[0].topic];
+            // A tick can introduce a non-prefetched key even when there are no maps.
+            for s in self.processor.stores() {
+                s.set_complete(self.complete);
+            }
+            loop {
+                if let Some(changed) = self.processor.try_tick(i, partitions, &mut self.output)? {
+                    self.progressed |= changed;
+                    self.cx.stats.ticks.fetch_add(1, Relaxed);
+                    break;
+                }
+                let at = Instant::now();
+                load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                waited += at.elapsed();
+            }
+            start = i + 1;
+        }
+        Ok(waited)
+    }
+
+    /// Select once per slice. The usual loop does not check schedules or decode twice.
+    async fn records<'a, const TICKS: bool>(
+        &mut self,
+        source: usize,
+        records: impl Iterator<Item = kafka_client::Result<kafka_client::records::Record<'a>>>,
+        careful: bool,
+    ) -> Result<Duration> {
+        let mut waited = Duration::ZERO;
+        for r in records {
+            let r = r?;
+            if TICKS {
+                let before = self.output.slice.time;
+                self.processor.advance_record(source, &r, &mut self.output);
+                if before != self.output.slice.time {
+                    waited += self.ticks(before).await?;
+                }
+            }
+            let output = &mut self.output;
+            if careful {
+                while !self.processor.try_process(source, &r, output, false)? {
+                    let before = Instant::now();
+                    load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                    waited += before.elapsed();
+                }
+            } else {
+                self.processor.process(source, &r, output)?;
+            }
+            #[cfg(feature = "simulation")]
+            if self.cx.world.observe_checkpoint.is_some() {
+                self.advances
+                    .push((output.slice.time, r.key.map(<[u8]>::to_vec)));
+            }
+            #[cfg(feature = "simulation")]
+            if let Some(observe) = &self.cx.world.observe_time {
+                for (i, s) in self.sources.iter().enumerate() {
+                    let pos = if i == source { r.offset } else { s.position };
+                    observe(&s.topic, self.id.partition, pos, output.slice.time);
+                }
+            }
+        }
+        Ok(waited)
+    }
+
     fn observe(&self) {
         #[cfg(feature = "simulation")]
         if let Some(observe) = &self.cx.world.observe_time {
@@ -447,7 +524,19 @@ impl Task {
         }
     }
 
-    fn offsets(&self) -> Offsets {
+    fn offsets(&mut self) -> Offsets {
+        #[cfg(feature = "simulation")]
+        if let Some(observe) = &self.cx.world.observe_checkpoint {
+            observe(
+                self.producer
+                    .as_ref()
+                    .expect("no checkpoint pending")
+                    .identity(),
+                self.id.partition,
+                &self.sources[0].topic,
+                std::mem::take(&mut self.advances),
+            );
+        }
         let time = self.clock.now;
         let positions = self
             .sources
@@ -471,6 +560,10 @@ impl Task {
 
     /// The same checkpoint number: no changes need a redo record (T-5).
     fn commit_time(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            !self.progressed,
+            "cannot commit time alone after processing or a tick effect"
+        );
         let offsets = self.offsets();
         let mut producer = self.producer.take().context("checkpoint already running")?;
         self.last_commit = Instant::now();
@@ -486,7 +579,6 @@ impl Task {
         let started = Instant::now();
         self.processor.before_checkpoint(&mut self.output)?;
         self.epoch += 1;
-        self.progressed = false;
         let epoch = self.epoch;
         let mut changes = Changes::default();
         for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
@@ -536,6 +628,9 @@ impl Task {
         let mut producer = self.producer.take().context("checkpoint already running")?;
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
+        // The snapshot includes every tick up to this point. Later effects belong to the next
+        // snapshot, even while this one is in flight. Any failure discards the entire task.
+        self.progressed = false;
         // Processing continues in the meantime.
         self.checkpoint = Some(self.cx.io.spawn(async move {
             let dispatch = || -> Result<()> {

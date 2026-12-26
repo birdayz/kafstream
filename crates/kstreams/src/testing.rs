@@ -166,6 +166,19 @@ struct Sub {
     delivered: HashMap<String, Vec<Pending>>,
 }
 
+impl Sub {
+    fn ticks(&mut self, before: i64) {
+        let mut start = 0;
+        while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
+            self.processor
+                .try_tick(i, 1, &mut self.output)
+                .unwrap_or_else(|e| panic!("{e:#}"))
+                .expect("everything is in memory");
+            start = i + 1;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Raw {
     key: Option<Vec<u8>>,
@@ -356,7 +369,8 @@ impl TestDriver {
     fn process(&mut self, checkpoint: bool, outside: i64) {
         let mut written = HashMap::new();
         for sub in &mut self.subs {
-            for (source, (topic, done)) in sub.sources.iter_mut().enumerate() {
+            for source in 0..sub.sources.len() {
+                let (topic, done) = &sub.sources[source];
                 let records = self.topics.get(topic).map_or(&[][..], |t| t);
                 sub.output.slice = sub.clock.slice(source, self.now.as_millis());
                 for (offset, raw) in records.iter().enumerate().skip(*done) {
@@ -367,6 +381,12 @@ impl TestDriver {
                         value: raw.value.as_deref(),
                         headers: raw.headers.as_ref(),
                     };
+                    if sub.processor.has_ticks() {
+                        let before = sub.output.slice.time;
+                        sub.processor
+                            .advance_record(source, &record, &mut sub.output);
+                        sub.ticks(before);
+                    }
                     let p = &mut sub.processor;
                     let prefetched = p.prefetch(source, &record);
                     // Everything is in memory, so other keys do not exist.
@@ -376,14 +396,17 @@ impl TestDriver {
                     done.unwrap_or_else(|e| panic!("{e:#}"));
                 }
                 sub.clock.finish(source, sub.output.slice);
-                *done = records.len();
-                if checkpoint {
+                sub.sources[source].1 = records.len();
+            }
+            if checkpoint {
+                let before = sub.clock.now;
+                for (source, (topic, done)) in sub.sources.iter().enumerate() {
                     let end = *done as i64;
                     let time = written.get(topic.as_str()).copied().unwrap_or(outside);
                     sub.clock.offer(source, end, Mark { end, time });
                 }
-            }
-            if checkpoint {
+                sub.output.slice.time = sub.clock.now;
+                sub.ticks(before);
                 for sink in &sub.sinks {
                     let t = written.entry(sink.as_str()).or_insert(sub.clock.now);
                     *t = (*t).min(sub.clock.now);

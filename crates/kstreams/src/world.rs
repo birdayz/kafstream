@@ -15,6 +15,11 @@ use crate::output::BATCH_BYTES;
 #[cfg(feature = "simulation")]
 type Observer = Arc<dyn Fn(&str, i32, i64, i64) + Send + Sync>;
 
+#[cfg(feature = "simulation")]
+pub(crate) type Advances = Vec<(i64, Option<Vec<u8>>)>;
+#[cfg(feature = "simulation")]
+type CheckpointObserver = Arc<dyn Fn((i64, i16), i32, &str, Advances) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct World {
     pub(crate) network: Arc<dyn Network>,
@@ -24,6 +29,8 @@ pub struct World {
     bug: Option<Bug>,
     #[cfg(feature = "simulation")]
     pub(crate) observe_time: Option<Observer>,
+    #[cfg(feature = "simulation")]
+    pub(crate) observe_checkpoint: Option<CheckpointObserver>,
     /// How long the functions of the user take for each record. Simulated time stands still while code runs.
     slow: Duration,
     /// See `Output`.
@@ -52,6 +59,8 @@ pub enum Bug {
     EndFirst,
     /// Uses the clock when the answer arrives instead of when the question was sent.
     OwnClock,
+    /// Time advances without input but no tick runs.
+    ForgetIdleTick,
 }
 
 impl World {
@@ -62,6 +71,8 @@ impl World {
             seeds: None,
             #[cfg(feature = "simulation")]
             observe_time: None,
+            #[cfg(feature = "simulation")]
+            observe_checkpoint: None,
             bug: None,
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
@@ -77,6 +88,8 @@ impl World {
             clock,
             seeds: Some(Arc::new(AtomicU64::new(seed))),
             observe_time: None,
+            #[cfg(feature = "simulation")]
+            observe_checkpoint: None,
             bug: None,
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
@@ -88,6 +101,13 @@ impl World {
     #[cfg(feature = "simulation")]
     pub fn with_time_observer(mut self, observe: Observer) -> Self {
         self.observe_time = Some(observe);
+        self
+    }
+
+    /// Associates the advances since the last snapshot with this transaction.
+    #[cfg(feature = "simulation")]
+    pub fn with_checkpoint_observer(mut self, observe: CheckpointObserver) -> Self {
+        self.observe_checkpoint = Some(observe);
         self
     }
 

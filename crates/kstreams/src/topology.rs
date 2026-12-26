@@ -15,6 +15,7 @@ use crate::output::Output;
 use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
 use crate::stream::Stream;
+use crate::tick::Tick;
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SinkRecord, Store, Topic, Value, ValueSchema,
 };
@@ -54,6 +55,7 @@ impl OnError {
 #[derive(Default)]
 struct Build {
     sources: Vec<SourceDef>,
+    ticks: Vec<Option<(usize, Tick)>>,
     stores: Vec<StoreDef>,
     sinks: Vec<SinkDef>,
     external: Vec<(usize, Binding, &'static Location<'static>)>,
@@ -70,6 +72,7 @@ struct SourceDef {
     /// Another source that has to be in the same task, or this one.
     same_as: usize,
     roots: Vec<Root>,
+    times: Vec<graph::ReadTime>,
     timestamp_by: Option<&'static Location<'static>>,
     /// For topics that are created by `key_by`.
     at: Option<&'static Location<'static>>,
@@ -110,8 +113,25 @@ impl Topology {
         stream
     }
 
-    pub(crate) fn timestamp_by(&self, source: usize, at: &'static Location<'static>) {
+    pub(crate) fn tick_order(&self) -> usize {
         let mut b = self.build.borrow_mut();
+        let i = b.ticks.len();
+        b.ticks.push(None);
+        i
+    }
+
+    pub(crate) fn tick(&self, i: usize, source: usize, tick: Tick) {
+        self.build.borrow_mut().ticks[i] = Some((source, tick));
+    }
+
+    pub(crate) fn timestamp_by(
+        &self,
+        source: usize,
+        at: &'static Location<'static>,
+        read: graph::ReadTime,
+    ) {
+        let mut b = self.build.borrow_mut();
+        b.sources[source].times.push(read);
         if let Some(other) = b.sources[source].timestamp_by.replace(at) {
             b.problems
                 .push(format!("two uses of timestamp_by: {other} and {at}"));
@@ -136,6 +156,10 @@ impl Topology {
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, vec![source], move |next: Consumer<V>| {
             let s = &mut self.build.borrow_mut().sources[source];
+            if s.timestamp_by.is_none() {
+                s.times
+                    .push(Arc::new(|bytes, time| V::read(bytes).ok().map(|_| time)));
+            }
             s.roots.push(graph::root(
                 s.topic.as_str().into(),
                 s.timestamp_by.is_some(),
@@ -292,6 +316,7 @@ impl Build {
             topic,
             same_as: self.sources.len(),
             roots: Vec::new(),
+            times: Vec::new(),
             timestamp_by: None,
             at,
         });
@@ -380,11 +405,19 @@ impl Build {
             }
         }
         let parts = Parts {
+            ticks: self
+                .ticks
+                .iter()
+                .flatten()
+                .filter(|(s, _)| member(self, *s))
+                .map(|(_, tick)| tick.clone())
+                .collect(),
             sources: sources
                 .iter()
                 .map(|&s| SourcePart {
                     topic: self.sources[s].topic.clone(),
                     roots: std::mem::take(&mut self.sources[s].roots),
+                    times: std::mem::take(&mut self.sources[s].times),
                     stores: (stores.iter())
                         .filter(|i| self.stores[**i].sources.contains(&s))
                         .map(|i| store_at[*i])
@@ -478,6 +511,30 @@ pub trait TaskProcessor: Send {
         _look_ahead: bool,
     ) -> Result<bool> {
         self.process(source, record, output).map(|()| true)
+    }
+
+    #[doc(hidden)]
+    fn has_ticks(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn advance_record(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &mut Output) {}
+
+    #[doc(hidden)]
+    fn due(&self, _start: usize, _before: i64, _now: i64) -> Option<usize> {
+        None
+    }
+
+    /// None means missing state. Otherwise, whether a normal checkpoint is needed.
+    #[doc(hidden)]
+    fn try_tick(
+        &mut self,
+        _i: usize,
+        _partitions: i32,
+        _output: &mut Output,
+    ) -> Result<Option<bool>> {
+        unreachable!()
     }
 
     /// Back to the first record of the chunk, after looking ahead.

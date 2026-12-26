@@ -17,6 +17,10 @@ use crate::{Result, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot(u32);
 
+impl Slot {
+    pub(crate) const UNUSED: Slot = Slot(u32::MAX);
+}
+
 /// Short keys are stored inline, which saves a cache miss per lookup.
 type ShortKey = SmallVec<[u8; 16]>;
 
@@ -317,6 +321,10 @@ fn not_loaded() -> crate::Error {
 pub trait StateStore: Any + Send {
     /// Makes sure that the key is loaded before processing starts.
     fn want(&mut self, key: &[u8]) -> Slot;
+    #[doc(hidden)]
+    fn tick_slot(&mut self, key: &[u8]) -> Slot;
+    #[doc(hidden)]
+    fn dirty(&self) -> bool;
     fn set_capacity(&mut self, entries: usize);
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
@@ -351,6 +359,20 @@ pub trait StateStore: Any + Send {
 }
 
 impl<V: Value> StateStore for Cache<V> {
+    fn dirty(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    fn tick_slot(&mut self, key: &[u8]) -> Slot {
+        // Unlike a prefetched record, a tick can introduce a key in the middle of a call.
+        // Record a miss first. The tentative slot is rolled back before loading that key.
+        let _ = self.read(key);
+        let n = self.wanted.len();
+        let slot = self.want(key);
+        self.wanted.truncate(n);
+        slot
+    }
+
     #[inline]
     fn want(&mut self, key: &[u8]) -> Slot {
         Cache::want(self, key)

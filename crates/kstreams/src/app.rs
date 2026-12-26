@@ -575,6 +575,7 @@ pub struct Stats {
     pub(crate) restarts: AtomicU64,
     pub(crate) sink_backlog_bytes: AtomicU64,
     pub(crate) times: Mutex<BTreeMap<TaskId, Timestamp>>,
+    pub(crate) ticks: AtomicU64,
     /// Until the changes of a checkpoint are durable.
     pub stage: Histogram,
     /// Until the checkpoint is committed in Kafka.
@@ -585,6 +586,8 @@ pub struct Stats {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatsSnapshot {
+    /// Successful calls to on_tick, including no-ops. Not a commit count.
+    pub ticks: u64,
     pub input: u64,
     pub output: u64,
     pub processing: Duration,
@@ -618,6 +621,7 @@ impl Stats {
     pub fn snapshot(&self) -> StatsSnapshot {
         StatsSnapshot {
             input: self.input.load(Relaxed),
+            ticks: self.ticks.load(Relaxed),
             output: self.output.load(Relaxed),
             processing: Duration::from_nanos(self.processing_nanos.load(Relaxed)),
             changed_keys: self.changed_keys.load(Relaxed),

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 use std::panic::Location;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
@@ -85,6 +86,21 @@ pub trait Processor: Send + Sync + 'static {
     type Out: 'static;
     type State: Stores;
 
+    /// Call `on_tick` on crossing a multiple of this event-time interval (whole milliseconds).
+    fn tick_every(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Called once per jump before the triggering record, also when a quiet task advances.
+    /// Like `process`, this may be retried and must have no outside effects.
+    fn on_tick(
+        &self,
+        _state: &mut PartitionOf<Self::State>,
+        _cx: &mut TickContext<'_, Self::Key, Self::Out>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn process(
         &self,
         state: &mut Self::State,
@@ -118,12 +134,46 @@ pub trait Processor: Send + Sync + 'static {
 /// If you forget it, the application does not start and says so. `#[store(new)]` tells it that a field really is
 /// new.
 pub trait Stores: Sized + 'static {
+    /// Only the fields marked `#[store(per_partition)]`.
+    type Partition;
+    #[doc(hidden)]
+    fn take_partition(from: &mut Access<'_, '_>) -> Self::Partition;
+    #[doc(hidden)]
+    fn return_partition(state: Self::Partition, to: &mut Access<'_, '_>);
     #[doc(hidden)]
     fn declare<K: Key>(to: &mut Declare<'_>);
     #[doc(hidden)]
     fn take(from: &mut Access<'_, '_>) -> Self;
     #[doc(hidden)]
     fn give_back(self, to: &mut Access<'_, '_>);
+}
+
+/// The same shared stores as in `process`, without state belonging to a particular key.
+///
+/// ```compile_fail
+/// use kstreams::{Stores, State, PartitionOf};
+/// #[derive(Stores)]
+/// struct Scores { own: State<u64>, #[store(per_partition)] total: State<u64> }
+/// fn tick(s: &mut PartitionOf<Scores>) { s.own.take(); }
+/// ```
+pub type PartitionOf<S> = <S as Stores>::Partition;
+
+/// The time of a tick and its output. There is no current key.
+pub struct TickContext<'a, K, V> {
+    pub(crate) time: crate::Timestamp,
+    pub(crate) send: &'a mut dyn FnMut(K, V),
+}
+
+impl<K, V> TickContext<'_, K, V> {
+    /// The new task time, not the last multiple crossed.
+    pub fn time(&self) -> crate::Timestamp {
+        self.time
+    }
+
+    /// Forwards a value at the new time, without headers. A key outside this partition fails the task.
+    pub fn send(&mut self, key: K, value: V) {
+        (self.send)(key, value);
+    }
 }
 
 /// Many entries for each key, in the order of their own keys `K`. They are loaded one by one when they are needed, so
@@ -289,6 +339,11 @@ pub struct Access<'a, 'c> {
 impl<'a, 'c> Access<'a, 'c> {
     pub(crate) fn new(cx: &'a mut Cx<'c>, stores: &'a [usize], key: &'a [u8]) -> Self {
         Access { cx, stores, key }
+    }
+
+    /// Fields of the partition retain their original store indices.
+    pub fn at(&mut self, i: usize) -> Access<'_, 'c> {
+        Access::new(self.cx, &self.stores[i..], self.key)
     }
 
     fn next(&mut self) -> usize {

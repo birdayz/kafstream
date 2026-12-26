@@ -160,13 +160,17 @@ fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         None => snake_case(name),
     };
     let mut declared = Vec::new();
-    for f in fields {
+    let mut shared = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
         let ty = &f.ty;
         let StoreAttributes {
             name,
             per_partition,
             new,
         } = StoreAttributes::parse(&f.attrs, true)?;
+        if per_partition {
+            shared.push((i, f));
+        }
         let full_name = name.is_some();
         let name = match (name, &f.ident) {
             (Some(name), _) => name.value(),
@@ -187,9 +191,40 @@ fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     }
     let idents: Vec<_> = fields.iter().map(|f| &f.ident).collect();
     let (generics, ty_generics, clause) = input.generics.split_for_impl();
+    // A private projection per derive. Its parameters are actual field types, not the generics
+    // of the original struct (some may only occur in keyed fields).
+    let mut projection = quote!();
+    let partition = if shared.is_empty() {
+        quote! {
+            type Partition = ();
+            fn take_partition(_: &mut ::kstreams::__derive::Access<'_, '_>) {}
+            fn return_partition(_: (), _: &mut ::kstreams::__derive::Access<'_, '_>) {}
+        }
+    } else {
+        let vars: Vec<_> = shared.iter().map(|(i, _)| format_ident!("F{i}")).collect();
+        let vis = shared.iter().map(|(_, f)| &f.vis);
+        let fields: Vec<_> = shared.iter().map(|(_, f)| &f.ident).collect();
+        let types = shared.iter().map(|(_, f)| &f.ty);
+        let indices: Vec<_> = shared.iter().map(|(i, _)| i).collect();
+        projection = quote! {
+            pub struct __Partition<#(#vars),*> { #(#vis #fields: #vars,)* }
+        };
+        quote! {
+            type Partition = __Partition<#(#types),*>;
+            fn take_partition(from: &mut ::kstreams::__derive::Access<'_, '_>) -> Self::Partition {
+                __Partition { #(#fields: ::kstreams::__derive::Field::take(&mut from.at(#indices)),)* }
+            }
+            fn return_partition(state: Self::Partition, to: &mut ::kstreams::__derive::Access<'_, '_>) {
+                #(::kstreams::__derive::Field::give_back(state.#fields, &mut to.at(#indices));)*
+            }
+        }
+    };
     Ok(quote! {
+      const _: () = {
+        #projection
         #[automatically_derived]
         impl #generics ::kstreams::Stores for #name #ty_generics #clause {
+            #partition
             fn declare<__K: ::kstreams::Key>(to: &mut ::kstreams::__derive::Declare<'_>) {
                 to.name(#prefix);
                 #(#declared)*
@@ -201,6 +236,7 @@ fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #(::kstreams::__derive::Field::give_back(self.#idents, to);)*
             }
         }
+      };
     })
 }
 

@@ -53,6 +53,12 @@ pub struct Producer {
 }
 
 impl Producer {
+    /// Associates simulation observations with the coordinator's decision, even on a lost reply.
+    #[doc(hidden)]
+    pub fn identity(&self) -> (i64, i16) {
+        (self.producer_id, self.epoch)
+    }
+
     pub async fn idempotent(client: Client, codec: KafkaCompression) -> Result<Self> {
         let req = InitProducerIdRequest::default()
             // The default is an empty ID, not none.

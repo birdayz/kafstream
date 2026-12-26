@@ -188,7 +188,10 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// Takes event time from the value instead of Kafka. Use once, directly after reading an
     /// outside topic, before cloning the stream. The timestamp travels with the record.
     #[track_caller]
-    pub fn timestamp_by(self, f: impl Fn(&V) -> Timestamp + Send + Sync + 'static) -> Self {
+    pub fn timestamp_by(self, f: impl Fn(&V) -> Timestamp + Send + Sync + 'static) -> Self
+    where
+        V: Value,
+    {
         let at = Location::caller();
         let topology = self.topology;
         let source = self.roots[0];
@@ -198,7 +201,13 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             ));
         }
         self.then(move |next| {
-            topology.timestamp_by(source, at);
+            let f = Arc::new(f);
+            let read = f.clone();
+            topology.timestamp_by(
+                source,
+                at,
+                Arc::new(move |bytes, _| V::read(bytes).ok().map(|v| read(&v).as_millis())),
+            );
             Arc::new(move |cx, mut item| {
                 item.timestamp = cx.timestamp_by(|| f(&item.value).as_millis());
                 next(cx, item)
@@ -596,7 +605,17 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         P: Processor<Key = K, In = V>,
     {
         let stores = Declare::stores::<K, P::State>(self.topology, &self.roots, name, at);
+        let (topology, source) = (self.topology, self.roots[0]);
+        let schedule = crate::tick::Schedule::new(topology, &processor, name, at);
+        let processor = Arc::new(processor);
         self.then(move |next| {
+            if let Some(schedule) = schedule {
+                topology.tick(
+                    schedule.order,
+                    source,
+                    schedule.bind(processor.clone(), stores.clone(), next.clone()),
+                );
+            }
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
                 rest.require_key()?;
