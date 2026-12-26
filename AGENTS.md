@@ -14,4 +14,8 @@
   `.bruh/review/dst.md`; read it before you write code that waits for something.
 - `python3 dev/check-spec.py` and `cd proofs && lake build` have to pass.
 - Changes of the processing path need `dev/bench.sh` before and after (rule P-1).
+- **The core knows no destination.** Everything about Iceberg, Postgres or any other system stays in its own crate,
+  which uses only the public sink API. If a connector needs more than that, stop and discuss it with the user
+  first. It has to become something general that makes sense for any sink, not a special case or a way around the
+  API.
 - Read the principles at the start of [02 API](docs/spec/02-api.md).
