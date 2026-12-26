@@ -113,7 +113,7 @@ db = duckdb.connect()
 db.execute('INSTALL iceberg; LOAD iceberg; INSTALL httpfs; LOAD httpfs')
 db.execute("ATTACH 'dev' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:18181/catalog', AUTHORIZATION_TYPE 'none')")
 table = sys.argv[1]
-count = lambda: db.sql(f'SELECT count(*) FROM lake.{table}').fetchone()[0]
+count = lambda: db.sql(f'SELECT count(*) FROM lake.{table}').fetchall()[0][0]
 before = count()
 columns = '_key, _task, _checkpoint, _row, _timestamp, orders, amount_cents, largest_cents, last_order_ms, last_item'
 kept = db.sql(f"SELECT {columns} FROM lake.{table} WHERE _key >= 'c00000100' ORDER BY _key").fetchall()
