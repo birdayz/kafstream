@@ -228,6 +228,19 @@ impl<K: Key, V: Value + prost::Name> ExactlyOnceSink for IcebergSink<K, V> {
     }
 }
 
+/// The deadline is for one request, never a sequence of files (O-33).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn request<T, E: Into<anyhow::Error>>(
+    what: &'static str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T> {
+    tokio::time::timeout(REQUEST_TIMEOUT, call)
+        .await
+        .context(what)?
+        .map_err(Into::into)
+}
+
 /// For names that nobody has used before.
 fn unique() -> Uuid {
     match cfg!(feature = "simulation") {

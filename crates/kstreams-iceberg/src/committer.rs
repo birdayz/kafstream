@@ -20,11 +20,10 @@ use tokio::time::Instant;
 use crate::catalog::Catalog;
 use crate::commit::{Change, Content, Snapshots, new_snapshot_id};
 use crate::files::{close, write};
+use crate::request;
 
 const PREFIX: &str = "kstreams.";
 const MAX_TRIES: u32 = 6;
-// The engine drops a writer call on timeout, not the shared committer.
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where a table is, and what it has to look like.
 #[derive(Clone)]
@@ -157,6 +156,7 @@ impl Drop for Ticket {
 /// The connection of the writers to the committer. It ends when all of them are gone.
 pub(crate) struct Handle {
     pub property: String,
+    pub rebuilds: tokio::sync::Semaphore,
     send: mpsc::UnboundedSender<Message>,
     gate: watch::Receiver<Gate>,
     /// Last loaded, possibly *before* our last commit. Supplies credentials and locations;
@@ -187,6 +187,7 @@ impl Handle {
         tokio::spawn(committer.run(receive));
         Handle {
             property,
+            rebuilds: tokio::sync::Semaphore::new(2),
             send,
             gate: gate_,
             table: table_,
@@ -284,14 +285,7 @@ impl Committer {
                 let due = started + self.target.freshness;
                 self.gate.send_replace(Gate { due, busy: true });
                 let mut group = group;
-                if tokio::time::timeout(TIMEOUT, self.commit(&mut group))
-                    .await
-                    .is_err()
-                {
-                    for (_, reply) in group {
-                        let _ = reply.send(Err(anyhow!("commit timed out")));
-                    }
-                }
+                self.commit(&mut group).await;
                 self.gate.send_replace(Gate { due, busy: false });
             }
         }
@@ -303,18 +297,12 @@ impl Committer {
             Message::Commit(waiting) => return Some(waiting),
             Message::Find(task, since, reply) => {
                 if !reply.is_closed() {
-                    let result = tokio::time::timeout(TIMEOUT, self.find(&task, since)).await;
-                    let _ = reply.send(result.context("loading the table timed out").flatten());
+                    let _ = reply.send(self.find(&task, since).await);
                 }
             }
             Message::Deleted(merge, reply) => {
                 if !reply.is_closed() {
-                    let result = tokio::time::timeout(TIMEOUT, self.deleted(merge)).await;
-                    let _ = reply.send(
-                        result
-                            .context("loading deletion vectors timed out")
-                            .flatten(),
-                    );
+                    let _ = reply.send(self.deleted(merge).await);
                 }
             }
         }
@@ -377,11 +365,15 @@ impl Committer {
                 true => FormatVersion::V3,
                 false => FormatVersion::V2,
             };
-            catalog.create(name, schema.clone(), version).await?;
+            request(
+                "creating the table timed out",
+                catalog.create(name, schema.clone(), version),
+            )
+            .await?;
             self.exists = true;
         }
         let now = Instant::now();
-        let table = catalog.load(name).await?;
+        let table = request("loading the table timed out", catalog.load(name)).await?;
         let metadata = table.metadata();
         ensure!(
             metadata.default_partition_spec().is_unpartitioned(),
@@ -460,6 +452,14 @@ impl Committer {
             match self.try_commit(group, &mut written).await {
                 Ok(()) => return,
                 Err(e) => {
+                    // A slow group keeps going across caller timeouts and conflicts. A
+                    // hung request, though, need not be retried for a caller who has gone.
+                    if e.is::<tokio::time::error::Elapsed>() {
+                        group.retain(|(_, reply)| !reply.is_closed());
+                        if group.is_empty() {
+                            return;
+                        }
+                    }
                     tries += 1;
                     let table = &self.target.table;
                     if tries == MAX_TRIES {
@@ -519,9 +519,6 @@ impl Committer {
         // Keep one request per task. If two owners raced, the later request gets a turn.
         let mut tasks = HashSet::new();
         for (r, reply) in std::mem::take(group).into_iter().rev() {
-            if reply.is_closed() {
-                continue;
-            }
             let at = progress.tasks.get(&r.task).cloned().unwrap_or_default();
             let answer = if at.attempt == r.attempt {
                 Ok(Outcome::Applied)
@@ -604,10 +601,11 @@ impl Committer {
         let name = &self.target.table;
         // Even a lost response may have advanced the table. The next find must reload.
         self.loaded = None;
-        self.target
-            .catalog
-            .commit(name, requirements, updates)
-            .await?;
+        request(
+            "catalog commit timed out",
+            self.target.catalog.commit(name, requirements, updates),
+        )
+        .await?;
         tracing::debug!(
             "{name}: committed {} tasks with {files} files, {removed} files merged",
             group.len()

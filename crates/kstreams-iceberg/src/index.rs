@@ -167,7 +167,7 @@ impl Index {
     }
 
     /// Makes the index fit to the table.
-    pub async fn follow(&mut self, found: &Found) -> Result<()> {
+    pub async fn follow(&mut self, found: &Found, rebuilds: &tokio::sync::Semaphore) -> Result<()> {
         let (at, base) = (&found.position, found.base);
         let mut state = match self.storage.get(STATE).await? {
             None => None,
@@ -192,7 +192,10 @@ impl Index {
         let fits = |s: &State| s.attempt == at.attempt && s.base == base;
         let state = match state.filter(fits) {
             Some(state) => state,
-            None => self.rebuild(found).await?,
+            None => {
+                let _permit = rebuilds.acquire().await?;
+                self.rebuild(found).await?
+            }
         };
         if self.state.as_ref() != Some(&state) {
             self.load(state).await?;
@@ -391,12 +394,22 @@ impl Index {
                 if let Some(new) = deleted.get(&file.path) {
                     gone |= new;
                 }
-                for batch in live_rows(table, &file, &gone, rows).await? {
-                    let batch = batch?;
-                    let names = column(&batch, "_key")?.as_string::<i32>();
-                    let names = names.iter().flatten();
-                    keys.extend(names.map(|k| Bytes::copy_from_slice(k.as_bytes())));
-                    write(&mut writer, table, batch).await?;
+                if gone.len() != file.rows {
+                    let mut row = 0;
+                    let mut batches = read(table, &file.path, file.bytes, None).await?;
+                    while let Some(batch) = batches.try_next().await? {
+                        let batch = live_rows(batch, &mut row, &gone, rows)?;
+                        let names = column(&batch, "_key")?.as_string::<i32>();
+                        let names = names.iter().flatten();
+                        keys.extend(names.map(|k| Bytes::copy_from_slice(k.as_bytes())));
+                        write(&mut writer, table, batch).await?;
+                    }
+                    ensure!(
+                        row == file.rows,
+                        "{} has {row} rows, not {}",
+                        file.path,
+                        file.rows
+                    );
                 }
                 removed.insert(file.path, gone.len());
             }
@@ -475,7 +488,7 @@ impl Index {
         let mut snapshots = Snapshots::default();
         let content = snapshots.content(table).await?;
         // Checkpoint and row, and where it is.
-        let mut newest: HashMap<Bytes, ((i64, i64), Location)> = HashMap::new();
+        let mut newest: BTreeMap<Bytes, ((i64, i64), Location)> = BTreeMap::new();
         let mut surplus = Vec::new();
         let mut files = Vec::new();
         let mut data: Vec<_> = content.data.values().collect();
@@ -490,8 +503,9 @@ impl Index {
             file.deleted = deleted.len();
             let (mut row, mut own) = (0, 0);
             let columns = ["_key", "_partition", "_checkpoint", "_row"];
-            for batch in read(table, f.file_path(), Some(&columns)).await? {
-                let batch = batch?;
+            let mut batches =
+                read(table, f.file_path(), f.file_size_in_bytes(), Some(&columns)).await?;
+            while let Some(batch) = batches.try_next().await? {
                 let keys = column(&batch, "_key")?.as_string::<i32>();
                 let partitions = column(&batch, "_partition")?.as_primitive::<Int32Type>();
                 let checkpoints = column(&batch, "_checkpoint")?.as_primitive::<Int64Type>();
@@ -510,10 +524,10 @@ impl Index {
                     let new = ((checkpoints.value(i), rows.value(i)), place);
                     let key = Bytes::copy_from_slice(keys.value(i).as_bytes());
                     match newest.entry(key) {
-                        std::collections::hash_map::Entry::Vacant(e) => {
+                        std::collections::btree_map::Entry::Vacant(e) => {
                             e.insert(new);
                         }
-                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
                             let old = match e.get().0 >= new.0 {
                                 true => new,
                                 false => e.insert(new),
@@ -584,38 +598,25 @@ fn choose_files_to_merge(files: &BTreeMap<u32, File>) -> Vec<u32> {
         .collect()
 }
 
-/// The rows of a file that still exist.
-async fn live_rows(
-    table: &Table,
-    file: &File,
+/// The rows of a batch that still exist.
+fn live_rows(
+    batch: RecordBatch,
+    row: &mut u64,
     deleted: &RoaringTreemap,
     rows: &Rows,
-) -> Result<Vec<Result<RecordBatch>>> {
-    if deleted.len() == file.rows {
-        return Ok(Vec::new());
-    }
-    let mut row = 0;
-    let mut found = Vec::new();
-    for batch in read(table, &file.path, None).await? {
-        let batch = batch?;
-        let n = batch.num_rows() as u64;
-        let live: BooleanArray = (row..row + n).map(|r| Some(!deleted.contains(r))).collect();
-        row += n;
-        let batch = arrow_select::filter::filter_record_batch(&batch, &live)?;
-        // The reader does not have the field IDs, and may name the time zone differently.
-        let columns = batch.columns().iter().zip(rows.schema().fields());
-        let columns = columns
-            .map(|(c, f)| arrow_cast::cast(c, f.data_type()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        found.push(Ok(RecordBatch::try_new(rows.schema().clone(), columns)?));
-    }
-    ensure!(
-        row == file.rows,
-        "{} has {row} rows, not {}",
-        file.path,
-        file.rows
-    );
-    Ok(found)
+) -> Result<RecordBatch> {
+    let n = batch.num_rows() as u64;
+    let live: BooleanArray = (*row..*row + n)
+        .map(|r| Some(!deleted.contains(r)))
+        .collect();
+    *row += n;
+    let batch = arrow_select::filter::filter_record_batch(&batch, &live)?;
+    // The reader does not have the field IDs, and may name the time zone differently.
+    let columns = batch.columns().iter().zip(rows.schema().fields());
+    let columns = columns
+        .map(|(c, f)| arrow_cast::cast(c, f.data_type()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(rows.schema().clone(), columns)?)
 }
 
 /// Hands out the positions of rows that were written one after the other, maybe to several files: number of the file,

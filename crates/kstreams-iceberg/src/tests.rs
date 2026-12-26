@@ -344,6 +344,22 @@ async fn merging_small_files_keeps_the_order() -> Result<()> {
     Ok(())
 }
 
+struct Pending {
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+}
+
+thread_local! {
+    static MANIFEST_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+pub(crate) async fn delay_manifest() {
+    let delay = MANIFEST_DELAY.get();
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 /// The first commit can be held after the attempt was saved, or lose its answer.
 #[derive(Default)]
 struct Control {
@@ -354,6 +370,9 @@ struct Control {
     lose: AtomicBool,
     conflict: AtomicBool,
     hide_files: AtomicBool,
+    defer: AtomicBool,
+    reject: AtomicBool,
+    pending: std::sync::Mutex<Option<Pending>>,
 }
 
 #[async_trait]
@@ -386,6 +405,18 @@ impl Catalog for Control {
         requirements: Vec<TableRequirement>,
         updates: Vec<TableUpdate>,
     ) -> Result<()> {
+        let defer = self.defer.swap(false, SeqCst);
+        if defer || self.reject.swap(false, SeqCst) {
+            *self.pending.lock().unwrap() = Some(Pending {
+                requirements,
+                updates,
+            });
+            self.arrived.notify_one();
+            if defer {
+                futures::future::pending::<()>().await;
+            }
+            bail!("commit refused");
+        }
         if self.hold.swap(false, SeqCst) {
             self.arrived.notify_one();
             self.release.notified().await;
@@ -399,6 +430,175 @@ impl Catalog for Control {
         }
         Ok(())
     }
+}
+
+impl Control {
+    async fn commit_late(&self) -> Result<()> {
+        let pending = self.pending.lock().unwrap().take().unwrap();
+        let name = TableIdent::from_strs(NAME.split('.'))?;
+        self.catalog
+            .commit(&name, pending.requirements, pending.updates)
+            .await
+    }
+}
+
+/// The catalog keeps a request even though the writer stopped waiting for it.
+async fn defer(c: &Control, w: &mut Writer) -> Result<()> {
+    c.defer.store(true, SeqCst);
+    let first = [row("a", 1), row("b", 2)];
+    tokio::select! {
+        biased;
+        () = c.arrived.notified() => {},
+        x = w.write(0, 2, &first) => panic!("the commit should be held: {x:?}"),
+    }
+    assert_eq!(w.position().await?, 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn saved_until_the_table_passes_from() -> Result<()> {
+    let c = Arc::new(Control::default());
+    let sink = sink(c.clone(), true);
+    let task = task(0);
+    let owner = task.owner().await?;
+    let mut old = sink.open(owner.clone()).await?;
+    assert_eq!(old.position().await?, 0);
+    defer(&c, &mut old).await?;
+    let saved = owner.storage.scan(b"a").await?.next().await?.unwrap();
+    drop((owner, old));
+    for _ in 0..3 {
+        let owner = task.owner().await?;
+        let mut next = sink.open(owner.clone()).await?;
+        assert_eq!(next.position().await?, 0);
+        assert_eq!(
+            owner.storage.scan(b"a").await?.next().await?,
+            Some(saved.clone())
+        );
+    }
+    let mut winner = open(&sink, &task, 0).await?;
+    assert_eq!(winner.write(0, 1, &[row("a", 1)]).await?, Written::Applied);
+    assert!(c.commit_late().await.is_err());
+    let owner = task.owner().await?;
+    let mut next = sink.open(owner.clone()).await?;
+    assert_eq!(next.position().await?, 1);
+    assert!(owner.storage.scan(b"a").await?.next().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_commit_can_win_or_lose() -> Result<()> {
+    for late_wins in [false, true] {
+        let c = Arc::new(Control::default());
+        let sink = sink(c.clone(), true);
+        let mut w = open(&sink, &task(0), 0).await?;
+        defer(&c, &mut w).await?;
+        let retry = [row("a", 1)];
+        let at = if late_wins {
+            c.hold.store(true, SeqCst);
+            let (now, old) = tokio::join!(biased; w.write(0, 1, &retry), async {
+                c.arrived.notified().await;
+                let result = c.commit_late().await;
+                c.release.notify_one();
+                result
+            });
+            old?;
+            assert_eq!(now?, Written::Stale);
+            2
+        } else {
+            assert_eq!(w.write(0, 1, &retry).await?, Written::Applied);
+            assert!(c.commit_late().await.is_err());
+            1
+        };
+        c.hide_files.store(true, SeqCst);
+        assert_eq!(w.position().await?, at);
+        c.hide_files.store(false, SeqCst);
+        assert_eq!(w.position().await?, at);
+        assert_eq!(counts(&c.catalog).await?, (1, 1));
+        assert_eq!(
+            w.write(at, 3, &[row("a", 3), row("b", 0)]).await?,
+            Written::Applied
+        );
+        assert_eq!(items(&c.catalog).await?, [row("a", 3)]);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_commits_and_rebuilds_finish() -> Result<()> {
+    use tokio::time::{Instant, timeout};
+    for upsert in [false, true] {
+        let c = Arc::new(Control::default());
+        let seed = sink(c.clone(), upsert);
+        let mut expected = Vec::new();
+        for p in 0..31 {
+            let mut w = open(&seed, &task(p), 0).await?;
+            let item = row(&p.to_string(), p as i64 + 1);
+            assert_eq!(
+                w.write(0, 1, std::slice::from_ref(&item)).await?,
+                Written::Applied
+            );
+            expected.push(item);
+        }
+        let fresh = sink(c.clone(), upsert);
+        let limit = fresh.timeout();
+        let mut w = fresh.open(task(0).owner().await?).await?;
+        let start = Instant::now();
+        MANIFEST_DELAY.set(Duration::from_secs(20));
+        let at = if upsert {
+            1 // Lost index, 31 uncached manifests to rebuild it.
+        } else {
+            assert_eq!(w.position().await?, 1);
+            // Commit reads all 31 manifests, then the catalog rejects the first try.
+            let more = [row("again", 32)];
+            c.reject.store(true, SeqCst);
+            assert!(timeout(limit, w.write(1, 2, &more)).await.is_err());
+            expected.insert(1, more[0].clone());
+            2
+        };
+        let actual = timeout(12 * limit, async {
+            loop {
+                if let Ok(result) = timeout(limit, w.position()).await {
+                    return result;
+                }
+            }
+        })
+        .await??;
+        MANIFEST_DELAY.set(Duration::ZERO);
+        assert!(start.elapsed() >= 10 * limit);
+        assert_eq!(actual, at);
+        if upsert {
+            assert_eq!(w.write(1, 2, &[row("0", 32)]).await?, Written::Applied);
+            expected[0] = row("0", 32);
+        } else {
+            // Compare the manifests of the failed try with the files in the table.
+            let failed = c.pending.lock().unwrap().take().unwrap();
+            let current = table(&c.catalog).await?;
+            let mut snapshots = Snapshots::default();
+            let actual = snapshots.content(&current).await?;
+            let snapshot = failed
+                .updates
+                .into_iter()
+                .find_map(|u| match u {
+                    TableUpdate::AddSnapshot { snapshot } => Some(snapshot),
+                    _ => None,
+                })
+                .unwrap();
+            let list = current
+                .manifest_list_reader(&Arc::new(snapshot))
+                .load()
+                .await?;
+            let mut failed_paths = std::collections::BTreeSet::new();
+            for manifest in list.consume_entries() {
+                let file = current.manifest_reader().read(&manifest).await?;
+                for entry in file.entries() {
+                    failed_paths.insert(entry.data_file().file_path().to_string());
+                }
+            }
+            assert_eq!(failed_paths, actual.data.into_keys().collect());
+        }
+        assert_eq!(items(&c.catalog).await?, expected);
+    }
+    Ok(())
 }
 
 #[tokio::test]

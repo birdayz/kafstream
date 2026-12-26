@@ -9,6 +9,8 @@ use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat};
 use iceberg::table::Table;
 use roaring::RoaringTreemap;
 
+use crate::request;
+
 const MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
 /// Every Puffin file starts with these bytes, blobs follow without gaps.
 const PUFFIN_HEADER: usize = 4;
@@ -59,7 +61,11 @@ pub(crate) async fn write(
     let dir = table.metadata().location().trim_end_matches('/');
     let path = format!("{dir}/data/{}-deletes.puffin", crate::unique());
     let output = table.file_io().new_output(&path)?;
-    let mut puffin = PuffinWriter::new(&output, HashMap::new(), false).await?;
+    let mut puffin = request(
+        "opening a Puffin file timed out",
+        PuffinWriter::new(&output, HashMap::new(), false),
+    )
+    .await?;
     let mut at = PUFFIN_HEADER;
     let mut places = Vec::with_capacity(vectors.len());
     for (data_file, rows) in vectors {
@@ -79,9 +85,15 @@ pub(crate) async fn write(
             .data(data)
             .properties(properties)
             .build();
-        puffin.add(blob, CompressionCodec::None).await?;
+        request(
+            "writing a deletion vector timed out",
+            puffin.add(blob, CompressionCodec::None),
+        )
+        .await?;
     }
-    let size = puffin.close().await?.size;
+    let size = request("closing a Puffin file timed out", puffin.close())
+        .await?
+        .size;
     let entry = |((data_file, rows), (at, len)): (&(&str, RoaringTreemap), (usize, usize))| {
         DataFileBuilder::default()
             .content(DataContentType::PositionDeletes)
@@ -106,7 +118,11 @@ pub(crate) async fn read(table: &Table, entry: &DataFile) -> Result<RoaringTreem
         "{}: only deletion vectors are supported, no other delete files",
         entry.file_path()
     );
-    let file = table.file_io().new_input(entry.file_path())?.read().await?;
+    let file = request(
+        "reading a Puffin file timed out",
+        table.file_io().new_input(entry.file_path())?.read(),
+    )
+    .await?;
     let at = entry.content_offset().context("no offset")? as usize;
     let len = entry.content_size_in_bytes().context("no size")? as usize;
     decode(

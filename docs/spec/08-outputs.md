@@ -35,6 +35,7 @@ totals.changes().to_sink("history", lake.stream("shop.history", DESCRIPTORS)?); 
 **O-3** (done) Each row of a checkpoint is in the table once, and the rows of a task are in their order. How far
 each task is, is a property of the table and set in the same commit as the data. So the table itself knows what
 it has. Proven by `SharedSink.lean::exactly_once`.
+Checked by `tests.rs::exactly_once_in_both_modes`.
 
 **O-6** (done) Besides the fields of the value, a row has `_key`, `_timestamp`, the partition of the task as
 `_partition`, the last checkpoint of the write that brought the row as `_checkpoint`, and `_row`, its number in
@@ -75,6 +76,14 @@ and every snapshot makes queries slower to plan until it expires.
 **O-13** (building) If a table cannot be committed, its rows wait in the state of the tasks (O-23), and nothing
 is skipped. Other outputs go on until too much is waiting.
 
+**O-33** (done) A commit or a rebuild of the index may take many times as long as a call of the writer. A
+request to the catalog or storage can time out, not the whole job. A commit goes on even if the task stops
+waiting, and a retry of the group with the same rows uses the same data files. The next call of `position`
+continues a rebuild, then checks that the table is still at the same position and base. At most two tasks of a
+sink rebuild at once. They read only the four columns of the index.
+Checked by `tests.rs::a_late_commit_can_win_or_lose`, `tests.rs::slow_commits_and_rebuilds_finish` and
+`tests.rs::a_cancelled_write_cannot_block_the_committer`.
+
 *How:* iceberg-rust 0.11 can read deletion vectors but not commit them. So we write the manifests with the
 library, and send the commit to the REST catalog ourselves. Files of attempts that did not work stay in the
 storage, until the catalog or another program removes orphans. Not supported: partitioned tables, nested and
@@ -97,7 +106,7 @@ only forgotten when the table is past the number that it expects. Until then, an
 So what commits has always used the right index, and the index can always follow without reading the table.
 Proven by `SharedSink.lean::right_index`, `SharedSink.lean::index_follows`.
 `SharedSink.lean::hasty_loses_the_index` shows what happens if attempts are forgotten earlier.
-Checked by `tests.rs::saved_attempt_can_win_after_takeover`.
+Checked by `tests.rs::saved_attempt_can_win_after_takeover` and `tests.rs::saved_until_the_table_passes_from`.
 
 **O-12** (done) Tasks merge their own small files, and those with many deleted rows, as part of a commit with
 new data. A merge reads the deletion vectors at the attempt and base of the index. Before it commits, it checks

@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use arrow_array::RecordBatch;
+use futures::future::BoxFuture;
 use kstreams::bytes::BytesMut;
 use kstreams::{Key, SinkRecord, SinkTask, SinkWriter, Value, Written};
 
-use crate::committer::{Data, Handle, Outcome, Request, Shape, Ticket, shape};
+use crate::committer::{Data, Found, Handle, Outcome, Request, Shape, Ticket, shape};
 use crate::files::{BATCH_ROWS, close, write};
 use crate::index::Index;
 use crate::rows::{Origin, Rows};
@@ -25,6 +26,8 @@ pub struct IcebergWriter<K, V> {
     rows: Rows,
     /// If the table has one row per key.
     index: Option<Index>,
+    /// A cancelled position call leaves the index here. Dropping the writer stops it.
+    following: Option<BoxFuture<'static, (Index, Result<Found>)>>,
     checkpoint: Option<u64>,
     shape: Option<Shape>,
     /// The committer waits for us.
@@ -46,11 +49,42 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
             partition: task.id.partition,
             rows,
             index: cached_keys.map(|n| Index::new(task.storage, &task.id, n)),
+            following: None,
             ticket: None,
             checkpoint: None,
             shape: None,
             in_time: false,
             types: PhantomData,
+        }
+    }
+
+    async fn follow(&mut self) -> Result<Found> {
+        loop {
+            let resumed = self.following.is_some();
+            if !resumed {
+                let found =
+                    waiting(&self.name, "the committer", self.committer.find(&self.name)).await?;
+                self.rows
+                    .use_table(found.table.metadata().current_schema())?;
+                let Some(mut index) = self.index.take() else {
+                    return Ok(found);
+                };
+                let committer = self.committer.clone();
+                self.following = Some(Box::pin(async move {
+                    let result = index.follow(&found, &committer.rebuilds).await;
+                    (index, result.map(|()| found))
+                }));
+            }
+            let following = self.following.as_mut().expect("following the table");
+            let (index, result) = waiting(&self.name, "the index", following).await;
+            self.index = Some(index);
+            self.following = None;
+            let found = result?;
+            if !resumed {
+                return Ok(found);
+            }
+            // A previous position call saw this table. Ask again for the current one;
+            // follow will only rebuild if the attempt or base has changed.
         }
     }
 
@@ -110,18 +144,26 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
     }
 }
 
+/// Explain long waits before the engine reports its timeout.
+async fn waiting<T>(task: &str, what: &str, work: impl Future<Output = T>) -> T {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        value = &mut work => value,
+        () = tokio::time::sleep(crate::REQUEST_TIMEOUT) => {
+            tracing::info!("{task}: Iceberg position still waiting for {what}; work continues across timeouts");
+            work.await
+        }
+    }
+}
+
 impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
     type Item = SinkRecord<K, V>;
 
     async fn position(&mut self) -> Result<u64> {
         (self.ticket, self.in_time) = (None, false);
         self.checkpoint = None;
-        let found = self.committer.find(&self.name).await?;
-        self.rows
-            .use_table(found.table.metadata().current_schema())?;
-        if let Some(index) = &mut self.index {
-            index.follow(&found).await?;
-        }
+        let found = self.follow().await?;
         self.shape = Some(shape(&found.table));
         self.checkpoint = Some(found.position.checkpoint);
         Ok(found.position.checkpoint)

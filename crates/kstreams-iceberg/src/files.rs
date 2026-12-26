@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result};
 use arrow_array::{Array, RecordBatch};
+use iceberg::arrow::ArrowFileReader;
+use iceberg::io::{FileMetadata, FileRead};
 use iceberg::spec::{DataFile, DataFileFormat};
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::{DataFileWriter, DataFileWriterBuilder};
@@ -11,13 +13,13 @@ use iceberg::writer::file_writer::location_generator::{
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::async_reader::ParquetRecordBatchStream;
+use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use std::sync::Arc;
 
-use crate::unique;
+use crate::{REQUEST_TIMEOUT, request, unique};
 
 /// Rows that are encoded at once.
 pub(crate) const BATCH_ROWS: usize = 32 << 10;
@@ -52,12 +54,12 @@ pub(crate) async fn write(
         Some(w) => w,
         None => writer.insert(new_writer(table).await?),
     };
-    Ok(writer.write(rows).await?)
+    request("writing a Parquet batch timed out", writer.write(rows)).await
 }
 
 pub(crate) async fn close(writer: Option<Writer>) -> Result<Vec<DataFile>> {
     match writer {
-        Some(mut w) => Ok(w.close().await?),
+        Some(mut w) => request("closing a Parquet file timed out", w.close()).await,
         None => Ok(Vec::new()),
     }
 }
@@ -68,14 +70,39 @@ pub(crate) fn column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Arc<d
         .with_context(|| format!("no column {name}"))
 }
 
+/// Limit each range request, not the time to read a whole row group.
+struct Ranges(Box<dyn FileRead>);
+
+#[async_trait::async_trait]
+impl FileRead for Ranges {
+    async fn read(&self, range: std::ops::Range<u64>) -> iceberg::Result<bytes::Bytes> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.0.read(range))
+            .await
+            .map_err(|_| {
+                iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "Parquet range request timed out",
+                )
+            })?
+    }
+}
+
 /// All rows, also the deleted ones.
 pub(crate) async fn read(
     table: &Table,
     path: &str,
+    size: u64,
     columns: Option<&[&str]>,
-) -> Result<ParquetRecordBatchReader> {
-    let data = table.file_io().new_input(path)?.read().await?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(data)?.with_batch_size(BATCH_ROWS);
+) -> Result<ParquetRecordBatchStream<ArrowFileReader>> {
+    let ranges = request(
+        "opening a Parquet file timed out",
+        table.file_io().new_input(path)?.reader(),
+    )
+    .await?;
+    let file = ArrowFileReader::new(FileMetadata { size }, Box::new(Ranges(ranges)));
+    let builder = ParquetRecordBatchStreamBuilder::new(file)
+        .await?
+        .with_batch_size(BATCH_ROWS);
     let projection = match columns {
         None => ProjectionMask::all(),
         Some(names) => ProjectionMask::columns(builder.parquet_schema(), names.iter().copied()),

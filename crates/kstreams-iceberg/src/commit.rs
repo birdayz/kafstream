@@ -14,7 +14,7 @@ use iceberg::{TableRequirement, TableUpdate};
 use roaring::RoaringTreemap;
 use uuid::Uuid;
 
-use crate::{deletes, unique};
+use crate::{deletes, request, unique};
 
 const MAIN: &str = "main";
 
@@ -213,7 +213,7 @@ impl Snapshots {
                     )?;
                 }
             }
-            list.push(writer.write_manifest_file().await?);
+            list.push(request("writing a manifest timed out", writer.write_manifest_file()).await?);
         }
         self.manifests.retain(|path, _| live.contains(path));
 
@@ -230,7 +230,7 @@ impl Snapshots {
                 totals.add(f, true);
                 writer.add_file(f.clone(), sequence)?;
             }
-            list.push(writer.write_manifest_file().await?);
+            list.push(request("writing a manifest timed out", writer.write_manifest_file()).await?);
         }
 
         let parent = metadata.current_snapshot_id();
@@ -239,7 +239,11 @@ impl Snapshots {
             metadata.location().trim_end_matches('/'),
             files.uuid
         );
-        let output = table.file_io().new_output(&location)?.writer().await?;
+        let output = request(
+            "opening the manifest list timed out",
+            table.file_io().new_output(&location)?.writer(),
+        )
+        .await?;
         let first_row_id = metadata.next_row_id();
         let mut lists = match v3 {
             true => ManifestListWriter::v3(output, id, parent, sequence, Some(first_row_id)),
@@ -247,7 +251,7 @@ impl Snapshots {
         };
         lists.add_manifests(list.into_iter())?;
         let next_row_id = lists.next_row_id();
-        lists.close().await?;
+        request("writing the manifest list timed out", lists.close()).await?;
 
         let operation = match change.removed.is_empty() && added_deletes.is_empty() {
             true => Operation::Append,
@@ -276,7 +280,14 @@ impl Snapshots {
         if let Some(m) = self.manifests.get(&file.manifest_path) {
             return Ok(m.clone());
         }
-        let manifest = Arc::new(table.manifest_reader().read(file).await?);
+        let manifest = Arc::new(
+            request("reading a manifest timed out", async {
+                #[cfg(test)]
+                crate::tests::delay_manifest().await;
+                table.manifest_reader().read(file).await
+            })
+            .await?,
+        );
         self.manifests
             .insert(file.manifest_path.clone(), manifest.clone());
         Ok(manifest)
@@ -287,7 +298,11 @@ async fn manifests(table: &Table) -> Result<Vec<ManifestFile>> {
     match table.metadata().current_snapshot() {
         None => Ok(Vec::new()),
         Some(s) => {
-            let list = table.manifest_list_reader(s).load().await?;
+            let list = request(
+                "reading the manifest list timed out",
+                table.manifest_list_reader(s).load(),
+            )
+            .await?;
             Ok(list.consume_entries().into_iter().collect())
         }
     }
