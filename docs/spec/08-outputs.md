@@ -4,9 +4,9 @@
 topics are prepared before the commit, such that nobody can see them, and published after it. If a task crashes
 in between, the next owner publishes them. So all outputs agree with each other and with the state.
 
-`to(..)` is the only verb. What it means depends on what it is given:
+What it means depends on what is written, and where to:
 
-| | `to(topic)` | `to(iceberg table)` |
+| | `to(topic)` | `to_sink(name, iceberg)` |
 |---|---|---|
 | Stream | one record each | one row each |
 | Table | the changed keys, once per checkpoint | **one row per key**, always the current value |
@@ -22,111 +22,150 @@ Checked by `crash.rs::at_random_with_repartitioning`.
 source.
 Checked by `crash.rs::at_random_with_repartitioning`.
 
-## Iceberg, today
+## Iceberg
 
-A sink of its own reads a topic and writes it to a table. One task per table reads all partitions.
+The sink is in the crate `kstreams-iceberg`, and uses nothing but the interface for sinks (O-30).
 
-**O-3** (unproven) Each record of the topic is in the table once. The offsets are a property of the table, set
-in the same commit as the data. So the table itself knows what it has.
-Checked by `iceberg.rs::upserts_survive_crashes`.
+```rust
+let lake = Iceberg::new("http://catalog:8181/catalog", "warehouse");
+totals.to_sink("totals", lake.table("shop.totals", DESCRIPTORS)?);              // one row per key
+totals.changes().to_sink("history", lake.stream("shop.history", DESCRIPTORS)?); // one row per change
+```
 
-**O-4** (unproven) With `upsert()` the table has one row per key. Old rows are removed with deletion vectors
-(format v3), so readers have no extra work.
-Checked by `iceberg.rs::upserts_survive_crashes`.
+**O-3** (building) Each row of a checkpoint is in the table once, and the rows of a task are in their order. How
+far each task is, is a property of the table and set in the same commit as the data. So the table itself knows
+what it has. Proven by `SharedSink.lean::exactly_once`.
 
-**O-5** (unproven) If somebody else changes the table, the sink notices and builds its index of keys again.
-Checked by `iceberg.rs::upserts_survive_crashes`.
+**O-6** (building) Besides the fields of the value, a row has `_key`, `_timestamp`, the partition of the task as
+`_partition`, the number of its checkpoint as `_checkpoint`, and `_row`, which counts the rows of a checkpoint.
+In this order the rows of a task are sorted. A history also has `_deleted`.
+
+**O-7** (building) **One commit for all tasks.** All tasks of an instance that write to a table share a
+committer. It collects what they have, compares the numbers of all of them with those in the table, and commits
+everything together, for exactly the version of the table that it has seen. If another instance was faster, it
+loads the table and compares again. So the instances need no coordinator. A common commit is as good as one for
+each task. Proven by `SharedSink.lean::each_task_alone`. `SharedSink.lean::careless_writes_twice` shows why the
+version has to be compared.
+
+*Why:* a catalog accepts some commits per second for a table. With one for each task, they would get in each
+other's way, and each one makes queries slower to plan.
+
+**O-8** (building) What small batches of a history have in common is a file: the committer writes one for all of
+them. A task that has a lot, because it has to catch up, writes its own. So encoding is not limited to one
+thread.
+
+**O-18** (building) `freshness` says how old a table may get, 10 s by default. It is a target: a commit happens
+when it is due or when a task has too much waiting, right away after a quiet time, and never without new data.
+While one is running, the next one collects. If commits take longer than the target, they get bigger and not
+more frequent.
+
+*Why not each checkpoint:* a commit to Iceberg is several objects and a request to the catalog, for each table,
+and every snapshot makes queries slower to plan until it expires.
+
+**O-13** (building) If a table cannot be committed, its rows wait in the state of the tasks (O-23), and nothing
+is skipped. Other outputs go on until too much is waiting.
 
 *How:* iceberg-rust 0.11 can read deletion vectors but not commit them. So we write the manifests with the
-library, and send the commit to the REST catalog ourselves, for exactly the version of the table that we have
-seen. If two sinks compete, one of them fails instead of writing rows twice. Not supported: partitioned tables,
-nested and repeated fields, OAuth for the catalog, and equality deletes by other writers.
+library, and send the commit to the REST catalog ourselves. Files of attempts that did not work stay in the
+storage, until the catalog or another program removes orphans. Not supported: partitioned tables, nested and
+repeated fields, OAuth for the catalog, and equality deletes by other writers.
 
-## Iceberg, next
+### One row per key
 
-The topic in between goes away, and tables become part of the transaction of the task.
+**O-4** (building) A `Table` of the topology becomes a table with one row per key, and always the newest value.
+Old rows are removed with deletion vectors (format v3), so readers have no extra work. Proven by
+`SharedSink.lean::one_row_per_key`, `SharedSink.lean::newest_values`.
 
-**O-6** (planned) Tasks write data files themselves. Until a file is complete, its rows are part of the
-checkpoint, so they survive a crash.
+**O-11** (building) The task that owns a key also knows where its row is. It writes files of its own, and nobody
+else deletes rows in them. So upserts run in parallel, and what tasks do never conflicts. The place of each row
+is in an index, in the storage that the engine gives to the sink (O-29).
 
-**O-7** (planned) A complete file is registered in the Kafka transaction of the checkpoint that has its last
-row. Only registered files get into the table. Each owner of a task uses names that nobody has used before, so
-an old owner that wakes up cannot overwrite a registered file. The names are part of the checkpoint before the
-upload begins, so files that were never registered can be deleted.
+Before a task tries to commit, it saves what the attempt would change in the index. The table says which attempt
+was the last one that worked. So whoever has the task next knows whether the index has to change. An attempt is
+only forgotten when the table is past the number that it expects. Until then, an old owner may still commit it.
+So what commits has always used the right index, and the index can always follow without reading the table.
+Proven by `SharedSink.lean::right_index`, `SharedSink.lean::index_follows`.
+`SharedSink.lean::hasty_loses_the_index` shows what happens if attempts are forgotten earlier.
 
-**O-8** (planned) One committer per application publishes the registered files of all tasks, as O-18 says. Its
-position is a property of the tables, so publishing twice has no effect.
+**O-12** (building) Tasks merge their own small files, and those with many deleted rows, as part of a commit
+with new data.
 
-**O-9** (planned) **All tables of an application change together**, in one commit of the catalog. A query over
-two tables sees both at the same point. This needs a catalog with multi-table commits, like Lakekeeper. With
-others, the tables are committed one after the other, and the application warns at the start.
+*What it costs:* one file for each task that has changes, in each commit. With 32 tasks and a `freshness` of 10
+s, that are up to 3 per second. A longer time makes fewer and larger ones.
+
+**O-5** (building) **Others may change the table.** They can compact it, or delete rows. Each commit writes its
+own snapshot into the table, so the next one sees if somebody else has made another in between. Then all tasks
+build their index again, from the rows of their partition. What they have not written yet waits. Proven by
+`SharedSink.lean::same_base`, `SharedSink.lean::index_from_rows`.
+
+**O-17** (building) After that, a file can have rows of several tasks. Each of them deletes its own ones, and
+the committer puts the deletions together. Only a task whose rows are the only ones in a file merges it.
+
+Two applications, or two sinks, cannot write to the same table with one row per key. The second one stops with
+an error, because both would take the rows of the other for changes by others, forever. A history can have
+several writers.
+
+### Later
+
+**O-9** (shelved) **All tables of an application change together**, in one commit of the catalog. A query over
+two tables would see both at the same point.
+
+*Why shelved:* sinks do not know each other, and that is what keeps them simple. Each table is right at any
+time, but one can be some seconds ahead of the other.
 
 **O-10** (planned) Each snapshot has the property `kstreams.time`: all input up to this time is in the table,
 except late records. So a query can know that the day is complete.
-
-**O-11** (planned) For a table with one row per key, the task that owns a key also knows where its row is. Only
-this task deletes it. So upserts run in parallel, one task per partition, and the index is part of the state of
-the task.
-
-**O-12** (planned) Tasks merge their own small files, and those with many deleted rows. Merging and new data
-never conflict, because the same task does both.
-
-**O-13** (planned) If a table cannot be committed, its files wait and nothing is skipped. Other outputs go on.
-The lag is visible in the statistics and in `kstreams show`.
 
 **O-14** (planned) Columns come from the value type: protobuf fields, or the fields of a struct with
 `#[derive(Json)]`. The parts of the key are columns too. Nested and repeated fields become Iceberg structs and
 lists. A new field adds a column, others are never changed or removed.
 
-**O-17** (open) If somebody else changes a table (O-5), the index of all tasks is wrong. The committer notices
-it, but how it tells the tasks, and what happens to files that are already registered, is not specified yet.
-
-**O-18** (planned) `freshness` says how old a table may get, 10 s by default. It is a target: a commit happens
-when it is due or when enough data is there, right away after a quiet time, and never without new data. While
-one is running, the next one collects. If commits take longer than the target, they get bigger and not more
-frequent.
-
-*Why not 250 ms as in C-11:* that makes data durable, with one object for everything. A commit to Iceberg is
-several objects and a request to the catalog, for each table, and every snapshot makes queries slower to plan
-until it expires.
-
 **O-19** (planned) Snapshots that are no longer needed are removed in the same commit that adds a new one, by
 age and number. Snapshots with a tag or a branch stay.
 
-**O-20** (open) **Reading what is not in the table yet.** The offsets in the table say exactly which records it
-has. So a reader can add the committed records after them: every record once, no gap. For a table with one row
-per key, the newest value from the state replaces the row. Open is who does it: engines like Trino and Spark
-cannot, so it would be part of `kstreams sql`, or an extension for DuckDB. With O-6 the rows come from the
-checkpoints and not from a topic, and they must not be deleted while somebody reads them.
+**O-20** (open) **Reading what is not in the table yet.** The numbers in the table say exactly which checkpoints
+it has. So a reader can add the committed rows after them: every row once, no gap. For a table with one row per
+key, the newest value from the state replaces the row. Open is who does it: engines like Trino and Spark cannot,
+so it would be part of `kstreams sql`, or an extension for DuckDB. The rows come from the checkpoints and must
+not be deleted while somebody reads them.
 
 **O-15** (planned) Tables can be partitioned by columns or by time.
 
-*Why files and not rows go through Kafka:* today each row is written to a topic, read again, and encoded by one
-task per table. With O-6 there is no topic to pay for, and all tasks encode in parallel.
-
-*What this does not give:* a table is behind the topics by up to `freshness`. A commit per checkpoint would be
-possible, but a snapshot per second makes tables slow to read.
-
 ## Other systems
 
-**O-16** (done) An `ExactlyOnceSink` has two functions for delivery. If the system can write rows and a number
-in one step, this is all that exactly-once needs:
+**O-30** (building) **The core knows no destination.** A connector only uses the interface for sinks, and lives
+in a crate of its own. If it needs more, the interface gets something that makes sense for any sink, and never a
+special case for one system.
+
+**O-16** (building) An `ExactlyOnceSink` makes a writer for each task. The writer has two functions that matter.
+If the system can write rows and a number in one step, this is all that exactly-once needs:
 
 ```rust
 trait ExactlyOnceSink {
     type Item: Value;
+    type Writer: SinkWriter<Item = Self::Item>;
+
+    /// A task starts. The writer lives as long as the task does here.
+    async fn open(&self, task: SinkTask) -> Result<Self::Writer>;
+}
+
+trait SinkWriter {
+    type Item;
 
     /// The number that was written last for this task, 0 if there is none.
-    async fn position(&self, task: &TaskId) -> Result<u64>;
+    async fn position(&mut self) -> Result<u64>;
 
     /// Writes the items and the number `to` in one step, if the number is still `from`. Otherwise it writes nothing.
-    async fn write(&self, task: &TaskId, from: u64, to: u64, items: &[Self::Item]) -> Result<Written>;
+    async fn write(&mut self, from: u64, to: u64, items: &[Self::Item]) -> Result<Written>;
+
+    /// Waits until it is a good time for a batch. Right away by default.
+    async fn ready(&mut self) {}
 }
 ```
 
 The engine does the rest. Items are part of the checkpoint, and are written after its Kafka commit. Their redo
 keys stay in the task database when the rest of the checkpoint is applied. Recovery drops the items of
-uncommitted checkpoints. The writer asks for the position when it starts and after a missed comparison, error or
+uncommitted checkpoints. The engine asks for the position when it starts and after a missed comparison, error or
 timeout. It deletes only the items covered by the reported position or a successful write. Processing does not
 wait for sink requests. A batch can cover several whole committed checkpoints, and a checkpoint without items
 needs no write. The number `to` is the epoch of the last checkpoint with items in that batch. The position
@@ -166,6 +205,19 @@ slow.
 - If an exactly-once sink refuses an item, such as a row that breaks a constraint, the batch is tried again and
   again, and the task stops reading when too much is waiting (O-23). To hold up only the key instead is shelved
   (B-1).
+
+**O-31** (building) **When to write.** `ready` is for systems where each write is expensive, such as Iceberg. It
+is only called when there is something to write, and the batch gets everything that is there when it returns. It
+is a hint: if half of what may wait (O-23) is there, the engine writes without waiting for it. `timeout` says
+how long a call may take, 10 s by default. After that the engine drops the call and asks for the position.
+
+**O-29** (building) **Storage for sinks.** A sink that has to remember something, such as where its rows are,
+gets a small storage for each task, with keys and values. Changes that are written together are saved together,
+in the order in which they were written, and `flush` waits until they are durable. It is in the database of the
+task, so it moves along with it, and only the newest owner can write (V-A4).
+
+It is not part of the checkpoints, because it is about the other system and not about the input. Which of its
+changes count is for the sink to find out, for example with the number that it finds there. O-11 shows how.
 
 **O-24** (planned) Everything else is an `AtLeastOnceSink`, with one function:
 

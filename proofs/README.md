@@ -97,6 +97,17 @@ whether it has worked:
 | `way_forward` | One write is always enough to catch up |
 | `careless_writes_twice` | Without comparing the number, rows are written twice |
 
+For a table that many tasks write to, with one commit for all of them (`SharedSink.lean`), such as Iceberg:
+
+| Theorem | Meaning |
+|---|---|
+| `each_task_alone`, `exactly_once` | A common commit is as good as one for each task, so the table has the checkpoints of each task once and in order |
+| `right_index` | What commits has used the index that fits to the table, also if it comes from an old owner |
+| `index_follows` | The index is where the table is, or one saved attempt behind, whatever crashes |
+| `one_row_per_key`, `newest_values` | With upserts, the table has one row per key with the newest value, also after files were merged |
+| `same_base` | Changes by other programs are noticed |
+| `careless_writes_twice`, `hasty_loses_the_index` | What happens if the catalog does not compare the version, or if an owner forgets an attempt too early |
+
 For the stores of a task, when versions of an application come and go (`Stores.lean`):
 
 | Theorem | Meaning |

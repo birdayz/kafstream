@@ -6,6 +6,7 @@ import KStreams.Stores
 import KStreams.Loading
 import KStreams.Repartition
 import KStreams.Sink
+import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
 
@@ -128,5 +129,25 @@ namespace KStreams
 #guard_msgs in #print axioms Ownership.never_abandoned
 /-- info: 'KStreams.Ownership.stubborn_ones_fight_forever' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Ownership.stubborn_ones_fight_forever
+/-- info: 'KStreams.SharedSink.each_task_alone' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms SharedSink.each_task_alone
+/-- info: 'KStreams.SharedSink.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms SharedSink.exactly_once
+/-- info: 'KStreams.SharedSink.careless_writes_twice' depends on axioms: [propext] -/
+#guard_msgs in #print axioms SharedSink.careless_writes_twice
+/-- info: 'KStreams.SharedSink.right_index' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms SharedSink.right_index
+/-- info: 'KStreams.SharedSink.index_follows' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms SharedSink.index_follows
+/-- info: 'KStreams.SharedSink.hasty_loses_the_index' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms SharedSink.hasty_loses_the_index
+/-- info: 'KStreams.SharedSink.one_row_per_key' depends on axioms: [propext] -/
+#guard_msgs in #print axioms SharedSink.one_row_per_key
+/-- info: 'KStreams.SharedSink.newest_values' depends on axioms: [propext] -/
+#guard_msgs in #print axioms SharedSink.newest_values
+/-- info: 'KStreams.SharedSink.index_from_rows' depends on axioms: [propext] -/
+#guard_msgs in #print axioms SharedSink.index_from_rows
+/-- info: 'KStreams.SharedSink.same_base' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms SharedSink.same_base
 
 end KStreams

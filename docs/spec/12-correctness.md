@@ -48,7 +48,6 @@ proof.
 | Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | missing, needed for joins |
-| Iceberg sink of today | O-3 to O-5 | Each row once; one row per key; the index matches the table | **missing, the code exists** |
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-5 to W-10 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time | missing |
@@ -60,7 +59,7 @@ proof.
 | Dropping repeated records | A-34 | The first one stays, others within the time go | missing |
 | Alarms | T-8 to T-11 | Each rings once and in order | shelved |
 | Table joins | J-3 to J-8 | The result is the function of both sides | missing |
-| Iceberg from all tasks | O-6 to O-13 | One commit decides about everything; tables change together; no file is lost or used twice | missing |
+| Iceberg | O-3 to O-8, O-11, O-12, O-17 | A common commit is as good as one for each task; the index fits to the table, whoever commits; one row per key with the newest value; changes by others are noticed | done |
 | Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | shelved |
 | Another number of partitions | N-3 to N-9 | Each record counts once, in the order of its writer; a key never has two tasks; a cancellation changes nothing; no dead ends | done |
 | Who works on a task | R-16, R-18 | Instances do not lock each other out forever; the one that the group has chosen gets the task | done |
