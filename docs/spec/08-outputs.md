@@ -156,9 +156,10 @@ time, but one can be some seconds ahead of the other.
 **O-10** (planned) Each snapshot has the property `kstreams.time`: all input up to this time is in the table,
 except late records. So a query can know that the day is complete.
 
-**O-14** (planned) Columns come from the value type: protobuf fields, or the fields of a struct with
-`#[derive(Json)]`. The parts of the key are columns too. Nested and repeated fields become Iceberg structs and
-lists. A new field adds a column, others are never changed or removed.
+**O-14** (planned) Columns come from the value as for any sink (O-34): Iceberg accepts the types that it can
+store, so a struct with `#[derive(Json, Row)]` works. The parts of the key are columns too. Nested and repeated
+fields become Iceberg structs and lists. A new field adds a column, others are never changed or removed.
+Protobuf messages work with their descriptors as before.
 
 **O-19** (planned) Snapshots that are no longer needed are removed in the same commit that adds a new one, by
 age and number. Snapshots with a tag or a branch stay.
@@ -309,16 +310,89 @@ Checked by `sinks.rs::driver_captures_sinks_without_connections`.
 that get lost, old owners, several at once, and cancellation in the middle. It fails if one of the promises is
 broken. Checked by `postgres.rs::append_upsert_and_progress_are_atomic`.
 
+## Columns
+
+**O-34** (done) **A sink decides which types it accepts.** `Row<D>` says that a value can be written as columns
+to a destination `D`, and `Accepts<T>` says that a destination has a column type for `T`. The derive makes a
+struct a row for every destination that accepts all of its fields. A connector implements `Accepts` for its own
+type and requires `Row` for the values, so what it cannot store does not compile. The core knows only the two
+traits.
+
+```rust
+#[derive(Json, Row, Serialize, Deserialize)]
+struct Total {
+    amount_cents: i64,
+    #[row(as = "i64")]          // converted with TryFrom, Postgres has no u64
+    orders: u64,
+    #[row(name = "comment")]    // another name for the column
+    note: Option<String>,
+    #[row(json)]                // anything that is Serialize
+    items: Vec<Item>,
+    #[row(skip)]                // no column
+    internal: u32,
+}
+```
+
+Strings, numbers, `bool` and bytes are rows with one column. A struct with one field without a name, such as
+`CustomerId(String)`, is like its field. The derive also works for generated protobuf types, with
+`type_attribute` and `field_attribute` of `prost_build`.
+Checked by `row.rs::each_field_is_a_column` and `row.rs::a_single_value_has_no_name`.
+
+*Why not one derive for each system:* then each value would name its destinations. *Why not a fixed list of
+types for all:* it would only have what every system knows, so no enums of Postgres.
+
 ## Postgres
 
-**O-28** (done) The Postgres sink stores the encoded key and value as bytes, and the record time as
-milliseconds. A table removes a row for a deletion. A stream keys append rows by `(writer, checkpoint,
+**O-28** (done) The Postgres sink writes keys and values as columns. It accepts every type that is `ToSql`, the
+trait of `tokio-postgres`: numbers, text, bytes, and with its features dates, UUIDs, decimals and more. A type
+of your own can implement it, for example an enum with `#[derive(ToSql)]`.
+
+The columns are those of the key, then those of the value, and `event_time timestamptz` with the time of the
+record. If the value has a column with that name, it is used instead. A key without named fields is in the
+column `key` or the one given with `.key(..)`, and the same goes for `.value(..)`. `.row(|value| ..)` makes the
+row from the value, for a table that looks different. The columns of the key always come from the key: a
+deletion has nothing else, and otherwise two keys could write the same row. So a key cannot leave out a field.
+
+A value that Postgres refuses, such as text with a zero byte, or that does not fit with `as`, stops the sink
+like any other refused item (O-27).
+Checked by `columns.rs::a_new_table_has_a_column_for_each_field`,
+`columns.rs::names_and_types_that_cannot_work_are_refused` and the compile-fail example in `lib.rs`.
+
+*Not supported:* columns with lists or composite types, because a batch is one array for each column and
+Postgres cannot take arrays of arrays apart. Use `#[row(json)]`.
+
+**O-35** (done) **A table that is missing is created, and one that exists is never changed.** When the
+destination is opened, before anything is processed, the sink checks the table and refuses with a reason if it
+does not fit:
+
+- A column is missing. The error has the `ALTER TABLE` statements to add it.
+- The type of a column does not fit that of the field.
+- A column needs a value, but the row has none, or the database makes its values itself.
+- For one row per key: the primary key or a unique index is not exactly the key, or two different keys can be
+  equal in their column, as with `citext`, `char(n)` or a collation that ignores case. A `varchar(n)` is
+  allowed, but Postgres cuts off spaces at the end of text that is too long.
+
+Other columns, indexes and defaults are fine, and an update leaves other columns as they are. New columns may be
+NULL, so that they can be added later. `.column_type(name, sql)` says which type a new column gets, if there is
+no usual one. A change of the table while the application runs is only noticed when a write fails.
+Checked by `columns.rs::a_table_of_the_user_is_checked_and_never_changed`.
+
+*Why not change it:* `ALTER TABLE` locks the table, and most teams have their own way to do migrations.
+
+**O-36** (done) **Own SQL.** `Postgres::with(name, function)` calls the function with the transaction that also
+saves the progress. So whatever it does in the database happens exactly once, for example adding to a balance or
+writing to several tables. It may be called again if the transaction did not commit. So it must not do anything
+outside of it, and not end it.
+Checked by `columns.rs::own_sql_happens_exactly_once`.
+
+**O-37** (done) A table removes a row for a deletion. A stream keys append rows by `(writer, checkpoint,
 ordinal)`. The checkpoint is the last one in the write, and the ordinal starts at one and counts rows in that
-write in task order.
+write in task order. These three only say where a row comes from. A table of the user can do without them, but
+then nothing tells the order.
 
 The application, destination, sub-topology and partition are stored in the progress row. The writer number is
 assigned when that row is first inserted, in the same transaction. Concurrent owners use the same number, and a
-number is not reused even if its progress row is deleted. Only this sink may change its destination rows and
+number is not reused even if its progress row is deleted. Only this sink may change its own columns and
 progress. To reset a destination, stop its writers and remove its rows and progress together. Do not reset the
 writer sequence while any append rows remain. Use a Postgres primary that makes successful commits durable, also
 across failover.
@@ -348,7 +422,8 @@ TRANSACTION` is off by default, and one that is forgotten holds locks and keeps 
 upserts alone are not enough:* an old owner could replace a new value with an older one.
 
 **O-22** (building) A table writes one row per key, a stream appends. The primary key of a table has to be the
-key of the stream, so that only one task writes a row. Atomic writes across separate sinks are planned.
+key of the stream, so that only one task writes a row. Atomic writes across separate sinks are planned. Until
+then, own SQL (O-36) can write to several tables.
 
 **O-23** (done) If the database is slow or away, processing goes on and the rows wait in the state. Several
 checkpoints are then written in one transaction, for a table only the newest value of each key. The lag is

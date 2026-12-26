@@ -1,24 +1,72 @@
 //! Postgres destinations with one transaction for data and progress (O-21).
 //!
-//! The connector uses the types of its stream or table. Postgres stores the bytes of their kstreams
-//! encoding, alongside the Kafka record time in milliseconds. Use a separate table per destination.
+//! Keys and values are written as columns. The compiler checks that Postgres can store each field, and opening
+//! a destination checks that it fits the column of the table. Use a separate table per destination.
 //! Connections use `NoTls`: use a local server or a trusted transport. `sslmode=require` is not supported.
+//!
+//! ```no_run
+//! use kstreams::{Json, Row, Topic, Topology};
+//! use kstreams_postgres::Postgres;
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Json, Row, Serialize, Deserialize, Default)]
+//! struct Total {
+//!     amount_cents: i64,
+//!     last_item: Option<String>,
+//! }
+//!
+//! # async fn run() -> kstreams::Result<()> {
+//! let db = Postgres::new("postgres://localhost/shop", "shop")?;
+//! let t = Topology::new("shop");
+//! let paid = t.stream(Topic::<String, i64>::new("paid"));
+//! let totals = paid.aggregate("totals", |t: &mut Total, cents| t.amount_cents += cents);
+//! // Columns: customer, amount_cents, last_item, event_time.
+//! totals.to_sink("totals", db.table("totals").key("customer").await?);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Postgres has no unsigned numbers. So this does not compile, and `#[row(as = "i64")]` would help:
+//!
+//! ```compile_fail,E0277
+//! #[derive(kstreams::Json, kstreams::Row, serde::Serialize, serde::Deserialize)]
+//! struct Total {
+//!     orders: u64,
+//! }
+//!
+//! # async fn run(db: kstreams_postgres::Postgres) -> kstreams::Result<()> {
+//! let sink: kstreams_postgres::PostgresSink<String, Total> = db.table("totals").await?;
+//! # Ok(())
+//! # }
+//! ```
+
+mod columns;
+mod table;
 
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
 use deadpool_postgres::{Manager, Pool, Runtime};
+use futures::future::BoxFuture;
 use kstreams::bytes::BytesMut;
 use kstreams::{
     ExactlyOnceSink, Key, Result, SinkRecord, SinkTask, SinkWriter, TaskId, Value, Written,
 };
 use tokio_postgres::NoTls;
 
+pub use columns::Pg;
+/// Like that of `tokio_postgres`, with a cache for statements.
+pub use deadpool_postgres::Transaction;
+pub use table::{AsItIs, Destination, Mapped, Shape};
+/// The version that this crate uses. Its features add types, such as `with-uuid-1`.
+pub use tokio_postgres;
+
+use table::Table;
+
 const PROGRESS: &str = "kstreams_progress";
 
-/// Connections to a database. Construction does not open a connection until `table` or `stream` is called.
+/// Connections to a database. Construction does not open a connection.
 #[derive(Clone)]
 pub struct Postgres {
     pool: Pool,
@@ -38,87 +86,116 @@ impl Postgres {
         })
     }
 
-    pub async fn table<K: Key, V: Value>(&self, name: &str) -> Result<PostgresSink<K, V>> {
-        self.sink(name, true).await
+    /// One row per key, with the newest value. `await` it to open it.
+    ///
+    /// A table that does not exist is created. One that exists is only checked, never changed.
+    pub fn table<K: Key, V: Value>(&self, name: &str) -> Destination<K, V> {
+        Destination::new(self.clone(), name, true)
     }
 
-    pub async fn stream<K: Key, V: Value>(&self, name: &str) -> Result<PostgresSink<K, V>> {
-        self.sink(name, false).await
+    /// One row per record. `await` it to open it.
+    ///
+    /// A table that does not exist is created. One that exists is only checked, never changed.
+    pub fn stream<K: Key, V: Value>(&self, name: &str) -> Destination<K, V> {
+        Destination::new(self.clone(), name, false)
     }
 
-    async fn sink<K: Key, V: Value>(&self, name: &str, table: bool) -> Result<PostgresSink<K, V>> {
-        let relation = relation(name)?;
+    /// Writes with your own SQL, in the transaction that also saves the progress. So what it does in the
+    /// database happens exactly once.
+    ///
+    /// A table gives the newest value of each key, and `None` if the key was deleted. A stream gives all of its
+    /// records. The function may be called again for records whose transaction did not commit. So it must not do
+    /// anything outside of the transaction, and not end it. The records of one key always come from the same
+    /// task, but several tasks write at the same time.
+    ///
+    /// `name` stands for the progress in the database. It must be the same as in `to_sink`.
+    ///
+    /// ```no_run
+    /// # async fn run(t: &kstreams::Topology, db: kstreams_postgres::Postgres) -> kstreams::Result<()> {
+    /// # let paid = t.stream(kstreams::Topic::<String, i64>::new("paid"));
+    /// let sink = db.with("balance", |tx, records| Box::pin(async move {
+    ///     for r in records {
+    ///         let sql = "UPDATE accounts SET balance = balance + $2 WHERE id = $1";
+    ///         tx.execute(sql, &[&r.key, &r.value]).await?;
+    ///     }
+    ///     Ok(())
+    /// })).await?;
+    /// paid.to_sink("balance", sink);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn with<K: Key, V: Value, F>(
+        &self,
+        name: &str,
+        write: F,
+    ) -> Result<PostgresSink<K, V>>
+    where
+        F: for<'a> Fn(&'a Transaction<'a>, &'a [SinkRecord<K, V>]) -> BoxFuture<'a, Result<()>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        relation(name)?;
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        // CREATE IF NOT EXISTS is not sufficient with two simultaneous catalog inserts.
-        tx.query_one("SELECT pg_advisory_xact_lock(1535547973, 773498)", &[])
-            .await?;
-        tx.batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS {PROGRESS} (
-                application text NOT NULL, destination text NOT NULL, task text NOT NULL,
-                partition int NOT NULL, checkpoint bigint NOT NULL,
-                writer int GENERATED ALWAYS AS IDENTITY (NO CYCLE) UNIQUE,
-                PRIMARY KEY (application, destination, task, partition)
-            );"
-        ))
-        .await?;
-        let columns = if table {
-            "key bytea PRIMARY KEY, value bytea NOT NULL, event_time bigint NOT NULL"
-        } else {
-            "writer int NOT NULL, checkpoint bigint NOT NULL, ordinal bigint NOT NULL,
-             key bytea NOT NULL, value bytea NOT NULL, event_time bigint NOT NULL,
-             PRIMARY KEY (writer, checkpoint, ordinal)"
-        };
-        tx.batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS {relation} ({columns})"
-        ))
-        .await?;
+        create_progress(&tx).await?;
         tx.commit().await?;
-        let append = format!(
-            "INSERT INTO {relation} (writer, checkpoint, ordinal, key, value, event_time)
-             SELECT $1, $2, ordinal, key, value, event_time
-             FROM UNNEST($3::bytea[], $4::bytea[], $5::bigint[]) WITH ORDINALITY AS r(key, value, event_time, ordinal)"
-        );
-        let upsert = format!(
-            "INSERT INTO {relation} (key, value, event_time)
-             SELECT key, value, event_time FROM UNNEST($1::bytea[], $2::bytea[], $3::bigint[]) AS r(key, value, event_time)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, event_time = EXCLUDED.event_time"
-        );
-        let delete = format!("DELETE FROM {relation} WHERE key = ANY($1::bytea[])");
-        Ok(PostgresSink {
-            target: Arc::new(Target {
-                db: self.clone(),
-                name: name.into(),
-                table,
-                append,
-                upsert,
-                delete,
-            }),
-            types: PhantomData,
-        })
+        Ok(PostgresSink::new(self, name, Write::With(Box::new(write))))
     }
 }
 
-/// A typed destination, created by [`Postgres::table`] or [`Postgres::stream`].
+async fn create_progress(tx: &Transaction<'_>) -> Result<()> {
+    // CREATE IF NOT EXISTS is not sufficient with two simultaneous catalog inserts.
+    tx.query_one("SELECT pg_advisory_xact_lock(1535547973, 773498)", &[])
+        .await?;
+    tx.batch_execute(&format!(
+        "CREATE TABLE IF NOT EXISTS {PROGRESS} (
+            application text NOT NULL, destination text NOT NULL, task text NOT NULL,
+            partition int NOT NULL, checkpoint bigint NOT NULL,
+            writer int GENERATED ALWAYS AS IDENTITY (NO CYCLE) UNIQUE,
+            PRIMARY KEY (application, destination, task, partition)
+        );"
+    ))
+    .await?;
+    Ok(())
+}
+
+/// An open destination, for `to_sink`.
 pub struct PostgresSink<K, V> {
-    target: Arc<Target>,
-    types: PhantomData<fn() -> (K, V)>,
+    target: Arc<Target<K, V>>,
 }
 
 /// Writes what one task sends.
 pub struct PostgresWriter<K, V> {
-    target: Arc<Target>,
+    target: Arc<Target<K, V>>,
     task: TaskId,
-    types: PhantomData<fn() -> (K, V)>,
 }
 
-struct Target {
+struct Target<K, V> {
     db: Postgres,
     name: String,
-    table: bool,
-    append: String,
-    upsert: String,
-    delete: String,
+    write: Write<K, V>,
+}
+
+type With<K, V> = dyn for<'a> Fn(&'a Transaction<'a>, &'a [SinkRecord<K, V>]) -> BoxFuture<'a, Result<()>>
+    + Send
+    + Sync;
+
+enum Write<K, V> {
+    Table(Table<K, V>),
+    With(Box<With<K, V>>),
+}
+
+impl<K, V> PostgresSink<K, V> {
+    fn new(db: &Postgres, name: &str, write: Write<K, V>) -> Self {
+        Self {
+            target: Arc::new(Target {
+                db: db.clone(),
+                name: name.into(),
+                write,
+            }),
+        }
+    }
 }
 
 impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
@@ -129,7 +206,6 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
         Ok(PostgresWriter {
             target: self.target.clone(),
             task: task.id,
-            types: PhantomData,
         })
     }
 
@@ -137,8 +213,7 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
         let Target {
             db,
             name: destination,
-            table: is_table,
-            ..
+            write,
         } = &*self.target;
         ensure!(
             application == db.application,
@@ -148,10 +223,12 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
             name == destination,
             "the Postgres destination is {destination:?}"
         );
-        ensure!(
-            table == *is_table,
-            "bind a Postgres table to a table, or a Postgres stream to a stream"
-        );
+        if let Write::Table(t) = write {
+            ensure!(
+                table == t.upsert,
+                "bind a Postgres table to a table, or a Postgres stream to a stream"
+            );
+        }
         Ok(())
     }
 }
@@ -177,6 +254,11 @@ impl<K: Key, V: Value> SinkWriter for PostgresWriter<K, V> {
         let to: i64 = to
             .try_into()
             .context("sink checkpoint does not fit in bigint")?;
+        // Nobody waits for this work: there is no connection or transaction yet.
+        let batch = match &target.write {
+            Write::Table(table) => Some((table, table.batch(items)?)),
+            Write::With(_) => None,
+        };
         let mut client = target.db.pool.get().await?;
         let tx = client.transaction().await?;
         let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
@@ -202,59 +284,27 @@ impl<K: Key, V: Value> SinkWriter for PostgresWriter<K, V> {
             tx.rollback().await?;
             return Ok(Written::Stale);
         };
-        let (mut keys, mut values, mut times, mut deletes) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut encoded = BytesMut::new();
-        if target.table {
-            // Direct users of the contract may supply more than one change of a key.
-            let mut rows = BTreeMap::new();
-            for row in items {
-                row.key.write(&mut encoded);
-                rows.insert(encoded.split().freeze(), row);
+        match (&target.write, batch) {
+            (Write::With(write), _) => write(&tx, items).await?,
+            (Write::Table(_), Some((table, batch))) => {
+                table.write(&tx, matched.get(0), to, &batch).await?;
             }
-            for (key, row) in rows {
-                if let Some(value) = &row.value {
-                    value.write(&mut encoded);
-                    keys.push(key);
-                    values.push(encoded.split().freeze());
-                    times.push(row.timestamp.as_millis());
-                } else {
-                    deletes.push(key);
-                }
-            }
-            if !deletes.is_empty() {
-                let deleted: Vec<&[u8]> = deletes.iter().map(|b| &b[..]).collect();
-                let sql = tx.prepare_cached(&target.delete).await?;
-                tx.execute(&sql, &[&deleted]).await?;
-            }
-        } else {
-            for row in items {
-                row.key.write(&mut encoded);
-                keys.push(encoded.split().freeze());
-                row.value
-                    .as_ref()
-                    .context("an append row has no value")?
-                    .write(&mut encoded);
-                values.push(encoded.split().freeze());
-                times.push(row.timestamp.as_millis());
-            }
-        }
-        if !keys.is_empty() {
-            let keys: Vec<&[u8]> = keys.iter().map(|b| &b[..]).collect();
-            let values: Vec<&[u8]> = values.iter().map(|b| &b[..]).collect();
-            if target.table {
-                let sql = tx.prepare_cached(&target.upsert).await?;
-                tx.execute(&sql, &[&keys, &values, &times]).await?;
-            } else {
-                let sql = tx.prepare_cached(&target.append).await?;
-                let writer: i32 = matched.get(0);
-                tx.execute(&sql, &[&writer, &to, &keys, &values, &times])
-                    .await?;
-            }
+            (Write::Table(_), None) => unreachable!("made above"),
         }
         tx.commit().await?;
         Ok(Written::Applied)
     }
+}
+
+/// The newest item of each key. Direct users of the contract may supply more than one change of a key.
+fn newest<K: Key, V>(items: &[SinkRecord<K, V>]) -> impl Iterator<Item = &SinkRecord<K, V>> {
+    let mut encoded = BytesMut::new();
+    let mut rows = BTreeMap::new();
+    for row in items {
+        row.key.write(&mut encoded);
+        rows.insert(encoded.split().freeze(), row);
+    }
+    rows.into_values()
 }
 
 fn relation(name: &str) -> Result<String> {

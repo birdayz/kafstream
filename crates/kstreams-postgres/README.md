@@ -9,18 +9,31 @@ The connector uses `NoTls`.
 ```rust,ignore
 let db = kstreams_postgres::Postgres::new(url, "shop")?;
 let t = kstreams::Topology::new("shop");
-t.stream(ORDERS).to_sink("order_history", db.stream("order_history").await?);
-t.stream(ORDERS).count("customers").to_sink("totals", db.table("totals").await?);
+t.stream(ORDERS).to_sink("order_history", db.stream("order_history").key("customer").await?);
+totals.to_sink("totals", db.table("totals").key("customer").await?);
 ```
 
-Postgres stores the kstreams binary `key` and `value` and the input or table-change time in `event_time`
-(milliseconds since 1970). A table has one row per key. A stream keys append rows by `(writer, checkpoint,
-ordinal)`, where `checkpoint` is the last checkpoint of the write and `ordinal` starts at one in each write.
+Each field of the key and of the value is a column, and `event_time` is the time of the input or of the change of
+the table. Derive `kstreams::Row` for the structs. Every type that is `ToSql` can be a field; features of
+`tokio-postgres` in your `Cargo.toml` add more, such as `with-chrono-0_4` and `with-uuid-1`.
+
+| | |
+|---|---|
+| `.key("customer")` | the column of a key that is a `String` or number |
+| `.row(\|total\| Summary { .. })` | makes the row, for a table that looks different or a value without `Row` |
+| `.column_type("state", "order_state")` | the type of a column when the table is created |
+| `db.with("name", \|tx, records\| ..)` | your own SQL, in the transaction that saves the progress |
+
+A table that does not exist is created. One that exists is checked at the start and never changed: if a column
+is missing, the error has the `ALTER TABLE` statement. You can add columns and indexes of your own.
+
+A table has one row per key. A stream keys append rows by `(writer, checkpoint, ordinal)`, where `checkpoint` is
+the last checkpoint of the write and `ordinal` starts at one in each write.
 The task identity is in `kstreams_progress`; join it by the writer number to read the application, task and
 partition of each row:
 
 ```sql
-SELECT p.application, p.task, p.partition, h.checkpoint, h.ordinal, h.key, h.value, h.event_time
+SELECT p.application, p.task, p.partition, h.checkpoint, h.ordinal, h.customer, h.amount_cents, h.event_time
 FROM order_history h JOIN kstreams_progress p USING (writer)
 ORDER BY p.application, p.task, p.partition, h.checkpoint, h.ordinal;
 ```

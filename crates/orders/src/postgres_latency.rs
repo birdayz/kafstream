@@ -54,7 +54,7 @@ impl<'a> Reader<'a> {
                     ORDER BY r.ordinal DESC LIMIT 1
                 ) last
             )
-            SELECT b.writer, b.checkpoint, sample.event_time, bounds.hi - bounds.lo
+            SELECT b.writer, b.checkpoint, (extract(epoch FROM sample.event_time) * 1000)::bigint, bounds.hi - bounds.lo
             FROM batches b
             CROSS JOIN LATERAL generate_series(0::bigint, LEAST(b.n, 16) - 1) AS g(i)
             CROSS JOIN LATERAL (
@@ -204,7 +204,7 @@ mod tests {
         };
         let row = |at| SinkRecord {
             key: String::from("key"),
-            value: Some(1u64),
+            value: Some(1i64),
             timestamp: Timestamp::from_millis(at),
         };
         let mut first = stream

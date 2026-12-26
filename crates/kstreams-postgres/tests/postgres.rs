@@ -1,16 +1,14 @@
 use std::time::Duration;
 
 use kstreams::testing::{TestTask, check_sink};
-use kstreams::{
-    ExactlyOnceSink, Result, SinkRecord, SinkWriter, TaskId, Timestamp, Value, Written,
-};
+use kstreams::{ExactlyOnceSink, Result, SinkRecord, SinkWriter, TaskId, Timestamp, Written};
 use kstreams_postgres::Postgres;
 use testcontainers_modules::postgres::Postgres as Image;
 use testcontainers_modules::testcontainers::ImageExt;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tokio_postgres::{Client, NoTls};
 
-fn item(key: &str, value: Option<u64>, at: i64) -> SinkRecord<String, u64> {
+fn item(key: &str, value: Option<i64>, at: i64) -> SinkRecord<String, i64> {
     SinkRecord {
         key: key.into(),
         value,
@@ -21,7 +19,7 @@ fn item(key: &str, value: Option<u64>, at: i64) -> SinkRecord<String, u64> {
 async fn event_times(client: &Client, partition: i32, checkpoint: i64) -> Result<Vec<i64>> {
     let rows = client
         .query(
-            "SELECT h.event_time FROM history h JOIN kstreams_progress p USING (writer)
+            "SELECT (extract(epoch FROM h.event_time) * 1000)::bigint FROM history h JOIN kstreams_progress p USING (writer)
          WHERE p.application='test' AND p.destination='history' AND p.task='input'
            AND p.partition=$1 AND h.checkpoint=$2 ORDER BY h.ordinal",
             &[&partition, &checkpoint],
@@ -53,16 +51,13 @@ async fn append_upsert_and_progress_are_atomic() -> Result<()> {
     let read = || async {
         let rows = client
             .query(
-                "SELECT key, value, event_time FROM history ORDER BY writer, checkpoint, ordinal",
+                "SELECT key, value, (extract(epoch FROM event_time) * 1000)::bigint
+                 FROM history ORDER BY writer, checkpoint, ordinal",
                 &[],
             )
             .await?;
         rows.iter()
-            .map(|r| {
-                let key = String::read(r.get::<_, &[u8]>(0))?;
-                let value = u64::read(r.get::<_, &[u8]>(1))?;
-                Ok(item(&key, Some(value), r.get(2)))
-            })
+            .map(|r| Ok(item(r.get(0), Some(r.get(1)), r.get(2))))
             .collect()
     };
     let a = [item("a", Some(10), 123), item("b", Some(20), 125)];
@@ -70,7 +65,12 @@ async fn append_upsert_and_progress_are_atomic() -> Result<()> {
     check_sink(&stream, &first, &a, &b, read).await?;
     let mut writer = stream.open(first.owner().await?).await?;
     // The failed append has taken the progress lock but may not leave its number behind.
-    assert!(writer.write(10, 11, &[item("b", None, 132)]).await.is_err());
+    assert!(
+        writer
+            .write(10, 11, &[item("\0", Some(1), 132)])
+            .await
+            .is_err()
+    );
     assert_eq!(writer.position().await?, 10);
 
     let second_task = task("history", 2);
@@ -151,11 +151,14 @@ async fn append_upsert_and_progress_are_atomic() -> Result<()> {
     assert_eq!(totals.write(0, 4, &a).await?, Written::Stale);
     assert_eq!(totals.position().await?, 9);
     let rows = client
-        .query("SELECT key, value, event_time FROM totals", &[])
+        .query(
+            "SELECT key, value, (extract(epoch FROM event_time) * 1000)::bigint FROM totals",
+            &[],
+        )
         .await?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get::<_, &[u8]>(0), b"a");
-    assert_eq!(u64::read(rows[0].get(1))?, 12);
+    assert_eq!(rows[0].get::<_, &str>(0), "a");
+    assert_eq!(rows[0].get::<_, i64>(1), 12);
     assert_eq!(rows[0].get::<_, i64>(2), 132);
     driver.abort();
     pg.rm().await?;

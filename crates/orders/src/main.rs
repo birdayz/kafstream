@@ -416,7 +416,7 @@ async fn topology(args: &Run) -> Result<Topology> {
     });
     if let Some(url) = &args.postgres {
         let db = kstreams_postgres::Postgres::new(url, &args.app)?;
-        let sink = db.stream(&args.postgres_table).await?;
+        let sink = db.stream(&args.postgres_table).key("customer").await?;
         customers.changes().to_sink(&args.postgres_table, sink);
     }
     match args.emit {

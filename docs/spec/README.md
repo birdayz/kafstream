@@ -34,11 +34,9 @@ of a task (T-1 to T-8) and ticks (T-14) are built on a branch, which still has t
 
 To do, in this order:
 
-1. **Postgres has real columns.** Today it stores keys and values as raw bytes (O-28). What goes into the sink
-   must have the correct type for Postgres: the compiler checks that each field can be written (`ToSql`), and at
-   start-up the sink checks that it fits the column.
-2. **Iceberg takes more than protobuf.** Today it does not take values with `#[derive(Json)]` (O-14).
-3. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
+1. **Iceberg takes more than protobuf.** Today it does not take values with `#[derive(Json)]` (O-14). The derive
+   for columns is there (O-34), and Postgres uses it (O-28).
+2. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
    average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to A-30). Then joins (J-\*).
 
 After that: sinks that write at least once (O-24), and one redo object per instance (C-8).

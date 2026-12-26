@@ -1,11 +1,12 @@
-//! `Key`, `Json`, `Stores` and `Split`. Use them through the `kstreams` crate.
+//! `Key`, `Json`, `Row`, `Stores` and `Split`. Use them through the `kstreams` crate.
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, Data, DataStruct, DeriveInput, Error, Fields, Ident, LitStr, parse_macro_input,
+    Attribute, Data, DataStruct, DeriveInput, Error, Fields, Ident, LitStr, Type,
+    parse_macro_input, parse_quote,
 };
 
 /// Makes a struct a key. All of its fields have to be keys.
@@ -198,6 +199,125 @@ fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
             fn give_back(self, to: &mut ::kstreams::__derive::Access<'_, '_>) {
                 #(::kstreams::__derive::Field::give_back(self.#idents, to);)*
+            }
+        }
+    })
+}
+
+/// Makes a struct a row: each field is a column, for sinks that write tables.
+#[proc_macro_derive(Row, attributes(row))]
+pub fn row(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    derive_row(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+#[derive(Default)]
+struct RowAttributes {
+    name: Option<LitStr>,
+    convert: Option<Type>,
+    json: bool,
+    skip: bool,
+}
+
+impl RowAttributes {
+    fn parse(attributes: &[Attribute]) -> syn::Result<Self> {
+        let mut out = Self::default();
+        for a in attributes.iter().filter(|a| a.path().is_ident("row")) {
+            a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("name") {
+                    out.name = Some(meta.value()?.parse()?);
+                } else if meta.path.is_ident("as") {
+                    out.convert = Some(meta.value()?.parse::<LitStr>()?.parse()?);
+                } else if meta.path.is_ident("json") {
+                    out.json = true;
+                } else if meta.path.is_ident("skip") {
+                    out.skip = true;
+                } else {
+                    return Err(meta.error(
+                        "only `name = \"..\"`, `as = \"..\"`, `json` and `skip` are possible here",
+                    ));
+                }
+                Ok(())
+            })?;
+            if out.json && out.convert.is_some()
+                || out.skip && (out.json || out.convert.is_some() || out.name.is_some())
+            {
+                return Err(Error::new_spanned(a, "these do not go together"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn derive_row(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let error = |message| Err(Error::new_spanned(name, message));
+    let Data::Struct(DataStruct { fields, .. }) = &input.data else {
+        return error("only structs can be rows");
+    };
+    if matches!(fields, Fields::Unnamed(f) if f.unnamed.len() != 1) {
+        return error("the fields need names, because they are the names of the columns");
+    }
+    let (mut columns, mut writes, mut bounds, mut complete) = (vec![], vec![], vec![], true);
+    for (field, member) in fields.iter().zip(fields.members()) {
+        let attributes = RowAttributes::parse(&field.attrs)?;
+        if attributes.skip {
+            complete = false;
+            continue;
+        }
+        let ty = &field.ty;
+        let column = match (&attributes.name, &field.ident) {
+            (Some(name), _) => Some(name.value()),
+            (None, Some(ident)) => Some(ident.unraw().to_string()),
+            (None, None) => None,
+        };
+        let label = column.clone().unwrap_or_default();
+        let column = match column {
+            Some(name) => quote!(::core::option::Option::Some(#name)),
+            None => quote!(::core::option::Option::None),
+        };
+        if attributes.json {
+            bounds.push(quote!(__D: ::kstreams::AcceptsJson));
+            columns.push(quote!(::kstreams::AcceptsJson::json_column(to, #column);));
+            writes.push(quote!(::kstreams::AcceptsJson::put_json(to, &self.#member)?;));
+            continue;
+        }
+        let stored = attributes.convert.as_ref().unwrap_or(ty);
+        let accepts = quote_spanned!(stored.span()=> ::kstreams::Accepts<#stored>);
+        bounds.push(quote!(__D: #accepts));
+        columns.push(quote!(<__D as #accepts>::column(to, #column);));
+        writes.push(if attributes.convert.is_some() {
+            quote! {
+                let value = ::kstreams::__row::convert::<#ty, #stored>(&self.#member, #label)?;
+                <__D as #accepts>::put(to, &value)?;
+            }
+        } else {
+            quote!(<__D as #accepts>::put(to, &self.#member)?;)
+        });
+    }
+    if columns.is_empty() {
+        return error("a row needs at least one column");
+    }
+    let (_, ty_generics, _) = input.generics.split_for_impl();
+    let mut generics = input.generics.clone();
+    generics.params.push(parse_quote!(__D));
+    let clause = generics.make_where_clause();
+    for bound in bounds {
+        clause.predicates.push(parse_quote!(#bound));
+    }
+    let (generics, _, clause) = generics.split_for_impl();
+    Ok(quote! {
+        #[automatically_derived]
+        impl #generics ::kstreams::Row<__D> for #name #ty_generics #clause {
+            const COMPLETE: bool = #complete;
+            fn columns(to: &mut __D) {
+                #(#columns)*
+            }
+            fn write_columns(&self, to: &mut __D) -> ::kstreams::Result<()> {
+                #(#writes)*
+                Ok(())
             }
         }
     })

@@ -6,6 +6,9 @@ fn main() {
     std::fs::write(out.join("descriptors.pb"), files.encode_to_vec()).unwrap();
     prost_build::Config::new()
         .enable_type_names()
+        // Columns for Postgres, which has no unsigned numbers.
+        .type_attribute("Totals", "#[derive(kstreams::Row)]")
+        .field_attribute("Totals.orders", "#[row(as = \"i64\")]")
         .compile_fds(files)
         .unwrap();
     println!("cargo:rerun-if-changed=proto");

@@ -18,7 +18,7 @@ rules, used, untested = {}, [], []
 for path in sorted((root / "docs/spec").glob("*.md")):
     text = path.read_text()
     used += [(path.name, i) for i in re.findall(r"\b([A-Z]-\d+)\b", text)]
-    for block in re.split(r"\n(?=\*\*[A-Z]-\d+\*\*|#)", text):
+    for block in re.split(r"\n(?=\*\*[A-Z]-\d+\*\*|#+ )", text):
         rule = re.match(r"\*\*([A-Z]-\d+)\*\* \((\w+)\)", block)
         if not rule:
             if re.match(r"\*\*[A-Z]-\d+\*\*", block):
