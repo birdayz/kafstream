@@ -271,6 +271,29 @@ something else. The simulation cuts at random.
 answers to them. The order stays. It may be asked again for the same records after a crash, so it is only for
 questions, and not for changes.
 
+**A-49** (planned) A processor can ask another service in the middle of a function: `cx.lookup(&self.devices,
+&id)?`. It works like state that is not in memory (A-37), without `async`: if the answer is not there, the call
+is dropped, the answer is fetched, and the function runs again. Because the functions run ahead for the whole
+chunk, most questions of a chunk are sent together. The service is a type of the user:
+
+```rust
+trait Lookup {
+    type Key: Key;
+    type Value: Clone;
+    async fn load(&self, keys: &[Self::Key]) -> Result<Vec<Option<Self::Value>>>;
+}
+```
+
+Answers are kept in memory for as long as the user says, and at least until the record is done. A question that
+fails is tried again, and then is an error of the record (A-20). The wait is limited, because a transaction may
+be open.
+
+The result still counts once. But a replay may get other answers. If that matters, the answer has to be saved in
+the state, or the other data has to come through a topic and a join ([07](07-joins.md)).
+
+**A-50** (planned) `record.id()` is the topic, partition and offset of a record. It is the same whenever the
+record is processed again, so a service can use it to recognize a request that it has seen.
+
 *What for collecting over time:* a batch ends with the chunk. Who wants to collect for ten seconds needs state
 for it, an `Index` (A-43) and a tick (T-14).
 
