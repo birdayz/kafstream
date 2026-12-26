@@ -40,10 +40,11 @@ to. Writing a total twice does no harm, adding twice does.
 instead of 23 for protobuf and 61 for JSON. Fields cannot be added later. For state that is read and written a
 lot, with keys that rarely repeat.
 
-**S-21** (planned) `Map<K, V>` is state with many entries per key, each of them read and written alone: `get`,
+**S-21** (done) `Map<K, V>` is state with many entries per key, each of them read and written alone: `get`,
 `put`, `remove`, and `range` in the order of its keys. The database key is that of the record, then that of the
 entry. So the entries of a key are next to each other, and there can be more of them than fit in memory. A
-`Value` is read and written as a whole and has to stay small.
+`State` is read and written as a whole and has to stay small.
+Checked by `processors.rs::ranges_of_a_map`, `store.rs::is_like_a_map_that_is_always_in_memory`.
 
 ## Changes between versions
 
@@ -99,13 +100,15 @@ Checked by `layout.rs::tasks_cannot_be_merged_or_split`, `layout.rs::one_of_two_
 *Why:* the two tasks have different checkpoints and transactional IDs. The new task could neither find out which
 checkpoint counts, nor keep the old one from committing.
 
-**S-22** (planned) The stores of a processor are called like the state and the field, such as `cart.items`,
-unless `#[state(name = "..")]` says otherwise. If the same state is used twice in a task, the application does
-not start and asks for a name.
+**S-22** (done) The stores of a processor are called like the state and the field, such as `cart.items`, unless
+`#[store(name = "..")]` says otherwise. If the same state is used twice in a task, the application does not
+start and asks for a name, which `process_as` gives it.
+Checked by `processors.rs::the_same_state_twice_needs_a_name`.
 
-**S-23** (planned) A field that gets another name must not lose its data. If a store is new, and one with the
-same types is not in the code any more, the task does not start. The error names both, and shows how to say what
-is meant: `#[state(name = "old")]` for the same store, `#[state(new)]` for another one.
+**S-23** (done) A field that gets another name must not lose its data. If a store is new, and one with the same
+types is not in the code any more, the task does not start. The error names both, and shows how to say what is
+meant: `#[store(name = "old")]` for the same store, `#[store(new)]` for another one.
+Checked by `registry.rs::a_new_name_is_noticed`.
 
 **S-16** (planned) The data of stores that are gone is deleted.
 

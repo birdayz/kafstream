@@ -52,7 +52,7 @@ proof.
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-5 to W-10 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time | missing |
-| Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | missing |
+| Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | done |
 | Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | missing |
 | Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
 | Sending less often | A-31 | The last value of each key is sent in the end | missing |
@@ -146,7 +146,8 @@ up that nobody has thought of, such as a session window behind a join with a cac
 **V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
 later the wrong question about the end of a partition (T-4). The simulation has to find each of them.
 Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
-`sim.rs::dropping_entries_too_early_is_found`, `sim.rs::taking_over_in_the_wrong_order_is_found`.
+`sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
+`sim.rs::taking_over_in_the_wrong_order_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

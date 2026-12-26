@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use fastrand::Rng;
 use kstreams::testing::TestDriver;
-use kstreams::{OnError, State, Stream, Topic, Topology};
+use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology};
 
 use crate::kafka::Seen;
 
@@ -30,6 +30,8 @@ enum End {
     CountChanges,
     /// The same, with `process`.
     Process,
+    /// A processor with several stores, see [`Buckets`].
+    Buckets,
     /// The count per key, once per checkpoint.
     Count,
     Sum,
@@ -40,6 +42,75 @@ impl End {
     /// Whether only the last value of each key matters.
     fn is_table(self) -> bool {
         matches!(self, End::Count | End::Sum | End::Max)
+    }
+}
+
+/// Counts in several stores at once, and compares them all the time. Every third value of a bucket is sent, so the
+/// output does not depend on the order of the input.
+struct Buckets;
+
+#[derive(Stores)]
+struct Counts {
+    /// Sum of all entries.
+    total: State<u64>,
+    /// The bucket that was used last.
+    last: State<u64>,
+    entries: Map<u64, u64>,
+    /// The same for all keys of the partition.
+    #[store(per_partition)]
+    all: State<u64>,
+    #[store(per_partition)]
+    by_bucket: Map<(u64, String), u64>,
+}
+
+impl Processor for Buckets {
+    type Key = String;
+    type In = u64;
+    type Out = u64;
+    type State = Counts;
+
+    fn process(
+        &self,
+        counts: &mut Counts,
+        r: Record<String, u64>,
+        cx: &mut Context<'_, u64>,
+    ) -> Result<()> {
+        let bucket = r.value % 20;
+        // Which entry this is depends on the state, so it can only be loaded when that is known.
+        if let Some(last) = *counts.last {
+            let shared = counts.by_bucket.get(&(last, r.key().clone()))?;
+            let own = counts.entries.get(&last)?;
+            ensure!(shared == own, "bucket {last}: {shared:?} and {own:?}");
+        }
+        let n = counts.entries.get(&bucket)?.copied().unwrap_or(0) + 1;
+        let shared = (bucket, r.key().clone());
+        let total = counts.total.unwrap_or(0) + 1;
+        *counts.last = Some(bucket);
+        *counts.all.get_or_insert_default() += 1;
+        if n < 3 {
+            counts.entries.put(&bucket, n);
+            counts.by_bucket.put(&shared, n);
+            *counts.total = Some(total);
+        } else {
+            counts.entries.remove(&bucket);
+            counts.by_bucket.remove(&shared);
+            *counts.total = Some(total - 3);
+            *counts.all = counts.all.map(|n| n - 3);
+            cx.send(bucket);
+        }
+        if r.value.is_multiple_of(5) {
+            let sum: u64 = counts.entries.range(..)?.map(|(_, n)| n).sum();
+            ensure!(Some(sum) == *counts.total, "{sum} and {:?}", counts.total);
+            let some = counts.entries.range(5..15)?.map(|(b, n)| (b, *n));
+            for (b, n) in some.collect::<Vec<_>>() {
+                ensure!(counts.entries.get(&b)? == Some(&n), "bucket {b}");
+            }
+        }
+        if r.value.is_multiple_of(50) {
+            let sum: u64 = counts.by_bucket.range(..)?.map(|(_, n)| n).sum();
+            ensure!(Some(sum) == *counts.all, "{sum} and {:?}", counts.all);
+        }
+        Ok(())
     }
 }
 
@@ -80,7 +151,8 @@ fn apply<'t>(mut s: Stream<'t, String, u64>, steps: &[Step]) -> Stream<'t, Strin
 
 impl Shape {
     pub fn random(random: &mut Rng) -> Self {
-        let end = |random: &mut Rng| match random.u8(..6) {
+        let end = |random: &mut Rng| match random.u8(..8) {
+            6.. => End::Buckets,
             0 => End::Stream,
             1 => End::CountChanges,
             2 => End::Process,
@@ -123,12 +195,14 @@ impl Shape {
                         Ok(())
                     })
                     .to(out),
+                End::Buckets => s.process_as(store, Buckets).to(out),
                 End::Count => s.count(store).to(out),
                 End::Sum => s.reduce(store, |a, b| a.wrapping_add(b)).to(out),
                 End::Max => s.reduce(store, u64::max).to(out),
             }
         }
-        drop(s);
+        // All of its uses were clones.
+        s.ignore();
         t
     }
 
@@ -172,7 +246,7 @@ impl Shape {
                 }
                 false => same(&topic, got.clone(), want)?,
             }
-            if *end != End::Stream && *end != End::Sum {
+            if !matches!(end, End::Stream | End::Sum | End::Buckets) {
                 in_order(&topic, &got, end.is_table())?;
             }
         }

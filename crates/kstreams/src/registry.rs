@@ -76,7 +76,7 @@ impl Registry {
                         e.info.value
                     );
                     Entry {
-                        info: info.clone(),
+                        info: saved(info),
                         left: None,
                         ..*e
                     }
@@ -93,6 +93,16 @@ impl Registry {
                     info.name
                 ),
                 _ => {
+                    if info.may_be_renamed
+                        && let Some(old) = self.renamed(info, epoch, wanted)
+                    {
+                        bail!(
+                            "the store {:?} is new, and {old:?} with the same types is not in the code any more. \
+                             If it only got a new name, keep its data with `#[store(name = {old:?})]`. If it is \
+                             another one, say so with `#[store(new)]`",
+                            info.name
+                        );
+                    }
                     let id = now.next;
                     now.next = id.checked_add(1).context("too many stores")?;
                     new.push(info.name.clone());
@@ -100,7 +110,7 @@ impl Registry {
                         id,
                         since: epoch,
                         left: None,
-                        info: info.clone(),
+                        info: saved(info),
                     }
                 }
             };
@@ -115,6 +125,23 @@ impl Registry {
         }
         Ok((now, OpenStores { ids, new }))
     }
+
+    /// A store that the last version had and this one does not, and that looks the same.
+    fn renamed(&self, new: &StoreInfo, epoch: u64, wanted: &[StoreInfo]) -> Option<&str> {
+        let gone = |e: &&Entry| {
+            epoch > 0
+                && e.left.is_none_or(|left| left == epoch)
+                && !wanted.iter().any(|w| w.name == e.info.name)
+                && e.info.key == new.key
+                && e.info.value.same_format(&new.value)
+        };
+        self.stores.iter().find(gone).map(|e| &e.info.name[..])
+    }
+}
+
+/// How it is in the database.
+fn saved(info: &StoreInfo) -> StoreInfo {
+    StoreInfo::new(&info.name, info.key.clone(), info.value.clone())
 }
 
 #[cfg(test)]
@@ -123,10 +150,8 @@ mod tests {
     use crate::{KeySchema, ValueSchema};
 
     fn stores(names: &[&str]) -> Vec<StoreInfo> {
-        let info = |name: &&str| StoreInfo {
-            name: name.to_string(),
-            key: KeySchema::Text,
-            value: ValueSchema::Proto("a.Type".into()),
+        let info = |name: &&str| {
+            StoreInfo::new(*name, KeySchema::Text, ValueSchema::Proto("a.Type".into()))
         };
         names.iter().map(info).collect()
     }
@@ -188,6 +213,32 @@ mod tests {
             take_over(&mut r, 80, &["a", "b2"]),
             (vec![1, 3], vec!["b2".into()])
         );
+    }
+
+    /// The name of a field is the name of its store. Changing it must not lose the data without a word.
+    #[test]
+    fn a_new_name_is_noticed() {
+        let mut r = Registry::default();
+        take_over(&mut r, 0, &["cart.total", "other"]);
+        let mut now = stores(&["cart.sum", "other"]);
+        // Nothing is lost yet.
+        now[0].may_be_renamed = true;
+        assert!(r.open(0, &now).is_ok());
+        let error = r.open(5, &now).unwrap_err().to_string();
+        assert!(
+            error.contains("`#[store(name = \"cart.total\")]`"),
+            "{error}"
+        );
+        // It says that it is another one, or the old one is still there, or gone for longer.
+        now[0].may_be_renamed = false;
+        assert!(r.open(5, &now).is_ok());
+        now.extend(stores(&["cart.total"]));
+        now[0].may_be_renamed = true;
+        assert!(r.open(5, &now).is_ok());
+        take_over(&mut r, 5, &["other"]);
+        now.pop();
+        assert!(r.open(5, &now).is_err());
+        assert!(r.open(6, &now).is_ok());
     }
 
     #[test]

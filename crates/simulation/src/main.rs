@@ -20,7 +20,8 @@ struct Cli {
     twice: bool,
     #[arg(long)]
     without_faults: bool,
-    /// Put this known bug into the library: ProducerFirst, CommitBeforeStage, ReadUncommitted, EvictEarly.
+    /// Put this known bug into the library: ProducerFirst, CommitBeforeStage, ReadUncommitted, EvictEarly,
+    /// IgnoreMissing.
     #[arg(long)]
     bug: Option<String>,
     /// Go on after a failure.

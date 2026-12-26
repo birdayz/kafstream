@@ -19,7 +19,7 @@ use crate::Result;
 use crate::app::{Config, Shared, TaskId};
 use crate::output::Output;
 use crate::state::{Changes, DbOptions, TaskDb};
-use crate::topology::{NewProcessor, Processor, SubTopology};
+use crate::topology::{NewProcessor, SubTopology, TaskProcessor};
 use crate::world::Bug;
 
 /// Changes that may be in redo records only. All of them have to be read after a crash.
@@ -88,7 +88,7 @@ struct Task {
     cx: Arc<Shared>,
     id: TaskId,
     db: TaskDb,
-    processor: Box<dyn Processor>,
+    processor: Box<dyn TaskProcessor>,
     /// First byte of the database keys of each store.
     store_ids: Vec<u8>,
     sources: Vec<Source>,
@@ -335,8 +335,28 @@ impl Task {
             }
         }
         let mut count = 0;
+        let careful = self.processor.may_miss() && !self.complete;
+        for store in self.processor.stores() {
+            store.set_complete(!careful || self.cx.world.has(Bug::IgnoreMissing));
+        }
+        if careful {
+            // Most of what is missing can be loaded at once.
+            for r in records.iter().flat_map(Clone::clone).skip(skip) {
+                let output = &mut self.output;
+                self.processor.try_process(source, &r?, output, true)?;
+            }
+            self.processor.rewind();
+            load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+        }
         for r in records.into_iter().flatten().skip(skip) {
-            self.processor.process(source, &r?, &mut self.output)?;
+            let (r, output) = (r?, &mut self.output);
+            if careful {
+                while !self.processor.try_process(source, &r, output, false)? {
+                    load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                }
+            } else {
+                self.processor.process(source, &r, output)?;
+            }
             count += 1;
         }
         self.sources[source].position = fetched.next_offset;
@@ -453,6 +473,24 @@ impl Task {
         }
         Ok(())
     }
+}
+
+/// Loads the state that functions have asked for in vain.
+async fn load_missing(
+    cx: &Shared,
+    db: &TaskDb,
+    processor: &mut dyn TaskProcessor,
+    ids: &[u8],
+) -> Result<()> {
+    for (store, id) in processor.stores().into_iter().zip(ids) {
+        if store.is_missing() {
+            let loaded = db
+                .load_missing(*id, store, cx.config.parallel_loads)
+                .await?;
+            cx.stats.loaded.fetch_add(loaded, Relaxed);
+        }
+    }
+    Ok(())
 }
 
 /// What a checkpoint writes next to the offsets.

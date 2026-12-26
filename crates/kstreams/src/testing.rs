@@ -11,7 +11,7 @@ use kafka_client::records::{Record as RawRecord, Stamp, batches};
 
 use crate::output::Output;
 use crate::store::Cache;
-use crate::topology::{Processor, StoreInfo, Work};
+use crate::topology::{StoreInfo, TaskProcessor, Work};
 use crate::{Headers, Key, Record, Store, Timestamp, Topic, Topology, Value};
 
 /// Processes records one after the other, right when they are sent.
@@ -29,7 +29,7 @@ pub struct TestDriver {
 }
 
 struct Sub {
-    processor: Box<dyn Processor>,
+    processor: Box<dyn TaskProcessor>,
     /// Topics, and how many of their records are processed.
     sources: Vec<(String, usize)>,
     stores: Vec<StoreInfo>,

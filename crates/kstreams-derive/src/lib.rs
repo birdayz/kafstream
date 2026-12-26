@@ -1,8 +1,12 @@
-//! `#[derive(Key)]` and `#[derive(Json)]`. Use them through the `kstreams` crate.
+//! `Key`, `Json`, `Stores` and `Split`. Use them through the `kstreams` crate.
 
 use proc_macro::TokenStream;
-use quote::quote;
-use syn::{Data, DeriveInput, Error, Fields, parse_macro_input};
+use quote::{format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
+use syn::spanned::Spanned;
+use syn::{
+    Attribute, Data, DataStruct, DeriveInput, Error, Fields, Ident, LitStr, parse_macro_input,
+};
 
 /// Makes a struct a key. All of its fields have to be keys.
 #[proc_macro_derive(Key)]
@@ -94,4 +98,193 @@ pub fn json(input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+/// Makes a struct the state of a `Processor`. Its fields are `State<T>` and `Map<K, V>`.
+#[proc_macro_derive(Stores, attributes(store))]
+pub fn stores(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    derive_stores(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+#[derive(Default)]
+struct StoreAttributes {
+    name: Option<LitStr>,
+    per_partition: bool,
+    new: bool,
+}
+
+impl StoreAttributes {
+    fn parse(attributes: &[Attribute], on_field: bool) -> syn::Result<Self> {
+        let mut out = Self::default();
+        for a in attributes.iter().filter(|a| a.path().is_ident("store")) {
+            a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("name") {
+                    out.name = Some(meta.value()?.parse()?);
+                } else if on_field && meta.path.is_ident("per_partition") {
+                    out.per_partition = true;
+                } else if on_field && meta.path.is_ident("new") {
+                    out.new = true;
+                } else {
+                    return Err(meta.error(match on_field {
+                        true => "only `name = \"..\"`, `per_partition` and `new` are possible here",
+                        false => "only `name = \"..\"` is possible here",
+                    }));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let fields = match &input.data {
+        Data::Struct(DataStruct {
+            fields: Fields::Named(fields),
+            ..
+        }) if !fields.named.is_empty() => &fields.named,
+        _ => {
+            return Err(Error::new_spanned(
+                name,
+                "the state of a processor is a struct with named fields, because their names are those of the stores",
+            ));
+        }
+    };
+    let prefix = match StoreAttributes::parse(&input.attrs, false)?.name {
+        Some(name) => name.value(),
+        None => snake_case(name),
+    };
+    let mut declared = Vec::new();
+    for f in fields {
+        let ty = &f.ty;
+        let StoreAttributes {
+            name,
+            per_partition,
+            new,
+        } = StoreAttributes::parse(&f.attrs, true)?;
+        let full_name = name.is_some();
+        let name = match (name, &f.ident) {
+            (Some(name), _) => name.value(),
+            (None, Some(field)) => field.unraw().to_string(),
+            (None, None) => unreachable!("the fields have names"),
+        };
+        declared.push(quote_spanned! {ty.span()=>
+            <#ty as ::kstreams::__derive::Field>::declare::<__K>(
+                to,
+                ::kstreams::__derive::Options {
+                    name: #name,
+                    full_name: #full_name,
+                    per_partition: #per_partition,
+                    new: #new,
+                },
+            );
+        });
+    }
+    let idents: Vec<_> = fields.iter().map(|f| &f.ident).collect();
+    let (generics, ty_generics, clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        #[automatically_derived]
+        impl #generics ::kstreams::Stores for #name #ty_generics #clause {
+            fn declare<__K: ::kstreams::Key>(to: &mut ::kstreams::__derive::Declare<'_>) {
+                to.name(#prefix);
+                #(#declared)*
+            }
+            fn take(from: &mut ::kstreams::__derive::Access<'_, '_>) -> Self {
+                Self { #(#idents: ::kstreams::__derive::Field::take(from),)* }
+            }
+            fn give_back(self, to: &mut ::kstreams::__derive::Access<'_, '_>) {
+                #(::kstreams::__derive::Field::give_back(self.#idents, to);)*
+            }
+        }
+    })
+}
+
+/// Makes an enum the output of a step that sends to several streams.
+#[proc_macro_derive(Split)]
+pub fn split(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    derive_split(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn derive_split(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let (name, vis) = (&input.ident, &input.vis);
+    let cases = match &input.data {
+        Data::Enum(e) if !e.variants.is_empty() => &e.variants,
+        _ => return Err(Error::new_spanned(name, "only enums can be split")),
+    };
+    if !input.generics.params.is_empty() {
+        let message = "enums with parameters cannot be split";
+        return Err(Error::new_spanned(&input.generics, message));
+    }
+    let (mut idents, mut fields, mut types, mut patterns, mut values) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    for case in cases {
+        let ident = &case.ident;
+        let field = snake_case(ident);
+        // Such as `r#type`.
+        fields.push(match syn::parse_str::<Ident>(&field) {
+            Ok(_) => Ident::new(&field, ident.span()),
+            Err(_) => Ident::new_raw(&field, ident.span()),
+        });
+        match &case.fields {
+            Fields::Unit => {
+                types.push(quote!(()));
+                patterns.push(quote!(#name::#ident));
+                values.push(quote!(()));
+            }
+            Fields::Unnamed(f) if f.unnamed.len() == 1 => {
+                let ty = &f.unnamed[0].ty;
+                types.push(quote!(#ty));
+                patterns.push(quote!(#name::#ident(value)));
+                values.push(quote!(value));
+            }
+            _ => {
+                let message = "a case has one value or none, such as `Valid(Order)`";
+                return Err(Error::new_spanned(case, message));
+            }
+        }
+        idents.push(ident.to_string());
+    }
+    let streams = format_ident!("{name}Streams");
+    let doc = format!("The streams of the cases of [`{name}`].");
+    let ports: Vec<_> = (0..fields.len())
+        .map(|i| format_ident!("port_{i}"))
+        .collect();
+    Ok(quote! {
+        #[doc = #doc]
+        #vis struct #streams<'t, K> {
+            #(#vis #fields: ::kstreams::Stream<'t, K, #types>,)*
+        }
+        #[automatically_derived]
+        impl ::kstreams::Split for #name {
+            type Streams<'t, K: ::kstreams::Key> = #streams<'t, K>;
+            fn split<K: ::kstreams::Key>(
+                from: ::kstreams::__derive::Splitter<'_, K, Self>,
+            ) -> #streams<'_, K> {
+                #(let (#fields, #ports) = from.output(#idents);)*
+                from.route(move |case, route| match case {
+                    #(#patterns => #ports.send(#values, route),)*
+                });
+                #streams { #(#fields),* }
+            }
+        }
+    })
+}
+
+/// `NewPages` becomes `new_pages`.
+fn snake_case(name: &Ident) -> String {
+    let mut out = String::new();
+    for c in name.unraw().to_string().chars() {
+        if c.is_uppercase() && !out.is_empty() {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
 }

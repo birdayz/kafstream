@@ -10,4 +10,5 @@ import KStreams.Time
 import KStreams.Join
 import KStreams.Events
 import KStreams.Stores
+import KStreams.Loading
 import KStreams.Check

@@ -13,7 +13,7 @@
 //! A [`Reader`] sees them together with the redo records that are known to be committed.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBat
 use tokio::runtime::Handle;
 
 use crate::registry::Registry;
-use crate::store::StateStore;
+use crate::store::{KeyRange, StateStore};
 use crate::topology::StoreInfo;
 use crate::world::World;
 use crate::{Result, Value};
@@ -321,6 +321,32 @@ impl TaskDb {
             store.loaded(slot, value?.as_deref())?;
         }
         Ok(count)
+    }
+
+    /// Loads everything that somebody has asked for in vain. Returns how many entries there were.
+    pub async fn load_missing(
+        &self,
+        id: u8,
+        store: &mut dyn StateStore,
+        parallel: usize,
+    ) -> Result<u64> {
+        let mut count = 0;
+        for range in store.want_missing() {
+            let KeyRange { from, to } = &range;
+            let from = Bound::Included(store_key(id, from));
+            let to = match to {
+                Some(to) => Bound::Excluded(store_key(id, to)),
+                // The registry never gives out the last ID.
+                None => Bound::Excluded(Bytes::copy_from_slice(&[id + 1])),
+            };
+            let mut entries = self.db.scan((from, to)).await?;
+            while let Some(kv) = entries.next().await? {
+                store.loaded_entry(&kv.key[1..], &kv.value)?;
+                count += 1;
+            }
+            store.loaded_range(range);
+        }
+        Ok(count + self.load_wanted(id, store, parallel).await?)
     }
 
     /// Deletes everything and starts again at a checkpoint.
@@ -745,11 +771,7 @@ mod tests {
         for _ in 0..25 {
             let names: Vec<_> = NAMES.into_iter().filter(|_| random.u8(..4) > 0).collect();
             let infos: Vec<_> = (names.iter())
-                .map(|n| StoreInfo {
-                    name: n.to_string(),
-                    key: crate::KeySchema::Text,
-                    value: crate::ValueSchema::Text,
-                })
+                .map(|n| StoreInfo::new(*n, crate::KeySchema::Text, crate::ValueSchema::Text))
                 .collect();
             let db = open(&store).await;
             db.recover(epoch).await?;

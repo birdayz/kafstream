@@ -1,11 +1,13 @@
 //! Collects the output of a task until it can be sent.
 
+use std::ops::Range;
+
 use bytes::BytesMut;
 use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
 
-use crate::{Result, Value};
+use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
 const BATCH_BYTES: usize = 900 << 10;
@@ -17,6 +19,23 @@ pub struct Output {
     full: Vec<(Topic, i32, BatchBuilder)>,
     scratch: BytesMut,
     pub(crate) records: u64,
+    /// What a record sends, until it is certain that this counts.
+    held: Held,
+}
+
+#[derive(Default)]
+struct Held {
+    on: bool,
+    records: Vec<HeldRecord>,
+    buf: Vec<u8>,
+}
+
+struct HeldRecord {
+    sink: usize,
+    timestamp: i64,
+    key: Option<Range<usize>>,
+    value: Option<Range<usize>>,
+    headers: Headers,
 }
 
 struct Sink {
@@ -51,6 +70,10 @@ impl Output {
         value: Option<&[u8]>,
         headers: HeadersRef<'_>,
     ) {
+        if self.held.on {
+            self.held.push(sink, timestamp, key, value, headers);
+            return;
+        }
         let Sink { topic, parts } = &mut self.sinks[sink];
         let p = match key {
             Some(key) => partition_for(key, parts.len()),
@@ -83,6 +106,28 @@ impl Output {
         self.scratch = buf;
     }
 
+    /// Keeps what is sent from here on until `release` or `discard`.
+    pub(crate) fn hold(&mut self) {
+        self.held.on = true;
+    }
+
+    pub(crate) fn discard(&mut self) {
+        self.held.on = false;
+        self.held.records.clear();
+        self.held.buf.clear();
+    }
+
+    pub(crate) fn release(&mut self) {
+        let mut held = std::mem::take(&mut self.held);
+        for r in held.records.drain(..) {
+            let bytes = |at: Option<Range<usize>>| at.map(|at| &held.buf[at]);
+            let (key, value) = (bytes(r.key), bytes(r.value));
+            self.send(r.sink, r.timestamp, key, value, r.headers.as_ref());
+        }
+        self.held = held;
+        self.discard();
+    }
+
     /// Bytes that wait to be sent, without the batches that are still being filled.
     pub(crate) fn waiting(&self) -> usize {
         self.full.iter().map(|(_, _, b)| b.size()).sum()
@@ -105,6 +150,31 @@ impl Output {
             }
         }
         self.take_full()
+    }
+}
+
+impl Held {
+    fn push(
+        &mut self,
+        sink: usize,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
+        let mut keep = |bytes: Option<&[u8]>| {
+            let at = self.buf.len();
+            self.buf.extend_from_slice(bytes?);
+            Some(at..self.buf.len())
+        };
+        let (key, value) = (keep(key), keep(value));
+        self.records.push(HeldRecord {
+            sink,
+            timestamp,
+            key,
+            value,
+            headers: headers.into(),
+        });
     }
 }
 

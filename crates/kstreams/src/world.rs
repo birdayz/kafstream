@@ -30,6 +30,8 @@ pub enum Bug {
     ReadUncommitted,
     /// Entries are dropped from memory although the database does not have them yet.
     EvictEarly,
+    /// State that is not in memory looks as if it did not exist.
+    IgnoreMissing,
 }
 
 impl World {

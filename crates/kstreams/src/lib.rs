@@ -84,8 +84,10 @@ mod key;
 pub mod layout;
 pub mod meter;
 mod output;
+mod processor;
 mod record;
 mod registry;
+mod split;
 pub mod state;
 mod store;
 mod stream;
@@ -98,8 +100,10 @@ mod world;
 
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use key::{Key, KeySchema};
-pub use kstreams_derive::{Json, Key};
+pub use kstreams_derive::{Json, Key, Split, Stores};
+pub use processor::{Map, Processor, Stores};
 pub use record::{Headers, Record, Timestamp};
+pub use split::Split;
 pub use stream::{Context, State, Stream, Table};
 pub use topic::{Store, Topic};
 pub use topology::{OnError, Topology};
@@ -116,13 +120,22 @@ pub mod runtime {
     pub use crate::output::{Output, partition_for};
     pub use crate::store::{Cache, Slot, StateStore};
     pub use crate::task::{CustomTask, failpoint};
-    pub use crate::topology::{NewCustom, NewProcessor, Processor, StoreInfo, SubTopology, Work};
+    pub use crate::topology::{
+        NewCustom, NewProcessor, StoreInfo, SubTopology, TaskProcessor, Work,
+    };
     pub use crate::world::{Bug, World};
     pub use kafka_client::records::Record as RawRecord;
 }
 
 #[doc(hidden)]
 pub use value::json as __json;
+
+/// For the code that `#[derive(Stores)]` and `#[derive(Split)]` generate.
+#[doc(hidden)]
+pub mod __derive {
+    pub use crate::processor::{Access, Declare, Field, Options};
+    pub use crate::split::{Port, Route, Splitter};
+}
 
 /// Compiles the example in the README.
 #[cfg(doctest)]

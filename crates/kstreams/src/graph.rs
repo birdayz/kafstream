@@ -10,7 +10,7 @@ use kafka_client::records::{HeadersRef, Record as RawRecord};
 use crate::output::Output;
 use crate::store::{Cache, Slot, StateStore};
 use crate::stream::Rest;
-use crate::topology::Processor;
+use crate::topology::TaskProcessor;
 use crate::{Key, Result, Value};
 
 /// A value on its way through the operators.
@@ -129,6 +129,8 @@ pub(crate) struct Cx<'c> {
     /// Position of the current record in the chunk.
     at: usize,
     scratch: &'c mut BytesMut,
+    /// Only to find out which state is needed. So nothing may leave the task.
+    pub look_ahead: bool,
 }
 
 impl Cx<'_> {
@@ -139,6 +141,29 @@ impl Cx<'_> {
         let any = &mut *s.store as &mut dyn Any;
         let store = any.downcast_mut().expect("the topology knows the type");
         (store, s.slots[self.at])
+    }
+
+    pub fn kind(&self, store: usize) -> StoreKind {
+        self.parts.stores[self.parts.store_at[store]].kind
+    }
+
+    /// The store itself, for a function that must not borrow anything from here. It has to come back.
+    pub fn lend<S: Value>(&mut self, store: usize) -> Cache<S> {
+        std::mem::take(self.whole(store))
+    }
+
+    pub fn give_back<S: Value>(&mut self, store: usize, lent: Cache<S>) {
+        *self.whole(store) = lent;
+    }
+
+    fn whole<S: Value>(&mut self, store: usize) -> &mut Cache<S> {
+        let any = &mut *self.stores[self.parts.store_at[store]].store as &mut dyn Any;
+        any.downcast_mut().expect("the topology knows the type")
+    }
+
+    /// A buffer that can be used until it is given back.
+    pub fn scratch(&mut self) -> &mut BytesMut {
+        self.scratch
     }
 
     #[inline]
@@ -190,8 +215,20 @@ pub(crate) struct SourcePart {
     pub stores: Vec<usize>,
 }
 
+/// Which entries of a store a record needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreKind {
+    /// That of its key.
+    Keyed,
+    /// The only one there is.
+    Single,
+    /// Those that a function asks for: all start with the key of the record, or none of them.
+    Map { keyed: bool },
+}
+
 #[derive(Clone)]
 pub(crate) struct StorePart {
+    pub kind: StoreKind,
     pub new: fn() -> Box<dyn StateStore>,
     /// Writes all changes since the last checkpoint to these sinks.
     pub flush: fn(&dyn StateStore, &mut Output, &[usize], i64),
@@ -228,6 +265,8 @@ pub(crate) struct Graph {
     partition: i32,
     stores: Vec<StoreSlot>,
     at: usize,
+    /// The next one that is prefetched begins another. Not when `at` is 0, because there are chunks without records.
+    chunk_is_over: bool,
     timestamp: i64,
     scratch: BytesMut,
 }
@@ -243,33 +282,30 @@ impl Graph {
             parts,
             partition,
             at: 0,
+            chunk_is_over: false,
             timestamp: 0,
             scratch: BytesMut::new(),
         }
     }
 }
 
-impl Processor for Graph {
-    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
-        self.stores.iter_mut().map(|s| &mut *s.store).collect()
-    }
+/// What has happened to a record.
+#[derive(PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// Something was not in memory.
+    Missing,
+}
 
+impl Graph {
     #[inline]
-    fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
-        if self.at > 0 {
-            self.at = 0;
-            self.stores.iter_mut().for_each(|s| s.slots.clear());
-        }
-        for &i in &self.parts.sources[source].stores {
-            let s = &mut self.stores[i];
-            s.slots.push(s.store.want(record.key.unwrap_or_default()));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn process(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
-        self.timestamp = self.timestamp.max(r.timestamp);
+    fn run(
+        &mut self,
+        source: usize,
+        r: &RawRecord<'_>,
+        output: &mut Output,
+        (careful, look_ahead): (bool, bool),
+    ) -> Result<Outcome> {
         let from = &self.parts.sources[source];
         let mut cx = Cx {
             stores: &mut self.stores,
@@ -277,30 +313,112 @@ impl Processor for Graph {
             output,
             at: self.at,
             scratch: &mut self.scratch,
+            look_ahead,
         };
-        self.at += 1;
         for root in &from.roots {
-            if let Err(e) = root(&mut cx, r) {
-                let p = self.partition;
-                let at = format!("{}, partition {p}, offset {}", from.topic, r.offset);
-                match self.parts.on_error {
-                    Policy::Fail => return Err(e.context(at)),
-                    Policy::Skip => tracing::warn!("skipped a record of {at}: {e:#}"),
-                    Policy::DeadLetters(sink) => {
-                        let mut headers: crate::Headers = r.headers.into();
-                        headers.insert("kstreams.error", format!("{e:#}"));
-                        headers.insert("kstreams.topic", &from.topic);
-                        headers.insert("kstreams.partition", p.to_string());
-                        headers.insert("kstreams.offset", r.offset.to_string());
-                        cx.output
-                            .send(sink, r.timestamp, r.key, r.value, headers.as_ref());
-                        // Once is enough, even if other branches fail as well.
-                        break;
-                    }
+            let result = root(&mut cx, r);
+            // Not whether there was an error: a function can ignore it, and then do something wrong. There is a
+            // proof in `Loading.lean`.
+            if careful && cx.stores.iter().any(|s| s.store.is_missing()) {
+                return Ok(Outcome::Missing);
+            }
+            let Err(e) = result else { continue };
+            if look_ahead {
+                break;
+            }
+            let p = self.partition;
+            let at = format!("{}, partition {p}, offset {}", from.topic, r.offset);
+            match self.parts.on_error {
+                Policy::Fail => return Err(e.context(at)),
+                Policy::Skip => tracing::warn!("skipped a record of {at}: {e:#}"),
+                Policy::DeadLetters(sink) => {
+                    let mut headers: crate::Headers = r.headers.into();
+                    headers.insert("kstreams.error", format!("{e:#}"));
+                    headers.insert("kstreams.topic", &from.topic);
+                    headers.insert("kstreams.partition", p.to_string());
+                    headers.insert("kstreams.offset", r.offset.to_string());
+                    cx.output
+                        .send(sink, r.timestamp, r.key, r.value, headers.as_ref());
+                    // Once is enough, even if other branches fail as well.
+                    break;
                 }
             }
         }
+        Ok(Outcome::Done)
+    }
+
+    fn done_with(&mut self, r: &RawRecord<'_>) {
+        self.timestamp = self.timestamp.max(r.timestamp);
+        self.at += 1;
+        self.chunk_is_over = true;
+    }
+}
+
+impl TaskProcessor for Graph {
+    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
+        self.stores.iter_mut().map(|s| &mut *s.store).collect()
+    }
+
+    #[inline]
+    fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
+        if self.chunk_is_over {
+            (self.chunk_is_over, self.at) = (false, 0);
+            self.stores.iter_mut().for_each(|s| s.slots.clear());
+        }
+        for &i in &self.parts.sources[source].stores {
+            let s = &mut self.stores[i];
+            match self.parts.stores[i].kind {
+                StoreKind::Keyed => s.slots.push(s.store.want(record.key.unwrap_or_default())),
+                StoreKind::Single => s.slots.push(s.store.want(&[])),
+                StoreKind::Map { .. } => {}
+            }
+        }
         Ok(())
+    }
+
+    #[inline]
+    fn process(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
+        self.run(source, r, output, (false, false))?;
+        self.done_with(r);
+        Ok(())
+    }
+
+    fn may_miss(&self) -> bool {
+        let map = |s: &StorePart| matches!(s.kind, StoreKind::Map { .. });
+        self.parts.stores.iter().any(map)
+    }
+
+    fn try_process(
+        &mut self,
+        source: usize,
+        r: &RawRecord<'_>,
+        output: &mut Output,
+        look_ahead: bool,
+    ) -> Result<bool> {
+        self.stores.iter_mut().for_each(|s| s.store.begin());
+        output.hold();
+        let outcome = self.run(source, r, output, (true, look_ahead))?;
+        if look_ahead || outcome == Outcome::Missing {
+            output.discard();
+            for s in &mut self.stores {
+                s.store.rollback()?;
+            }
+        } else {
+            output.release();
+            self.stores.iter_mut().for_each(|s| s.store.commit());
+        }
+        if look_ahead {
+            self.at += 1;
+            return Ok(true);
+        }
+        if outcome == Outcome::Done {
+            self.done_with(r);
+        }
+        Ok(outcome == Outcome::Done)
+    }
+
+    fn rewind(&mut self) {
+        self.at = 0;
     }
 
     fn before_checkpoint(&mut self, output: &mut Output) -> Result<()> {
@@ -340,8 +458,9 @@ mod tests {
         t
     }
 
-    /// Processes chunks of a certain size, like a task does.
-    fn run(chunk: usize) -> Vec<(String, u64)> {
+    /// Processes chunks of a certain size, like a task does. `careful` is what it does if not all state is in
+    /// memory.
+    fn run(chunk: usize, careful: bool) -> Vec<(String, u64)> {
         let subs = topology().subs().unwrap();
         let Work::Process(new) = &subs[0].work else {
             unreachable!("there is nothing else")
@@ -368,6 +487,18 @@ mod tests {
                     p.prefetch(source, r).unwrap();
                 }
                 p.stores().into_iter().for_each(|s| drop(s.take_wanted()));
+                if careful {
+                    for r in &records {
+                        p.try_process(source, r, &mut out, true).unwrap();
+                    }
+                    p.rewind();
+                    for r in &records {
+                        assert!(p.try_process(source, r, &mut out, false).unwrap());
+                    }
+                    // One without records, such as the end of a transaction, comes right after it.
+                    p.rewind();
+                    continue;
+                }
                 for r in &records {
                     p.process(source, r, &mut out).unwrap();
                 }
@@ -387,10 +518,18 @@ mod tests {
 
     #[test]
     fn the_size_of_chunks_does_not_matter() {
-        let one_by_one = run(1);
+        let one_by_one = run(1, false);
         assert_eq!(one_by_one.len(), 90);
         for chunk in [2, 7, 30] {
-            assert_eq!(run(chunk), one_by_one, "in chunks of {chunk}");
+            assert_eq!(run(chunk, false), one_by_one, "in chunks of {chunk}");
+        }
+    }
+
+    /// It once left the places of the old keys behind, so the next chunk got the state of others.
+    #[test]
+    fn a_chunk_without_records_leaves_nothing_behind() {
+        for chunk in [1, 2, 7, 30] {
+            assert_eq!(run(chunk, true), run(1, false), "in chunks of {chunk}");
         }
     }
 }

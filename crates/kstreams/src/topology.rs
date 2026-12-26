@@ -9,7 +9,9 @@ use futures::future::BoxFuture;
 use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
-use crate::graph::{self, Consumer, Graph, Parts, Policy, Root, SourcePart, StorePart, Tee};
+use crate::graph::{
+    self, Consumer, Graph, Parts, Policy, Root, SourcePart, StoreKind, StorePart, Tee,
+};
 use crate::output::Output;
 use crate::store::{Cache, StateStore};
 use crate::stream::Stream;
@@ -67,10 +69,8 @@ struct SourceDef {
 }
 
 struct StoreDef {
-    name: String,
+    info: StoreInfo,
     sources: Vec<usize>,
-    key: KeySchema,
-    value: ValueSchema,
     part: StorePart,
     at: &'static Location<'static>,
 }
@@ -92,6 +92,7 @@ impl Topology {
     }
 
     /// Reads a topic. It has to exist when the application starts.
+    #[track_caller]
     pub fn stream<K: Key, V: Value>(&self, topic: Topic<K, V>) -> Stream<'_, K, V> {
         let mut b = self.build.borrow_mut();
         let known = b.sources.iter().position(|s| s.topic == topic.name());
@@ -120,6 +121,7 @@ impl Topology {
         self
     }
 
+    #[track_caller]
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, vec![source], move |next: Consumer<V>| {
             let s = &mut self.build.borrow_mut().sources[source];
@@ -163,18 +165,30 @@ impl Topology {
         sources: &[usize],
         at: &'static Location<'static>,
     ) -> usize {
-        let name = store.name();
+        let info = StoreInfo::new(store.name(), K::schema(), V::schema());
+        self.add_store::<V>(info, StoreKind::Keyed, sources, at)
+    }
+
+    pub(crate) fn add_store<V: Value>(
+        &self,
+        info: StoreInfo,
+        kind: StoreKind,
+        sources: &[usize],
+        at: &'static Location<'static>,
+    ) -> usize {
         let mut b = self.build.borrow_mut();
-        if let Some(other) = b.stores.iter().find(|s| s.name == name) {
-            let problem = format!("two stores have the name {name:?}: {} and {at}", other.at);
+        if let Some(other) = b.stores.iter().find(|s| s.info.name == info.name) {
+            let problem = format!(
+                "two stores have the name {:?}: {} and {at}",
+                info.name, other.at
+            );
             b.problems.push(problem);
         }
         b.stores.push(StoreDef {
-            name: name.to_string(),
+            info,
             sources: sources.to_vec(),
-            key: K::schema(),
-            value: V::schema(),
             part: StorePart {
+                kind,
                 new: || Box::new(Cache::<V>::new()),
                 flush: graph::flush::<V>,
                 sinks: Vec::new(),
@@ -182,6 +196,10 @@ impl Topology {
             at,
         });
         b.stores.len() - 1
+    }
+
+    pub(crate) fn problem(&self, problem: String) {
+        self.build.borrow_mut().problems.push(problem);
     }
 
     pub(crate) fn send_on_checkpoint(&self, store: usize, sink: usize) {
@@ -328,11 +346,7 @@ impl Build {
             sinks,
             stores: stores
                 .iter()
-                .map(|&s| StoreInfo {
-                    name: self.stores[s].name.clone(),
-                    key: self.stores[s].key.clone(),
-                    value: self.stores[s].value.clone(),
-                })
+                .map(|&s| self.stores[s].info.clone())
                 .collect(),
             work: Work::Process(Arc::new(move |partition| {
                 Box::new(Graph::new(parts.clone(), partition))
@@ -360,7 +374,7 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
 }
 
 /// The work of one task. Each task has its own instance, so there is no need for locks.
-pub trait Processor: Send {
+pub trait TaskProcessor: Send {
     fn stores(&mut self) -> Vec<&mut dyn StateStore> {
         Vec::new()
     }
@@ -375,6 +389,28 @@ pub trait Processor: Send {
     fn process(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output)
     -> Result<()>;
 
+    /// Whether [`process`](Self::process) may ask for state that `prefetch` has not named. Then `try_process` is used
+    /// instead, unless everything is in memory.
+    fn may_miss(&self) -> bool {
+        false
+    }
+
+    /// Like `process`. Returns false if state was missing: then nothing has happened, and the record has to be
+    /// processed again when the state is loaded. With `look_ahead`, nothing happens in any case, and there are no
+    /// errors.
+    fn try_process(
+        &mut self,
+        source: usize,
+        record: &RawRecord<'_>,
+        output: &mut Output,
+        _look_ahead: bool,
+    ) -> Result<bool> {
+        self.process(source, record, output).map(|()| true)
+    }
+
+    /// Back to the first record of the chunk, after looking ahead.
+    fn rewind(&mut self) {}
+
     /// Called before each checkpoint. Output from here belongs to that checkpoint.
     fn before_checkpoint(&mut self, _output: &mut Output) -> Result<()> {
         Ok(())
@@ -386,10 +422,24 @@ pub struct StoreInfo {
     pub name: String,
     pub key: KeySchema,
     pub value: ValueSchema,
+    /// Its name comes from the code. So if it is new, it may be another one that got a new name.
+    #[serde(skip)]
+    pub may_be_renamed: bool,
+}
+
+impl StoreInfo {
+    pub fn new(name: impl Into<String>, key: KeySchema, value: ValueSchema) -> Self {
+        StoreInfo {
+            name: name.into(),
+            key,
+            value,
+            may_be_renamed: false,
+        }
+    }
 }
 
 /// Makes the processor for a partition.
-pub type NewProcessor = Arc<dyn Fn(i32) -> Box<dyn Processor> + Send + Sync>;
+pub type NewProcessor = Arc<dyn Fn(i32) -> Box<dyn TaskProcessor> + Send + Sync>;
 pub type NewCustom = Arc<dyn Fn(CustomTask) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 #[derive(Clone)]

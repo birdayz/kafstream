@@ -58,6 +58,11 @@ fn dropping_entries_too_early_is_found() {
 }
 
 #[test]
+fn state_that_is_missing_without_a_word_is_found() {
+    is_found(Bug::IgnoreMissing, 500);
+}
+
+#[test]
 #[ignore = "takes many seeds, see dev/simulate.sh"]
 fn taking_over_in_the_wrong_order_is_found() {
     is_found(Bug::ProducerFirst, 10_000);

@@ -125,7 +125,8 @@ Checked by `store.rs::state_counts_as_changed_only_if_it_was`,
 `api.rs::process_has_state_and_any_number_of_results`.
 
 **A-17** (done) `for_each` runs at least once per record: again after a crash, for everything since the last
-checkpoint. All other outputs are exactly-once (see [08](08-outputs.md)).
+checkpoint, and if state had to be loaded for the record (A-37). All other outputs are exactly-once (see
+[08](08-outputs.md)).
 No test: comes with the simulation.
 
 ## Tables
@@ -152,71 +153,81 @@ Checked by `api.rs::a_table_sends_once_per_checkpoint_or_every_change`, `Changel
 The level below the operators, for state of any shape:
 
 ```rust
-#[derive(State)]
-struct Cart {
-    total: Value<u64>,
-    items: Map<ItemId, Item>,
-    reminder: Alarm,
+#[derive(Stores)]
+struct Visitor {
+    pages: State<u64>,
+    seen: Map<Page, ()>,
 }
 
-struct Carts {
-    timeout: Duration,
+struct NewPages {
+    limit: u64,
 }
 
-impl Processor for Carts {
-    type Key = UserId;
-    type In = CartEvent;
-    type Out = Reminder;
-    type State = Cart;
+impl Processor for NewPages {
+    type Key = User;
+    type In = Page;
+    type Out = u64;
+    type State = Visitor;
 
     fn process(
         &self,
-        cart: &mut Cart,
-        event: Record<UserId, CartEvent>,
-        cx: &mut Context<Reminder>,
+        visitor: &mut Visitor,
+        visit: Record<User, Page>,
+        cx: &mut Context<'_, u64>,
     ) -> Result<()> {
-        let before = cart.items.get(&event.value.item)?;
-        // ..
-        cart.reminder.set(event.timestamp + self.timeout);
+        if visitor.seen.get(&visit.value)?.is_none() {
+            visitor.seen.put(&visit.value, ());
+            let pages = visitor.pages.get_or_insert_default();
+            *pages += 1;
+            cx.send(*pages);
+        }
         Ok(())
-    }
-
-    fn on_alarm(&self, cart: &mut Cart, cx: &mut Context<Reminder>) -> Result<()> {
-        // ..
     }
 }
 
-events.process_with(Carts { timeout }).to(REMINDERS);
+visits.process_with(NewPages { limit: 10 }).to(PAGES);
 ```
 
-**A-35** (planned) A `Processor` is a type with four others: key, input, output and state. Its own fields are
+**A-35** (done) A `Processor` is a type with four others: key, input, output and state. Its own fields are
 settings and cannot be changed while it runs, because all tasks share it. `process` with a closure stays for a
-single value of state.
+single value of state. Errors are handled as in A-20.
+Checked by `processors.rs::a_processor_has_values_maps_and_shared_state`,
+`processors.rs::errors_of_a_processor_are_handled_like_others`.
 
-**A-36** (planned) `#[derive(State)]` makes a struct the state of a key. Its fields are `Value<T>`, `Map<K, V>`
-(S-21) and at most one `Alarm` (T-9). A function gets the state of the **current key** only. With
-`#[state(per_partition)]`, a field is shared by all keys of the task, for a ranking or an index.
+**A-36** (done) `#[derive(Stores)]` makes a struct the state of a key. Its fields are `State<T>`, the same type
+that closures get (A-16), and `Map<K, V>` (S-21). A function gets the state of the **current key** only. With
+`#[store(per_partition)]`, a field is shared by all keys of the task, for a ranking or an index.
+Checked by `processors.rs::a_processor_has_values_maps_and_shared_state`.
 
 *Why not a store that takes any key:* the state of another key may be in another task. Kafka Streams returns
 nothing then, and the result is silently wrong.
 
-**A-37** (planned) Reading state looks as if everything were in memory: `map.get(&key)?`, without `async`. If
-something is missing, everything that the call has changed or sent is dropped, the missing entries are loaded,
-and the function is called again. So:
+**A-41** (planned) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
+This needs the time of the task (T-1).
+
+**A-37** (done) Reading state looks as if everything were in memory: `map.get(&key)?`, without `async`. If
+something is missing, everything that the record has changed or sent in its task is dropped, the missing entries
+are loaded, and the record is processed again. So:
 
 - What counts is whether something was missing, not what the function returns. A function that ignores the error
-  is called again as well.
-- What was loaded for a call stays in memory until the call is done. So it ends, after at most as many runs as
-  it asks for entries.
+  is called again as well. `Loading.lean::ignored_errors_are_wrong` shows why.
+- What was loaded for a record stays in memory until it is done. So it ends, after at most as many runs as it
+  reads something.
 - Before a chunk is processed, the functions run once for all of its records without any effect, to load most of
-  what is missing at once. This is left out if everything is in memory. `for_each` and `inspect` are not called
-  for it.
+  what is missing at once. `for_each` and `inspect` are not called for it. When a record is processed again,
+  they are.
+- None of this happens if everything is in memory, or if the task has no `Map`.
+
+Proven by `Loading.lean::call_correct`, `Loading.lean::call_ends`.
+Checked by `store.rs::is_like_a_map_that_is_always_in_memory`,
+`graph.rs::a_chunk_without_records_leaves_nothing_behind`, `sim.rs::output_is_correct_after_any_faults`,
+`sim.rs::state_that_is_missing_without_a_word_is_found`.
 
 *Why:* a function that names its keys in advance cannot use what the state says about them, and one that waits
 for each read takes many milliseconds per record. M-11 allows several calls already.
 
 **A-38** (planned) All operators with state, such as `count`, windows, joins, `top` and `dedupe_by`, are built
-with `Processor` and `State`, and use nothing that is not public. They must not get slower by that (P-1).
+with `Processor` and `Stores`, and use nothing that is not public. They must not get slower by that (P-1).
 
 *Why:* what our operators cannot do with it, users could not do either.
 
@@ -236,18 +247,20 @@ fraud.to(ALERTS);
 broken.ignore();
 ```
 
-**A-39** (planned) A step with several outputs sends an enum. `#[derive(Split)]` makes a struct with one stream
-per case, and `split()` gives each value to exactly one of them, without cloning it. It works for any stream of
-such an enum, so also after `map`. Key, time and headers stay. The order within an output is kept, and there is
-none between two.
+**A-39** (done) A step with several outputs sends an enum. `#[derive(Split)]` makes a struct with one stream per
+case, and `split()` gives each value to exactly one of them, without cloning it. It works for any stream of such
+an enum, so also after `map`. Key, time and headers stay. The order within an output is kept, and there is none
+between two.
+Checked by `processors.rs::a_processor_has_values_maps_and_shared_state`, `split.rs`.
 
 *Why not a name or a tag as the target:* a wrong name or type is then found when the code runs, if at all. Here
 the compiler finds both, and a new case that nobody handles is an error. The step says what it has found, and
 the topology where that goes.
 
-**A-40** (planned) **Every stream ends somewhere**, in an output, a store or `for_each`, or is dropped on
-purpose with `ignore()`. Otherwise the application does not start, and the error names the stream and its place
-in the code. The `TestDriver` checks the same, so every test finds it, whether or not a record goes there.
+**A-40** (done) **Every stream ends somewhere**, in an output, a store or `for_each`, or is dropped on purpose
+with `ignore()`. Otherwise the application does not start, and the error names the stream and its place in the
+code. The `TestDriver` checks the same, so every test finds it, whether or not a record goes there.
+Checked by `processors.rs::every_stream_has_to_end_somewhere`.
 
 *Why at the start:* the compiler can only warn about values that are not used (A-14), and says nothing if one
 field of a struct is forgotten.

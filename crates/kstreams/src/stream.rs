@@ -9,6 +9,8 @@ use std::sync::Arc;
 use kafka_client::records::HeadersRef;
 
 use crate::graph::{Consumer, Item, Tee};
+use crate::processor::{Access, Declare, Processor, Stores};
+use crate::split::{Split, Splitter};
 use crate::topology::Topology;
 use crate::{Key, Record, Result, Store, Timestamp, Topic, Value};
 
@@ -39,7 +41,49 @@ pub struct Stream<'t, K, V> {
     /// Sources that the records come from.
     roots: Vec<usize>,
     upstream: RefCell<Upstream<'t, V>>,
+    end: Option<End<'t>>,
     key: PhantomData<fn() -> K>,
+}
+
+/// Notices if a stream does not end anywhere (A-40 in `docs/spec`).
+pub(crate) struct End<'t> {
+    topology: &'t Topology,
+    at: &'static Location<'static>,
+    /// If it has a name, such as the output of a `split`.
+    name: Option<String>,
+    open: bool,
+}
+
+impl<'t> End<'t> {
+    pub fn new(
+        topology: &'t Topology,
+        at: &'static Location<'static>,
+        name: Option<String>,
+    ) -> Self {
+        End {
+            topology,
+            at,
+            name,
+            open: true,
+        }
+    }
+
+    fn reached(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        if self.open && !std::thread::panicking() {
+            let name = self.name.as_deref().unwrap_or("the stream");
+            let at = self.at;
+            self.topology.problem(format!(
+                "{name} at {at} goes nowhere: end it with `to`, `count` or others, or drop it on purpose with \
+                 `ignore`"
+            ));
+        }
+    }
 }
 
 enum Upstream<'t, V> {
@@ -52,6 +96,7 @@ enum Upstream<'t, V> {
 }
 
 impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
+    #[track_caller]
     fn clone(&self) -> Self {
         let mut upstream = self.upstream.borrow_mut();
         let tee = match std::mem::replace(&mut *upstream, Upstream::Taken) {
@@ -69,26 +114,50 @@ impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
             topology: self.topology,
             roots: self.roots.clone(),
             upstream: RefCell::new(Upstream::Many(tee)),
+            end: Some(End::new(self.topology, Location::caller(), None)),
             key: PhantomData,
         }
     }
 }
 
 impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+    #[track_caller]
     pub(crate) fn new(
         topology: &'t Topology,
         roots: Vec<usize>,
+        attach: impl FnOnce(Consumer<V>) + 't,
+    ) -> Self {
+        let end = End::new(topology, Location::caller(), None);
+        Self::with_end(topology, roots, Some(end), attach)
+    }
+
+    pub(crate) fn with_end(
+        topology: &'t Topology,
+        roots: Vec<usize>,
+        end: Option<End<'t>>,
         attach: impl FnOnce(Consumer<V>) + 't,
     ) -> Self {
         Stream {
             topology,
             roots,
             upstream: RefCell::new(Upstream::One(Box::new(attach))),
+            end,
             key: PhantomData,
         }
     }
 
-    fn attach(self, consumer: Consumer<V>) {
+    pub(crate) fn parts(&self) -> (&'t Topology, Vec<usize>) {
+        (self.topology, self.roots.clone())
+    }
+
+    fn ends_here(&mut self) {
+        if let Some(end) = self.end.take() {
+            end.reached();
+        }
+    }
+
+    pub(crate) fn attach(mut self, consumer: Consumer<V>) {
+        self.ends_here();
         match self.upstream.into_inner() {
             Upstream::One(attach) => attach(consumer),
             Upstream::Many(tee) => tee.add(consumer),
@@ -98,11 +167,18 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
 
     /// A step that turns the consumer of its output into a consumer of its input.
     fn then<W: 'static>(
-        self,
+        mut self,
         step: impl FnOnce(Consumer<W>) -> Consumer<V> + 't,
     ) -> Stream<'t, K, W> {
-        let (topology, roots) = (self.topology, self.roots.clone());
-        Stream::new(topology, roots, move |next| self.attach(step(next)))
+        let (topology, roots) = self.parts();
+        let end = self.end.take();
+        Stream::with_end(topology, roots, end, move |next| self.attach(step(next)))
+    }
+
+    /// Ends the stream here, on purpose. Without it, a stream that goes nowhere is an error when the application
+    /// starts.
+    pub fn ignore(mut self) {
+        self.ends_here();
     }
 
     /// Keeps the records for which `f` returns true.
@@ -169,7 +245,9 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn inspect(self, f: impl Fn(&V) + Send + Sync + 'static) -> Self {
         self.then(move |next| {
             Arc::new(move |cx, item| {
-                f(&item.value);
+                if !cx.look_ahead {
+                    f(&item.value);
+                }
                 next(cx, item)
             })
         })
@@ -178,13 +256,15 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// Both streams as one. Each keeps its order, but there is none between the two.
     ///
     /// Their topics need the same number of partitions, because one task reads both.
-    pub fn merge(self, other: Self) -> Self {
+    pub fn merge(mut self, mut other: Self) -> Self {
         let topology = self.topology;
+        other.ends_here();
+        let end = self.end.take();
         topology.same_task(self.roots[0], other.roots[0]);
         let mut roots = [&self.roots[..], &other.roots].concat();
         roots.sort();
         roots.dedup();
-        Stream::new(topology, roots, move |next| {
+        Stream::with_end(topology, roots, end, move |next| {
             self.attach(next.clone());
             other.attach(next);
         })
@@ -258,8 +338,10 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// Unlike the results in topics and tables, this can happen more than once per record: again after a
     /// crash, for everything since the last checkpoint.
     pub fn for_each(self, f: impl Fn(V) + Send + Sync + 'static) {
-        self.attach(Arc::new(move |_, item| {
-            f(item.value);
+        self.attach(Arc::new(move |cx, item| {
+            if !cx.look_ahead {
+                f(item.value);
+            }
             Ok(())
         }));
     }
@@ -368,7 +450,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// For everything else: a function with one value of state per key, which can send any number of
-    /// records.
+    /// records. If it needs more state than that, use [`process_with`](Self::process_with).
     ///
     /// It only counts as changed if the function changes it.
     ///
@@ -427,6 +509,70 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 }
 
+impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+    /// A step with state of any shape. See [`Processor`](crate::Processor) for an example.
+    #[track_caller]
+    pub fn process_with<P>(self, processor: P) -> Stream<'t, K, P::Out>
+    where
+        P: Processor<Key = K, In = V>,
+    {
+        self.processor(None, processor, Location::caller())
+    }
+
+    /// Like [`process_with`](Self::process_with), with another name for the state than that of the struct. This is
+    /// needed to use the same state twice.
+    #[track_caller]
+    pub fn process_as<P>(self, name: &str, processor: P) -> Stream<'t, K, P::Out>
+    where
+        P: Processor<Key = K, In = V>,
+    {
+        self.processor(Some(name), processor, Location::caller())
+    }
+
+    fn processor<P>(
+        self,
+        name: Option<&str>,
+        processor: P,
+        at: &'static Location<'static>,
+    ) -> Stream<'t, K, P::Out>
+    where
+        P: Processor<Key = K, In = V>,
+    {
+        let stores = Declare::stores::<K, P::State>(self.topology, &self.roots, name, at);
+        self.then(move |next| {
+            Arc::new(move |cx, item| {
+                let (value, rest) = item.split();
+                rest.require_key()?;
+                let record = rest.record::<K, V>(value)?;
+                let mut key = std::mem::take(cx.scratch());
+                key.clear();
+                record.key().write_part(&mut key);
+                let mut state = P::State::take(&mut Access::new(cx, &stores, &key));
+                *cx.scratch() = key;
+                let mut sent = Ok(());
+                let mut send = |w| {
+                    if sent.is_ok() {
+                        sent = next(cx, rest.with(w));
+                    }
+                };
+                let result =
+                    processor.process(&mut state, record, &mut Context { send: &mut send });
+                state.give_back(&mut Access::new(cx, &stores, &[]));
+                result.and(sent)
+            })
+        })
+    }
+
+    /// Gives each value to the stream of its case. See [`Split`](trait@crate::Split) for an example.
+    #[track_caller]
+    pub fn split(self) -> V::Streams<'t, K>
+    where
+        V: Split,
+    {
+        V::split(Splitter::new(self, Location::caller()))
+    }
+}
+
 impl<'t, K: Key, V: 'static> Stream<'t, K, Record<K, V>> {
     /// Turns records back into values, with the timestamps and headers that the records have now. One that was
     /// made without a time gets that of the record it replaces.
@@ -450,8 +596,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, Record<K, V>> {
 /// state for this key, and setting it to `None` deletes the state.
 #[derive(Debug)]
 pub struct State<S> {
-    value: Option<S>,
-    changed: bool,
+    pub(crate) value: Option<S>,
+    pub(crate) changed: bool,
 }
 
 impl<S> Deref for State<S> {
@@ -471,7 +617,7 @@ impl<S> DerefMut for State<S> {
 
 /// What a function in [`Stream::process`] can do besides changing its state.
 pub struct Context<'a, W> {
-    send: &'a mut dyn FnMut(W),
+    pub(crate) send: &'a mut dyn FnMut(W),
 }
 
 impl<W> Context<'_, W> {
@@ -503,6 +649,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
     }
 
     /// The new value of a key after each change.
+    #[track_caller]
     pub fn changes(&self) -> Stream<'t, K, A>
     where
         A: Clone,
@@ -554,7 +701,7 @@ impl<'a> Rest<'a> {
     }
 
     #[inline]
-    fn require_key(&self) -> Result<()> {
+    pub fn require_key(&self) -> Result<()> {
         anyhow::ensure!(
             self.key.is_some(),
             "the record has no key, so there is no state for it; use `key_by` first"
@@ -562,7 +709,7 @@ impl<'a> Rest<'a> {
         Ok(())
     }
 
-    fn record<K: Key, V>(&self, value: V) -> Result<Record<K, V>> {
+    pub fn record<K: Key, V>(&self, value: V) -> Result<Record<K, V>> {
         let key = K::read(self.key.unwrap_or_default())?;
         let timestamp = Timestamp::from_millis(self.timestamp);
         Ok(Record::with(key, value, timestamp, self.headers.into()))

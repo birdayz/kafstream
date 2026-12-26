@@ -3,6 +3,7 @@ import KStreams.Time
 import KStreams.Join
 import KStreams.Events
 import KStreams.Stores
+import KStreams.Loading
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -85,5 +86,11 @@ namespace KStreams
 #guard_msgs in #print axioms Stores.global_ids_mix_up_stores
 /-- info: 'KStreams.Stores.nothing_lost' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Stores.nothing_lost
+/-- info: 'KStreams.Loading.call_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Loading.call_correct
+/-- info: 'KStreams.Loading.call_ends' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Loading.call_ends
+/-- info: 'KStreams.Loading.ignored_errors_are_wrong' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Loading.ignored_errors_are_wrong
 
 end KStreams

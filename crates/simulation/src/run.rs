@@ -24,11 +24,12 @@ use crate::{Cluster, Host, Sim};
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-pub const BUGS: [Bug; 4] = [
+pub const BUGS: [Bug; 5] = [
     Bug::ProducerFirst,
     Bug::CommitBeforeStage,
     Bug::ReadUncommitted,
     Bug::EvictEarly,
+    Bug::IgnoreMissing,
 ];
 
 #[derive(Debug, Clone, Default)]
