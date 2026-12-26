@@ -18,7 +18,7 @@ use slatedb::object_store::{
 };
 
 use crate::Result;
-use crate::topology::{StoreInfo, SubTopology, Work};
+use crate::topology::{StoreInfo, SubTopology};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppInfo {
@@ -78,10 +78,11 @@ impl AppInfo {
         }
     }
 
-    /// Which sub-topology reads which topic. Custom work keeps track of its progress on its own.
+    /// Which sub-topology reads which topic.
     fn topics(subs: &[SubTopology]) -> BTreeMap<String, String> {
-        let tasks = subs.iter().filter(|s| matches!(s.work, Work::Process(_)));
-        let topics = tasks.flat_map(|s| s.sources.iter().map(|t| (t.clone(), s.name.clone())));
+        let topics = subs
+            .iter()
+            .flat_map(|s| s.sources.iter().map(|t| (t.clone(), s.name.clone())));
         topics.collect()
     }
 

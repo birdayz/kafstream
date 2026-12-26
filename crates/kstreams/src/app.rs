@@ -27,8 +27,8 @@ use tokio::time::Instant;
 use crate::Result;
 use crate::assign::assign_tasks;
 use crate::layout::{AppInfo, Layout, open_store};
-use crate::task::{self, CustomTask, RESTART_DELAY};
-use crate::topology::{SubTopology, Topology, Work};
+use crate::task::{self, RESTART_DELAY};
+use crate::topology::{SubTopology, Topology};
 use crate::world::{Bug, World};
 
 /// Settings of an [`App`]. Most of them have good defaults:
@@ -246,7 +246,7 @@ impl App {
         let client = connect(Handle::current()).await?;
         let partitions = prepare_topics(&client, &subs, config.replication).await?;
         let layout = Layout::new(&app_id);
-        let info = AppInfo::new(&app_id, &subs, |s| task_count(s, &partitions));
+        let info = AppInfo::new(&app_id, &subs, |s| partitions[&s.sources[0]]);
         layout.save(&*store, &info, descriptors).await?;
         let tasks: Vec<TaskId> = info
             .subs
@@ -347,13 +347,6 @@ async fn join_group(
     run.await?
 }
 
-fn task_count(sub: &SubTopology, partitions: &BTreeMap<String, i32>) -> i32 {
-    match sub.work {
-        Work::Process(_) => partitions[&sub.sources[0]],
-        Work::Custom(_) => 1,
-    }
-}
-
 /// Checks the source topics and creates the missing sinks.
 async fn prepare_topics(
     client: &Client,
@@ -371,7 +364,7 @@ async fn prepare_topics(
             }
         }
         let counts: Vec<_> = sub.sources.iter().map(|t| (t, partitions[t])).collect();
-        if matches!(sub.work, Work::Process(_)) && counts.iter().any(|c| c.1 != counts[0].1) {
+        if counts.iter().any(|c| c.1 != counts[0].1) {
             bail!(
                 "{}: sources need the same number of partitions: {counts:?}",
                 sub.name
@@ -502,19 +495,11 @@ async fn supervise(
         return;
     };
     while !*stop.borrow() {
-        let run = match &sub.work {
-            Work::Process(make) => {
-                let (shared, sub, make) = (shared.clone(), sub.clone(), make.clone());
-                let (id, stop) = (id.clone(), stop.clone());
-                // A task of its own turns a panic in user code into an error.
-                tokio::spawn(async move { task::run(shared, &sub, &make, id, stop).await })
-            }
-            Work::Custom(make) => tokio::spawn(make(CustomTask::new(
-                shared.clone(),
-                id.clone(),
-                sub.sources.clone(),
-                stop.clone(),
-            ))),
+        let run = {
+            let (shared, sub) = (shared.clone(), sub.clone());
+            let (id, stop) = (id.clone(), stop.clone());
+            // A task of its own turns a panic in user code into an error.
+            tokio::spawn(async move { task::run(shared, &sub, id, stop).await })
         };
         let error = match run.await {
             Ok(Ok(())) => return,

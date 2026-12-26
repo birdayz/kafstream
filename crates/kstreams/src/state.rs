@@ -2,13 +2,13 @@
 //!
 //! A checkpoint has two steps:
 //!
-//! 1. [`TaskDb::stage`] writes all changes to the database as one redo record.
+//! 1. `TaskDb::stage_with_output` writes all changes to the database as one redo record.
 //! 2. The Kafka transaction commits output and input offsets, and the number of the checkpoint.
 //!
-//! Every few checkpoints, [`TaskDb::apply`] writes the changes to the actual keys and removes the redo
+//! Every few checkpoints, `TaskDb::apply` writes the changes to the actual keys and removes the redo
 //! records. A key that changed in each checkpoint is written only once then.
 //!
-//! After a crash, [`TaskDb::recover`] looks at what Kafka has committed. It applies the redo records of
+//! After a crash, `TaskDb::recover` looks at what Kafka has committed. It applies the redo records of
 //! committed checkpoints and drops the others. So the actual keys only ever contain committed state.
 //! A [`Reader`] sees them together with the redo records that are known to be committed.
 
@@ -27,18 +27,16 @@ use slatedb::object_store::ObjectStore;
 use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
 use tokio::runtime::Handle;
 
-use crate::registry::Registry;
+use crate::registry::{OpenStores, Registry};
 use crate::sink::Pending;
 use crate::store::{KeyRange, StateStore};
 use crate::topology::StoreInfo;
 use crate::world::World;
 use crate::{Result, Value};
 
-pub use crate::registry::OpenStores;
-
 /// First byte of every key: 0 for the runtime, then one number per store.
 const META: u8 = 0;
-pub const FIRST_STORE: u8 = 1;
+pub(crate) const FIRST_STORE: u8 = 1;
 
 const APPLIED: &[u8] = &[META, b'a'];
 const COMMITTED: &[u8] = &[META, b'c'];
@@ -77,7 +75,7 @@ fn redo_key(epoch: u64, chunk: u32) -> Bytes {
 }
 
 /// Database key of an entry in a store.
-pub fn store_key(store: u8, key: &[u8]) -> Bytes {
+pub(crate) fn store_key(store: u8, key: &[u8]) -> Bytes {
     let mut out = BytesMut::with_capacity(1 + key.len());
     out.put_u8(store);
     out.put_slice(key);
@@ -86,7 +84,7 @@ pub fn store_key(store: u8, key: &[u8]) -> Bytes {
 
 /// The changes of one checkpoint: database keys and new values, `None` for deleted.
 #[derive(Default)]
-pub struct Changes {
+pub(crate) struct Changes {
     /// Per entry: key length, value length + 1 or 0 for deleted, key, value.
     buf: BytesMut,
     entries: Vec<(Range<usize>, Option<Range<usize>>)>,
@@ -111,12 +109,9 @@ impl Changes {
         self.entries.push((key, value));
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub fn bytes(&self) -> usize {
@@ -132,7 +127,7 @@ impl Changes {
 }
 
 #[derive(Default)]
-pub struct FrozenChanges {
+pub(crate) struct FrozenChanges {
     buf: Bytes,
     entries: Vec<(Range<usize>, Option<Range<usize>>)>,
 }
@@ -140,10 +135,6 @@ pub struct FrozenChanges {
 impl FrozenChanges {
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn decode(buf: Bytes) -> Result<Self> {
@@ -184,7 +175,7 @@ impl FrozenChanges {
 }
 
 #[derive(Clone)]
-pub struct DbOptions {
+pub(crate) struct DbOptions {
     /// Runs compactions, so that they do not get in the way of processing.
     pub background: Handle,
     pub block_cache: Arc<dyn DbCache>,
@@ -193,7 +184,7 @@ pub struct DbOptions {
 }
 
 #[derive(Clone)]
-pub struct TaskDb {
+pub(crate) struct TaskDb {
     db: Db,
     /// Keys of the redo records that are not applied yet.
     redo: Arc<Mutex<Vec<Bytes>>>,
@@ -329,6 +320,7 @@ impl TaskDb {
     }
 
     /// Makes the changes of a checkpoint durable. All checkpoints before it have to be committed.
+    #[cfg(test)]
     pub async fn stage(&self, epoch: u64, changes: &FrozenChanges) -> Result<()> {
         self.stage_with_output(epoch, changes, &[]).await
     }
@@ -446,27 +438,6 @@ impl TaskDb {
         Ok(count + self.load_wanted(id, store, parallel).await?)
     }
 
-    /// Deletes everything and starts again at a checkpoint.
-    pub async fn reset(&self, epoch: u64) -> Result<()> {
-        let mut it = self.db.scan(..).await?;
-        let mut batch = WriteBatch::new();
-        let mut n = 0;
-        while let Some(kv) = it.next().await? {
-            batch.delete(kv.key);
-            n += 1;
-            if n % 10_000 == 0 {
-                self.db
-                    .write(std::mem::replace(&mut batch, WriteBatch::new()))
-                    .await?;
-            }
-        }
-        batch.put(APPLIED, epoch.to_be_bytes());
-        batch.put(COMMITTED, epoch.to_be_bytes());
-        self.db.write(batch).await?;
-        self.redo.lock().clear();
-        Ok(())
-    }
-
     /// Reads a whole store in large pieces, which is much faster than one key at a time.
     pub async fn scan(&self, store: u8) -> Result<DbIterator> {
         self.scan_prefix(&[store]).await
@@ -569,7 +540,7 @@ impl SinkEntries {
 
 /// Checkpoints that were found at the start.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Recovered {
+pub(crate) struct Recovered {
     pub applied: u64,
     /// Checkpoints that Kafka had not committed.
     pub dropped: u64,

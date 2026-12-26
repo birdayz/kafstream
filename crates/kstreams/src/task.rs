@@ -6,21 +6,20 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use kafka_client::Client;
 use kafka_client::client::{CommittedOffset, EARLIEST};
 use kafka_client::compression::KafkaCompression;
-use kafka_client::fetcher::{Fetched, Fetcher, PartitionStream};
+use kafka_client::fetcher::{Fetched, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::Result;
-use crate::app::{Config, Shared, TaskId};
+use crate::app::{Shared, TaskId};
 use crate::output::Output;
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
-use crate::topology::{NewProcessor, SubTopology, TaskProcessor};
+use crate::topology::{SubTopology, TaskProcessor};
 use crate::world::Bug;
 
 /// Changes that may be in redo records only. All of them have to be read after a crash.
@@ -30,45 +29,6 @@ const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
 const SLICE: Duration = Duration::from_millis(100);
 const FIRST_SLICE: usize = 64;
-
-/// What a [`Work::Custom`](crate::runtime::Work::Custom) task gets.
-pub struct CustomTask {
-    cx: Arc<Shared>,
-    pub id: TaskId,
-    pub client: Client,
-    pub fetcher: Arc<Fetcher>,
-    pub sources: Vec<String>,
-    /// Becomes true when the task has to end.
-    pub stop: watch::Receiver<bool>,
-}
-
-impl CustomTask {
-    pub(crate) fn new(
-        cx: Arc<Shared>,
-        id: TaskId,
-        sources: Vec<String>,
-        stop: watch::Receiver<bool>,
-    ) -> Self {
-        let (client, fetcher) = (cx.client.clone(), cx.fetcher.clone());
-        CustomTask {
-            cx,
-            id,
-            client,
-            fetcher,
-            sources,
-            stop,
-        }
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.cx.config
-    }
-
-    /// Opens the database of this task and fences a previous owner. It has to be closed again.
-    pub async fn open_db(&self) -> Result<TaskDb> {
-        open_db(&self.cx, &self.id).await
-    }
-}
 
 async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
     let options = DbOptions {
@@ -123,7 +83,6 @@ struct Task {
 pub(crate) async fn run(
     cx: Arc<Shared>,
     sub: &SubTopology,
-    make: &NewProcessor,
     id: TaskId,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -142,7 +101,7 @@ pub(crate) async fn run(
         None => claim(&cx, sub, &id).await,
     };
     let result = match claimed {
-        Ok(claimed) => run_with(cx, sub, make, id, stop, db.clone(), claimed, started).await,
+        Ok(claimed) => run_with(cx, sub, id, stop, db.clone(), claimed, started).await,
         Err(e) => Err(e),
     };
     // Also after an error, to end its background work.
@@ -166,11 +125,9 @@ async fn claim(cx: &Shared, sub: &SubTopology, id: &TaskId) -> Result<Claimed> {
     Ok((producer, committed))
 }
 
-#[expect(clippy::too_many_arguments, reason = "all of it is needed once")]
 async fn run_with(
     cx: Arc<Shared>,
     sub: &SubTopology,
-    make: &NewProcessor,
     id: TaskId,
     mut stop: watch::Receiver<bool>,
     db: TaskDb,
@@ -207,7 +164,7 @@ async fn run_with(
             stream,
         });
     }
-    let mut processor = make(id.partition);
+    let mut processor = (sub.processor)(id.partition);
     let store_ids = stores.ids;
     let mut complete = true;
     for (store, id) in processor.stores().into_iter().zip(&store_ids) {
@@ -677,8 +634,7 @@ async fn wait(checkpoint: &mut Option<JoinHandle<CheckpointDone>>) -> Checkpoint
 
 /// Ends the process at a named point, for crash tests: `KSTREAMS_CRASH=staged:20` crashes when the
 /// point is reached for the 20th time.
-#[doc(hidden)]
-pub fn failpoint(name: &str) {
+fn failpoint(name: &str) {
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicI64;
     static CRASH: LazyLock<Option<(String, AtomicI64)>> = LazyLock::new(|| {

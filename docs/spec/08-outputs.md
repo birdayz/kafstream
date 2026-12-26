@@ -166,9 +166,10 @@ not be deleted while somebody reads them.
 
 ## Other systems
 
-**O-30** (building) **The core knows no destination.** A connector only uses the interface for sinks, and lives
-in a crate of its own. If it needs more, the interface gets something that makes sense for any sink, and never a
-special case for one system.
+**O-30** (done) **The core knows no destination.** A connector only uses the interface for sinks, and lives in a
+crate of its own. If it needs more, the interface gets something that makes sense for any sink, and never a
+special case for one system. A connector cannot add its own kind of task to the topology.
+Checked by the compile-fail example in `topology.rs` and `tests.rs::exactly_once_in_both_modes`.
 
 **O-16** (done) An `ExactlyOnceSink` makes a writer for each task. The writer has two functions that matter. If
 the system can write rows and a number in one step, this is all that exactly-once needs:

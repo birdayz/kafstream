@@ -161,7 +161,7 @@ And all together for `filter`, `rekey`, `aggregate`, `to` with any number of par
 ## What is not covered
 
 - **The Rust code.** This is a proof about a model that was written by hand to match the code. What connects
-  them is `crates/kstreams/tests/protocol.rs`, which runs the same steps in random order against the real
+  them is `crates/kstreams/src/protocol.rs`, which runs the same steps in random order against the real
   database, and the tests that kill instances.
 - That work gets done in time. Proven is that it is always possible, not that it always happens.
 - The order in which a task with several sources reads them. Joins do not exist yet.

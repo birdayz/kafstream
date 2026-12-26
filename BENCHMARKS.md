@@ -161,7 +161,7 @@ them share the work, and does the same with a repartitioned topology. The last r
 and 9 clean stops. In the committed output, the order count of each customer has to go 1, 2, 3, ... without
 a gap or a repetition, for 3M orders per test.
 
-`crates/kstreams/tests/protocol.rs` runs the steps of competing owners in random order against the real
+`crates/kstreams/src/protocol.rs` runs the steps of competing owners in random order against the real
 database. `proofs/` has the same steps as a model, and proofs for all possible orders.
 
 The Iceberg table had 3M rows and no duplicates after 3 kills, and also with two applications writing to it

@@ -260,8 +260,8 @@ impl<V: Value> Cache<V> {
         self.free.push(i);
     }
 
-    #[inline]
-    pub fn get(&self, slot: Slot) -> Option<&V> {
+    #[cfg(test)]
+    fn get(&self, slot: Slot) -> Option<&V> {
         self.entries[slot.0 as usize].value.as_ref()
     }
 
@@ -348,9 +348,6 @@ pub trait StateStore: Any + Send {
     /// All entries of the range are in memory now.
     fn loaded_range(&mut self, range: KeyRange);
     fn len(&self) -> usize;
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 impl<V: Value> StateStore for Cache<V> {

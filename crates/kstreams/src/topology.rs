@@ -5,7 +5,6 @@ use std::panic::Location;
 use std::sync::Arc;
 
 use anyhow::bail;
-use futures::future::BoxFuture;
 use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
@@ -16,12 +15,16 @@ use crate::output::Output;
 use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
 use crate::stream::Stream;
-use crate::task::CustomTask;
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SinkRecord, Store, Topic, Value, ValueSchema,
 };
 
 /// What an application does. See the [crate documentation](crate) for an example.
+///
+/// Connectors use `to_sink`, not a separate kind of task.
+/// ```compile_fail
+/// let _ = kstreams::Topology::add;
+/// ```
 pub struct Topology {
     pub(crate) app_id: String,
     pub(crate) descriptors: Vec<u8>,
@@ -54,7 +57,6 @@ struct Build {
     stores: Vec<StoreDef>,
     sinks: Vec<SinkDef>,
     external: Vec<(usize, Binding, &'static Location<'static>)>,
-    custom: Vec<SubTopology>,
     on_error: OnError,
     /// What has to be done when all operators are known.
     complete: Vec<Box<dyn FnOnce() + Send>>,
@@ -116,12 +118,6 @@ impl Topology {
     pub fn descriptors(mut self, file_descriptor_set: &[u8]) -> Self {
         // Protobuf messages can be merged by appending them.
         self.descriptors.extend_from_slice(file_descriptor_set);
-        self
-    }
-
-    /// Adds something that is not made of streams, such as the sink in `kstreams-iceberg`.
-    pub fn add(&self, sub: SubTopology) -> &Self {
-        self.build.borrow_mut().custom.push(sub);
         self
     }
 
@@ -298,7 +294,7 @@ impl Build {
         for complete in std::mem::take(&mut self.complete) {
             complete();
         }
-        let mut subs = std::mem::take(&mut self.custom);
+        let mut subs = Vec::new();
         for first in 0..self.sources.len() {
             if self.first(first) == first {
                 subs.push(self.sub(first));
@@ -395,9 +391,7 @@ impl Build {
                 .iter()
                 .map(|&s| self.stores[s].info.clone())
                 .collect(),
-            work: Work::Process(Arc::new(move |partition| {
-                Box::new(Graph::new(parts.clone(), partition))
-            })),
+            processor: Arc::new(move |partition| Box::new(Graph::new(parts.clone(), partition))),
         }
     }
 }
@@ -492,15 +486,6 @@ impl StoreInfo {
 
 /// Makes the processor for a partition.
 pub type NewProcessor = Arc<dyn Fn(i32) -> Box<dyn TaskProcessor> + Send + Sync>;
-pub type NewCustom = Arc<dyn Fn(CustomTask) -> BoxFuture<'static, Result<()>> + Send + Sync>;
-
-#[derive(Clone)]
-pub enum Work {
-    /// One task per partition of the sources.
-    Process(NewProcessor),
-    /// A single task that does everything itself, including its own progress tracking.
-    Custom(NewCustom),
-}
 
 /// A part of the topology that needs no repartitioning.
 #[derive(Clone)]
@@ -511,7 +496,7 @@ pub struct SubTopology {
     /// Topics to write to. They are created if they do not exist.
     pub sinks: Vec<String>,
     pub stores: Vec<StoreInfo>,
-    pub work: Work,
+    pub processor: NewProcessor,
 }
 
 #[cfg(test)]
@@ -525,7 +510,7 @@ mod tests {
             sources: names(sources),
             sinks: names(sinks),
             stores: Vec::new(),
-            work: Work::Custom(Arc::new(|_| Box::pin(async { Ok(()) }))),
+            processor: Arc::new(|_| unreachable!("only testing the topology")),
         }
     }
 

@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kstreams::state::{Changes, DbOptions, FIRST_STORE, Reader, TaskDb, store_key};
+use crate::state::{Changes, DbOptions, FIRST_STORE, Reader, TaskDb, store_key};
 use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
@@ -116,7 +116,7 @@ impl World {
             background: tokio::runtime::Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
-            world: kstreams::runtime::World::real(),
+            world: crate::runtime::World::real(),
         };
         let db = TaskDb::open("db", self.store.clone(), options).await;
         owner.db = Some(db.unwrap());
@@ -157,7 +157,7 @@ impl World {
                 for k in 0..KEYS {
                     let value = db.get(&store_key(FIRST_STORE, &k.to_be_bytes())).await;
                     if let Some(v) = value.map_err(error)? {
-                        owner.state.insert(k, kstreams::Value::read(&v).unwrap());
+                        owner.state.insert(k, crate::Value::read(&v).unwrap());
                     }
                 }
                 (owner.position, owner.epoch) = (offset, epoch);
@@ -233,7 +233,7 @@ impl World {
         for k in 0..KEYS {
             let value = db.get(&store_key(FIRST_STORE, &k.to_be_bytes())).await;
             if let Some(v) = value.map_err(error)? {
-                state.insert(k, kstreams::Value::read(&v).unwrap());
+                state.insert(k, crate::Value::read(&v).unwrap());
             }
         }
         let (at, want) = (self.kafka.offset, expected(self.kafka.offset));
@@ -274,7 +274,7 @@ impl World {
             .map_err(|e| e.to_string())?;
         while let Some((k, v)) = scan.next().await.map_err(|e| e.to_string())? {
             let key = u64::from_be_bytes(k[..].try_into().unwrap());
-            got.insert(key, kstreams::Value::read(&v).unwrap());
+            got.insert(key, crate::Value::read(&v).unwrap());
         }
         if got != expected(offset) {
             return Err(format!(

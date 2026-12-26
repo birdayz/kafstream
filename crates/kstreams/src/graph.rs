@@ -460,7 +460,6 @@ mod tests {
     use kafka_client::records::{Stamp, batches};
 
     use super::*;
-    use crate::topology::Work;
     use crate::{Topic, Topology};
 
     const A: Topic<String, u64> = Topic::new("a");
@@ -487,10 +486,7 @@ mod tests {
     /// memory.
     fn run(chunk: usize, careful: bool) -> Vec<(String, u64)> {
         let subs = topology().subs().unwrap();
-        let Work::Process(new) = &subs[0].work else {
-            unreachable!("there is nothing else")
-        };
-        let mut p = new(0);
+        let mut p = (subs[0].processor)(0);
         let mut out = Output::new([("out".into(), 1)]);
         let values: Vec<_> = (0..60u64)
             .map(|i| (format!("k{}", i * i % 7), i.to_be_bytes()))

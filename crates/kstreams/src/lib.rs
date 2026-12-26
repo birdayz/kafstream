@@ -85,6 +85,8 @@ pub mod layout;
 pub mod meter;
 mod output;
 mod processor;
+#[cfg(test)]
+mod protocol;
 mod record;
 mod registry;
 mod sink;
@@ -118,15 +120,10 @@ pub use bytes;
 pub type Error = anyhow::Error;
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Parts for building connectors such as `kstreams-iceberg`. Applications do not need them.
+/// Shared with the command line, examples and simulation.
 pub mod runtime {
-    pub use crate::output::{Output, partition_for};
-    pub use crate::sink::Binding;
-    pub use crate::store::{Cache, Slot, StateStore};
-    pub use crate::task::{CustomTask, failpoint};
-    pub use crate::topology::{
-        NewCustom, NewProcessor, StoreInfo, SubTopology, TaskProcessor, Work,
-    };
+    pub use crate::output::partition_for;
+    pub use crate::topology::StoreInfo;
     pub use crate::world::{Bug, World};
     pub use kafka_client::records::Record as RawRecord;
 }

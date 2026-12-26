@@ -18,7 +18,7 @@ use crate::output::Output;
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
-use crate::topology::{StoreInfo, TaskProcessor, Work};
+use crate::topology::{StoreInfo, TaskProcessor};
 use crate::world::World;
 use crate::{Headers, Key, Record, SinkRecord, Store, TaskId, Timestamp, Topic, Topology, Value};
 
@@ -141,8 +141,8 @@ where
 
 /// Processes records one after the other, right when they are sent.
 ///
-/// All topics have a single partition. Connectors such as the Iceberg sink do not run. All methods panic
-/// if something goes wrong, so that the test fails there.
+/// All topics have a single partition. Real sinks do not run. All methods panic if something goes wrong, so
+/// that the test fails there.
 pub struct TestDriver {
     /// In the order of the data flow.
     subs: Vec<Sub>,
@@ -174,20 +174,17 @@ impl TestDriver {
     #[track_caller]
     pub fn new(topology: Topology) -> Self {
         let subs = topology.subs().unwrap_or_else(|e| panic!("{e:#}"));
-        let subs = subs.into_iter().filter_map(|s| match s.work {
-            Work::Process(new) => {
-                let processor = new(0);
-                let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
-                    .with_outbox(processor.external_sinks().len());
-                Some(Sub {
-                    processor,
-                    sources: s.sources.into_iter().map(|t| (t, 0)).collect(),
-                    stores: s.stores,
-                    output,
-                    delivered: HashMap::new(),
-                })
+        let subs = subs.into_iter().map(|s| {
+            let processor = (s.processor)(0);
+            let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
+                .with_outbox(processor.external_sinks().len());
+            Sub {
+                processor,
+                sources: s.sources.into_iter().map(|t| (t, 0)).collect(),
+                stores: s.stores,
+                output,
+                delivered: HashMap::new(),
             }
-            Work::Custom(_) => None,
         });
         TestDriver {
             subs: subs.collect(),
