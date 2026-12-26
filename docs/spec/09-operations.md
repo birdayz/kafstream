@@ -28,6 +28,15 @@ them to somebody else, or when a new owner has locked them out. Until then, it j
 Today it stops all of its tasks when the coordinator does not know it any more, and starts them again after it
 has joined. That is not needed for correctness, because any number of owners do no harm (C-7).
 
+**R-18** (planned) An instance takes a task over once for each decision of the group that gives it the task. If
+somebody else locks it out after that, it only tries again when the group confirms that the task is still its
+own. Otherwise two instances could take a task from each other forever.
+
+So after the last decision of the group, there is a limited number of takeovers, and then the right instance has
+the task. Proven by `Ownership.lean::fight_ends`, `Ownership.lean::right_one_wins`,
+`Ownership.lean::never_abandoned`. `Ownership.lean::stubborn_ones_fight_forever` shows what happens without
+asking.
+
 **R-17** (planned) Heartbeats never wait for user code: they have threads of their own (P-4). So slow code does
 not lead to a rebalance. The default `session_timeout` is 45 s, as in Kafka, instead of 10 s. A machine that is
 overloaded for some seconds then keeps its tasks. One that is started again with its `instance_id` gets them

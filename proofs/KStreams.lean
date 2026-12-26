@@ -14,4 +14,5 @@ import KStreams.Loading
 import KStreams.Repartition
 import KStreams.Sink
 import KStreams.Parking
+import KStreams.Ownership
 import KStreams.Check

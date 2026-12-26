@@ -71,6 +71,15 @@ partitions, tasks and topics:
 It takes from the other proofs that a single task is exactly-once. It assumes that the writing tasks stay the same
 meanwhile (N-3), and V-A2.
 
+For who works on a task while the group changes its mind (`Ownership.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `fight_ends` | After the last decision, there is a limited number of takeovers |
+| `right_one_wins` | When nothing can happen any more, the instance that the group has chosen has the task |
+| `never_abandoned` | From the first takeover on, somebody always has the task |
+| `stubborn_ones_fight_forever` | Without asking the group before trying again, two instances can go on forever |
+
 For parking a key whose record cannot be processed (`Parking.lean`):
 
 | Theorem | Meaning |
