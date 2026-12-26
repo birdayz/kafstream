@@ -70,18 +70,26 @@ async fn table(c: &MemoryCatalog) -> Result<Table> {
     c.load(&TableIdent::from_strs(NAME.split('.'))?).await
 }
 
+// Project by name. A scan of all columns by ID hides clashes with metadata columns.
+async fn project(table: &Table) -> Result<iceberg::scan::ArrowRecordBatchStream> {
+    let schema = table.metadata().current_schema();
+    let columns = schema.as_struct().fields().iter().map(|f| f.name.clone());
+    Ok(table.scan().select(columns).build()?.to_arrow().await?)
+}
+
 // Read through iceberg-rust, including its own implementation of deletion vectors.
 async fn scan(c: &MemoryCatalog) -> Result<Vec<((i32, i64, i64), Item)>> {
     let table = table(c).await?;
-    let mut batches = table.scan().build()?.to_arrow().await?;
+    let mut batches = project(&table).await?;
     let mut rows = Vec::new();
     while let Some(batch) = batches.try_next().await? {
         let col = |name| batch.column_by_name(name).unwrap();
+        assert_eq!(col("_task").data_type(), &arrow_schema::DataType::Int32);
         for i in 0..batch.num_rows() {
             let int = |name| col(name).as_primitive::<Int32Type>().value(i);
             let long = |name| col(name).as_primitive::<Int64Type>().value(i);
             let deleted = batch
-                .column_by_name("_deleted")
+                .column_by_name("_tombstone")
                 .is_some_and(|d| d.as_boolean().value(i));
             let time = col("_timestamp")
                 .as_primitive::<TimestampMicrosecondType>()
@@ -94,7 +102,7 @@ async fn scan(c: &MemoryCatalog) -> Result<Vec<((i32, i64, i64), Item)>> {
                 }),
                 timestamp: Timestamp::from_millis(time / 1000),
             };
-            rows.push(((int("_partition"), long("_checkpoint"), long("_row")), item));
+            rows.push(((int("_task"), long("_checkpoint"), long("_row")), item));
         }
     }
     rows.sort_unstable_by_key(|r| r.0);
@@ -116,6 +124,82 @@ async fn counts(c: &MemoryCatalog) -> Result<(usize, usize)> {
         .try_collect::<Vec<_>>()
         .await?;
     Ok((table.metadata().snapshots().count(), files.len()))
+}
+
+#[tokio::test]
+async fn reserved_column_names() -> Result<()> {
+    use prost::Message;
+    use prost_reflect::prost_types::FileDescriptorSet;
+
+    // Reuse the encoding of Timestamp with different names for its fields.
+    let mut file = DescriptorPool::global()
+        .get_file_by_name("google/protobuf/timestamp.proto")
+        .unwrap()
+        .file_descriptor_proto()
+        .clone();
+    let mut descriptors = |first: &str| {
+        let fields = &mut file.message_type[0].field;
+        fields[0].name = Some(first.into());
+        fields[1].name = Some("file_path".into());
+        FileDescriptorSet {
+            file: vec![file.clone()],
+        }
+        .encode_to_vec()
+    };
+    let c = Arc::new(MemoryCatalog::default());
+    let lake = Iceberg::with_catalog(c.clone()).freshness(Duration::ZERO);
+    for name in [
+        "_key",
+        "_task",
+        "_checkpoint",
+        "_row",
+        "_timestamp",
+        "_tombstone",
+        "_file",
+        "_pos",
+        "_deleted",
+        "_spec_id",
+        "_partition",
+        "_change_type",
+        "_change_ordinal",
+        "_commit_snapshot_id",
+        "_row_id",
+        "_last_updated_sequence_number",
+    ] {
+        let bytes = descriptors(name);
+        for result in [
+            lake.table::<String, Value>(NAME, &bytes),
+            lake.stream(NAME, &bytes),
+        ] {
+            let error = result.err().expect("reserved column").to_string();
+            assert!(
+                error.contains(name) && error.contains("reserved"),
+                "{error}"
+            );
+        }
+    }
+    let sink = lake.table(NAME, &descriptors("pos"))?;
+    let mut w = open(&sink, &task(0), 0).await?;
+    assert_eq!(w.write(0, 1, &[row("a", 7)]).await?, Written::Applied);
+    let mut batches = project(&table(&c).await?).await?;
+    let batch = batches.try_next().await?.unwrap();
+    assert_eq!(
+        batch
+            .column_by_name("pos")
+            .unwrap()
+            .as_primitive::<Int64Type>()
+            .value(0),
+        7
+    );
+    assert_eq!(
+        batch
+            .column_by_name("file_path")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .value(0),
+        0
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -786,7 +870,7 @@ async fn external(c: &MemoryCatalog, compact: bool) -> Result<()> {
     let content = snapshots.content(&table).await?;
     let mut change = Change::default();
     if compact {
-        let mut batches = table.scan().build()?.to_arrow().await?;
+        let mut batches = project(&table).await?;
         let mut writer = None;
         while let Some(batch) = batches.try_next().await? {
             files::write(&mut writer, &table, batch).await?;
@@ -814,7 +898,9 @@ async fn both_tasks_delete_in_a_shared_file() -> Result<()> {
         b.write(0, 1, &[row("c", 3), row("d", 4)]).await?,
         Written::Applied
     );
+    let before = scan(&c).await?;
     external(&c, true).await?;
+    assert_eq!(scan(&c).await?, before);
     assert_eq!(counts(&c).await?, (3, 1));
     let left = [row("a", 5), row("b", 0)];
     let right = [row("c", 6)];

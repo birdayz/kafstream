@@ -76,6 +76,10 @@ kstreams scan order-totals customers --top amount_cents
 uv run --with duckdb dev/iceberg-check.py shop.totals --upsert
 ```
 
+An Iceberg row has the fields of the message, its `_key` and `_timestamp`. Within one sink, `_task` (the task's
+partition), `_checkpoint` and `_row` together identify it. Without `--upsert` the table keeps the history,
+including deletions marked with `_tombstone`. Do not use these six names or Iceberg's metadata names for fields.
+
 Tests: `cargo test`. With Docker, `cargo test -p simulation --features containers` checks what we expect from Kafka
 against Redpanda and Apache Kafka. With the stack running, `cargo test --release -- --ignored --test-threads 1` also runs
 those that kill instances, for about seven minutes. The proofs: `cd proofs && lake build`.

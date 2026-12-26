@@ -42,14 +42,17 @@ it has. Proven by `SharedSink.lean::exactly_once`.
 Checked by `tests.rs::exactly_once_in_both_modes`.
 
 **O-6** (done) Besides the fields of the value, a row has `_key`, `_timestamp`, the partition of the task as
-`_partition`, the last checkpoint of the write that brought the row as `_checkpoint`, and `_row`, its number in
-that write. These last three together are unique within a sink and sort the rows of a task. A history also has
-`_deleted`.
+`_task`, the last checkpoint of the write that brought the row as `_checkpoint`, and `_row`, its number in that
+write. These last three together are unique within a sink and sort the rows of a task. A history also has
+`_tombstone` for a deletion. When the sink is made, it rejects any field of the value with one of these six
+names or an Iceberg metadata name starting with `_`. `pos` and `file_path` are reserved in delete files only,
+not here.
 
 One write may cover several checkpoints. So the row may come from an earlier checkpoint. A retry may group the
 checkpoints differently: use the attempt ID (O-11), not these columns, to recognise a write. Merging files
 leaves the columns as they are.
-Checked by `tests.rs::exactly_once_in_both_modes` and `tests.rs::merging_small_files_keeps_the_order`.
+Checked by `tests.rs::exactly_once_in_both_modes`, `tests.rs::reserved_column_names`,
+`tests.rs::merging_small_files_keeps_the_order` and `iceberg.rs::upserts_survive_crashes`.
 
 **O-7** (done) **One commit for all tasks.** All tasks of an instance that write to a table share a committer.
 It collects what they have, compares the numbers of all of them with those in the table, and commits everything

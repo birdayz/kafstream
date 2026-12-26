@@ -719,7 +719,7 @@ async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
         .scan()
         .select([
             "_key",
-            "_partition",
+            "_task",
             "_checkpoint",
             "_row",
             "orders",
@@ -731,7 +731,7 @@ async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
     while let Some(batch) = batches.try_next().await? {
         let column = |name| batch.column_by_name(name).expect("selected column");
         let keys = column("_key").as_string::<i32>();
-        let partitions = column("_partition").as_primitive::<Int32Type>();
+        let partitions = column("_task").as_primitive::<Int32Type>();
         let number = |name| column(name).as_primitive::<Int64Type>();
         for i in 0..batch.num_rows() {
             let id = (
@@ -850,7 +850,7 @@ async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()
         table
             .metadata()
             .current_schema()
-            .field_id_by_name("_deleted")
+            .field_id_by_name("_tombstone")
             .is_some(),
         "latency needs an Iceberg history"
     );
@@ -882,12 +882,12 @@ async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()
     let mut count = 0;
     let scan = table
         .scan()
-        .select(["_partition", "_checkpoint", "_timestamp"])
+        .select(["_task", "_checkpoint", "_timestamp"])
         .build()?;
     let mut batches = scan.to_arrow().await?;
     while let Some(batch) = batches.try_next().await? {
         let col = |name| batch.column_by_name(name).expect("selected column");
-        let partitions = col("_partition").as_primitive::<Int32Type>();
+        let partitions = col("_task").as_primitive::<Int32Type>();
         let checkpoints = col("_checkpoint").as_primitive::<Int64Type>();
         let times = col("_timestamp").as_primitive::<TimestampMicrosecondType>();
         for i in 0..batch.num_rows() {

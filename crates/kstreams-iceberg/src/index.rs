@@ -484,7 +484,7 @@ impl Index {
     /// Returns rows that have to go, because there is a newer one with the same key.
     async fn read_table(&self, table: &Table) -> Result<Vec<Location>> {
         let schema = table.metadata().current_schema();
-        let partition = schema.field_id_by_name("_partition").context("no column")?;
+        let partition = schema.field_id_by_name("_task").context("no column")?;
         let mut snapshots = Snapshots::default();
         let content = snapshots.content(table).await?;
         // Checkpoint and row, and where it is.
@@ -502,12 +502,12 @@ impl Index {
             let mut file = File::new(f);
             file.deleted = deleted.len();
             let (mut row, mut own) = (0, 0);
-            let columns = ["_key", "_partition", "_checkpoint", "_row"];
+            let columns = ["_key", "_task", "_checkpoint", "_row"];
             let mut batches =
                 read(table, f.file_path(), f.file_size_in_bytes(), Some(&columns)).await?;
             while let Some(batch) = batches.try_next().await? {
                 let keys = column(&batch, "_key")?.as_string::<i32>();
-                let partitions = column(&batch, "_partition")?.as_primitive::<Int32Type>();
+                let partitions = column(&batch, "_task")?.as_primitive::<Int32Type>();
                 let checkpoints = column(&batch, "_checkpoint")?.as_primitive::<Int64Type>();
                 let rows = column(&batch, "_row")?.as_primitive::<Int64Type>();
                 for i in 0..batch.num_rows() {

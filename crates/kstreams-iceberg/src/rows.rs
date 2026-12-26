@@ -67,6 +67,17 @@ impl Rows {
     pub(crate) fn new(message: &MessageDescriptor, upsert: bool) -> Result<Self> {
         let mut fields = Vec::new();
         for f in message.fields() {
+            let name = f.name();
+            // Iceberg also reserves pos and file_path, but only in delete files.
+            ensure!(
+                !matches!(
+                    name,
+                    "_key" | "_task" | "_checkpoint" | "_row" | "_timestamp" | "_tombstone"
+                ) && !(name.starts_with('_')
+                    && iceberg::metadata_columns::get_metadata_field_id(name).is_ok()),
+                "{}: {name} is a reserved Iceberg column name",
+                f.full_name()
+            );
             let column = match f.kind() {
                 _ if f.cardinality() == Cardinality::Repeated => {
                     bail!("{}: repeated fields are not supported yet", f.full_name())
@@ -209,13 +220,13 @@ fn iceberg_schema(fields: &[Field], upsert: bool) -> Result<Schema> {
         |id, name: &str, t| Arc::new(NestedField::required(id, name, Type::Primitive(t)));
     let mut columns = vec![
         required(1, "_key", PrimitiveType::String),
-        required(2, "_partition", PrimitiveType::Int),
+        required(2, "_task", PrimitiveType::Int),
         required(3, "_checkpoint", PrimitiveType::Long),
         required(4, "_row", PrimitiveType::Long),
         required(5, "_timestamp", PrimitiveType::Timestamptz),
     ];
     if !upsert {
-        columns.push(required(6, "_deleted", PrimitiveType::Boolean));
+        columns.push(required(6, "_tombstone", PrimitiveType::Boolean));
     }
     for (id, f) in (7..).zip(fields) {
         let t = match f.column {
@@ -441,7 +452,7 @@ mod tests {
         assert_eq!(z, [Some(-7), Some(0), None]);
         assert_eq!(col("b").as_binary::<i64>().value(0), [1, 2]);
         assert_eq!(
-            col("_deleted")
+            col("_tombstone")
                 .as_boolean()
                 .iter()
                 .map(|b| b.unwrap())

@@ -15,7 +15,7 @@ db.execute(
 )
 db.execute(f"CREATE TEMP TABLE t AS SELECT * FROM lake.{table}")
 print("DuckDB", duckdb.__version__)
-unique = "_key" if upsert else "(_partition, _checkpoint, _row)"
+unique = "_key" if upsert else "(_task, _checkpoint, _row)"
 rows, distinct = db.sql(f"SELECT count(*), count(DISTINCT {unique}) FROM t").fetchall()[0]
 print(f"{rows} rows, {rows - distinct} duplicates")
 if rows != distinct:
