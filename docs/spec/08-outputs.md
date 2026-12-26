@@ -109,11 +109,12 @@ possible, but a snapshot per second makes tables slow to read.
 
 ## Other systems
 
-**O-16** (planned) A sink for another system is a type of the user with two functions. If the system has
-transactions, or any other way to write rows and a number in one step, this is all that exactly-once needs:
+**O-16** (planned) There are two traits for sinks into other systems, and their names say what one gets. The
+first one has two functions. If the system has transactions, or any other way to write rows and a number in one
+step, this is all that exactly-once needs:
 
 ```rust
-trait Sink {
+trait ExactlyOnceSink {
     type Item: Value;
 
     /// The number that was written last for this task, 0 if there is none.
@@ -137,21 +138,35 @@ many old owners still try. Proven by `Sink.lean::exactly_once`, `Sink.lean::way_
 If that never comes, it holds locks, or gives up and data is lost. Here the decision has been made before the
 system hears of it, and what is prepared is in our own state. So one step is enough, and most systems can do it.
 
-**O-24** (planned) **Versions instead of a transaction.** A system that cannot write several rows in one step,
-but compares a version for each row, such as Elasticsearch or DynamoDB, implements `put(key, value, version)`.
-It must ignore a version that is not higher than the one it has. This is for tables only: each row ends up with
-its newest value and never goes back. But for a moment a reader can see some rows of a checkpoint without the
-others.
+**O-24** (planned) Everything else is an `AtLeastOnceSink`, with one function:
 
-**O-25** (planned) **Calls.** A system that can do neither, such as a mail service, implements `call(id, item)`.
-The `id` is the same each time. It is exactly-once if the service recognizes it, and at least once otherwise.
-Nothing can do better: if the answer gets lost, nobody knows whether it has happened. These sinks get a topic in
-front of them, which is created like that of `key_by`, so that a slow service holds up nobody. `.direct()`
-leaves it out.
+```rust
+trait AtLeastOnceSink {
+    type Item: Value;
+
+    /// Writes the items, and returns those that have failed. They are tried again.
+    async fn write(&self, items: &[Delivery<Self::Item>]) -> Result<Vec<Failed>>;
+}
+```
+
+A `Delivery` has the item, its key, an `id` that is the same each time, and a `version` that gets higher with
+each value of a key. So the effect can still be the same as once, if the other system looks at them:
+
+- A service that recognizes the `id` does nothing the second time.
+- A database that compares the `version` of each row, such as Elasticsearch or DynamoDB, never goes back to an
+  older value. For a table, each row ends up right. For a moment, readers can see some rows of a checkpoint
+  without the others.
+
+Without either, an item can arrive twice after a crash. Nothing can do better: if the answer gets lost, nobody
+knows whether it has happened. These sinks get a topic in front of them, which is created like that of `key_by`,
+so that a slow service holds up nobody. `.direct()` leaves it out.
+
+**O-25** (planned) `to(..)` takes topics and exactly-once sinks. For the others there is `to_at_least_once(..)`.
+So nobody leaves exactly-once without writing it down, and the compiler checks it.
 
 **O-26** (planned) `testing::check_sink(sink)` tries a sink against the real system: the same write twice,
 answers that get lost, old owners, several at once, and cancellation in the middle. It fails if one of the
-promises is broken. A sink that has not passed it should not be called exactly-once.
+promises is broken.
 
 ## Postgres
 
