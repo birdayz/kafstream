@@ -606,6 +606,7 @@ impl Committer {
             self.target.catalog.commit(name, requirements, updates),
         )
         .await?;
+        tracing::trace!(name: "iceberg-committed", table = %name, snapshot = id);
         tracing::debug!(
             "{name}: committed {} tasks with {files} files, {removed} files merged",
             group.len()

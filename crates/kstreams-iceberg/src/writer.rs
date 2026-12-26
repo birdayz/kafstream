@@ -211,6 +211,7 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
                 return Ok(Written::Stale);
             };
             index.save(&attempt, from, &mut changes).await?;
+            tracing::trace!(name: "iceberg-staged", %attempt, from, to);
             saved = Some(changes);
             data = all;
         }
@@ -228,6 +229,7 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
             Outcome::Applied => {
                 if let (Some(index), Some(saved)) = (&mut self.index, saved) {
                     index.finish(&attempt, saved).await?;
+                    tracing::trace!(name: "iceberg-applied", %attempt, to);
                 }
                 self.checkpoint = Some(to);
                 Ok(Written::Applied)

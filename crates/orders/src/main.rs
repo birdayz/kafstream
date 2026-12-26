@@ -2,9 +2,9 @@
 //!
 //! `gen` writes orders, `run` processes them and `check` proves that each one was counted exactly once.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use ::iceberg::{Catalog, TableIdent};
@@ -20,7 +20,6 @@ use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{RawRecord, partition_for};
 use kstreams::{App, Config, Topic, Topology};
-use kstreams_iceberg::IcebergSink;
 use prost::Message;
 
 mod postgres_latency;
@@ -65,6 +64,8 @@ enum Command {
         app: String,
         #[arg(long)]
         topic: String,
+        #[arg(long, env = "KSTREAMS_STATE", default_value = "s3://state")]
+        state: String,
         #[command(flatten)]
         iceberg: Iceberg,
         #[arg(long, default_value_t = 30)]
@@ -97,7 +98,7 @@ enum Command {
         postgres_table: String,
         #[arg(long, default_value = "order-totals")]
         app: String,
-        /// Until the table has them that is written from `output`.
+        /// Until an Iceberg history contains them.
         #[command(flatten)]
         iceberg: Iceberg,
         #[arg(long, default_value_t = 20)]
@@ -149,16 +150,9 @@ struct Iceberg {
 }
 
 impl Iceberg {
-    fn add_to(&self, topology: &Topology, topic: Topic<String, Totals>) -> Result<()> {
-        if let Some(table) = &self.iceberg {
-            let mut sink = IcebergSink::new(&self.catalog, &self.warehouse, table)
-                .interval(Duration::from_secs(self.iceberg_interval));
-            if self.upsert {
-                sink = sink.upsert();
-            }
-            topology.add(sink.from_topic(topic, shop::DESCRIPTORS)?);
-        }
-        Ok(())
+    fn lake(&self) -> kstreams_iceberg::Iceberg {
+        kstreams_iceberg::Iceberg::new(&self.catalog, &self.warehouse)
+            .freshness(Duration::from_secs(self.iceberg_interval))
     }
 }
 
@@ -214,14 +208,42 @@ struct Run {
     progress: bool,
 }
 
+/// Only the crash test asks the application to abort at an Iceberg event.
+struct Crash {
+    step: String,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Crash {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().name() == self.step && self.left.fetch_sub(1, Relaxed) == 1 {
+            eprintln!("KSTREAMS_CRASH: {}", self.step);
+            std::process::abort();
+        }
+    }
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or("warn".into()),
-        )
+    use tracing_subscriber::prelude::*;
+    let crash = std::env::var("KSTREAMS_CRASH").ok().and_then(|spec| {
+        let (step, n) = spec.split_once(':')?;
+        let crash = Crash {
+            step: step.to_owned(),
+            left: n.parse::<usize>().ok()?.into(),
+        };
+        step.starts_with("iceberg-").then(|| {
+            crash.with_filter(tracing_subscriber::filter::filter_fn(|m| {
+                m.name().starts_with("iceberg-")
+            }))
+        })
+    });
+    let log = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(false)
-        .init();
+        .with_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or("warn".into()),
+        );
+    tracing_subscriber::registry().with(log).with(crash).init();
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cli.threads)
@@ -238,12 +260,22 @@ fn main() -> Result<()> {
             Command::Sink {
                 app,
                 topic,
+                state,
                 iceberg,
                 seconds,
             } => {
-                let topology = Topology::new(&app);
-                iceberg.add_to(&topology, Topic::named(topic))?;
-                let app = App::new(topology, Config::new(&cli.brokers, "memory:///"));
+                let topology = Topology::new(&app).descriptors(shop::DESCRIPTORS);
+                let totals = topology.stream(Topic::<String, Totals>::named(topic));
+                let name = iceberg.iceberg.as_deref().context("--iceberg is missing")?;
+                let lake = iceberg.lake();
+                if iceberg.upsert {
+                    totals
+                        .reduce("newest", |_, new| new)
+                        .to_sink("iceberg", lake.table(name, shop::DESCRIPTORS)?);
+                } else {
+                    totals.to_sink("iceberg", lake.stream(name, shop::DESCRIPTORS)?);
+                }
+                let app = App::new(topology, Config::new(&cli.brokers, &state));
                 app.run_until(tokio::time::sleep(Duration::from_secs(seconds)))
                     .await
             }
@@ -262,9 +294,7 @@ fn main() -> Result<()> {
                 iceberg,
             } => match postgres {
                 Some(url) => postgres_latency::measure(&url, &app, &postgres_table, seconds).await,
-                None if iceberg.iceberg.is_some() => {
-                    iceberg_latency(&cli.brokers, &output, iceberg, seconds).await
-                }
+                None if iceberg.iceberg.is_some() => iceberg_latency(&app, iceberg, seconds).await,
                 None => latency(&cli.brokers, &output, seconds).await,
             },
             Command::Drop { topics } => {
@@ -393,8 +423,50 @@ async fn topology(args: &Run) -> Result<Topology> {
         EmitArg::Every => customers.changes().to(totals),
         EmitArg::Checkpoint => customers.to(totals),
     }
-    args.iceberg.add_to(&t, totals)?;
+    if let Some(name) = &args.iceberg.iceberg {
+        let lake = args.iceberg.lake();
+        if args.iceberg.upsert {
+            customers.to_sink("iceberg", lake.table(name, shop::DESCRIPTORS)?);
+        } else {
+            customers
+                .changes()
+                .to_sink("iceberg", lake.stream(name, shop::DESCRIPTORS)?);
+        }
+    }
     Ok(t)
+}
+
+#[tokio::test]
+async fn iceberg_does_not_depend_on_the_output_topic() -> Result<()> {
+    use kstreams::testing::TestDriver;
+    for (emit, upsert) in [("checkpoint", false), ("every", true)] {
+        let cli =
+            Cli::try_parse_from(["orders", "run", "--emit", emit, "--iceberg", "test.orders"])?;
+        let Command::Run(mut args) = cli.command else {
+            unreachable!()
+        };
+        args.iceberg.upsert = upsert;
+        let mut driver = TestDriver::new(topology(&args).await?);
+        for _ in 0..2 {
+            let order = Order {
+                status: Status::Paid.into(),
+                amount_cents: 7,
+                ..Order::default()
+            };
+            driver.send(Topic::<String, Order>::new("orders"), "a", order);
+        }
+        let topic = driver.received(Topic::<String, Totals>::new("totals"));
+        let sink = driver.received_sink::<String, Totals>("iceberg");
+        let counts: Vec<_> = sink.into_iter().map(|r| r.value.unwrap().orders).collect();
+        if upsert {
+            assert_eq!(topic.len(), 2);
+            assert_eq!(counts, [2]);
+        } else {
+            assert_eq!(topic.len(), 1);
+            assert_eq!(counts, [1, 2]);
+        }
+    }
+    Ok(())
 }
 
 /// (user + system time in seconds, peak memory in MiB)
@@ -461,9 +533,13 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let now = stats.snapshot();
             if args.progress {
-                let backlog = args.postgres.as_ref().map_or_else(String::new, |_| {
-                    format!("  sink waiting {} KiB", now.sink_backlog_bytes / 1024)
-                });
+                let backlog = args
+                    .postgres
+                    .as_ref()
+                    .or(args.iceberg.iceberg.as_ref())
+                    .map_or_else(String::new, |_| {
+                        format!("  sink waiting {} KiB", now.sink_backlog_bytes / 1024)
+                    });
                 eprintln!(
                     "{:>5.1}s  {:>7.0} k/s  loaded {:>7}  checkpoint p50 {:.0} ms  p99 {:.0} ms{backlog}",
                     started.elapsed().as_secs_f64(),
@@ -635,29 +711,57 @@ async fn connect_catalog(iceberg: &Iceberg) -> Result<(impl ::iceberg::Catalog, 
 
 async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int64Type;
+    use arrow_array::types::{Int32Type, Int64Type};
     use futures::TryStreamExt;
     let (catalog, name) = connect_catalog(&iceberg).await?;
     let table = catalog.load_table(&name).await?;
     let scan = table
         .scan()
-        .select(["_key", "orders", "amount_cents"])
+        .select([
+            "_key",
+            "_partition",
+            "_checkpoint",
+            "_row",
+            "orders",
+            "amount_cents",
+        ])
         .build()?;
     let mut batches = scan.to_arrow().await?;
-    let mut got: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut rows = 0;
+    let mut sorted = Vec::new();
     while let Some(batch) = batches.try_next().await? {
-        let keys = batch.column(0).as_string::<i32>();
-        let number = |c: usize| batch.column(c).as_primitive::<Int64Type>();
+        let column = |name| batch.column_by_name(name).expect("selected column");
+        let keys = column("_key").as_string::<i32>();
+        let partitions = column("_partition").as_primitive::<Int32Type>();
+        let number = |name| column(name).as_primitive::<Int64Type>();
         for i in 0..batch.num_rows() {
-            rows += 1;
-            let new = (number(1).value(i), number(2).value(i));
-            match got.get_mut(keys.value(i)) {
-                None => drop(got.insert(keys.value(i).to_string(), new)),
-                Some(_) if iceberg.upsert => bail!("two rows for {}", keys.value(i)),
-                Some(old) => *old = new.max(*old),
-            }
+            let id = (
+                partitions.value(i),
+                number("_checkpoint").value(i),
+                number("_row").value(i),
+            );
+            sorted.push((
+                id,
+                keys.value(i).to_string(),
+                number("orders").value(i),
+                number("amount_cents").value(i),
+            ));
         }
+    }
+    sorted.sort_unstable_by_key(|row| row.0);
+    ensure!(
+        sorted.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "duplicate Iceberg row number"
+    );
+    let rows = sorted.len() as u64;
+    let mut got = HashMap::new();
+    for (_, key, n, amount) in sorted {
+        if iceberg.upsert {
+            ensure!(!got.contains_key(&key), "two rows for {key}");
+        } else {
+            let last = got.get(&key).map_or(0, |&(n, _)| n);
+            ensure!(n == last + 1, "{key}: order {n} follows {last}");
+        }
+        got.insert(key, (n, amount));
     }
     let want = expected(&orders);
     for (key, (n, amount)) in &want {
@@ -731,69 +835,127 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
 }
 
 /// The table says up to which offsets it has the topic, and the topic has the times.
-async fn iceberg_latency(brokers: &str, topic: &str, iceberg: Iceberg, seconds: u64) -> Result<()> {
+/// A history row identifies its write, not a Kafka output offset. Record when each
+/// write first became visible, then scan once, outside the measurement.
+async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int32Type, Int64Type, TimestampMicrosecondType};
+    use futures::TryStreamExt;
+    ensure!(
+        !iceberg.upsert,
+        "latency needs an Iceberg history, not --upsert"
+    );
     let (catalog, name) = connect_catalog(&iceberg).await?;
-    let property = format!("kstreams.offsets.{topic}");
-    let position = async || -> Result<HashMap<i32, i64>> {
-        let table = catalog.load_table(&name).await?;
-        let saved = table.metadata().properties().get(&property);
-        Ok(serde_json::from_str(
-            saved.context("not written from this topic")?,
-        )?)
-    };
-    let client = Client::connect(brokers, "orders-latency").await?;
-    let fetcher = Fetcher::new(client.clone(), FetchConfig::default());
-    let n = client
-        .partition_count(topic)
-        .await?
-        .context("no such topic")?;
-    let waiting = Arc::new(Mutex::new(vec![VecDeque::new(); n as usize]));
-    let mut readers = tokio::task::JoinSet::new();
-    for p in 0..n {
-        let end = client.list_offset(topic, p, LATEST, true).await?;
-        let mut stream = fetcher.subscribe(topic, p, end);
-        let waiting = waiting.clone();
-        readers.spawn(async move {
-            let mut buf = Vec::new();
-            loop {
-                for b in stream.recv().await?.batches()? {
-                    let times: Result<Vec<_>, _> = (b.records(&mut buf)?)
-                        .map(|r| r.map(|r| (r.offset, r.timestamp)))
-                        .collect();
-                    waiting.lock().expect("no panics")[p as usize].extend(times?);
-                }
-            }
-            #[allow(unreachable_code)]
-            anyhow::Ok(())
-        });
-    }
-    let histogram = kstreams::Histogram::default();
-    let mut count = 0;
+    let mut table = catalog.load_table(&name).await?;
+    ensure!(
+        table
+            .metadata()
+            .current_schema()
+            .field_id_by_name("_deleted")
+            .is_some(),
+        "latency needs an Iceberg history"
+    );
+    let start = checkpoints(&table, app)?;
+    let mut seen: HashMap<i32, BTreeMap<i64, i64>> = HashMap::new();
+    let mut polls = Vec::new();
     let until = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let position = position().await?;
+        let began = Instant::now();
+        table = catalog.load_table(&name).await?;
         let now = now_ms();
-        for (p, times) in (0..).zip(waiting.lock().expect("no panics").iter_mut()) {
-            let end = position.get(&p).copied().unwrap_or(0);
-            while let Some((_, at)) = times.pop_front_if(|(offset, _)| *offset < end) {
-                histogram.record(Duration::from_millis((now - at).max(0) as u64));
-                count += 1;
-            }
-        }
-        if let Some(r) = readers.try_join_next() {
-            r??;
+        polls.push(began.elapsed());
+        for (partition, checkpoint) in checkpoints(&table, app)? {
+            seen.entry(partition)
+                .or_default()
+                .entry(checkpoint)
+                .or_insert(now);
         }
     }
+    ensure!(!polls.is_empty(), "no catalog polls");
+    polls.sort_unstable();
+    let median = polls[polls.len() / 2];
+    ensure!(
+        median <= Duration::from_millis(200),
+        "catalog polls too slow for a useful measurement: median {median:?}"
+    );
+    let histogram = kstreams::Histogram::default();
+    let mut count = 0;
+    let scan = table
+        .scan()
+        .select(["_partition", "_checkpoint", "_timestamp"])
+        .build()?;
+    let mut batches = scan.to_arrow().await?;
+    while let Some(batch) = batches.try_next().await? {
+        let col = |name| batch.column_by_name(name).expect("selected column");
+        let partitions = col("_partition").as_primitive::<Int32Type>();
+        let checkpoints = col("_checkpoint").as_primitive::<Int64Type>();
+        let times = col("_timestamp").as_primitive::<TimestampMicrosecondType>();
+        for i in 0..batch.num_rows() {
+            let p = partitions.value(i);
+            let checkpoint = checkpoints.value(i);
+            if checkpoint <= start.get(&p).copied().unwrap_or_default() {
+                continue;
+            }
+            let (_, visible) = seen
+                .get(&p)
+                .and_then(|s| s.range(checkpoint..).next())
+                .context("row past the last observed checkpoint")?;
+            histogram.record(Duration::from_millis(
+                (visible - times.value(i) / 1000).max(0) as u64,
+            ));
+            count += 1;
+        }
+    }
+    ensure!(count > 0, "no new rows observed");
+    let metadata = table.metadata();
+    let snapshot = metadata.current_snapshot().context("no snapshot")?;
+    let files = snapshot
+        .summary()
+        .additional_properties
+        .get("total-data-files")
+        .context("no data file count")?;
+    println!(
+        "Iceberg: {files} data files, {} snapshots",
+        metadata.snapshots().count()
+    );
     let q = |q| histogram.quantile(q);
     println!(
-        "input to Iceberg table (20 ms poll, {count} rows): p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        "input to Iceberg history ({count} rows, includes up to 20 ms of polling plus the catalog request, median {median:?}): p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
         q(0.5),
         q(0.99),
         q(1.0)
     );
-    ensure!(count > 0, "no new rows observed");
     Ok(())
+}
+
+fn checkpoints(table: &::iceberg::table::Table, app: &str) -> Result<HashMap<i32, i64>> {
+    let properties = table.metadata().properties();
+    ensure!(
+        properties
+            .keys()
+            .filter(|k| k.starts_with("kstreams."))
+            .count()
+            == 1,
+        "latency needs a single writer application"
+    );
+    let app = app.replace('%', "%25").replace('.', "%2E");
+    let property = format!("kstreams.{app}.iceberg");
+    let json: serde_json::Value = serde_json::from_str(
+        properties
+            .get(&property)
+            .context("not written by this application")?,
+    )?;
+    let mut found = HashMap::new();
+    for (task, at) in json["tasks"].as_object().context("missing tasks")? {
+        let (_, partition) = task.rsplit_once('/').context("invalid task")?;
+        let checkpoint = at["checkpoint"].as_i64().context("missing checkpoint")?;
+        ensure!(
+            found.insert(partition.parse()?, checkpoint).is_none(),
+            "several tasks for the same partition"
+        );
+    }
+    Ok(found)
 }
 
 async fn latency(brokers: &str, topic: &str, seconds: u64) -> Result<()> {

@@ -1,6 +1,7 @@
 //! Kills the application while it keeps one row per key in an Iceberg table. Needs the stack in `dev/`:
 //! `. dev/env.sh`, then run with `--ignored`.
 
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -18,20 +19,16 @@ impl Test {
         c
     }
 
-    fn run(&self, command: &str, seconds: &str) -> Command {
-        let mut c = self.orders(command);
-        let output = format!("{}-out", self.name);
-        match command {
-            "run" => c.args([
-                "--topic",
-                &self.name,
-                "--output",
-                &output,
-                "--interval",
-                "300",
-            ]),
-            _ => c.args(["--topic", &output]),
-        };
+    fn run(&self, seconds: &str) -> Command {
+        let mut c = self.orders("run");
+        c.args([
+            "--topic",
+            &self.name,
+            "--output",
+            &format!("{}-out", self.name),
+            "--interval",
+            "300",
+        ]);
         c.args(["--app", &self.name, "--iceberg", &self.table(), "--upsert"]);
         c.args(["--iceberg-interval", "1", "--seconds", seconds])
             .stdout(Stdio::null());
@@ -70,38 +67,59 @@ fn upserts_survive_crashes() {
     let mut crashes = 0;
     for round in 0..4 {
         for step in ["staged", "committed", "applied"] {
-            // Every tenth commit is applied.
             let after = if step == "applied" { 1 } else { 1 + round };
-            let status = t
+            let output = t
                 // Usually it crashes long before that.
-                .run("run", "45")
+                .run("45")
                 .args(["--instance", "a"])
                 .env("KSTREAMS_CRASH", format!("iceberg-{step}:{after}"))
-                .stderr(Stdio::null())
-                .status()
+                .output()
                 .unwrap();
-            crashes += i32::from(!status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.signal(),
+                Some(libc::SIGABRT),
+                "{step}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("KSTREAMS_CRASH: iceberg-{step}")),
+                "{step}: {stderr}"
+            );
+            crashes += 1;
         }
-        let mut instance = t
-            .run("run", "60")
-            .args(["--instance", "a"])
-            .spawn()
-            .unwrap();
+        let mut instance = t.run("60").args(["--instance", "a"]).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(3000 + (now >> round) % 1500));
         instance.kill().unwrap();
-        instance.wait().unwrap();
+        assert_eq!(instance.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
     println!("{crashes} crashes and 4 kills");
-    assert!(crashes >= 10);
-    generator.wait().unwrap();
+    assert_eq!(crashes, 12);
+    assert!(generator.wait().unwrap().success());
     assert!(
-        t.run("run", "20")
+        t.run("20")
             .args(["--instance", "a"])
             .status()
             .unwrap()
             .success()
     );
     t.check(RECORDS);
+
+    // DuckDB deletes 100 rows that the next million orders will change. The index
+    // has to follow another program's snapshot, not just our own commits.
+    let status = Command::new("uv")
+        .args(["run", "--with", "duckdb==2.0.1", "python", "-c", r#"
+import duckdb, sys
+db = duckdb.connect()
+db.execute('INSTALL iceberg; LOAD iceberg; INSTALL httpfs; LOAD httpfs')
+db.execute("ATTACH 'dev' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:18181/catalog', AUTHORIZATION_TYPE 'none')")
+table = sys.argv[1]
+count = lambda: db.sql(f'SELECT count(*) FROM lake.{table}').fetchone()[0]
+before = count()
+db.execute(f"DELETE FROM lake.{table} WHERE _key < 'c00000100'")
+assert before - count() == 100
+"#, &t.table()])
+        .status().unwrap();
+    assert!(status.success());
 
     // More orders for the same customers, while nobody writes to the table.
     let more = [
@@ -121,24 +139,7 @@ fn upserts_survive_crashes() {
         .status()
         .unwrap();
     assert!(status.success());
-    let output = format!("{}-out", t.name);
-    let status = t
-        .orders("run")
-        .args([
-            "--topic",
-            &t.name,
-            "--output",
-            &output,
-            "--app",
-            &t.name,
-            "--until-end",
-        ])
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
+    let status = t.run("30").args(["--instance", "a"]).status().unwrap();
     assert!(status.success());
-    // `sink` keeps its state in memory only, so it has to build the index from the table.
-    println!("without the index");
-    assert!(t.run("sink", "10").status().unwrap().success());
     t.check("4000000");
 }

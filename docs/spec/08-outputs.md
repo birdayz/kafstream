@@ -24,7 +24,11 @@ Checked by `crash.rs::at_random_with_repartitioning`.
 
 ## Iceberg
 
-The sink is in the crate `kstreams-iceberg`, and uses nothing but the interface for sinks (O-30).
+The sink is in the crate `kstreams-iceberg`, and uses nothing but the interface for sinks (O-30). The example
+`orders run` writes to it directly. With `--iceberg` it writes every change, or with `--upsert` the current
+state. `--emit` only decides what goes to the output topic. `orders sink` is a separate application with its own
+durable state: it reads that topic, so it only gets the changes that are in it.
+Checked by `main.rs::iceberg_does_not_depend_on_the_output_topic`.
 
 ```rust
 let lake = Iceberg::new("http://catalog:8181/catalog", "warehouse");

@@ -3786,6 +3786,7 @@ dependencies = [
  "testcontainers-modules",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "tracing-subscriber",
 ]
 
