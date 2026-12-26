@@ -127,6 +127,33 @@ without result transfer. With JIT on, Postgres overestimated the sampler's recur
 each poll (390–405 ms for that sampler), so the separate measurement connection disables JIT. This fixture
 does not explain the old reader's long queries under load.
 
+### End to end
+
+At 50,000 orders/s over 32 partitions, with checkpoints every 250 ms and an extra 60 ms on each S3 write,
+we completed one old and two new runs. Each run measured Kafka and Postgres visibility during the same 30 s
+window. Postgres had `fsync=on` and `synchronous_commit=on`. The new runs changed both the measurement reader
+and the append layout and include adaptive sink retries; the table below is not an isolated comparison of the
+layout. The planned 1 s runs were not started.
+
+| Run | Load at measurement (1 min / 5 min) | Kafka p50 / p99 | Postgres p50 / p99 | App CPU per record |
+|---|---:|---:|---:|---:|
+| Old | 42.45 / 52.10 | 287 / 868 ms | 1475 / 2753 ms | 15.50 µs |
+| New 1 | 33.42 / 44.77 | 258 / 688 ms | 312 / 800 ms | 16.37 µs |
+| New 2 | 34.42 / 41.78 | 328 / 754 ms | 378 / 840 ms | 17.43 µs |
+
+An earlier Postgres-only old run at a load of 64.43 gave p50/p99 of 2949/5898 ms. In the paired old run, the
+indexed tail of each Postgres task was typically only 250–650 ms old, and sampled Kafka and Postgres checkpoint
+numbers were usually the same (or Postgres was one ahead when read later). The old reader was itself behind.
+`auto_explain` showed why: its plan used the latest checkpoint in the index scan but put the previous poll's
+checkpoint in a join filter. A 557 ms poll scanned about 851,000 rows and discarded 838,246 to return just
+12,738. It spent 134 ms reading and 185 ms writing shared buffers; later polls scanned over two million rows.
+None of the 42 logged slow polls used JIT. The new reader's query p50/p99 was 1.02/4.86 ms and 1.12/5.12 ms.
+
+On these runs the old layout wrote about 450 WAL bytes per committed row, versus 249 for both new runs, without
+reducing the number of WAL syncs. The higher observed app CPU per record remains open: there are too few runs
+at different loads, and several changes landed together. These numbers do not establish an app CPU regression
+or a CPU saving.
+
 ## Correctness
 
 `crates/orders/tests/crash.rs` ends instances at each step of a checkpoint, kills them at random while two of
