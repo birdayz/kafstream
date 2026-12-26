@@ -36,6 +36,18 @@ No test: only seen in benchmarks.
 *Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
 line behind all busy tasks.
 
+**P-6** (done) All tasks of an instance together have at most 256 requests to object storage in flight
+(`storage_requests`).
+No test: `iceberg.rs::upserts_survive_crashes` failed without this rule, with the usual limit of 1024 open
+files.
+
+*Why:* tasks that start read many files at once. In a test with 17 tasks that had crashed several times, that
+was more than 1,000 connections. Then there was none left for Kafka, and the instance could not get out of it,
+because connections that are idle stay open for a while.
+
+With a limit of 512, there were still up to 916 open files, because a new connection is also made if another one
+is about to become free.
+
 ## Next, by expected effect
 
 1. **One redo object per instance** (C-8): S3 requests from about $470 to $13 a month for 32 tasks, and

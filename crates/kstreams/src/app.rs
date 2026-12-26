@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use slatedb::db_cache::DbCache;
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::object_store::ObjectStore;
+use slatedb::object_store::limit::LimitStore;
 use tokio::runtime::Handle;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
@@ -62,6 +63,9 @@ pub struct Config {
     pub block_cache_bytes: u64,
     /// Reads from the database that one task has in flight.
     pub parallel_loads: usize,
+    /// Requests to object storage that all tasks together have in flight. There can be twice as many
+    /// connections, and many systems allow a process only 1024 open files.
+    pub storage_requests: usize,
     /// Identifies this instance across restarts, so that it gets its tasks back without waiting for
     /// the session timeout. No two of them can have the same: when a second one starts, the first ends
     /// with an error.
@@ -85,6 +89,7 @@ impl Config {
             preloaded_entries: 1_000_000,
             block_cache_bytes: 256 << 20,
             parallel_loads: 256,
+            storage_requests: 256,
             instance_id: None,
             session_timeout: Duration::from_secs(45),
             transaction_timeout: Duration::from_secs(60),
@@ -231,6 +236,8 @@ impl App {
             None => open_store(&config.state)
                 .with_context(|| format!("cannot use {:?} for the state", config.state))?,
         };
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LimitStore::new(store, config.storage_requests.max(1)));
         let connect = async |on: Handle| {
             Client::connect_on(on, world.network.clone(), &config.brokers, &app_id).await
         };
