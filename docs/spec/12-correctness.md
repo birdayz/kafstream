@@ -46,7 +46,7 @@ proof.
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
 | Time of a task | T-1 to T-5 | The minimum is safe, committed time never goes back, and quiet chains can advance | done |
-| Ticks | T-14 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover | missing |
+| Ticks | T-14 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover | done |
 | Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | missing, needed for joins |

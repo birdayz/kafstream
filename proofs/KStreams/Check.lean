@@ -1,6 +1,7 @@
 import KStreams.Example
 import KStreams.Time
 import KStreams.TaskTime
+import KStreams.Ticks
 import KStreams.Join
 import KStreams.Events
 import KStreams.Stores
@@ -17,6 +18,11 @@ proof would show up here as `sorryAx`.
 -/
 
 namespace KStreams
+
+/-- info: 'KStreams.Ticks.exactly_once' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Ticks.exactly_once
+/-- info: 'KStreams.Ticks.time_only' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Ticks.time_only
 
 /-- info: 'KStreams.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms exactly_once

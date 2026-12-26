@@ -254,7 +254,7 @@ stop. A tick that does neither permits a time-only commit. Do not force one tran
 The committed task time is the cursor. Restore it with the state and offsets (T-1), without ticking on restore.
 A committed crossing cannot fire again. An uncommitted call can run again; the next advance may be a different
 jump, so only the calls along the committed history count. A new or changed schedule also starts from the
-restored time, without catching up on the past.
+restored time, without catching up on the past. Proven by `Ticks.lean::exactly_once`, `Ticks.lean::time_only`.
 
 `TestDriver` uses the same order on `send` and `advance` (T-8). A jump with `advance` is not a loop of timers.
 Run resulting ticks and include their changes and sends in the checkpoint before passing the writer's time on.

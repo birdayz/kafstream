@@ -1,0 +1,93 @@
+import KStreams.TaskTime
+
+/-!
+# Ticks (T-14)
+
+Fix any one processor. The other processors and the input record may dirty a checkpoint too.
+`history` is ghost state: times *between* checkpoints matter. `calls` records successful calls,
+including those with no effect. The production cursor is just `now`. As in TaskTime, the commit step
+models Kafka's decision, not when the owner hears of it. A failure before that decision is a takeover.
+-/
+namespace KStreams.Ticks
+
+structure Log where
+  now : Nat
+  history : List (Nat × Nat)
+  calls : List Nat
+  effects : List Nat
+
+def expected (d : Nat) (l : Log) : List Nat :=
+  (l.history.filter fun (a,b) => a / d < b / d).map Prod.snd
+
+def advance (d b : Nat) (effect : Bool) (l : Log) : Log :=
+  let due := decide (l.now / d < b / d)
+  ⟨b, (l.now, b) :: l.history, if due then b :: l.calls else l.calls,
+   if due && effect then b :: l.effects else l.effects⟩
+
+structure Task where
+  saved : Log
+  live : Log
+  pending : Option (Log × Bool)
+  dirty : Bool
+
+def restore (l : Log) : Task := ⟨l, l, none, false⟩
+
+def base (t : Task) := (t.pending.map Prod.fst).getD t.saved
+
+inductive Step (d : Nat) : Task → Task → Prop
+  | retry (t) : Step d t t -- failed call: all its tentative work rolled back (Loading)
+  | takeover (t) : Step d t (restore t.saved)
+  | move (t b effect other) : t.live.now ≤ b →
+    Step d t { t with
+      live := advance d b effect t.live
+      dirty := t.dirty || other || (decide (t.live.now / d < b / d) && effect) }
+  | start (t) : t.pending = none →
+    Step d t { t with pending := some (t.live, t.dirty), dirty := false }
+  | commit (t l regular) : t.pending = some (l, regular) →
+    Step d t { t with saved := l, pending := none }
+
+inductive Run (d : Nat) : Task → Prop
+  | start : Run d (restore ⟨0, [], [], []⟩)
+  | step {a b} : Run d a → Step d a b → Run d b
+
+def Good (d : Nat) (t : Task) : Prop :=
+  t.saved.calls = expected d t.saved ∧ t.live.calls = expected d t.live ∧
+  (t.dirty = false → t.live.effects = (base t).effects) ∧
+  ∀ l regular, t.pending = some (l, regular) →
+    l.calls = expected d l ∧ (regular = false → l.effects = t.saved.effects)
+
+theorem invariant {d t} (run : Run d t) : Good d t := by
+  induction run with
+  | start => exact ⟨rfl, rfl, fun _ => rfl, fun _ _ h => by cases h⟩
+  | step _ s ih =>
+    obtain ⟨hs, hl, clean, pending⟩ := ih
+    cases s with
+    | retry => exact ⟨hs, hl, clean, pending⟩
+    | takeover => exact ⟨hs, hs, fun _ => rfl, fun _ _ h => by cases h⟩
+    | move b effect other _ =>
+      refine ⟨hs, ?_, ?_, pending⟩
+      · unfold expected at *
+        simp [advance, List.filter_cons, hl]
+        split <;> rfl
+      · intro h
+        simp only [Bool.or_eq_false_iff] at h
+        simp [advance, h.2, clean h.1.1, base]
+    | start h =>
+      refine ⟨hs, hl, fun _ => rfl, ?_⟩
+      intro l r e
+      cases e
+      exact ⟨hl, fun eq => by simpa [base, h] using clean eq⟩
+    | commit l regular h =>
+      refine ⟨(pending l regular h).1, hl, ?_, fun _ _ e => by cases e⟩
+      intro eq
+      simpa [base, h] using clean eq
+
+/-- One successful call at the new time per crossing in the committed history, in order (newest first). -/
+theorem exactly_once {d t} (run : Run d t) : t.saved.calls = expected d t.saved :=
+  (invariant run).1
+
+/-- A time-only commit never loses an effect, even when further ticks ran while it was pending. -/
+theorem time_only {d t l} (run : Run d t) (h : t.pending = some (l, false)) :
+    l.effects = t.saved.effects := ((invariant run).2.2.2 l false h).2 rfl
+
+end KStreams.Ticks
