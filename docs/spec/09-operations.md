@@ -22,6 +22,17 @@ hangs, is replaced, and wakes up again.
 *Why:* both used to take the ID from each other forever, and their tasks never got anything done. The simulator
 found it (seed 110).
 
+**R-16** (planned) **An instance that loses its membership goes on.** Its tasks only stop when the group gives
+them to somebody else, or when a new owner has locked them out. Until then, it joins again in the background.
+
+Today it stops all of its tasks when the coordinator does not know it any more, and starts them again after it
+has joined. That is not needed for correctness, because any number of owners do no harm (C-7).
+
+**R-17** (planned) Heartbeats never wait for user code: they have threads of their own (P-4). So slow code does
+not lead to a rebalance. The default `session_timeout` is 45 s, as in Kafka, instead of 10 s. A machine that is
+overloaded for some seconds then keeps its tasks. One that is started again with its `instance_id` gets them
+back at once anyway (R-4).
+
 **R-15** (planned) If a task has input but has not finished a slice (A-51) for 5 minutes, that is visible in the
 statistics and in the log. It is only started again if the configuration says so, because slow code looks the
 same as code that hangs.

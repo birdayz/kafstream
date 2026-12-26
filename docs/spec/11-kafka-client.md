@@ -21,7 +21,21 @@ Checked by `records.rs::headers_survive`.
 **K-5** (done) Consumer groups use the classic protocol, with our own assignor for tasks.
 Checked by `assign.rs::more_instances_than_tasks`.
 
-*Why:* Redpanda 26.3.2 supports neither KIP-848 nor KIP-1071.
+*Why:* it works with every broker, and a rebalance does not stop our tasks (R-2). That is the main thing that
+the newer protocols are better at.
+
+**K-13** (open) **Newer group protocols.** Looked at in December 2026:
+
+- `consumer` (KIP-848): the broker assigns partitions, and clients cannot choose how. Our tasks need the same
+  partition of several topics, and should not move without need. Redpanda has it, switched off by default and
+  without static membership.
+- `streams` (KIP-1071): the broker knows sub-topologies and assigns tasks. That is what we need. But in Kafka
+  4.3 there is no static membership (R-4), and an application that reads a new topic has to start with a new
+  group. Repartitioning (14) would be such a change as well. Redpanda does not mention it.
+
+If these limits go away, `streams` is the one to use, with the classic protocol for brokers without it. Nothing
+else has to change for that: offsets are committed without being a member in all three, and what protects us
+from old owners are transactional IDs (C-6).
 
 **K-6** (done) Each task has a transactional producer. All of them share the connections.
 Checked by `crash.rs::at_random`.
