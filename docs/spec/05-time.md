@@ -76,6 +76,9 @@ orders.process(OPEN, on_order).on_alarm(|open, alarm, cx| {
 **T-9** (planned) Each key of a `process` step has at most one alarm. `cx.wake_at(time)` sets or replaces it,
 `cx.no_alarm()` removes it.
 
+In a `Processor` (A-35), it is a field of the type `Alarm` in the state, with `set(time)` and `clear()`, and
+`on_alarm` is a method.
+
 *Why only one:* the state knows what comes next, so the function sets the next alarm when one has rung. Several
 per key need names, and rules about what happens to the others.
 
