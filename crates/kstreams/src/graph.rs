@@ -8,6 +8,7 @@ use bytes::BytesMut;
 use kafka_client::records::{HeadersRef, Record as RawRecord};
 
 use crate::output::Output;
+use crate::sink::Binding;
 use crate::store::{Cache, Slot, StateStore};
 use crate::stream::Rest;
 use crate::topology::TaskProcessor;
@@ -183,6 +184,17 @@ impl Cx<'_> {
     }
 
     #[inline]
+    pub fn send_external<V: Value>(&mut self, sink: usize, item: Item<'_, V>) {
+        let sink = self.parts.external_at[sink];
+        if let Some(raw) = item.raw {
+            self.output
+                .send_external(sink, item.timestamp, item.key, Some(raw));
+        } else {
+            self.output
+                .send_external_value(sink, item.timestamp, item.key, Some(&item.value));
+        }
+    }
+
     pub fn send_to<V: Value>(&mut self, sink: usize, key: &impl Key, item: Item<'_, V>) {
         let mut buf = std::mem::take(self.scratch);
         buf.clear();
@@ -205,6 +217,8 @@ pub(crate) struct Parts {
     /// From the number of a store or sink in the topology to the one in this part of it.
     pub store_at: Vec<usize>,
     pub sink_at: Vec<usize>,
+    pub external_at: Vec<usize>,
+    pub external: Vec<Binding>,
     pub on_error: Policy,
 }
 
@@ -231,8 +245,9 @@ pub(crate) struct StorePart {
     pub kind: StoreKind,
     pub new: fn() -> Box<dyn StateStore>,
     /// Writes all changes since the last checkpoint to these sinks.
-    pub flush: fn(&dyn StateStore, &mut Output, &[usize], i64),
+    pub flush: fn(&dyn StateStore, &mut Output, &StorePart, i64),
     pub sinks: Vec<usize>,
+    pub external: Vec<usize>,
 }
 
 pub(crate) enum Policy {
@@ -242,13 +257,18 @@ pub(crate) enum Policy {
     DeadLetters(usize),
 }
 
-pub(crate) fn flush<A: Value>(store: &dyn StateStore, out: &mut Output, sinks: &[usize], at: i64) {
+pub(crate) fn flush<A: Value>(store: &dyn StateStore, out: &mut Output, part: &StorePart, at: i64) {
     let store: &Cache<A> = (store as &dyn Any)
         .downcast_ref()
         .expect("made for this type");
-    for &sink in sinks {
+    for &sink in &part.sinks {
         for (key, value) in store.changed() {
             out.send_value(sink, at, Some(key), value, HeadersRef::default());
+        }
+    }
+    for &sink in &part.external {
+        for (key, value) in store.changed() {
+            out.send_external_value(sink, at, Some(key), value);
         }
     }
 }
@@ -355,6 +375,10 @@ impl Graph {
 }
 
 impl TaskProcessor for Graph {
+    fn external_sinks(&self) -> &[Binding] {
+        &self.parts.external
+    }
+
     fn stores(&mut self) -> Vec<&mut dyn StateStore> {
         self.stores.iter_mut().map(|s| &mut *s.store).collect()
     }
@@ -423,7 +447,7 @@ impl TaskProcessor for Graph {
 
     fn before_checkpoint(&mut self, output: &mut Output) -> Result<()> {
         for (s, part) in self.stores.iter().zip(&self.parts.stores) {
-            (part.flush)(&*s.store, output, &part.sinks, self.timestamp);
+            (part.flush)(&*s.store, output, part, self.timestamp);
         }
         Ok(())
     }

@@ -89,6 +89,12 @@ enum Command {
     Latency {
         #[arg(long, default_value = "totals")]
         output: String,
+        #[arg(long)]
+        postgres: Option<String>,
+        #[arg(long, default_value = "orders_history")]
+        postgres_table: String,
+        #[arg(long, default_value = "order-totals")]
+        app: String,
         #[arg(long, default_value_t = 20)]
         seconds: u64,
     },
@@ -177,6 +183,11 @@ struct Run {
     preload: usize,
     #[arg(long)]
     instance: Option<String>,
+    /// Append each paid order's new customer total to Postgres.
+    #[arg(long)]
+    postgres: Option<String>,
+    #[arg(long, default_value = "orders_history")]
+    postgres_table: String,
     /// Send the orders through a repartition topic first.
     #[arg(long)]
     rekey: bool,
@@ -237,7 +248,16 @@ fn main() -> Result<()> {
                 output,
                 every_change,
             } => check(&cli.brokers, orders, &output, every_change).await,
-            Command::Latency { output, seconds } => latency(&cli.brokers, &output, seconds).await,
+            Command::Latency {
+                output,
+                seconds,
+                postgres,
+                postgres_table,
+                app,
+            } => match postgres {
+                Some(url) => postgres_latency(&url, &app, &postgres_table, seconds).await,
+                None => latency(&cli.brokers, &output, seconds).await,
+            },
             Command::Drop { topics } => {
                 let client = Client::connect(&cli.brokers, "orders-drop").await?;
                 for t in topics {
@@ -338,7 +358,7 @@ async fn generate(
     Ok(())
 }
 
-fn topology(args: &Run) -> Result<Topology> {
+async fn topology(args: &Run) -> Result<Topology> {
     let t = Topology::new(&args.app).descriptors(shop::DESCRIPTORS);
     let totals = Topic::named(&args.output);
     let mut orders = t
@@ -355,6 +375,11 @@ fn topology(args: &Run) -> Result<Topology> {
         // Moving it would be shorter, but this keeps the memory of the old one.
         t.last_item.clone_from(&o.item);
     });
+    if let Some(url) = &args.postgres {
+        let db = kstreams_postgres::Postgres::new(url, &args.app)?;
+        let sink = db.stream(&args.postgres_table).await?;
+        customers.changes().to_sink(&args.postgres_table, sink);
+    }
     match args.emit {
         EmitArg::Every => customers.changes().to(totals),
         EmitArg::Checkpoint => customers.to(totals),
@@ -395,7 +420,7 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
         read: Duration::from_millis(args.read_latency),
     };
     let (store, requests) = Metered::new(open_store(&args.state)?, latency);
-    let app = App::new(topology(&args)?, config).object_store(Arc::new(store));
+    let app = App::new(topology(&args).await?, config).object_store(Arc::new(store));
     let stats = app.stats();
     let started = Instant::now();
 
@@ -427,8 +452,11 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let now = stats.snapshot();
             if args.progress {
+                let backlog = args.postgres.as_ref().map_or_else(String::new, |_| {
+                    format!("  sink waiting {} KiB", now.sink_backlog_bytes / 1024)
+                });
                 eprintln!(
-                    "{:>5.1}s  {:>7.0} k/s  loaded {:>7}  checkpoint p50 {:.0} ms  p99 {:.0} ms",
+                    "{:>5.1}s  {:>7.0} k/s  loaded {:>7}  checkpoint p50 {:.0} ms  p99 {:.0} ms{backlog}",
                     started.elapsed().as_secs_f64(),
                     (now.input - last.input) as f64 / 1000.0,
                     now.loaded - last.loaded,
@@ -684,6 +712,40 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
         orders.records,
         want.len()
     );
+    Ok(())
+}
+
+async fn postgres_latency(url: &str, app: &str, table: &str, seconds: u64) -> Result<()> {
+    let db = kstreams_postgres::Postgres::new(url, app)?;
+    let mut cursor = db.stream_end(table).await?;
+    let histogram = kstreams::Histogram::default();
+    let mut count = 0u64;
+    let poll = async {
+        let mut timer = tokio::time::interval(Duration::from_millis(20));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            let visible = db.visible_times(table, &mut cursor).await?;
+            let now = now_ms();
+            count += visible.len() as u64;
+            for at in visible {
+                histogram.record(Duration::from_millis(now.saturating_sub(at).max(0) as u64));
+            }
+        }
+        #[allow(unreachable_code)]
+        anyhow::Ok(())
+    };
+    if let Ok(result) = tokio::time::timeout(Duration::from_secs(seconds), poll).await {
+        result?;
+    }
+    let q = |q| histogram.quantile(q);
+    println!(
+        "input to visible Postgres row (20 ms poll, {count} rows): p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        q(0.5),
+        q(0.99),
+        q(1.0)
+    );
+    anyhow::ensure!(count > 0, "no new rows observed");
     Ok(())
 }
 

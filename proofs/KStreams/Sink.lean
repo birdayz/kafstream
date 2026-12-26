@@ -81,4 +81,28 @@ theorem careless_writes_twice : ∃ s : Sys Unit, Reachable true s ∧ s.committ
   have h3 := h2.step (.write 0 1 (Nat.le_refl _) (Nat.zero_le _) (Nat.le_refl _) (fun c => by cases c))
   exact ⟨_, h3, rfl, rfl⟩
 
+/-- The first write may skip older checkpoints that never had this sink. Later writes may skip
+empty checkpoints as well. The comparison still starts at the sink's actual position. -/
+theorem skip_empty {s : Sys A} (h : Reachable false s) (b : Nat)
+    (hab : s.number ≤ b) (hb : b ≤ s.committed.length)
+    (empty : between s.committed s.number b = []) :
+    ∃ s', Step false s s' ∧ s'.number = b ∧ s'.rows = s.rows := by
+  refine ⟨{ s with number := b }, ?_, rfl, rfl⟩
+  have w := Step.write (careless := false) (s := s) s.number b (inv h).deleted hab hb (fun _ => rfl)
+  simpa only [empty, List.append_nil] using w
+
+/-- The state holds redo items both before and after the Kafka commit. Recovery keeps exactly
+those with an epoch at most `committed`, not the ones staged by the crashed owner. -/
+theorem pending_after_recovery (redo : List (Nat × A)) (position committed : Nat) (item : Nat × A) :
+    item ∈ ((redo.filter (fun r => r.1 ≤ committed)).filter (fun r => position < r.1)) ↔
+      item ∈ redo ∧ position < item.1 ∧ item.1 ≤ committed := by
+  simp [List.mem_filter, and_left_comm]
+
+/-- A table write leaves the same last value per key if it uses the newest change in the batch
+(or the old value if there is no change). A value can itself be a deletion. -/
+theorem newest_in_batch {K : Type} [BEq K] (key : K) (new old : List (K × A)) :
+    (new ++ old).find? (fun row => row.1 == key) =
+      (new.find? (fun row => row.1 == key)).or (old.find? (fun row => row.1 == key)) := by
+  exact List.find?_append
+
 end KStreams.Sink

@@ -2,11 +2,12 @@
 
 use std::ops::Range;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
 
+use crate::sink::stage_record;
 use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
@@ -20,6 +21,7 @@ pub struct Output {
     /// Batches that are complete, in order.
     full: Vec<(Topic, i32, BatchBuilder)>,
     scratch: BytesMut,
+    outbox: Vec<BytesMut>,
     pub(crate) records: u64,
     /// What a record sends, until it is certain that this counts.
     held: Held,
@@ -32,8 +34,14 @@ struct Held {
     buf: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Topic(usize),
+    Outbox(usize),
+}
+
 struct HeldRecord {
-    sink: usize,
+    sink: Target,
     timestamp: i64,
     key: Option<Range<usize>>,
     value: Option<Range<usize>>,
@@ -79,7 +87,8 @@ impl Output {
         headers: HeadersRef<'_>,
     ) {
         if self.held.on {
-            self.held.push(sink, timestamp, key, value, headers);
+            self.held
+                .push(Target::Topic(sink), timestamp, key, value, headers);
             return;
         }
         let Sink { topic, parts } = &mut self.sinks[sink];
@@ -114,6 +123,64 @@ impl Output {
         self.scratch = buf;
     }
 
+    pub(crate) fn with_outbox(mut self, n: usize) -> Self {
+        self.outbox.resize_with(n, BytesMut::new);
+        self
+    }
+
+    pub(crate) fn external_waiting(&self) -> usize {
+        self.outbox.iter().map(BytesMut::len).sum()
+    }
+
+    pub(crate) fn take_outbox(&mut self) -> Vec<(usize, Bytes)> {
+        self.outbox
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, b)| (!b.is_empty()).then(|| (i, b.split().freeze())))
+            .collect()
+    }
+
+    pub(crate) fn send_external(
+        &mut self,
+        sink: usize,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+    ) {
+        if self.held.on {
+            self.held.push(
+                Target::Outbox(sink),
+                timestamp,
+                key,
+                value,
+                HeadersRef::default(),
+            );
+        } else {
+            stage_record(
+                &mut self.outbox[sink],
+                key.unwrap_or_default(),
+                timestamp,
+                value,
+            );
+        }
+    }
+
+    pub(crate) fn send_external_value(
+        &mut self,
+        sink: usize,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&impl Value>,
+    ) {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        if let Some(value) = value {
+            value.write(&mut buf);
+        }
+        self.send_external(sink, timestamp, key, value.map(|_| &buf[..]));
+        self.scratch = buf;
+    }
+
     /// Keeps what is sent from here on until `release` or `discard`.
     pub(crate) fn hold(&mut self) {
         self.held.on = true;
@@ -130,7 +197,10 @@ impl Output {
         for r in held.records.drain(..) {
             let bytes = |at: Option<Range<usize>>| at.map(|at| &held.buf[at]);
             let (key, value) = (bytes(r.key), bytes(r.value));
-            self.send(r.sink, r.timestamp, key, value, r.headers.as_ref());
+            match r.sink {
+                Target::Topic(sink) => self.send(sink, r.timestamp, key, value, r.headers.as_ref()),
+                Target::Outbox(sink) => self.send_external(sink, r.timestamp, key, value),
+            }
         }
         self.held = held;
         self.discard();
@@ -164,7 +234,7 @@ impl Output {
 impl Held {
     fn push(
         &mut self,
-        sink: usize,
+        sink: Target,
         timestamp: i64,
         key: Option<&[u8]>,
         value: Option<&[u8]>,

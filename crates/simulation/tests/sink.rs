@@ -1,0 +1,110 @@
+//! Backpressure with a paused world and a real task, without Postgres.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kstreams::runtime::World;
+use kstreams::{
+    App, Config, ExactlyOnceSink, Result, SinkRecord, TaskId, Topic, Topology, Written,
+};
+use simulation::network::Wire;
+use simulation::{Cluster, Host, Sim};
+use slatedb::object_store::memory::InMemory;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct Destination {
+    ready: AtomicBool,
+    opened: Notify,
+    state: Mutex<(u64, Vec<u64>)>,
+}
+
+#[derive(Clone)]
+struct Gate(Arc<Destination>);
+
+impl ExactlyOnceSink for Gate {
+    type Item = SinkRecord<String, u64>;
+
+    async fn position(&self, _: &TaskId) -> Result<u64> {
+        Ok(self.0.state.lock().unwrap().0)
+    }
+
+    async fn write(&self, _: &TaskId, from: u64, to: u64, items: &[Self::Item]) -> Result<Written> {
+        if !self.0.ready.load(Relaxed) {
+            self.0.opened.notified().await;
+        }
+        let mut state = self.0.state.lock().unwrap();
+        if state.0 != from {
+            return Ok(Written::Stale);
+        }
+        state.1.extend(items.iter().map(|r| r.value.unwrap()));
+        state.0 = to;
+        Ok(Written::Applied)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_outbox_pauses_only_until_the_sink_catches_up() {
+    const INPUT: Topic<String, u64> = Topic::new("in");
+    const RECORDS: u64 = 200;
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    cluster.create_topic(INPUT.name(), 1);
+    for value in 0..RECORDS {
+        cluster.append(INPUT.name(), 0, 0, Some(b"key"), Some(&value.to_be_bytes()));
+    }
+    let wire = Wire {
+        sim: sim.clone(),
+        host: Arc::new(Host::new("host".into())),
+        cluster,
+    };
+    let world = World::simulated(Arc::new(wire), sim.clock(), 1)
+        .with_slow(Duration::from_millis(1))
+        .with_sink_backlog_bytes(1);
+    let gate = Gate(Arc::default());
+    let topology = Topology::new("app");
+    topology.stream(INPUT).to_sink("blocked", gate.clone());
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.checkpoint_interval = Duration::from_millis(100);
+    let app = App::new(topology, config)
+        .world(world)
+        .object_store(Arc::new(InMemory::new()));
+    let stats = app.stats();
+    let run = tokio::spawn(app.run_until(std::future::pending()));
+    let until = |check: fn(&Destination, &kstreams::Stats) -> bool| {
+        let gate = gate.clone();
+        let stats = stats.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !check(&gate.0, &stats) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    until(|_, stats| stats.snapshot().sink_backlog_bytes > 0).await;
+    let before = stats.snapshot().input;
+    assert!(
+        (1..RECORDS).contains(&before),
+        "processed {before} records before waiting"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(stats.snapshot().input, before);
+    assert_eq!(gate.0.state.lock().unwrap().1.len(), 0);
+
+    gate.0.ready.store(true, Relaxed);
+    gate.0.opened.notify_one();
+    until(|gate, stats| {
+        gate.state.lock().unwrap().1.len() >= RECORDS as usize
+            && stats.snapshot().sink_backlog_bytes == 0
+    })
+    .await;
+    let state = gate.0.state.lock().unwrap();
+    assert!(state.1.iter().copied().eq(0..RECORDS));
+    assert_eq!(stats.snapshot().input, RECORDS);
+    run.abort();
+}

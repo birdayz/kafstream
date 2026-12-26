@@ -21,7 +21,7 @@ struct Cli {
     #[arg(long)]
     without_faults: bool,
     /// Put this known bug into the library: ProducerFirst, CommitBeforeStage, ReadUncommitted, EvictEarly,
-    /// IgnoreMissing.
+    /// IgnoreMissing, SinkBeforeCommit.
     #[arg(long)]
     bug: Option<String>,
     /// Go on after a failure.

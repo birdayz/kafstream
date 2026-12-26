@@ -84,6 +84,13 @@ impl Group {
         }
     }
 
+    pub(super) fn pending_offsets(
+        &self,
+        producer: i64,
+    ) -> impl Iterator<Item = (&Of, &(i64, String))> {
+        self.pending.get(&producer).into_iter().flatten()
+    }
+
     pub fn is_pending(&self, of: &Of) -> bool {
         self.pending.values().any(|p| p.contains_key(of))
     }

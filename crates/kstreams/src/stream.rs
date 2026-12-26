@@ -12,6 +12,7 @@ use crate::graph::{Consumer, Item, Tee};
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
 use crate::topology::Topology;
+use crate::{ExactlyOnceSink, SinkRecord};
 use crate::{Key, Record, Result, Store, Timestamp, Topic, Value};
 
 /// Records with keys of type `K` and values of type `V`, like an [`Iterator`] over the values that never
@@ -333,6 +334,30 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         }));
     }
 
+    /// Writes each record once to a named destination after its checkpoint commits.
+    /// A sink has to take items with the same key and value types.
+    ///
+    /// ```compile_fail
+    /// # use kstreams::{ExactlyOnceSink, SinkRecord, Stream};
+    /// fn wrong(stream: Stream<'_, String, u64>, sink: impl ExactlyOnceSink<Item = SinkRecord<String, String>>) {
+    ///     stream.to_sink("destination", sink);
+    /// }
+    /// ```
+    #[track_caller]
+    pub fn to_sink(self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, V>>)
+    where
+        K: Key,
+        V: Value,
+    {
+        let sink =
+            self.topology
+                .external_sink(self.roots[0], name, false, sink, Location::caller());
+        self.attach(Arc::new(move |cx, item| {
+            cx.send_external(sink, item);
+            Ok(())
+        }));
+    }
+
     /// Calls `f` for each value, for example to tell another system about it.
     ///
     /// Unlike the results in topics and tables, this can happen more than once per record: again after a
@@ -646,6 +671,15 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
     pub fn to(&self, topic: Topic<K, A>) {
         let sink = self.topology.sink(topic.name(), self.roots[0]);
         self.topology.send_on_checkpoint(self.store, sink);
+    }
+
+    /// Writes only the newest change of each key in each batch, after Kafka commits.
+    #[track_caller]
+    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>) {
+        let sink = self
+            .topology
+            .external_sink(self.roots[0], name, true, sink, Location::caller());
+        self.topology.send_external_on_checkpoint(self.store, sink);
     }
 
     /// The new value of a key after each change.

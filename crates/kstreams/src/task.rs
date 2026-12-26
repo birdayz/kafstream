@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use crate::Result;
 use crate::app::{Config, Shared, TaskId};
 use crate::output::Output;
+use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
 use crate::topology::{NewProcessor, SubTopology, TaskProcessor};
 use crate::world::Bug;
@@ -96,6 +97,7 @@ struct Task {
     store_ids: Vec<u8>,
     sources: Vec<Source>,
     output: Output,
+    writer: Option<Writer>,
     /// `None` while a checkpoint is using it.
     producer: Option<Producer>,
     checkpoint: Option<JoinHandle<CheckpointDone>>,
@@ -177,6 +179,7 @@ async fn run_with(
 ) -> Result<()> {
     let epoch = last_checkpoint(&id.sub, &committed)?;
     let recovered = db.recover(epoch).await?;
+    let saved = db.recover_output(epoch).await?;
     let stores = db.open_stores(epoch, &sub.stores).await?;
     if epoch > 0 {
         for name in &stores.new {
@@ -231,8 +234,25 @@ async fn run_with(
         started.elapsed()
     );
     cx.stats.started(started.elapsed());
+    let bindings = processor.external_sinks().to_vec();
+    let external_count = bindings.len();
+    let writer = if bindings.is_empty() && saved.is_empty() {
+        None
+    } else {
+        Some(Writer::start(
+            &cx.io,
+            db.clone(),
+            id.clone(),
+            bindings,
+            saved,
+            cx.stats.clone(),
+        )?)
+    };
     let mut task = Task {
-        output: Output::new(sinks).with_batch_bytes(cx.world.batch_bytes),
+        output: Output::new(sinks)
+            .with_batch_bytes(cx.world.batch_bytes)
+            .with_outbox(external_count),
+        writer,
         db,
         processor,
         store_ids,
@@ -258,6 +278,9 @@ async fn run_with(
     if let Some(checkpoint) = &task.checkpoint {
         checkpoint.abort();
     }
+    if let Some(writer) = &mut task.writer {
+        writer.stop().await;
+    }
     result
 }
 
@@ -269,11 +292,21 @@ impl Task {
         let mut timer = tokio::time::interval_at(Instant::now() + offset, interval);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let room = self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT;
+            let backlog = self.writer.as_ref().map(|w| w.backlog.clone());
+            let sink_room_now = backlog.as_ref().is_none_or(|b| {
+                b.bytes.load(Relaxed) + self.output.external_waiting()
+                    < self.cx.world.sink_backlog_bytes
+            });
+            let room = sink_room_now
+                && (self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT);
             tokio::select! {
                 biased;
                 () = stopped(stop) => return Ok(()),
                 done = wait(&mut self.checkpoint) => self.checkpoint_done(done)?,
+                result = writer_done(&mut self.writer) => {
+                    return result.and_then(|()| bail!("{}: sink writer stopped", self.id));
+                },
+                () = sink_room(&backlog), if !sink_room_now => {}
                 _ = timer.tick(), if self.checkpoint.is_none() => {
                     if self.progressed {
                         self.start_checkpoint(false)?;
@@ -432,6 +465,19 @@ impl Task {
         }
         let changes = changes.freeze();
         let batches = self.output.take_all();
+        let mut outbox = Vec::new();
+        let mut indexes = Vec::new();
+        let senders = self.writer.as_ref().map(|writer| {
+            for (i, data) in self.output.take_outbox() {
+                indexes.push(i);
+                outbox.push((self.processor.external_sinks()[i].name.clone(), data));
+            }
+            writer
+                .backlog
+                .add(outbox.iter().map(|(_, data)| data.len()).sum());
+            writer.senders()
+        });
+        let sink_first = self.cx.world.has(Bug::SinkBeforeCommit);
         let stats = self.cx.stats.clone();
         let output = std::mem::take(&mut self.output.records);
         stats.output.fetch_add(output, Relaxed);
@@ -455,18 +501,35 @@ impl Task {
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
         // Processing continues in the meantime.
         self.checkpoint = Some(self.cx.io.spawn(async move {
+            let dispatch = || -> Result<()> {
+                if let Some(senders) = &senders {
+                    for (i, (_, data)) in indexes.iter().zip(&outbox) {
+                        senders[*i]
+                            .send(Pending {
+                                epoch,
+                                data: data.clone(),
+                            })
+                            .map_err(|_| anyhow::anyhow!("sink writer stopped"))?;
+                    }
+                }
+                Ok(())
+            };
             let send = async {
                 batches.send(&mut producer).await?;
                 Ok(producer.flush().await?)
             };
             let stage = async {
-                let r = db.stage(epoch, &changes).await;
+                let r = db.stage_with_output(epoch, &changes, &outbox).await;
                 stats.stage.record(started.elapsed());
                 r
             };
             match commit_first {
                 true => send.await?,
                 false => drop(tokio::try_join!(send, stage)?),
+            }
+            if sink_first {
+                dispatch()?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             failpoint("staged");
             let metadata = metadata(epoch, &sub);
@@ -481,7 +544,10 @@ impl Task {
                 .collect();
             producer.commit(&group, &offsets).await?;
             if commit_first {
-                db.stage(epoch, &changes).await?;
+                db.stage_with_output(epoch, &changes, &outbox).await?;
+            }
+            if !sink_first {
+                dispatch()?;
             }
             failpoint("committed");
             stats.checkpoint.record(started.elapsed());
@@ -567,6 +633,19 @@ fn last_checkpoint(sub: &str, committed: &BTreeMap<(String, i32), CommittedOffse
 
 /// The producer comes back, and whether the changes are in the actual keys now.
 type CheckpointDone = Result<(Producer, bool)>;
+
+async fn writer_done(writer: &mut Option<Writer>) -> Result<()> {
+    match writer {
+        Some(writer) => writer.wait().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sink_room(backlog: &Option<Arc<crate::sink::Backlog>>) {
+    if let Some(backlog) = backlog {
+        backlog.changed.notified().await;
+    }
+}
 
 /// The rest of the last chunk, or a new one.
 async fn next(

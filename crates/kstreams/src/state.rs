@@ -28,6 +28,7 @@ use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBat
 use tokio::runtime::Handle;
 
 use crate::registry::Registry;
+use crate::sink::Pending;
 use crate::store::{KeyRange, StateStore};
 use crate::topology::StoreInfo;
 use crate::world::World;
@@ -42,8 +43,30 @@ pub const FIRST_STORE: u8 = 1;
 const APPLIED: &[u8] = &[META, b'a'];
 const COMMITTED: &[u8] = &[META, b'c'];
 const REDO: &[u8] = &[META, b'r'];
+const OUTBOX: &[u8] = &[META, b'q'];
 const STORES: &[u8] = &[META, b's'];
 const REDO_CHUNK: usize = 1 << 20;
+
+fn outbox_key(epoch: u64, name: &str, chunk: usize) -> Bytes {
+    let mut key = BytesMut::from(OUTBOX);
+    key.put_u64(epoch);
+    key.put_slice(name.as_bytes());
+    key.put_u8(0);
+    key.put_u32(chunk as u32);
+    key.freeze()
+}
+
+fn outbox_parts(mut key: &[u8]) -> Result<(u64, &str, u32)> {
+    key.advance(OUTBOX.len());
+    let epoch = key.try_get_u64()?;
+    let name = key
+        .iter()
+        .position(|b| *b == 0)
+        .context("invalid outbox key")?;
+    let (name, rest) = key.split_at(name);
+    let chunk = u32::from_be_bytes(rest[1..].try_into()?);
+    Ok((epoch, str::from_utf8(name)?, chunk))
+}
 
 fn redo_key(epoch: u64, chunk: u32) -> Bytes {
     let mut key = BytesMut::from(REDO);
@@ -249,9 +272,82 @@ impl TaskDb {
         Ok(result)
     }
 
+    /// Keeps the outbox records of committed checkpoints, independent of applying ordinary state.
+    pub(crate) async fn recover_output(
+        &self,
+        committed: u64,
+    ) -> Result<BTreeMap<String, Vec<Pending>>> {
+        let mut scan = self.db.scan_prefix(OUTBOX, ..).await?;
+        let mut drop = WriteBatch::new();
+        let mut by_sink = BTreeMap::<String, Vec<Pending>>::new();
+        let mut chunks = BytesMut::new();
+        let mut current: Option<(u64, String, u32)> = None;
+        while let Some(kv) = scan.next().await? {
+            let (epoch, name, part) = outbox_parts(&kv.key)?;
+            if epoch > committed {
+                drop.delete(kv.key);
+                continue;
+            }
+            if let Some((e, n, _)) = &current
+                && (*e != epoch || n != name)
+            {
+                let (epoch, name, _) = current.take().expect("there is a batch");
+                by_sink.entry(name).or_default().push(Pending {
+                    epoch,
+                    data: chunks.split().freeze(),
+                });
+            }
+            let (_, _, next) = current.get_or_insert_with(|| (epoch, name.to_owned(), 0));
+            anyhow::ensure!(
+                *next == part,
+                "outbox {name:?} checkpoint {epoch} is missing chunk {next}"
+            );
+            *next += 1;
+            chunks.put_slice(&kv.value);
+        }
+        if let Some((epoch, name, _)) = current {
+            by_sink.entry(name).or_default().push(Pending {
+                epoch,
+                data: chunks.freeze(),
+            });
+        }
+        if !drop.is_empty() {
+            self.db.write(drop).await?;
+        }
+        Ok(by_sink)
+    }
+
+    pub(crate) async fn forget_output(&self, name: &str, batch: &Pending) -> Result<()> {
+        let mut deletes = WriteBatch::new();
+        for i in 0..batch.data.len().div_ceil(REDO_CHUNK) {
+            deletes.delete(outbox_key(batch.epoch, name, i));
+        }
+        // If this is not durable yet and the task crashes, the position suppresses a replay.
+        self.db.write(deletes).await?;
+        Ok(())
+    }
+
     /// Makes the changes of a checkpoint durable. All checkpoints before it have to be committed.
     pub async fn stage(&self, epoch: u64, changes: &FrozenChanges) -> Result<()> {
+        self.stage_with_output(epoch, changes, &[]).await
+    }
+
+    pub(crate) async fn stage_with_output(
+        &self,
+        epoch: u64,
+        changes: &FrozenChanges,
+        output: &[(Arc<str>, Bytes)],
+    ) -> Result<()> {
         let mut batch = WriteBatch::new();
+        for (name, data) in output {
+            for i in 0..data.len().div_ceil(REDO_CHUNK) {
+                let at = i * REDO_CHUNK;
+                batch.put_bytes(
+                    outbox_key(epoch, name, i),
+                    data.slice(at..data.len().min(at + REDO_CHUNK)),
+                );
+            }
+        }
         let mut keys = Vec::new();
         // Without changes there is still an empty record: recovery has to find each checkpoint.
         for i in 0..changes.buf.len().div_ceil(REDO_CHUNK).max(1) {
@@ -649,6 +745,36 @@ mod tests {
     }
 
     /// A key that is written in one checkpoint and deleted in a later one, both not applied.
+    #[tokio::test]
+    async fn outbox_survives_apply_and_discards_uncommitted_checkpoints() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&store).await;
+        let empty = FrozenChanges::default();
+        db.stage(1, &empty).await.unwrap();
+        db.apply(1, &empty).await.unwrap();
+        let output = [(
+            Arc::from("destination"),
+            Bytes::from(vec![4; REDO_CHUNK + 1]),
+        )];
+        db.stage_with_output(2, &empty, &output).await.unwrap();
+        db.apply(2, &empty).await.unwrap();
+        db.stage_with_output(3, &empty, &output).await.unwrap();
+        db.close().await.unwrap();
+        let db = open(&store).await;
+        db.recover(2).await.unwrap();
+        let saved = db.recover_output(2).await.unwrap();
+        let items = &saved["destination"];
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].epoch, 2);
+        assert_eq!(items[0].data, output[0].1);
+        db.forget_output("destination", &items[0]).await.unwrap();
+        db.flush().await.unwrap();
+        db.close().await.unwrap();
+        let db = open(&store).await;
+        assert!(db.recover_output(2).await.unwrap().is_empty());
+        db.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn deleted_keys_stay_deleted() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

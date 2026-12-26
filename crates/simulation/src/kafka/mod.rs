@@ -303,6 +303,29 @@ impl Cluster {
         (committed, end)
     }
 
+    /// The coordinator's decision can reach the sink before the group sees its marker.
+    pub(crate) fn decided_checkpoint(&self, group: &str, sub: &str, partition: i32) -> u64 {
+        let mut state = self.state();
+        let id = format!("{group}-{sub}-{partition}");
+        let pending = state
+            .txns
+            .get(&id)
+            .filter(|t| t.phase == txn::Phase::Ending(true))
+            .map(|t| t.producer_id);
+        let group = state.group(group);
+        group
+            .offsets
+            .iter()
+            .chain(pending.into_iter().flat_map(|id| group.pending_offsets(id)))
+            .filter(|((_, p), _)| *p == partition)
+            .filter_map(|(_, (_, meta))| {
+                let (epoch, by) = meta.split_once(' ')?;
+                (by == sub).then(|| epoch.parse().expect("checkpoint metadata"))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether no transaction is open, and all markers are written.
     pub fn is_settled(&self) -> bool {
         let state = self.state();
