@@ -164,11 +164,11 @@ a gap or a repetition, for 3M orders per test.
 `crates/kstreams/src/protocol.rs` runs the steps of competing owners in random order against the real
 database. `proofs/` has the same steps as a model, and proofs for all possible orders.
 
-The Iceberg table had 3M rows and no duplicates after 3 kills, and also with two applications writing to it
-at the same time (`dev/iceberg-two-writers.sh`), read with DuckDB through Lakekeeper. The sink writes about
-0.8M to 1.2M rows/s with a single task.
+The new Iceberg sink has not yet been benchmarked. With two instances of one application writing to the same
+history (`dev/iceberg-two-writers.sh`), iceberg-rust found the expected 3M rows in order within each key, and
+DuckDB found no duplicates.
 
-With upserts (`crates/orders/tests/iceberg.rs`), 12 crashes at each step of a commit and 4 kills left one
-correct row per customer. For 6M orders from 1M customers, iceberg-rust, DuckDB and PyIceberg read the same
-997,488 rows. The test also deletes the index, and rows were deleted from outside with DuckDB: the sink built
-its index again and the table was right in the end.
+With upserts (`crates/orders/tests/iceberg.rs`), 12 crashes at three points in a commit and 4 kills left one
+correct row per customer after 3M orders. While the application was stopped, DuckDB deleted 100 rows. All 16
+tasks rebuilt their indexes. After another 1M orders, iceberg-rust and DuckDB both read the correct totals
+for all 200,000 customers.

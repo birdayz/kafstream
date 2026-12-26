@@ -24,8 +24,13 @@ On a separate connection it skips already visible batches, then polls committed 
 poll samples up to 16 rows per newly visible batch in the same snapshot. The samples span the batch from first
 to last row and count in proportion to the rows they represent. The estimate includes polling and query time;
 query time is also reported on its own.
-Checked by `postgres_latency.rs::samples_only_new_committed_batches` and
-`postgres_latency.rs::quantiles_count_the_rows_each_sample_represents`.
+
+For Iceberg history the tool polls task progress in the catalog every 20 ms, counts each new row when its
+checkpoint is first visible (including polling and request time) and rejects runs with a median catalog request
+over 200 ms.
+Checked by `postgres_latency.rs::samples_only_new_committed_batches`,
+`postgres_latency.rs::quantiles_count_the_rows_each_sample_represents` and
+`main.rs::first_visible_iceberg_checkpoint`.
 
 ## Principles
 

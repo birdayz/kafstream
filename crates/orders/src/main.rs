@@ -834,6 +834,46 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
     Ok(())
 }
 
+#[test]
+fn first_visible_iceberg_checkpoint() -> Result<()> {
+    let polls = BTreeMap::from([(5, 120), (7, 180)]);
+    let visible = |checkpoint| visible_at(checkpoint, 3, Some(&polls));
+    assert_eq!(visible(3)?, None);
+    assert_eq!(visible(4)?, Some(120)); // One poll saw two commits at once.
+    assert_eq!(visible(5)?, Some(120));
+    assert_eq!(visible(7)?, Some(180));
+    assert!(visible(8).is_err());
+    let ms = Duration::from_millis;
+    assert_eq!(poll_median(&mut [ms(400), ms(2), ms(200)])?, ms(200));
+    assert!(poll_median(&mut [ms(400), ms(2), ms(201)]).is_err());
+    Ok(())
+}
+
+fn visible_at(
+    checkpoint: i64,
+    start: i64,
+    polls: Option<&BTreeMap<i64, i64>>,
+) -> Result<Option<i64>> {
+    if checkpoint <= start {
+        return Ok(None);
+    }
+    let (_, visible) = polls
+        .and_then(|s| s.range(checkpoint..).next())
+        .context("row past the last observed checkpoint")?;
+    Ok(Some(*visible))
+}
+
+fn poll_median(polls: &mut [Duration]) -> Result<Duration> {
+    ensure!(!polls.is_empty(), "no catalog polls");
+    polls.sort_unstable();
+    let median = polls[polls.len() / 2];
+    ensure!(
+        median <= Duration::from_millis(200),
+        "catalog polls too slow for a useful measurement: median {median:?}"
+    );
+    Ok(median)
+}
+
 /// A history row identifies its write, not a Kafka output offset. Record when each
 /// write first became visible, then scan once, outside the measurement.
 async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()> {
@@ -871,13 +911,7 @@ async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()
                 .or_insert(now);
         }
     }
-    ensure!(!polls.is_empty(), "no catalog polls");
-    polls.sort_unstable();
-    let median = polls[polls.len() / 2];
-    ensure!(
-        median <= Duration::from_millis(200),
-        "catalog polls too slow for a useful measurement: median {median:?}"
-    );
+    let median = poll_median(&mut polls)?;
     let histogram = kstreams::Histogram::default();
     let mut count = 0;
     let scan = table
@@ -893,13 +927,10 @@ async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()
         for i in 0..batch.num_rows() {
             let p = partitions.value(i);
             let checkpoint = checkpoints.value(i);
-            if checkpoint <= start.get(&p).copied().unwrap_or_default() {
+            let start = start.get(&p).copied().unwrap_or_default();
+            let Some(visible) = visible_at(checkpoint, start, seen.get(&p))? else {
                 continue;
-            }
-            let (_, visible) = seen
-                .get(&p)
-                .and_then(|s| s.range(checkpoint..).next())
-                .context("row past the last observed checkpoint")?;
+            };
             histogram.record(Duration::from_millis(
                 (visible - times.value(i) / 1000).max(0) as u64,
             ));
