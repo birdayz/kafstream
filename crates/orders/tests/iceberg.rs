@@ -139,7 +139,20 @@ assert before - count() == 100
         .status()
         .unwrap();
     assert!(status.success());
-    let status = t.run("30").args(["--instance", "a"]).status().unwrap();
-    assert!(status.success());
+    let output = t
+        .run("30")
+        .args(["--instance", "a"])
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for p in 0..16 {
+        let message = format!(
+            "{}: building the index of partition {p} from the table",
+            t.table()
+        );
+        assert!(stderr.contains(&message), "missing {message}: {stderr}");
+    }
     t.check("4000000");
 }

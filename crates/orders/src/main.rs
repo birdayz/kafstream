@@ -834,7 +834,6 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
     Ok(())
 }
 
-/// The table says up to which offsets it has the topic, and the topic has the times.
 /// A history row identifies its write, not a Kafka output offset. Record when each
 /// write first became visible, then scan once, outside the measurement.
 async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()> {
