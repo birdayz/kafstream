@@ -237,6 +237,43 @@ gone, and after it is divided there are fewer than ten. The documentation says s
 one counter for all keys. The number of partitions can then never be changed without giving up this state. The
 name says what it costs, and is easy to search for.
 
+## Many records at once
+
+The engine works in chunks already: it reads, decodes and loads state for many records together. These rules let
+user code do the same, where a call costs more than what it does for one record: a request to another service, a
+model, or a computation over columns.
+
+**A-45** (planned) A `BatchProcessor` gets what is there, up to a number of records that it chooses. **It never
+waits for more**, so it adds no latency, and batches get larger under load. It sees all records of the batch at
+once, and then the state of each key that is in it:
+
+```rust
+fn process(&self, batch: &mut Batch<Self>) -> Result<()> {
+    let scores = self.model.run(batch.records().map(|r| &r.value))?;
+    batch.each_key(|mut group| {
+        // group.key, group.state, group.records, and group.send(..)
+    })
+}
+```
+
+State and output belong to the key of the group. So this stays with state that can be moved (A-42), although the
+computation is over all keys. Everything else is as for a `Processor`: state that is missing (A-37), shared
+state, alarms.
+
+**A-46** (planned) Where a batch ends is chance: it depends on load, crashes and partitions. So the result must
+not depend on it. `testing::check_batches(processor, records)` tries different cuts and shows one that gives
+something else. The simulation cuts at random.
+
+**A-47** (planned) If a batch fails, its records are processed one by one, so that `Skip` and `DeadLetters`
+(A-20) only take the one that is to blame.
+
+**A-48** (planned) `lookup(max, async |batch| ..)` asks another service for many records at once, and adds the
+answers to them. The order stays. It may be asked again for the same records after a crash, so it is only for
+questions, and not for changes.
+
+*What for collecting over time:* a batch ends with the chunk. Who wants to collect for ten seconds needs state
+for it, an `Index` (A-43) and a tick (T-14).
+
 **A-41** (planned) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
 This needs the time of the task (T-1).
 
