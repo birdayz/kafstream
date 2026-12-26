@@ -11,7 +11,6 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-use kstreams::runtime::RawRecord as Record;
 use prost_reflect::{Cardinality, EnumDescriptor, Kind, MessageDescriptor};
 
 enum Column {
@@ -43,12 +42,21 @@ enum Raw<'a> {
     Fixed32(u32),
 }
 
+/// Where a row comes from: the partition of the task, its checkpoint, and the number of the row in it.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin {
+    pub partition: i32,
+    pub checkpoint: u64,
+    pub row: u64,
+}
+
 pub(crate) struct Rows {
     len: usize,
     schema: SchemaRef,
     key: StringBuilder,
     partition: Int32Builder,
-    offset: Int64Builder,
+    checkpoint: Int64Builder,
+    row: Int64Builder,
     timestamp: TimestampMicrosecondBuilder,
     /// Only in tables with one row per change.
     deleted: Option<BooleanBuilder>,
@@ -93,7 +101,8 @@ impl Rows {
             schema: Arc::new(schema_to_arrow_schema(&schema)?),
             key: Default::default(),
             partition: Default::default(),
-            offset: Default::default(),
+            checkpoint: Default::default(),
+            row: Default::default(),
             timestamp: TimestampMicrosecondBuilder::new().with_timezone("+00:00"),
             deleted: (!upsert).then(Default::default),
             fields,
@@ -129,31 +138,34 @@ impl Rows {
         self.len
     }
 
-    pub(crate) fn push(&mut self, partition: i32, record: &Record<'_>) -> Result<()> {
-        match str::from_utf8(record.key.unwrap_or_default()) {
-            Ok(key) => self.key.append_value(key),
-            Err(e) => {
-                self.key.append_value(e.to_string());
-                bail!("{partition}/{}: the key is not text", record.offset);
-            }
-        }
-        self.partition.append_value(partition);
-        self.offset.append_value(record.offset);
-        self.timestamp.append_value(record.timestamp * 1000);
-        if let Some(deleted) = &mut self.deleted {
-            deleted.append_value(record.value.is_none());
-        }
-        self.len += 1;
+    pub(crate) fn push(
+        &mut self,
+        from: Origin,
+        timestamp: i64,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        // First what can fail, so that all columns stay equally long.
+        let key = str::from_utf8(key).context("the key is not text")?;
         let mut raw = [None; 64];
         let raw = raw
             .get_mut(..self.fields.len())
             .context("more than 64 fields")?;
-        if let Some(value) = record.value {
+        if let Some(value) = value {
             parse(&self.fields, value, raw)
-                .with_context(|| format!("{partition}/{}: malformed message", record.offset))?;
+                .with_context(|| format!("malformed message of {key:?}"))?;
         }
+        self.key.append_value(key);
+        self.partition.append_value(from.partition);
+        self.checkpoint.append_value(from.checkpoint as i64);
+        self.row.append_value(from.row as i64);
+        self.timestamp.append_value(timestamp * 1000);
+        if let Some(deleted) = &mut self.deleted {
+            deleted.append_value(value.is_none());
+        }
+        self.len += 1;
         for (f, raw) in self.fields.iter_mut().zip(raw) {
-            f.append(*raw, record.value.is_none());
+            f.append(*raw, value.is_none());
         }
         Ok(())
     }
@@ -163,7 +175,8 @@ impl Rows {
         let mut columns: Vec<ArrayRef> = vec![
             Arc::new(self.key.finish()),
             Arc::new(self.partition.finish()),
-            Arc::new(self.offset.finish()),
+            Arc::new(self.checkpoint.finish()),
+            Arc::new(self.row.finish()),
             Arc::new(self.timestamp.finish()),
         ];
         columns.extend(
@@ -197,13 +210,14 @@ fn iceberg_schema(fields: &[Field], upsert: bool) -> Result<Schema> {
     let mut columns = vec![
         required(1, "_key", PrimitiveType::String),
         required(2, "_partition", PrimitiveType::Int),
-        required(3, "_offset", PrimitiveType::Long),
-        required(4, "_timestamp", PrimitiveType::Timestamptz),
+        required(3, "_checkpoint", PrimitiveType::Long),
+        required(4, "_row", PrimitiveType::Long),
+        required(5, "_timestamp", PrimitiveType::Timestamptz),
     ];
     if !upsert {
-        columns.push(required(5, "_deleted", PrimitiveType::Boolean));
+        columns.push(required(6, "_deleted", PrimitiveType::Boolean));
     }
-    for (id, f) in (6..).zip(fields) {
+    for (id, f) in (7..).zip(fields) {
         let t = match f.column {
             Column::Bool(_) => PrimitiveType::Boolean,
             Column::I32(_) => PrimitiveType::Int,
@@ -388,28 +402,19 @@ mod tests {
         m.set_field_by_name("t", Value::Bool(true));
         let bytes = m.encode_to_vec();
         let mut rows = Rows::new(&d, false).unwrap();
-        for (offset, value) in [Some(&bytes[..]), Some(&[][..]), None]
-            .into_iter()
-            .enumerate()
-        {
-            let record = Record {
-                headers: Default::default(),
-                offset: offset as i64,
-                timestamp: 1,
-                key: Some(b"k"),
-                value,
-            };
-            rows.push(9, &record).unwrap();
-        }
-        let cut = Record {
-            headers: Default::default(),
-            offset: 3,
-            timestamp: 1,
-            key: None,
-            value: Some(&bytes[..3]),
+        let from = |row| Origin {
+            partition: 9,
+            checkpoint: 5,
+            row,
         };
+        for (row, value) in (0..).zip([Some(&bytes[..]), Some(&[][..]), None]) {
+            rows.push(from(row), 1, b"k", value).unwrap();
+            // What cannot be read leaves nothing behind.
+            assert!(rows.push(from(row), 1, b"k", Some(&bytes[..3])).is_err());
+            assert!(rows.push(from(row), 1, &[0xff], None).is_err());
+        }
         let batch = rows.finish().unwrap();
-        assert_eq!((batch.num_rows(), batch.num_columns()), (3, 13));
+        assert_eq!((batch.num_rows(), batch.num_columns()), (3, 14));
         let col = |name: &str| batch.column_by_name(name).unwrap();
         let strings = |n: &str| {
             col(n)
@@ -430,7 +435,8 @@ mod tests {
         };
         assert_eq!(longs("i"), [Some(-5), Some(0), None]);
         assert_eq!(longs("u"), [Some(i64::from(u32::MAX)), Some(0), None]);
-        assert_eq!(longs("_offset"), [Some(0), Some(1), Some(2)]);
+        assert_eq!(longs("_row"), [Some(0), Some(1), Some(2)]);
+        assert_eq!(longs("_checkpoint"), [Some(5); 3]);
         let z: Vec<_> = col("z").as_primitive::<Int32Type>().iter().collect();
         assert_eq!(z, [Some(-7), Some(0), None]);
         assert_eq!(col("b").as_binary::<i64>().value(0), [1, 2]);
@@ -442,6 +448,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             [false, false, true]
         );
-        assert!(rows.push(9, &cut).is_err());
     }
 }

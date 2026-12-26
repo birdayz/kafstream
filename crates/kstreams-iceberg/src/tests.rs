@@ -1,0 +1,548 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, Int64Type, TimestampMicrosecondType};
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use iceberg::io::FileIO;
+use iceberg::spec::{FormatVersion, Schema};
+use iceberg::table::Table;
+use iceberg::{Runtime, TableIdent, TableRequirement, TableUpdate};
+use kstreams::testing::{TestTask, check_sink};
+use kstreams::{ExactlyOnceSink, SinkRecord, SinkWriter, TaskId, Timestamp, Written};
+use prost_reflect::DescriptorPool;
+use prost_reflect::prost_types::Timestamp as Value;
+use tokio::sync::Notify;
+
+use crate::commit::{Change, Snapshots, new_snapshot_id};
+use crate::committer::property;
+use crate::{Catalog, Iceberg, IcebergSink, IcebergWriter, MemoryCatalog, files};
+
+type Item = SinkRecord<String, Value>;
+type Sink = IcebergSink<String, Value>;
+type Writer = IcebergWriter<String, Value>;
+const NAME: &str = "shop.orders";
+
+fn sink(catalog: Arc<dyn Catalog>, upsert: bool) -> Sink {
+    let lake = Iceberg::with_catalog(catalog)
+        .cached_keys(2)
+        .freshness(Duration::ZERO);
+    let descriptors = DescriptorPool::global().encode_to_vec();
+    match upsert {
+        true => lake.table(NAME, &descriptors),
+        false => lake.stream(NAME, &descriptors),
+    }
+    .unwrap()
+}
+
+fn task(partition: i32) -> TestTask {
+    TestTask::new(
+        "app",
+        "orders",
+        TaskId {
+            sub: "input".into(),
+            partition,
+        },
+    )
+}
+
+async fn open(sink: &Sink, task: &TestTask, at: u64) -> Result<Writer> {
+    let mut w = sink.open(task.owner().await?).await?;
+    assert_eq!(w.position().await?, at);
+    Ok(w)
+}
+
+fn row(key: &str, n: i64) -> Item {
+    Item {
+        key: key.to_string(),
+        value: (n != 0).then_some(Value {
+            seconds: n,
+            nanos: 0,
+        }),
+        timestamp: Timestamp::from_millis(n + 11),
+    }
+}
+
+async fn table(c: &MemoryCatalog) -> Result<Table> {
+    c.load(&TableIdent::from_strs(NAME.split('.'))?).await
+}
+
+// Read through iceberg-rust, including its own implementation of deletion vectors.
+async fn scan(c: &MemoryCatalog) -> Result<Vec<((i32, i64, i64), Item)>> {
+    let table = table(c).await?;
+    let mut batches = table.scan().build()?.to_arrow().await?;
+    let mut rows = Vec::new();
+    while let Some(batch) = batches.try_next().await? {
+        let col = |name| batch.column_by_name(name).unwrap();
+        for i in 0..batch.num_rows() {
+            let int = |name| col(name).as_primitive::<Int32Type>().value(i);
+            let long = |name| col(name).as_primitive::<Int64Type>().value(i);
+            let deleted = batch
+                .column_by_name("_deleted")
+                .is_some_and(|d| d.as_boolean().value(i));
+            let time = col("_timestamp")
+                .as_primitive::<TimestampMicrosecondType>()
+                .value(i);
+            let item = Item {
+                key: col("_key").as_string::<i32>().value(i).to_string(),
+                value: (!deleted).then(|| Value {
+                    seconds: long("seconds"),
+                    nanos: int("nanos"),
+                }),
+                timestamp: Timestamp::from_millis(time / 1000),
+            };
+            rows.push(((int("_partition"), long("_checkpoint"), long("_row")), item));
+        }
+    }
+    rows.sort_unstable_by_key(|r| r.0);
+    assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    Ok(rows)
+}
+
+async fn items(c: &MemoryCatalog) -> Result<Vec<Item>> {
+    Ok(scan(c).await?.into_iter().map(|(_, item)| item).collect())
+}
+
+async fn counts(c: &MemoryCatalog) -> Result<(usize, usize)> {
+    let table = table(c).await?;
+    let files = table
+        .scan()
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok((table.metadata().snapshots().count(), files.len()))
+}
+
+#[tokio::test]
+async fn exactly_once_in_both_modes() -> Result<()> {
+    for upsert in [false, true] {
+        let c = Arc::new(MemoryCatalog::default());
+        let sink = sink(c.clone(), upsert);
+        let last = if upsert { row("d", 4) } else { row("a", 0) };
+        let first = [row("a", 1), row("b", 2)];
+        let second = [row("c", 3), last];
+        check_sink(&sink, &task(9), &first, &second, || items(&c)).await?;
+        let order: Vec<_> = scan(&c).await?.into_iter().map(|x| x.0).collect();
+        assert_eq!(order, [(9, 3, 0), (9, 3, 1), (9, 10, 0), (9, 10, 1)]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_commit_for_all_tasks() -> Result<()> {
+    for upsert in [false, true] {
+        let c = Arc::new(MemoryCatalog::default());
+        let sink = sink(c.clone(), upsert);
+        let mut a = open(&sink, &task(0), 0).await?;
+        let mut b = open(&sink, &task(1), 0).await?;
+        let mut gone = open(&sink, &task(2), 0).await?;
+        tokio::join!(biased; a.ready(), b.ready(), gone.ready());
+        let first = [row("a", 1), row("b", 2)];
+        let second = [row("c", 3)];
+        let (x, y, ()) =
+            tokio::join!(biased; a.write(0,5,&first), b.write(0,2,&second),async {drop(gone)});
+        assert_eq!((x?, y?), (Written::Applied, Written::Applied));
+        assert_eq!(counts(&c).await?, (1, if upsert { 2 } else { 1 }));
+        assert_eq!(
+            scan(&c).await?,
+            [
+                ((0, 5, 0), row("a", 1)),
+                ((0, 5, 1), row("b", 2)),
+                ((1, 2, 0), row("c", 3))
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_history_batch_has_its_own_file() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = sink(c.clone(), false);
+    let mut a = open(&sink, &task(0), 0).await?;
+    let mut b = open(&sink, &task(1), 0).await?;
+    tokio::join!(biased; a.ready(), b.ready());
+    let mut large = vec![row(&"a".repeat(256), 1); files::BATCH_ROWS];
+    let small = [row("b", 2)];
+    let (x, y) = tokio::join!(biased; a.write(0,1,&large), b.write(0,2,&small));
+    assert_eq!((x?, y?), (Written::Applied, Written::Applied));
+    assert_eq!(counts(&c).await?, (1, 2));
+    large.extend(small);
+    assert_eq!(items(&c).await?, large);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_and_reinserting_beyond_the_cache() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = sink(c.clone(), true);
+    let mut w = open(&sink, &task(0), 0).await?;
+    for (from, batch, files, expected) in [
+        (0, vec![row("x", 0)], 0, vec![]),
+        (
+            1,
+            vec![row("a", 1), row("b", 2), row("c", 3), row("d", 4)],
+            1,
+            vec![row("a", 1), row("b", 2), row("c", 3), row("d", 4)],
+        ),
+        (
+            2,
+            vec![row("a", 0), row("x", 0)],
+            1,
+            vec![row("b", 2), row("c", 3), row("d", 4)],
+        ),
+        (
+            3,
+            vec![row("b", 5)],
+            2,
+            vec![row("c", 3), row("d", 4), row("b", 5)],
+        ),
+        // More than half the rows of the first file deleted. Copy d, not a, b or c.
+        (
+            4,
+            vec![row("c", 6), row("a", 7)],
+            3,
+            vec![row("d", 4), row("b", 5), row("c", 6), row("a", 7)],
+        ),
+        (
+            5,
+            vec![row("d", 0)],
+            2,
+            vec![row("b", 5), row("c", 6), row("a", 7)],
+        ),
+    ] {
+        assert_eq!(w.write(from, from + 1, &batch).await?, Written::Applied);
+        assert_eq!(w.position().await?, from + 1);
+        assert_eq!(counts(&c).await?, ((from + 1) as usize, files));
+        assert_eq!(items(&c).await?, expected);
+    }
+    // Lose the storage after writing deletion vectors.
+    let mut new = open(&sink, &task(0), 6).await?;
+    assert_eq!(
+        new.write(6, 7, &[row("a", 8), row("b", 0)]).await?,
+        Written::Applied
+    );
+    assert_eq!(items(&c).await?, [row("c", 6), row("a", 8)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn merging_small_files_keeps_the_order() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = sink(c.clone(), true);
+    let mut w = open(&sink, &task(0), 0).await?;
+    for i in 1..=8 {
+        let item = row(&i.to_string(), i as i64);
+        assert_eq!(w.write(i - 1, i, &[item]).await?, Written::Applied);
+    }
+    assert_eq!(counts(&c).await?, (8, 8));
+    assert_eq!(
+        w.write(8, 9, &[row("1", 11), row("2", 0)]).await?,
+        Written::Applied
+    );
+    assert_eq!(counts(&c).await?, (9, 2));
+    let mut expected = (3..=8)
+        .map(|i| ((0, i, 0), row(&i.to_string(), i)))
+        .collect::<Vec<_>>();
+    expected.push(((0, 9, 0), row("1", 11)));
+    assert_eq!(scan(&c).await?, expected);
+    assert_eq!(w.write(9, 10, &[row("4", 0)]).await?, Written::Applied);
+    expected.remove(1);
+    assert_eq!(scan(&c).await?, expected);
+    Ok(())
+}
+
+/// The first commit can be held after the attempt was saved, or lose its answer.
+#[derive(Default)]
+struct Control {
+    catalog: Arc<MemoryCatalog>,
+    hold: AtomicBool,
+    arrived: Notify,
+    release: Notify,
+    lose: AtomicBool,
+    conflict: AtomicBool,
+    hide_files: AtomicBool,
+}
+
+#[async_trait]
+impl Catalog for Control {
+    async fn create(
+        &self,
+        name: &TableIdent,
+        schema: Schema,
+        version: FormatVersion,
+    ) -> Result<()> {
+        self.catalog.create(name, schema, version).await
+    }
+
+    async fn load(&self, name: &TableIdent) -> Result<Table> {
+        let table = self.catalog.load(name).await?;
+        if !self.hide_files.load(SeqCst) {
+            return Ok(table);
+        }
+        Ok(Table::builder()
+            .identifier(name.clone())
+            .metadata(table.metadata_ref())
+            .file_io(FileIO::new_with_memory())
+            .runtime(Runtime::current())
+            .build()?)
+    }
+
+    async fn commit(
+        &self,
+        name: &TableIdent,
+        requirements: Vec<TableRequirement>,
+        updates: Vec<TableUpdate>,
+    ) -> Result<()> {
+        if self.hold.swap(false, SeqCst) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+        if let Err(e) = self.catalog.commit(name, requirements, updates).await {
+            self.conflict.store(true, SeqCst);
+            return Err(e);
+        }
+        if self.lose.swap(false, SeqCst) {
+            bail!("answer lost")
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn saved_attempt_can_win_after_takeover() -> Result<()> {
+    let c = Arc::new(Control::default());
+    let task = task(0);
+    let mut old = open(&sink(c.clone(), true), &task, 0).await?;
+    c.hold.store(true, SeqCst);
+    let next = sink(c.clone(), true);
+    let take_over = async {
+        c.arrived.notified().await;
+        let new = open(&next, &task, 0).await?;
+        c.release.notify_one();
+        anyhow::Ok(new)
+    };
+    let batch = [row("a", 1)];
+    let (result, new) = tokio::join!(biased; old.write(0,1,&batch),take_over);
+    // Applying the index in the old storage may fail: it is fenced now.
+    assert!(!matches!(result, Ok(Written::Stale)));
+    let mut new = new?;
+    c.hide_files.store(true, SeqCst);
+    // A rebuild cannot possibly succeed now.
+    assert_eq!(new.position().await?, 1);
+    c.hide_files.store(false, SeqCst);
+    assert_eq!(new.position().await?, 1);
+    c.lose.store(true, SeqCst);
+    assert_eq!(new.write(1, 2, &[row("a", 2)]).await?, Written::Applied);
+    assert!(!c.lose.load(SeqCst));
+    assert_eq!(counts(&c.catalog).await?, (2, 1));
+    assert_eq!(items(&c.catalog).await?, [row("a", 2)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_instances_compare_again_after_conflict() -> Result<()> {
+    for upsert in [false, true] {
+        let c = Arc::new(Control::default());
+        let mut a = open(&sink(c.clone(), upsert), &task(0), 0).await?;
+        let mut b = open(&sink(c.catalog.clone(), upsert), &task(1), 0).await?;
+        c.hold.store(true, SeqCst);
+        let batch = [row("a", 1)];
+        let (x, y) = tokio::join!(biased; a.write(0,1,&batch), async {
+            c.arrived.notified().await;
+            let result = b.write(0,2,&[row("b",2)]).await;
+            c.release.notify_one();
+            result
+        });
+        assert_eq!((x?, y?), (Written::Applied, Written::Applied));
+        assert!(c.conflict.load(SeqCst));
+        assert_eq!((a.position().await?, b.position().await?), (1, 2));
+        assert_eq!(items(&c.catalog).await?, [row("a", 1), row("b", 2)]);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_write_cannot_block_the_committer() -> Result<()> {
+    let c = Arc::new(Control::default());
+    let sink = sink(c.clone(), true);
+    let mut a = open(&sink, &task(0), 0).await?;
+    let mut b = open(&sink, &task(1), 0).await?;
+    c.hold.store(true, SeqCst);
+    let first = [row("a", 1)];
+    tokio::select! {
+        biased;
+        () = c.arrived.notified() => {},
+        x = a.write(0,1,&first) => panic!("the commit should be held: {x:?}"),
+    }
+    // The catalog never answers. The next group must still get a turn.
+    let second = [row("b", 2)];
+    let result = tokio::time::timeout(sink.timeout(), async {
+        b.ready().await;
+        b.write(0, 2, &second).await
+    })
+    .await??;
+    assert_eq!(result, Written::Applied);
+    assert_eq!(a.position().await?, 0);
+    assert_eq!(a.write(0, 1, &first).await?, Written::Applied);
+    assert_eq!(items(&c.catalog).await?, [row("a", 1), row("b", 2)]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_when_due_or_urgent_and_only_with_data() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let lake = Iceberg::with_catalog(c.clone());
+    let sink: Sink = lake.stream(NAME, &DescriptorPool::global().encode_to_vec())?;
+    let mut a = open(&sink, &task(0), 0).await?;
+    let mut b = open(&sink, &task(1), 0).await?;
+    a.ready().await;
+    assert_eq!(a.write(0, 1, &[row("a", 1)]).await?, Written::Applied);
+    assert!(futures::poll!(Box::pin(a.ready())).is_pending());
+    let first = [row("a", 2)];
+    let second = [row("b", 3)];
+    let start = tokio::time::Instant::now();
+    let (a2, b3) = tokio::join!(biased; async {a.ready().await; a.write(1,2,&first).await},b.write(0,3,&second));
+    assert_eq!((a2?, b3?), (Written::Applied, Written::Applied));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    a.ready().await;
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert_eq!(counts(&c).await?, (2, 2));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_sink_is_refused_even_after_a_race() -> Result<()> {
+    let c = Arc::new(Control::default());
+    let other = TestTask::new(
+        "new",
+        "result",
+        TaskId {
+            sub: "input".into(),
+            partition: 0,
+        },
+    );
+    let next = sink(c.clone(), true);
+    let mut loser = open(&next, &other, 0).await?;
+    let mut winner = open(&sink(c.catalog.clone(), true), &task(0), 0).await?;
+    c.hold.store(true, SeqCst);
+    let batch = [row("a", 1)];
+    let (x, y) = tokio::join!(biased; loser.write(0,1,&batch), async {
+        c.arrived.notified().await;
+        let result = winner.write(0,2,&[row("a",2)]).await;
+        c.release.notify_one();
+        result
+    });
+    assert_eq!(y?, Written::Applied);
+    assert!(c.conflict.load(SeqCst));
+    let refused = |e: anyhow::Error| {
+        let message = format!("{e:#}");
+        for part in [
+            NAME,
+            "app",
+            "orders",
+            "another table",
+            "remove",
+            "kstreams.app.orders",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    };
+    refused(x.unwrap_err());
+    drop((winner, loser));
+    let owner = TestTask::new(
+        "also",
+        "orders",
+        TaskId {
+            sub: "input".into(),
+            partition: 1,
+        },
+    )
+    .owner()
+    .await?;
+    let mut late = next.open(owner.clone()).await?;
+    refused(late.position().await.unwrap_err());
+    assert!(owner.storage.scan(b"").await?.next().await?.is_none());
+    assert_eq!(counts(&c.catalog).await?, (1, 1));
+    let table = table(&c.catalog).await?;
+    let props = table.metadata().properties();
+    assert!(!props.contains_key(&property("new", "result")));
+    assert!(!props.contains_key(&property("also", "orders")));
+    assert_eq!(items(&c.catalog).await?, [row("a", 2)]);
+    drop(late);
+    // The old application is gone for good. A renamed sink takes over.
+    c.catalog
+        .commit(
+            table.identifier(),
+            vec![],
+            vec![TableUpdate::RemoveProperties {
+                removals: vec![property("app", "orders")],
+            }],
+        )
+        .await?;
+    let mut new = open(&next, &other, 0).await?;
+    assert_eq!(new.write(0, 1, &[row("a", 3)]).await?, Written::Applied);
+    assert_eq!(items(&c.catalog).await?, [row("a", 3)]);
+    Ok(())
+}
+
+/// A snapshot made by another program, leaving the properties untouched.
+async fn external(c: &MemoryCatalog, compact: bool) -> Result<()> {
+    let table = table(c).await?;
+    let mut snapshots = Snapshots::default();
+    let content = snapshots.content(&table).await?;
+    let mut change = Change::default();
+    if compact {
+        let mut batches = table.scan().build()?.to_arrow().await?;
+        let mut writer = None;
+        while let Some(batch) = batches.try_next().await? {
+            files::write(&mut writer, &table, batch).await?;
+        }
+        change.added = files::close(writer).await?;
+        change.removed.extend(content.data.keys().cloned());
+    }
+    let (requires, updates) = snapshots
+        .prepare(&table, &content, new_snapshot_id(&table), change)
+        .await?;
+    c.commit(table.identifier(), requires, updates).await
+}
+
+#[tokio::test]
+async fn both_tasks_delete_in_a_shared_file() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = sink(c.clone(), true);
+    let mut a = open(&sink, &task(0), 0).await?;
+    let mut b = open(&sink, &task(1), 0).await?;
+    assert_eq!(
+        a.write(0, 1, &[row("a", 1), row("b", 2)]).await?,
+        Written::Applied
+    );
+    assert_eq!(
+        b.write(0, 1, &[row("c", 3), row("d", 4)]).await?,
+        Written::Applied
+    );
+    external(&c, true).await?;
+    assert_eq!(counts(&c).await?, (3, 1));
+    let left = [row("a", 5), row("b", 0)];
+    let right = [row("c", 6)];
+    assert_eq!(a.write(1, 2, &left).await?, Written::Stale);
+    assert_eq!((a.position().await?, b.position().await?), (1, 1));
+    tokio::join!(biased; a.ready(), b.ready());
+    let (x, y) = tokio::join!(biased; a.write(1,2,&left), b.write(1,2,&right));
+    assert_eq!((x?, y?), (Written::Applied, Written::Applied));
+    assert_eq!(counts(&c).await?, (4, 3));
+    assert_eq!(items(&c).await?, [row("a", 5), row("d", 4), row("c", 6)]);
+    external(&c, false).await?;
+    let last = [row("d", 7)];
+    assert_eq!(b.write(2, 3, &last).await?, Written::Stale);
+    assert_eq!(b.position().await?, 2);
+    assert_eq!(b.write(2, 3, &last).await?, Written::Applied);
+    assert_eq!(items(&c).await?, [row("a", 5), row("c", 6), row("d", 7)]);
+    Ok(())
+}

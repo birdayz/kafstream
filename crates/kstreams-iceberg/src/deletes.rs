@@ -51,13 +51,13 @@ pub(crate) fn decode(blob: &[u8]) -> Result<RoaringTreemap> {
 /// Writes the deletion vectors of several data files to one Puffin file.
 pub(crate) async fn write(
     table: &Table,
-    vectors: &[(&str, &RoaringTreemap)],
+    vectors: &[(&str, RoaringTreemap)],
 ) -> Result<Vec<DataFile>> {
     if vectors.is_empty() {
         return Ok(Vec::new());
     }
     let dir = table.metadata().location().trim_end_matches('/');
-    let path = format!("{dir}/data/{}-deletes.puffin", uuid::Uuid::new_v4());
+    let path = format!("{dir}/data/{}-deletes.puffin", crate::unique());
     let output = table.file_io().new_output(&path)?;
     let mut puffin = PuffinWriter::new(&output, HashMap::new(), false).await?;
     let mut at = PUFFIN_HEADER;
@@ -82,7 +82,7 @@ pub(crate) async fn write(
         puffin.add(blob, CompressionCodec::None).await?;
     }
     let size = puffin.close().await?.size;
-    let entry = |((data_file, rows), (at, len)): (&(&str, &RoaringTreemap), (usize, usize))| {
+    let entry = |((data_file, rows), (at, len)): (&(&str, RoaringTreemap), (usize, usize))| {
         DataFileBuilder::default()
             .content(DataContentType::PositionDeletes)
             .file_path(path.clone())

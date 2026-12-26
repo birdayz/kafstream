@@ -32,32 +32,42 @@ totals.to_sink("totals", lake.table("shop.totals", DESCRIPTORS)?);              
 totals.changes().to_sink("history", lake.stream("shop.history", DESCRIPTORS)?); // one row per change
 ```
 
-**O-3** (building) Each row of a checkpoint is in the table once, and the rows of a task are in their order. How
-far each task is, is a property of the table and set in the same commit as the data. So the table itself knows
-what it has. Proven by `SharedSink.lean::exactly_once`.
+**O-3** (done) Each row of a checkpoint is in the table once, and the rows of a task are in their order. How far
+each task is, is a property of the table and set in the same commit as the data. So the table itself knows what
+it has. Proven by `SharedSink.lean::exactly_once`.
 
-**O-6** (building) Besides the fields of the value, a row has `_key`, `_timestamp`, the partition of the task as
-`_partition`, the number of its checkpoint as `_checkpoint`, and `_row`, which counts the rows of a checkpoint.
-In this order the rows of a task are sorted. A history also has `_deleted`.
+**O-6** (done) Besides the fields of the value, a row has `_key`, `_timestamp`, the partition of the task as
+`_partition`, the last checkpoint of the write that brought the row as `_checkpoint`, and `_row`, its number in
+that write. These last three together are unique within a sink and sort the rows of a task. A history also has
+`_deleted`.
 
-**O-7** (building) **One commit for all tasks.** All tasks of an instance that write to a table share a
-committer. It collects what they have, compares the numbers of all of them with those in the table, and commits
-everything together, for exactly the version of the table that it has seen. If another instance was faster, it
-loads the table and compares again. So the instances need no coordinator. A common commit is as good as one for
-each task. Proven by `SharedSink.lean::each_task_alone`. `SharedSink.lean::careless_writes_twice` shows why the
-version has to be compared.
+One write may cover several checkpoints. So the row may come from an earlier checkpoint. A retry may group the
+checkpoints differently: use the attempt ID (O-11), not these columns, to recognise a write. Merging files
+leaves the columns as they are.
+Checked by `tests.rs::exactly_once_in_both_modes` and `tests.rs::merging_small_files_keeps_the_order`.
+
+**O-7** (done) **One commit for all tasks.** All tasks of an instance that write to a table share a committer.
+It collects what they have, compares the numbers of all of them with those in the table, and commits everything
+together, for exactly the version of the table that it has seen. If another instance was faster, it loads the
+table and compares again. So the instances need no coordinator. A common commit is as good as one for each task.
+Proven by `SharedSink.lean::each_task_alone`. `SharedSink.lean::careless_writes_twice` shows why the version has
+to be compared.
+Checked by `tests.rs::one_commit_for_all_tasks` and `tests.rs::two_instances_compare_again_after_conflict`.
 
 *Why:* a catalog accepts some commits per second for a table. With one for each task, they would get in each
 other's way, and each one makes queries slower to plan.
 
-**O-8** (building) What small batches of a history have in common is a file: the committer writes one for all of
+**O-8** (done) What small batches of a history have in common is a file: the committer writes one for all of
 them. A task that has a lot, because it has to catch up, writes its own. So encoding is not limited to one
 thread.
+Checked by `tests.rs::one_commit_for_all_tasks` and `tests.rs::a_large_history_batch_has_its_own_file`.
 
-**O-18** (building) `freshness` says how old a table may get, 10 s by default. It is a target: a commit happens
-when it is due or when a task has too much waiting, right away after a quiet time, and never without new data.
-While one is running, the next one collects. If commits take longer than the target, they get bigger and not
-more frequent.
+**O-18** (done) `freshness` says how old a table may get, 10 s by default. It is a target: a commit happens when
+it is due or when a task has too much waiting, right away after a quiet time, and never without new data. While
+one is running, the next one collects. If commits take longer than the target, they get bigger and not more
+frequent.
+Checked by `tests.rs::writes_when_due_or_urgent_and_only_with_data` and
+`tests.rs::a_cancelled_write_cannot_block_the_committer`.
 
 *Why not each checkpoint:* a commit to Iceberg is several objects and a request to the catalog, for each table,
 and every snapshot makes queries slower to plan until it expires.
@@ -72,11 +82,12 @@ repeated fields, OAuth for the catalog, and equality deletes by other writers.
 
 ### One row per key
 
-**O-4** (building) A `Table` of the topology becomes a table with one row per key, and always the newest value.
-Old rows are removed with deletion vectors (format v3), so readers have no extra work. Proven by
+**O-4** (done) A `Table` of the topology becomes a table with one row per key, and always the newest value. Old
+rows are removed with deletion vectors (format v3), so readers have no extra work. Proven by
 `SharedSink.lean::one_row_per_key`, `SharedSink.lean::newest_values`.
+Checked by `tests.rs::deleting_and_reinserting_beyond_the_cache`.
 
-**O-11** (building) The task that owns a key also knows where its row is. It writes files of its own, and nobody
+**O-11** (done) The task that owns a key also knows where its row is. It writes files of its own, and nobody
 else deletes rows in them. So upserts run in parallel, and what tasks do never conflicts. The place of each row
 is in an index, in the storage that the engine gives to the sink (O-29).
 
@@ -86,24 +97,31 @@ only forgotten when the table is past the number that it expects. Until then, an
 So what commits has always used the right index, and the index can always follow without reading the table.
 Proven by `SharedSink.lean::right_index`, `SharedSink.lean::index_follows`.
 `SharedSink.lean::hasty_loses_the_index` shows what happens if attempts are forgotten earlier.
+Checked by `tests.rs::saved_attempt_can_win_after_takeover`.
 
-**O-12** (building) Tasks merge their own small files, and those with many deleted rows, as part of a commit
-with new data.
+**O-12** (done) Tasks merge their own small files, and those with many deleted rows, as part of a commit with
+new data.
+Checked by `tests.rs::merging_small_files_keeps_the_order` and
+`tests.rs::deleting_and_reinserting_beyond_the_cache`.
 
 *What it costs:* one file for each task that has changes, in each commit. With 32 tasks and a `freshness` of 10
 s, that are up to 3 per second. A longer time makes fewer and larger ones.
 
-**O-5** (building) **Others may change the table.** They can compact it, or delete rows. Each commit writes its
-own snapshot into the table, so the next one sees if somebody else has made another in between. Then all tasks
-build their index again, from the rows of their partition. What they have not written yet waits. Proven by
+**O-5** (done) **Others may change the table.** They can compact it, or delete rows. Each commit writes its own
+snapshot into the table, so the next one sees if somebody else has made another in between. Then all tasks build
+their index again, from the rows of their partition. What they have not written yet waits. Proven by
 `SharedSink.lean::same_base`, `SharedSink.lean::index_from_rows`.
+Checked by `tests.rs::both_tasks_delete_in_a_shared_file`.
 
-**O-17** (building) After that, a file can have rows of several tasks. Each of them deletes its own ones, and
-the committer puts the deletions together. Only a task whose rows are the only ones in a file merges it.
+**O-17** (done) After that, a file can have rows of several tasks. Each of them deletes its own ones, and the
+committer puts the deletions together. Only a task whose rows are the only ones in a file merges it.
 
-Two applications, or two sinks, cannot write to the same table with one row per key. The second one stops with
-an error, because both would take the rows of the other for changes by others, forever. A history can have
-several writers.
+Two applications, or two sinks, cannot write to the same table with one row per key. The second one refuses to
+write, with an error, because both would take the rows of the other for changes by others, forever. The error
+names the table, application and sink. Use another table, or remove that property if the first sink is gone for
+good. Then the next sink builds its index from the rows. A history can have several writers.
+Checked by `tests.rs::both_tasks_delete_in_a_shared_file` and
+`tests.rs::another_sink_is_refused_even_after_a_race`.
 
 ### Later
 
