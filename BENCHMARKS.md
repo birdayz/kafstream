@@ -71,6 +71,38 @@ during a month at S3 Standard prices, extrapolated from about a minute.
 Each task writes one object per checkpoint. See rule C-8 in the [specification](docs/spec/03-checkpoints.md) for how to get rid
 of that.
 
+## The price of exactly-once
+
+Measured on 2026-12-26 with a version that has no transactions: the producer is idempotent, and offsets are committed on
+their own after the state is durable, so everything is at least once. Kafka 4.1.1 (JVM) and Redpanda 26.3.2, 4 CPUs each, no
+replication, without fsync. 50,000 orders/s, 32 partitions, output for every change, 60 ms added to each write to object
+storage. The machine had a load of 20 to 90, so differences below about 15% mean nothing. "With `key_by`" is a second step
+behind a topic to which each of 32 tasks writes in all 32 partitions.
+
+Checkpoints every 250 ms, ranges of three runs:
+
+| | Until the output is visible, p50 | Cores of the broker |
+|---|---|---|
+| Kafka | 0.33 to 0.37 s, without transactions 0.16 to 0.17 s | 0.9 to 1.3, without 0.7 to 1.2 |
+| Redpanda | 0.30 to 0.32 s, without 0.13 to 0.15 s | 0.88 to 0.94, without 0.72 to 0.80 |
+| Kafka, with `key_by` | 1.0 to 1.1 s, without 0.52 to 0.57 s | 0.7 to 1.8, without 0.8 to 1.3 |
+| Redpanda, with `key_by` | 1.3 to 3.8 s, without 0.30 to 0.31 s | 1.3 to 1.7, without 1.1 to 1.2 |
+
+The interval matters more than the number of records. One run each, cores of the broker with and without transactions:
+
+| Checkpoint every | Redpanda | Redpanda, `key_by` | Kafka | Kafka, `key_by` |
+|---|---|---|---|---|
+| 100 ms | 0.97 / 0.77 | 2.01 / 1.16 | 1.74 / 1.00 | 1.76 / 1.28 |
+| 250 ms | 0.90 / 0.75 | 1.73 / 1.16 | 1.33 / 1.23 | 1.78 / 1.30 |
+| 1 s | 0.73 / 0.70 | 1.18 / 0.85 | 1.12 / 0.96 | 1.14 / 1.11 |
+
+As fast as possible, 10M orders, checkpoints of 250 ms, median of three runs: Redpanda needed 6.3 s instead of 5.4 s, and 8.9 s
+instead of 7.2 s with `key_by`. On Kafka there was no difference (8.7 and 9.0 s, 12.5 and 12.1 s).
+
+Three brokers of each with replication 3, on the same machine, were too much for it. Without `key_by`, Kafka needed 3.2 instead
+of 2.8 cores at 250 ms. With `key_by` and transactions, both fell behind by seconds, and tasks on Redpanda had to start again.
+This has to be repeated on real machines.
+
 ## Correctness
 
 `crates/orders/tests/crash.rs` ends instances at each step of a checkpoint, kills them at random while two of

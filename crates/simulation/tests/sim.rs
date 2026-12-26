@@ -2,8 +2,15 @@
 //! what is in a certain one. To look into a failure: `cargo run -p simulation -- --seed N`, with `SIM_TRACE=1` for
 //! every step.
 
-use kstreams::runtime::Bug;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kstreams::runtime::{Bug, World};
+use kstreams::{App, Config, Topic, Topology};
+use simulation::network::Wire;
 use simulation::run::{Options, find_failure, run};
+use simulation::{Cluster, Host, Sim};
+use slatedb::object_store::memory::InMemory;
 
 #[test]
 fn output_is_correct_after_any_faults() {
@@ -66,4 +73,59 @@ fn state_that_is_missing_without_a_word_is_found() {
 #[ignore = "takes many seeds, see dev/simulate.sh"]
 fn taking_over_in_the_wrong_order_is_found() {
     is_found(Bug::ProducerFirst, 10_000);
+}
+
+/// The longest time between two commits, if the functions of the user need a second for each of 200 records.
+fn longest_wait(bug: Option<Bug>) -> Duration {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let longest = runtime.block_on(async {
+        const IN: Topic<String, u64> = Topic::new("in");
+        const OUT: Topic<String, u64> = Topic::new("out");
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 1);
+        for i in 0..200u64 {
+            cluster.append("in", 0, 0, Some(b"key"), Some(&i.to_be_bytes()));
+        }
+        let wire = Wire {
+            sim: sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: cluster.clone(),
+        };
+        let world = World::simulated(Arc::new(wire), sim.clock(), 1)
+            .with_bug(bug)
+            .with_slow(Duration::from_secs(1));
+        let t = Topology::new("app");
+        t.stream(IN).count("count").to(OUT);
+        let app = App::new(t, Config::new(Cluster::address(), "unused"))
+            .world(world)
+            .object_store(Arc::new(InMemory::new()));
+        tokio::spawn(app.run_until(std::future::pending()));
+        let (mut at, mut since, mut longest) = (0, sim.elapsed(), Duration::ZERO);
+        while at < 200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = cluster.progress("app", "in", 0).0.map_or(0, |c| c.0);
+            if now > at {
+                longest = longest.max(sim.elapsed() - since);
+                (at, since) = (now, sim.elapsed());
+            }
+            assert!(sim.elapsed() < Duration::from_secs(600), "stuck at {at}");
+        }
+        longest
+    });
+    runtime.shutdown_background();
+    longest
+}
+
+/// The first slice is a guess. After that, there is a checkpoint after every few records.
+#[test]
+fn slow_code_still_takes_checkpoints() {
+    let (slices, whole) = (longest_wait(None), longest_wait(Some(Bug::WholeChunks)));
+    println!("{slices:?} instead of {whole:?}");
+    assert!(slices * 2 < whole, "{slices:?} instead of {whole:?}");
 }

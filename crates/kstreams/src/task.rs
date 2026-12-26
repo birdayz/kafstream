@@ -26,6 +26,9 @@ use crate::world::Bug;
 const MAX_UNAPPLIED: usize = 64 << 20;
 /// Output that may pile up while a checkpoint is in progress.
 const MAX_WAITING_OUTPUT: usize = 32 << 20;
+/// How long a slice should take, and how many records the first one has.
+const SLICE: Duration = Duration::from_millis(100);
+const FIRST_SLICE: usize = 64;
 
 /// What a [`Work::Custom`](crate::runtime::Work::Custom) task gets.
 pub struct CustomTask {
@@ -109,6 +112,10 @@ struct Task {
     /// Everything in the database is also in memory, so a missing key does not exist.
     complete: bool,
     buffers: Vec<Vec<u8>>,
+    /// What is not processed yet of the last chunk, and its source.
+    rest: Option<(usize, Fetched)>,
+    /// Records to process before the task looks at other things again.
+    slice: usize,
 }
 
 pub(crate) async fn run(
@@ -225,7 +232,7 @@ async fn run_with(
     );
     cx.stats.started(started.elapsed());
     let mut task = Task {
-        output: Output::new(sinks),
+        output: Output::new(sinks).with_batch_bytes(cx.world.batch_bytes),
         db,
         processor,
         store_ids,
@@ -239,6 +246,8 @@ async fn run_with(
         unapplied_bytes: 0,
         complete,
         buffers: Vec::new(),
+        rest: None,
+        slice: FIRST_SLICE,
         cx,
         id,
     };
@@ -273,7 +282,7 @@ impl Task {
                         self.unpublished = false;
                     }
                 }
-                (source, fetched) = next(&mut self.sources), if room => {
+                (source, fetched) = next(&mut self.rest, &mut self.sources), if room => {
                     self.process(source, fetched?).await?;
                 }
             }
@@ -302,8 +311,15 @@ impl Task {
         Ok(())
     }
 
+    /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
+        // Waiting for the state says nothing about how much work a record is.
+        let mut waited = Duration::ZERO;
+        let limit = match self.cx.world.has(Bug::WholeChunks) {
+            true => usize::MAX,
+            false => self.slice,
+        };
         let batches = fetched.batches()?;
         let position = self.sources[source].position;
         self.buffers
@@ -313,15 +329,22 @@ impl Task {
             records.push(batch.records(buf)?);
         }
         // A batch may start before the position, if we continue in the middle of it.
-        let mut skip = 0;
+        let (mut skip, mut count) = (0, 0);
+        // Where the next slice starts, if there is one.
+        let mut next = None;
         for r in records.iter().flat_map(Clone::clone) {
             let r = r?;
             if r.offset < position {
                 skip += 1;
+            } else if count == limit {
+                next = Some(r.offset);
+                break;
             } else {
                 self.processor.prefetch(source, &r)?;
+                count += 1;
             }
         }
+        let before = Instant::now();
         if self.complete {
             self.processor
                 .stores()
@@ -334,36 +357,49 @@ impl Task {
                 self.cx.stats.loaded.fetch_add(loaded, Relaxed);
             }
         }
-        let mut count = 0;
+        waited += before.elapsed();
         let careful = self.processor.may_miss() && !self.complete;
         for store in self.processor.stores() {
             store.set_complete(!careful || self.cx.world.has(Bug::IgnoreMissing));
         }
         if careful {
             // Most of what is missing can be loaded at once.
-            for r in records.iter().flat_map(Clone::clone).skip(skip) {
+            for r in (records.iter().flat_map(Clone::clone))
+                .skip(skip)
+                .take(count)
+            {
                 let output = &mut self.output;
                 self.processor.try_process(source, &r?, output, true)?;
             }
             self.processor.rewind();
+            let before = Instant::now();
             load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+            waited += before.elapsed();
         }
-        for r in records.into_iter().flatten().skip(skip) {
+        for r in records.into_iter().flatten().skip(skip).take(count) {
             let (r, output) = (r?, &mut self.output);
             if careful {
                 while !self.processor.try_process(source, &r, output, false)? {
+                    let before = Instant::now();
                     load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                    waited += before.elapsed();
                 }
             } else {
                 self.processor.process(source, &r, output)?;
             }
-            count += 1;
         }
-        self.sources[source].position = fetched.next_offset;
+        self.cx.world.work(count).await;
+        self.sources[source].position = next.unwrap_or(fetched.next_offset);
+        self.slice = next_slice(self.slice, count, started.elapsed().saturating_sub(waited));
+        self.rest = next.map(|_| (source, fetched));
         // Transaction markers alone are no reason for a checkpoint. In a chain of sub-topologies they
         // would keep each other busy forever.
         self.progressed |= count > 0;
-        self.cx.stats.processed(count, started.elapsed());
+        self.cx.stats.processed(count as u64, started.elapsed());
+        if self.rest.is_some() {
+            // Others want to run too.
+            tokio::task::yield_now().await;
+        }
         Ok(())
     }
 
@@ -475,6 +511,18 @@ impl Task {
     }
 }
 
+/// Records for the next slice, after some took that long.
+fn next_slice(slice: usize, count: usize, took: Duration) -> usize {
+    if count == 0 {
+        return slice;
+    }
+    let per_record = (took.as_nanos() as usize / count).max(1);
+    let fits = SLICE.as_nanos() as usize / per_record;
+    // Not all at once, because the last ones may have been others than usual.
+    fits.clamp(slice / 8, slice.saturating_mul(8))
+        .clamp(1, 1 << 20)
+}
+
 /// Loads the state that functions have asked for in vain.
 async fn load_missing(
     cx: &Shared,
@@ -520,7 +568,14 @@ fn last_checkpoint(sub: &str, committed: &BTreeMap<(String, i32), CommittedOffse
 /// The producer comes back, and whether the changes are in the actual keys now.
 type CheckpointDone = Result<(Producer, bool)>;
 
-async fn next(sources: &mut [Source]) -> (usize, kafka_client::Result<Fetched>) {
+/// The rest of the last chunk, or a new one.
+async fn next(
+    rest: &mut Option<(usize, Fetched)>,
+    sources: &mut [Source],
+) -> (usize, kafka_client::Result<Fetched>) {
+    if let Some((source, fetched)) = rest.take() {
+        return (source, Ok(fetched));
+    }
     let streams = sources.iter_mut().map(|s| Box::pin(s.stream.recv()));
     let (fetched, index, _) = futures::future::select_all(streams).await;
     (index, fetched)
@@ -590,6 +645,28 @@ mod tests {
             assert_eq!(last_checkpoint("in", &offsets(&old)).unwrap(), 19);
         }
         assert_eq!(metadata(19, "in"), "19 in");
+    }
+
+    #[test]
+    fn slices_take_about_the_same_time() {
+        for per_record in [
+            Duration::from_nanos(500),
+            Duration::from_millis(3),
+            Duration::from_millis(50),
+        ] {
+            let mut slice = FIRST_SLICE;
+            for _ in 0..10 {
+                slice = next_slice(slice, slice, per_record * slice as u32);
+            }
+            let takes = per_record * slice as u32;
+            assert!(
+                takes <= SLICE && takes * 2 >= SLICE,
+                "{slice} of {per_record:?}"
+            );
+        }
+        // One is the least, and a chunk without records says nothing.
+        assert_eq!(next_slice(1, 1, Duration::from_secs(5)), 1);
+        assert_eq!(next_slice(64, 0, Duration::ZERO), 64);
     }
 
     #[test]

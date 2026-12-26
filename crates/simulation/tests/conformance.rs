@@ -158,3 +158,52 @@ fn a_silent_connection_is_closed() {
         assert!(sim.elapsed() - slow < Duration::from_secs(1));
     });
 }
+
+/// Collects what a member is told.
+struct Told(tokio::sync::mpsc::UnboundedSender<Option<bytes::Bytes>>);
+
+impl kafka_client::group::Assignor for Told {
+    fn metadata(&mut self) -> bytes::Bytes {
+        "me".into()
+    }
+
+    fn assign(&mut self, members: &[(String, bytes::Bytes)]) -> Vec<(String, bytes::Bytes)> {
+        let n = members.len();
+        let share = |m: &(String, bytes::Bytes)| (m.0.clone(), format!("one of {n}").into());
+        members.iter().map(share).collect()
+    }
+
+    fn assigned(&mut self, assignment: Option<bytes::Bytes>) {
+        let _ = self.0.send(assignment);
+    }
+}
+
+/// The group forgets a member that is cut off for too long. That alone is no reason to stop working (R-16).
+#[test]
+fn a_forgotten_member_keeps_its_assignment() {
+    simulated(async |sim, _, host, client| {
+        let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let config = kafka_client::group::GroupConfig {
+            group: "g".into(),
+            protocol: "p".into(),
+            instance_id: None,
+            session_timeout: Duration::from_secs(6),
+            rebalance_timeout: Duration::from_secs(6),
+            check: Arc::default(),
+        };
+        tokio::spawn(kafka_client::group::run(client, config, Told(tx), stopped));
+        assert_eq!(
+            told.recv().await.unwrap().as_deref(),
+            Some(&b"one of 1"[..])
+        );
+        (0..3).for_each(|broker| host.cut(broker));
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        host.mend();
+        let back = sim.elapsed();
+        // The next thing that it hears is a new assignment, and never that it has none.
+        let next = tokio::time::timeout(Duration::from_secs(120), told.recv()).await;
+        assert_eq!(next.unwrap().unwrap().as_deref(), Some(&b"one of 1"[..]));
+        assert!(sim.elapsed() - back < Duration::from_secs(60));
+    });
+}

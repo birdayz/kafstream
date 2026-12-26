@@ -19,8 +19,9 @@ use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::object_store::ObjectStore;
 use tokio::runtime::Handle;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::Result;
 use crate::assign::assign_tasks;
@@ -65,6 +66,8 @@ pub struct Config {
     /// the session timeout. No two of them can have the same: when a second one starts, the first ends
     /// with an error.
     pub instance_id: Option<String>,
+    /// An instance that is not heard of for so long is taken for dead, and others get its tasks. Slow code is
+    /// no reason for that, only a process or machine that is gone or stands still.
     pub session_timeout: Duration,
     pub transaction_timeout: Duration,
     pub replication: i16,
@@ -83,7 +86,7 @@ impl Config {
             block_cache_bytes: 256 << 20,
             parallel_loads: 256,
             instance_id: None,
-            session_timeout: Duration::from_secs(10),
+            session_timeout: Duration::from_secs(45),
             transaction_timeout: Duration::from_secs(60),
             replication: 1,
             fetch: FetchConfig::default(),
@@ -130,6 +133,28 @@ pub(crate) struct Shared {
     pub block_cache_ids: AtomicU64,
     pub world: World,
     pub stats: Arc<Stats>,
+    pub membership: Arc<Membership>,
+}
+
+const MAX_REBALANCE: Duration = Duration::from_secs(10);
+
+/// What tasks want to know from the consumer group.
+#[derive(Default)]
+pub(crate) struct Membership {
+    /// When the group was asked for the last time and has said that the assignment is still right.
+    confirmed: watch::Sender<Option<Instant>>,
+    check: Arc<Notify>,
+}
+
+impl Membership {
+    /// Waits until the group has confirmed the assignment after that time. Then nobody else has the task, unless it
+    /// does not know better (R-18 in `docs/spec`).
+    async fn confirmed_after(&self, time: Instant) {
+        self.check.notify_one();
+        let mut confirmed = self.confirmed.subscribe();
+        // The sender lives as long as `self`.
+        let _ = confirmed.wait_for(|c| c.is_some_and(|c| c >= time)).await;
+    }
 }
 
 /// Runs a [`Topology`]. Start as many instances as you like, on any machines: they share the work, and
@@ -256,6 +281,7 @@ impl App {
             stats,
             config,
             world,
+            membership: Arc::default(),
         });
         let mut running = Running {
             shared: shared.clone(),
@@ -268,6 +294,7 @@ impl App {
             tasks,
             owned: owned.clone(),
             assigned,
+            membership: shared.membership.clone(),
         };
         let (leave, left) = watch::channel(false);
         let mut group = tokio::spawn(join_group(shared.clone(), assignor, left));
@@ -302,7 +329,9 @@ async fn join_group(
         protocol: "kstreams-1".into(),
         instance_id: shared.config.instance_id.clone(),
         session_timeout: shared.config.session_timeout,
-        rebalance_timeout: shared.config.session_timeout,
+        // Tasks go on during a rebalance, so whoever does not answer in time loses nothing by that.
+        rebalance_timeout: shared.config.session_timeout.min(MAX_REBALANCE),
+        check: shared.membership.check.clone(),
     };
     let client = shared.io_client.clone();
     let run = shared.io.spawn(async move {
@@ -366,6 +395,7 @@ struct TaskAssignor {
     tasks: Vec<TaskId>,
     owned: Arc<Mutex<Vec<TaskId>>>,
     assigned: mpsc::UnboundedSender<Vec<TaskId>>,
+    membership: Arc<Membership>,
 }
 
 impl Assignor for TaskAssignor {
@@ -396,6 +426,10 @@ impl Assignor for TaskAssignor {
             serde_json::from_slice(&a).unwrap_or_default()
         });
         let _ = self.assigned.send(tasks);
+    }
+
+    fn confirmed(&mut self, asked: Instant) {
+        self.membership.confirmed.send_replace(Some(asked));
     }
 }
 
@@ -489,8 +523,10 @@ async fn supervise(
         }
         tracing::warn!("{id}: restarting after: {error:#}");
         shared.stats.restarts.fetch_add(1, Relaxed);
+        // Somebody else may have the task by now, and would be locked out by another start.
+        let confirmed = shared.membership.confirmed_after(Instant::now());
         tokio::select! {
-            () = tokio::time::sleep(RESTART_DELAY) => {}
+            _ = async { tokio::join!(tokio::time::sleep(RESTART_DELAY), confirmed) } => {}
             _ = stop.wait_for(|s| *s) => {}
         }
     }

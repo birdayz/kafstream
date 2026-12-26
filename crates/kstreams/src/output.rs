@@ -10,11 +10,13 @@ use kafka_client::records::{BatchBuilder, HeadersRef};
 use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
-const BATCH_BYTES: usize = 900 << 10;
+pub(crate) const BATCH_BYTES: usize = 900 << 10;
 
 #[derive(Default)]
 pub struct Output {
     sinks: Vec<Sink>,
+    /// Batches of this size are sent before the next checkpoint.
+    batch_bytes: usize,
     /// Batches that are complete, in order.
     full: Vec<(Topic, i32, BatchBuilder)>,
     scratch: BytesMut,
@@ -56,8 +58,14 @@ impl Output {
         };
         Output {
             sinks: sinks.into_iter().map(sink).collect(),
+            batch_bytes: BATCH_BYTES,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn with_batch_bytes(mut self, bytes: usize) -> Self {
+        self.batch_bytes = bytes;
+        self
     }
 
     /// Sends a record to a sink of the sub-topology, by its index.
@@ -82,7 +90,7 @@ impl Output {
         };
         parts[p].push_with(timestamp, key, value, headers);
         self.records += 1;
-        if parts[p].size() >= BATCH_BYTES {
+        if parts[p].size() >= self.batch_bytes {
             self.full
                 .push((topic.clone(), p as i32, std::mem::take(&mut parts[p])));
         }

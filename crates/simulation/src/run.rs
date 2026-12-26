@@ -87,6 +87,10 @@ struct Runner {
     shape: Shape,
     config: Config,
     bug: Option<Bug>,
+    /// What the functions of the user take for a record.
+    slow: Duration,
+    /// Output that is sent before the next checkpoint.
+    batch_bytes: usize,
     /// For new slots.
     slots: AtomicUsize,
 }
@@ -113,7 +117,10 @@ impl Runner {
             host: host.clone(),
             cluster: self.cluster.clone(),
         };
-        let world = World::simulated(Arc::new(wire), self.sim.clock(), seed).with_bug(self.bug);
+        let world = World::simulated(Arc::new(wire), self.sim.clock(), seed)
+            .with_bug(self.bug)
+            .with_slow(self.slow)
+            .with_batch_bytes(self.batch_bytes);
         let storage = Storage {
             sim: self.sim.clone(),
             host: host.clone(),
@@ -301,9 +308,15 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             config,
         )
     };
+    // Sometimes the functions of the user are slow, and a chunk takes longer than a transaction may.
+    let slow = {
+        let mut dice = sim.dice();
+        let most = if dice.u8(..4) == 0 { 300 } else { 0 };
+        Duration::from_millis(dice.u64(0..=most))
+    };
     let about = format!(
         "{shape:?}, {partitions} partitions, {records} records in {seconds:.0} s, {instances} instances, \
-         checkpoints every {:?}",
+         checkpoints every {:?}, {slow:?} per record",
         config.checkpoint_interval
     );
     sim.log(format_args!("{about}"));
@@ -317,6 +330,8 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         shape: shape.clone(),
         config,
         bug: options.bug,
+        slow,
+        batch_bytes: sim.dice().usize(1..2000),
         slots: AtomicUsize::new(instances),
     };
 

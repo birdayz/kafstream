@@ -292,6 +292,7 @@ impl Members {
             instance_id: None,
             session_timeout: Duration::from_secs(6),
             rebalance_timeout: Duration::from_secs(10),
+            check: Arc::default(),
         };
         Members {
             env: env.clone(),

@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 use kafka_client::network::{Network, Tcp};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::Result;
+use crate::output::BATCH_BYTES;
 
 #[derive(Clone)]
 pub struct World {
@@ -17,6 +19,10 @@ pub struct World {
     /// The last seed that was handed out, if this is a simulation.
     seeds: Option<Arc<AtomicU64>>,
     bug: Option<Bug>,
+    /// How long the functions of the user take for each record. Simulated time stands still while code runs.
+    slow: Duration,
+    /// See `Output`.
+    pub(crate) batch_bytes: usize,
 }
 
 /// Bugs that the simulation has to find (V-20).
@@ -32,6 +38,8 @@ pub enum Bug {
     EvictEarly,
     /// State that is not in memory looks as if it did not exist.
     IgnoreMissing,
+    /// A checkpoint has to wait until a whole chunk is processed.
+    WholeChunks,
 }
 
 impl World {
@@ -41,6 +49,8 @@ impl World {
             clock: Arc::new(DefaultSystemClock::new()),
             seeds: None,
             bug: None,
+            slow: Duration::ZERO,
+            batch_bytes: BATCH_BYTES,
         }
     }
 
@@ -52,6 +62,8 @@ impl World {
             clock,
             seeds: Some(Arc::new(AtomicU64::new(seed))),
             bug: None,
+            slow: Duration::ZERO,
+            batch_bytes: BATCH_BYTES,
         }
     }
 
@@ -60,6 +72,28 @@ impl World {
     pub fn with_bug(mut self, bug: Option<Bug>) -> Self {
         self.bug = bug;
         self
+    }
+
+    /// Makes the functions of the user slow.
+    #[cfg(feature = "simulation")]
+    pub fn with_slow(mut self, per_record: Duration) -> Self {
+        self.slow = per_record;
+        self
+    }
+
+    /// Sends output early, so that transactions are open between two checkpoints without a lot of data.
+    #[cfg(feature = "simulation")]
+    pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
+        self.batch_bytes = bytes;
+        self
+    }
+
+    /// Takes the time that the functions of the user need. Nothing outside of simulations.
+    #[inline]
+    pub(crate) async fn work(&self, records: usize) {
+        if !self.slow.is_zero() {
+            tokio::time::sleep(self.slow * records as u32).await;
+        }
     }
 
     /// Never true outside of simulations.

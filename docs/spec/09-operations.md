@@ -11,7 +11,7 @@ No test: the crash tests go through many rebalances, but do not look at this.
 **R-3** (done) An instance that is asked to stop takes a last checkpoint, and brings its databases up to date.
 Checked by `crash.rs::at_random`.
 
-**R-4** (done) An instance that dies is noticed after `session_timeout` (10 s). One that comes back with the
+**R-4** (done) An instance that dies is noticed after `session_timeout` (45 s). One that comes back with the
 same `instance_id` gets its tasks right away.
 No test: the crash tests use it, but do not measure the time.
 
@@ -22,25 +22,27 @@ hangs, is replaced, and wakes up again.
 *Why:* both used to take the ID from each other forever, and their tasks never got anything done. The simulator
 found it (seed 110).
 
-**R-16** (planned) **An instance that loses its membership goes on.** Its tasks only stop when the group gives
-them to somebody else, or when a new owner has locked them out. Until then, it joins again in the background.
+**R-16** (done) **An instance that loses its membership goes on.** Its tasks only stop when the group gives them
+to somebody else, or when a new owner has locked them out. Until then, it joins again in the background. Any
+number of owners do no harm (C-7).
+Checked by `conformance.rs::a_forgotten_member_keeps_its_assignment`,
+`sim.rs::output_is_correct_after_any_faults`.
 
-Today it stops all of its tasks when the coordinator does not know it any more, and starts them again after it
-has joined. That is not needed for correctness, because any number of owners do no harm (C-7).
-
-**R-18** (planned) An instance takes a task over once for each decision of the group that gives it the task. If
-somebody else locks it out after that, it only tries again when the group confirms that the task is still its
-own. Otherwise two instances could take a task from each other forever.
+**R-18** (done) After an error, a task only starts again when the group has confirmed that it is still its own.
+It asks for that right away, with a heartbeat. Otherwise two instances could take a task from each other
+forever.
 
 So after the last decision of the group, there is a limited number of takeovers, and then the right instance has
 the task. Proven by `Ownership.lean::fight_ends`, `Ownership.lean::right_one_wins`,
 `Ownership.lean::never_abandoned`. `Ownership.lean::stubborn_ones_fight_forever` shows what happens without
 asking.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**R-17** (planned) Heartbeats never wait for user code: they have threads of their own (P-4). So slow code does
-not lead to a rebalance. The default `session_timeout` is 45 s, as in Kafka, instead of 10 s. A machine that is
-overloaded for some seconds then keeps its tasks. One that is started again with its `instance_id` gets them
-back at once anyway (R-4).
+**R-17** (done) Heartbeats never wait for user code: they have threads of their own (P-4). So slow code does not
+lead to a rebalance. The default `session_timeout` is 45 s, as in Kafka. A machine that is overloaded for some
+seconds then keeps its tasks. One that is started again with its `instance_id` gets them back at once anyway
+(R-4).
+No test: the simulation has one thread.
 
 **R-15** (planned) If a task has input but has not finished a slice (A-51) for 5 minutes, that is visible in the
 statistics and in the log. It is only started again if the configuration says so, because slow code looks the

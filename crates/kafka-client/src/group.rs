@@ -1,5 +1,6 @@
 //! Consumer group membership (classic protocol) with a custom assignor.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,11 +12,15 @@ use kafka_protocol::messages::{
     GroupId, HeartbeatRequest, JoinGroupRequest, LeaveGroupRequest, SyncGroupRequest,
 };
 use kafka_protocol::protocol::{Request, StrBytes};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 use crate::client::{Client, Coordinator, Lane, request_timeout, str_bytes};
 use crate::error::check;
 use crate::{Error, Result};
+
+/// Between two heartbeats, the same as in the Java client.
+const MAX_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct GroupConfig {
@@ -27,6 +32,8 @@ pub struct GroupConfig {
     pub instance_id: Option<String>,
     pub session_timeout: Duration,
     pub rebalance_timeout: Duration,
+    /// Asks for a heartbeat right now, see [`Assignor::confirmed`].
+    pub check: Arc<Notify>,
 }
 
 pub trait Assignor: Send + 'static {
@@ -34,8 +41,11 @@ pub trait Assignor: Send + 'static {
     fn metadata(&mut self) -> Bytes;
     /// Runs on the leader: (member, metadata) in, (member, assignment) out.
     fn assign(&mut self, members: &[(String, Bytes)]) -> Vec<(String, Bytes)>;
-    /// Called after each rebalance, or with `None` when this member has been removed from the group.
+    /// Called after each rebalance, or with `None` when another member has taken the place of this one. Not when the
+    /// group has forgotten this member: until it has joined again, nobody knows better than the last assignment.
     fn assigned(&mut self, assignment: Option<Bytes>);
+    /// The group has said that the last assignment is still the current one. `asked` is when it was asked.
+    fn confirmed(&mut self, _asked: Instant) {}
 }
 
 /// Stays in the group until `stop` becomes true, then leaves it. Ends with an error if somebody else has joined
@@ -63,10 +73,7 @@ pub async fn run(
                 assignor.assigned(None);
                 return Err(error);
             }
-            Some(ResponseError::UnknownMemberId) => {
-                member_id.clear();
-                assignor.assigned(None);
-            }
+            Some(ResponseError::UnknownMemberId) => member_id.clear(),
             _ => client.forget_coordinator(Coordinator::Group, &config.group),
         }
         tracing::warn!("group {}: rejoining after: {error}", config.group);
@@ -154,23 +161,30 @@ async fn session(
         .with_member_id(joined.member_id.clone())
         .with_group_instance_id(instance_id.clone())
         .with_assignments(assignments);
+    let asked = Instant::now();
     let synced = send(client, config, &req, 3, timeout).await?;
     check("SyncGroup", synced.error_code)?;
     assignor.assigned(Some(synced.assignment));
+    assignor.confirmed(asked);
 
     let req = HeartbeatRequest::default()
         .with_group_id(group)
         .with_generation_id(joined.generation_id)
         .with_member_id(joined.member_id)
         .with_group_instance_id(instance_id);
-    let interval = config.session_timeout / 10;
-    let mut last_ok = tokio::time::Instant::now();
+    let interval = (config.session_timeout / 10).min(MAX_INTERVAL);
+    let mut last_ok = Instant::now();
     loop {
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            () = config.check.notified() => {}
+        }
+        let asked = Instant::now();
         match send(client, config, &req, 3, config.session_timeout / 3).await {
             Ok(resp) => {
                 check("Heartbeat", resp.error_code)?;
-                last_ok = tokio::time::Instant::now();
+                last_ok = Instant::now();
+                assignor.confirmed(asked);
             }
             Err(e @ (Error::Io(_) | Error::Closed | Error::Timeout(_)))
                 if last_ok.elapsed() < config.session_timeout =>

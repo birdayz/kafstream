@@ -71,8 +71,9 @@ the others are in the next one. Each task still commits its own Kafka transactio
 
 *What it costs:* 4 objects per second and instance, about $52 a month at S3 prices, for any number of tasks.
 Without C-8, 32 tasks would cost about $1,900. The number of Kafka transactions also grows by four: with 32
-tasks, 128 per second, each with a marker in every partition it has written to. This has to be measured before
-250 ms becomes the default. WarpStream uses the same 250 ms for the same reason.
+tasks, 128 per second, each with a marker in every partition it has written to. It has been measured: without
+`key_by` 250 ms is fine, with it the transactions are too many (B-9). So this has to be solved before 250 ms
+becomes the default. WarpStream uses the same 250 ms for the same reason.
 
 *Why:* today each task writes an object per checkpoint. 32 tasks at one second cost about $470 a month in
 requests, one object for all about $13. And checkpoints several times per second become affordable.

@@ -294,14 +294,18 @@ the state, or the other data has to come through a topic and a join ([07](07-joi
 **A-50** (planned) `record.id()` is the topic, partition and offset of a record. It is the same whenever the
 record is processed again, so a service can use it to recognize a request that it has seen.
 
-**A-51** (planned) **Slices.** What Kafka returns is processed in slices, and between two of them the task can
-take a checkpoint, stop, or let time move on. The engine measures how long they take and chooses their size,
-such that one takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. However
-slow it is, there is a checkpoint after each slice, and a crash or a transaction that times out never throws the
-task back to the same place forever.
+**A-51** (done) **Slices.** What Kafka returns is processed in slices, and between two of them the task can take
+a checkpoint, or stop. The engine measures how long the functions take and chooses the size, such that a slice
+takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. Waiting for state does
+not count, because it takes the same time for many keys. The first slice of a task has 64 records.
 
-A slice is also what a `BatchProcessor` gets (A-45), and the same measure limits the batches of sinks (O-27).
-There is one unit of work, and a `Processor` for single records is a loop over it.
+A slice will also be what a `BatchProcessor` gets (A-45), and the same measure will limit the batches of sinks
+(O-27). There is one unit of work, and a `Processor` for single records is a loop over it.
+Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`.
+
+*Why:* a chunk can have thousands of records. With code that needs 50 ms for each, there would be minutes
+without a checkpoint, all of that would be done again after a crash, and a transaction can time out meanwhile.
+It would not go on forever, though: the simulation has tried.
 
 *What for collecting over time:* a batch ends with the chunk. Who wants to collect for ten seconds needs state
 for it, an `Index` (A-43) and a tick (T-14).

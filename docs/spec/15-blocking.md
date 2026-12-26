@@ -55,9 +55,22 @@ statistics and in `kstreams show`. `kstreams parked APP` lists them with their e
 
 ## Open transactions
 
-**B-9** (planned) A transaction that is open holds up all readers of the partitions that it has written to, also
-for the records of other tasks. So a checkpoint first writes the state to object storage, and sends its output
-after that. The transaction is then open for some requests to Kafka, and not for a write to S3. Only when more
-output piles up than fits in memory, it is opened earlier.
+**B-9** (open) A transaction that is open holds up all readers of the partitions that it has written to, also
+for the records of other tasks. With `key_by`, each task writes to all partitions of the next topic, so
+everybody waits for everybody.
 
-How much this helps has to be measured.
+Measured with 32 tasks that write to 32 partitions, checkpoints of 250 ms (see
+[BENCHMARKS.md](../../BENCHMARKS.md)): the median until the result is visible is 1.0 to 1.1 s on Kafka and 1.3
+to 3.8 s on Redpanda, and 0.5 s and 0.3 s without transactions. Without `key_by` it is 0.3 s instead of 0.15 s.
+
+*What does not help:* writing the state to S3 before the output is sent, so that the transaction is open for a
+shorter time. It made no difference. What takes long is the commit itself: each one writes a marker to each
+partition, so there are tasks x partitions x checkpoints of them, here more than 4,000 per second.
+
+What could help:
+
+- **One transaction for all tasks of an instance**, together with their common redo object (C-8). With 4
+  instances, that is 8 times fewer markers. But today the transactional ID of a task is what locks out its old
+  owner (C-6), so this needs another way to do that, and a proof.
+- Longer intervals for tasks that write to many partitions, at the cost of latency.
+- Adding up before the topic (A-32), which makes the records fewer, but not the markers.

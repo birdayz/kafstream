@@ -388,6 +388,8 @@ async fn run(brokers: &str, args: Run) -> Result<()> {
     config.cached_entries = args.cached;
     config.preloaded_entries = args.preload;
     config.instance_id = args.instance.clone();
+    // So that the tests that kill instances do not take long.
+    config.session_timeout = Duration::from_secs(10);
     let latency = Latency {
         write: Duration::from_millis(args.write_latency),
         read: Duration::from_millis(args.read_latency),
