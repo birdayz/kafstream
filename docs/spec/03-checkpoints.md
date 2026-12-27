@@ -1,8 +1,8 @@
 # 03 Checkpoints
 
 Everything a task does between two checkpoints becomes visible at once, or not at all: its state, its position
-in the input, its output, its time and its alarms. This is always on. A single output topic will be able to
-leave it, see [17](17-early-results.md).
+in the input, its output, its time and its alarms. This is always on. Readers of an output topic will be able to
+look at results before that, see [17](17-early-results.md).
 
 ## Steps
 
