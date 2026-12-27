@@ -78,7 +78,7 @@ it.
 **R-13** (shelved) A topic that the application writes itself (A-12) can get another number of partitions while
 the application runs. How is in [14](14-repartitioning.md).
 
-**R-14** (planned) **The topic of a `key_by` can get its own number of partitions when it is created:**
+**R-14** (done) **The topic of a `key_by` can get its own number of partitions when it is created:**
 
 ```rust
 orders.key_by("by-customer", |o| o.customer.clone()).partitions(32)
@@ -92,6 +92,11 @@ good.
   its own number. To change it later is shelved (R-13).
 - If the sub-topology has several sources, all need the same number (M-3). If they do not have it, the
   application does not start.
+- It has to come directly after `key_by`, or the application does not start.
+
+Checked by `partitions.rs::the_topic_of_a_key_by_has_its_own_number`,
+`partitions.rs::an_existing_topic_stays_as_it_is`, `partitions.rs::partitions_only_after_key_by`,
+`sim.rs::output_is_correct_after_any_faults`.
 
 *What it costs:* each partition is a task, with a database and a transaction of its own (C-8).
 

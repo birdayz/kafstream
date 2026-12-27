@@ -129,6 +129,8 @@ pub struct Shape {
     pub inputs: usize,
     before: Vec<Step>,
     moves: bool,
+    /// Of the topic for that, if it is another number than that of the input.
+    partitions: Option<u32>,
     after: Vec<Step>,
     ends: Vec<End>,
     external: u8,
@@ -203,6 +205,7 @@ impl Shape {
             inputs: random.usize(1..=2),
             before: steps(random),
             moves: random.bool(),
+            partitions: random.bool().then(|| random.u32(1..6)),
             after: steps(random),
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
             external: random.u8(..8),
@@ -239,6 +242,9 @@ impl Shape {
         s = apply(s, &self.before, sim);
         if self.moves {
             s = s.key_by("moved", |v| format!("m{}", v % 7));
+            if let Some(n) = self.partitions {
+                s = s.partitions(n);
+            }
         }
         s = apply(s, &self.after, sim);
         for (i, end) in self.ends.iter().enumerate() {

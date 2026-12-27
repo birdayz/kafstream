@@ -420,17 +420,24 @@ async fn prepare_topics(
                 sub.name
             );
         }
-        for topic in &sub.sinks {
+        for (topic, wanted) in sub.sinks.iter().zip(&sub.sink_partitions) {
             if partitions.contains_key(topic) {
                 continue;
             }
             let n = match client.partition_count(topic).await? {
-                Some(n) => n,
+                Some(n) => {
+                    if let Some(wanted) = wanted.filter(|w| *w != n) {
+                        tracing::warn!(
+                            "{topic} has {n} partitions, and not {wanted} as in the code. The number only counts when the \
+                             topic is created"
+                        );
+                    }
+                    n
+                }
                 None => {
-                    client
-                        .create_topic(topic, counts[0].1, replication, &[])
-                        .await?;
-                    counts[0].1
+                    let n = wanted.unwrap_or(counts[0].1);
+                    client.create_topic(topic, n, replication, &[]).await?;
+                    n
                 }
             };
             partitions.insert(topic.clone(), n);

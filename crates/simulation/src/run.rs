@@ -445,7 +445,7 @@ impl Runner {
     fn unprocessed(&self, target: i64) -> Result<Vec<String>> {
         let mut all = Vec::new();
         for topic in self.shape.sources() {
-            for p in 0..self.cluster.partitions(INPUTS[0]) {
+            for p in 0..self.cluster.partitions(&topic) {
                 let (committed, end) = self.cluster.progress("app", &topic, p);
                 let Some((at, meta)) = committed else {
                     all.push(format!("{topic}/{p}: no commit"));

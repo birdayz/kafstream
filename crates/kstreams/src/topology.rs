@@ -112,6 +112,7 @@ struct SinkDef {
     source: usize,
     gates: Vec<Arc<Gate>>,
     tail: usize,
+    partitions: Option<i32>,
 }
 
 impl Topology {
@@ -280,8 +281,13 @@ impl Topology {
             source: flow.source(),
             gates: flow.gates.clone(),
             tail: K::TAIL,
+            partitions: None,
         });
         b.sinks.len() - 1
+    }
+
+    pub(crate) fn sink_partitions(&self, sink: usize, partitions: i32) {
+        self.build.borrow_mut().sinks[sink].partitions = Some(partitions);
     }
 
     pub(crate) fn store<K: Key, V: Value>(
@@ -573,7 +579,12 @@ impl Build {
             sent_behind: gates,
         };
         let parts = Arc::new(parts);
+        let of = |topic: &String| {
+            let mut all = self.sinks.iter().filter(|s| s.topic == *topic);
+            all.find_map(|s| s.partitions)
+        };
         SubTopology {
+            sink_partitions: sinks.iter().map(of).collect(),
             // Not the first one in the code, so that moving code around does not change the name.
             name: (sources.iter().map(|s| self.sources[*s].name.clone()).min())
                 .expect("at least the first one"),
@@ -759,6 +770,8 @@ pub struct SubTopology {
     pub sinks: Vec<String>,
     /// See `Key::TAIL`, for each of them.
     pub tails: Vec<usize>,
+    /// How many partitions they get if they are created, if not as many as the sources.
+    pub sink_partitions: Vec<Option<i32>>,
     pub stores: Vec<StoreInfo>,
     pub processor: NewProcessor,
 }
@@ -776,6 +789,7 @@ mod tests {
             same_keys: false,
             source_tails: vec![0; sources.len()],
             tails: vec![0; sinks.len()],
+            sink_partitions: vec![None; sinks.len()],
             sinks: names(sinks),
             stores: Vec::new(),
             processor: Arc::new(|_| unreachable!("only testing the topology")),

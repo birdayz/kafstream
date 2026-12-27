@@ -108,6 +108,8 @@ pub struct Stream<'t, K, V> {
     pub(crate) flow: Flow,
     upstream: RefCell<Upstream<'t, V>>,
     pub(crate) direct: bool,
+    /// The topic that `key_by` writes, right after it.
+    moved: Option<usize>,
     end: Option<End<'t>>,
     key: PhantomData<fn() -> K>,
 }
@@ -182,6 +184,7 @@ impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
             flow: self.flow.clone(),
             upstream: RefCell::new(Upstream::Many(tee)),
             direct: false,
+            moved: None,
             end: Some(End::new(self.topology, Location::caller(), None)),
             key: PhantomData,
         }
@@ -210,6 +213,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             flow,
             upstream: RefCell::new(Upstream::One(Box::new(attach))),
             direct: false,
+            moved: None,
             end,
             key: PhantomData,
         }
@@ -505,7 +509,41 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             cx.send_to(sink, &key(&item.value), item);
             Ok(())
         }));
-        topology.read(source)
+        let mut stream = topology.read(source);
+        stream.moved = Some(sink);
+        stream
+    }
+
+    /// Directly after [`key_by`](Self::key_by): how many partitions its topic gets when it is created. Without it, as many
+    /// as the topic that the records come from.
+    ///
+    /// Each partition is a task, so this says how many can work at the same time. The number cannot be changed later: if
+    /// the topic already has another one, that stays, and there is a warning.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology};
+    /// # const VISITS: Topic<String, String> = Topic::new("visits");
+    /// # const COUNTS: Topic<String, u64> = Topic::new("counts");
+    /// # let t = Topology::new("app");
+    /// t.stream(VISITS)
+    ///     .key_by("by-page", |page| page.clone())
+    ///     .partitions(32)
+    ///     .count("visits-per-page")
+    ///     .to(COUNTS);
+    /// ```
+    #[track_caller]
+    pub fn partitions(self, partitions: u32) -> Self {
+        let at = Location::caller();
+        match (self.moved, i32::try_from(partitions)) {
+            (None, _) => self.topology.problem(format!(
+                "partitions at {at} has to come directly after `key_by`"
+            )),
+            (_, Err(_) | Ok(0)) => (self.topology).problem(format!(
+                "partitions at {at}: a topic cannot have {partitions} partitions"
+            )),
+            (Some(sink), Ok(n)) => self.topology.sink_partitions(sink, n),
+        }
+        self
     }
 
     /// Writes the records to a topic. If it does not exist yet, it is created when the application starts.
