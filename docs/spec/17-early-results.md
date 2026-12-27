@@ -52,8 +52,10 @@ after a crash, an error or a move of a task:
 In the end, the last value of each key is right, because the same input is processed again, and an old owner
 cannot write any more. The exception is a new version of the application that does not write that key at all.
 
-**O-47** (planned) The application does not start if `early()` comes together with `every(..)` (A-31), which
-asks for the opposite, or behind `closed()`. People expect one final result from that, which never changes.
+**O-47** (planned) **The reader decides what it wants to see**, with its isolation level. So we do not forbid
+`early()` anywhere because of what a result means, also not behind `closed()`: whoever reads committed records
+gets one final result, and whoever does not has chosen that. The application only refuses to start if `early()`
+comes together with `every(..)` (A-31), which asks for the opposite.
 
 **O-48** (planned) With `on_error: Retry` (A-20), a task that fails goes back to its checkpoint again and again,
 and sends the early records before the error each time. Each try ends with an abort. The pause between two tries
