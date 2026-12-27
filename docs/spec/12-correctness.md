@@ -50,7 +50,7 @@ proof.
 | Join of streams | J-9 to J-11 | Every pair once, none is lost by forgetting; a record without a partner is sent once, and only when none can come | done |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | done |
-| Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
+| Aborted transactions | K-2 | Exactly the committed records are returned | done |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-3, W-5 to W-10, W-15 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time; it does not matter when the work is done; steps behind `closed()` never get a result too late; the order of records does not change sessions | done |
 | Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | done |
@@ -73,7 +73,7 @@ proof.
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
 | Producer retries | K-8 | No record twice, none out of order | missing |
-| Encoding of keys | A-6 | Different keys have different encodings, in the same order | missing |
+| Encoding of keys | A-6 | Different keys have different encodings, in the same order | done |
 
 ### Assumptions
 
@@ -86,6 +86,7 @@ proof.
 | V-A5 | Object storage | What was written can be read right away. "Create if it does not exist" has one winner. So has "replace if the content is still the same"; whether it was something else in between cannot be told |
 | V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
 | V-A7 | Exactly-once sink | A write changes rows and progress together only if the expected progress matches; a later position request sees a committed write. Checked for Postgres by `postgres.rs::append_upsert_and_progress_are_atomic`. |
+| V-A9 | Kafka | A fetch lists the aborted transactions that overlap with what it returns, with their first offset, and none that ended before. Checked by `conformance.rs::transactions`. |
 | V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction. Checked by `conformance.rs::pending_offsets_are_not_visible`. |
 
 ## Deterministic simulation

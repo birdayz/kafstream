@@ -437,10 +437,10 @@ impl Task {
         }
         let records = (records.iter().flat_map(Clone::clone))
             .skip(skip)
-            .take(count)
-            .map(|r| r.map(|r| (source, r)));
+            .take(count);
         self.output.slice = self.clock.slice(source, wall);
-        let waited = self.run_slice::<false>(records, wall).await?;
+        let of = move |r| (source, r);
+        let waited = self.run_slice::<_, false>(records, of, wall).await?;
         self.clock.finish(source, self.output.slice);
         self.buffers = buffers;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
@@ -525,7 +525,7 @@ impl Task {
             })
             .collect();
         let records = slice.iter().map(|r| Ok(*r));
-        let waited = self.run_slice::<true>(records, wall).await?;
+        let waited = self.run_slice::<_, true>(records, |r| r, wall).await?;
         let count = slice.len();
         drop(slice);
         self.buffers = buffers;
@@ -562,9 +562,10 @@ impl Task {
     }
 
     /// Processes records that are prefetched. Returns how long it has waited.
-    async fn run_slice<'a, const MERGED: bool>(
+    async fn run_slice<'a, R, const MERGED: bool>(
         &mut self,
-        records: impl Iterator<Item = kafka_client::Result<(usize, RawRecord<'a>)>> + Clone,
+        records: impl Iterator<Item = kafka_client::Result<R>> + Clone,
+        of: impl Fn(R) -> (usize, RawRecord<'a>) + Copy,
         wall: i64,
     ) -> Result<Duration> {
         // Waiting for the state says nothing about how much work a record is.
@@ -590,7 +591,7 @@ impl Task {
             // Most of what is missing can be loaded at once.
             let (slice, clock) = (self.output.slice, self.clock.clone());
             for r in records.clone() {
-                let (source, r) = r?;
+                let (source, r) = of(r?);
                 if MERGED {
                     self.output.slice = self.clock.slice(source, wall);
                 }
@@ -607,9 +608,10 @@ impl Task {
             waited += before.elapsed();
         }
         waited += if self.processor.has_ticks() {
-            self.records::<true, MERGED>(records, careful, wall).await?
+            self.records::<_, true, MERGED>(records, of, careful, wall)
+                .await?
         } else {
-            self.records::<false, MERGED>(records, careful, wall)
+            self.records::<_, false, MERGED>(records, of, careful, wall)
                 .await?
         };
         if !self.cx.world.has(Bug::OpenCalls) {
@@ -790,15 +792,16 @@ impl Task {
     }
 
     /// Select once per slice. The usual loop does not check schedules or decode twice.
-    async fn records<'a, const TICKS: bool, const MERGED: bool>(
+    async fn records<'a, R, const TICKS: bool, const MERGED: bool>(
         &mut self,
-        records: impl Iterator<Item = kafka_client::Result<(usize, RawRecord<'a>)>>,
+        records: impl Iterator<Item = kafka_client::Result<R>>,
+        of: impl Fn(R) -> (usize, RawRecord<'a>),
         careful: bool,
         wall: i64,
     ) -> Result<Duration> {
         let mut waited = Duration::ZERO;
         for r in records {
-            let (source, r) = r?;
+            let (source, r) = of(r?);
             if MERGED {
                 self.output.slice = self.clock.slice(source, wall);
             }

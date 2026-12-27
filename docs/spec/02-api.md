@@ -55,8 +55,9 @@ Checked by `key.rs::composite_keys_keep_their_order`,
 field.
 Checked by `key.rs::single_keys_are_like_those_of_the_java_client`.
 
-**A-6** (unproven) Keys with several parts sort like their parts, one after the other. Strings end with `00 01`,
-with `00` escaped as `00 FF`; negative numbers come first.
+**A-6** (done) Keys with several parts sort like their parts, one after the other. Strings end with `00 01`,
+with `00` escaped as `00 FF`; negative numbers come first. Proven by `Keys.lean::strings`,
+`Keys.lean::signed_numbers`, `Keys.lean::pairs`, `Keys.lean::different`.
 Checked by `key.rs::composite_keys_keep_their_order`.
 
 *Why:* so a scan by prefix finds everything of a customer, and windows can be stored by time.

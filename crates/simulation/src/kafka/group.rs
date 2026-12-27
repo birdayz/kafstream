@@ -198,6 +198,13 @@ impl Cluster {
                 return refused(E::NotCoordinator, &id);
             }
             let group = state.group(&name);
+            if req.session_timeout_ms < 1000 {
+                return refused(E::InvalidSessionTimeout, &id);
+            }
+            let same = |m: &Member| req.protocols.iter().any(|p| p.name == m.protocol);
+            if !group.members.values().all(same) {
+                return refused(E::InconsistentGroupProtocol, &id);
+            }
             let mut quiet = None;
             if id.is_empty() {
                 group.next_member += 1;

@@ -144,6 +144,14 @@ For systems that only take items (`LooseSink.lean`):
 | `same_id_same_item` | An ID always stands for the same item, so ignoring known ones gives each item once |
 | `last_value_wins` | A database that compares versions ends up with the last value of each key |
 
+For the encoding of keys (`Keys.lean`) and for the client (`Aborted.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `strings`, `signed_numbers`, `pairs` | Each kind of part keeps its order in bytes, and so do several parts (A-6) |
+| `different` | Different keys have different encodings, and none is the beginning of another one |
+| `exactly_the_committed` | A record is left out exactly if its transaction was aborted, wherever a fetch begins (K-2) |
+
 For the order of several sources (`Merge.lean`):
 
 | Theorem | Meaning |

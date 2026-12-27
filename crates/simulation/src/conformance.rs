@@ -17,6 +17,7 @@ use kafka_client::{Client, Result};
 use kafka_protocol::error::ResponseError;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 /// A cluster, simulated or real.
 #[derive(Clone)]
@@ -50,6 +51,7 @@ pub async fn all(env: Env) {
     forgotten_transactions_time_out(&env).await;
     membership(&env).await;
     static_members_come_back_without_a_rebalance(&env).await;
+    a_group_can_refuse_a_member(&env).await;
 }
 
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {
@@ -442,12 +444,34 @@ async fn membership(env: &Env) {
     m.wait_for(&["a of 2", "b of 2"]).await;
     stop_b.send(true).unwrap();
     b.await.unwrap().unwrap();
+    // It has said goodbye, so nobody has to wait until its session is over.
+    let gone = Instant::now();
     m.wait_for(&["a of 1"]).await;
+    assert!(gone.elapsed() < Duration::from_secs(5));
     // This one does not say goodbye.
     let (_stop, c) = m.join("c", None);
     m.wait_for(&["a of 2", "c of 2"]).await;
     c.abort();
     m.wait_for(&["a of 1"]).await;
+}
+
+/// Asking again would not help, so this is an error.
+async fn a_group_can_refuse_a_member(env: &Env) {
+    let mut m = Members::new(env).await;
+    let _a = m.join("a", None);
+    m.wait_for(&["a of 1"]).await;
+    m.config.protocol = "others".into();
+    let (_stop, b) = m.join("b", None);
+    let ended = tokio::time::timeout(Duration::from_secs(10), b).await;
+    let e = ended.expect("does not try again").unwrap().unwrap_err();
+    assert_eq!(e.code(), Some(ResponseError::InconsistentGroupProtocol));
+
+    let mut m = Members::new(env).await;
+    m.config.session_timeout = Duration::from_millis(1);
+    let (_stop, c) = m.join("c", None);
+    let ended = tokio::time::timeout(Duration::from_secs(10), c).await;
+    let e = ended.expect("does not try again").unwrap().unwrap_err();
+    assert_eq!(e.code(), Some(ResponseError::InvalidSessionTimeout));
 }
 
 async fn static_members_come_back_without_a_rebalance(env: &Env) {

@@ -8,6 +8,8 @@ import KStreams.Windows
 import KStreams.Merge
 import KStreams.Later
 import KStreams.LooseSink
+import KStreams.Keys
+import KStreams.Aborted
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
@@ -218,5 +220,17 @@ namespace KStreams
 #guard_msgs in #print axioms LooseSink.same_id_same_item
 /-- info: 'KStreams.LooseSink.last_value_wins' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms LooseSink.last_value_wins
+/-- info: 'KStreams.Keys.strings' does not depend on any axioms -/
+#guard_msgs in #print axioms Keys.strings
+/-- info: 'KStreams.Keys.signed_numbers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Keys.signed_numbers
+/-- info: 'KStreams.Keys.pairs' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Keys.pairs
+/-- info: 'KStreams.Keys.same_order' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Keys.same_order
+/-- info: 'KStreams.Keys.different' does not depend on any axioms -/
+#guard_msgs in #print axioms Keys.different
+/-- info: 'KStreams.Aborted.exactly_the_committed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Aborted.exactly_the_committed
 
 end KStreams

@@ -8,7 +8,8 @@ Checked by `records.rs::kafka_protocol_reads_our_batches`.
 
 *Why:* 12 ns per record instead of about 80 ns.
 
-**K-2** (unproven) Records of aborted transactions are not returned.
+**K-2** (done) Records of aborted transactions are not returned. Proven by
+`Aborted.lean::exactly_the_committed`.
 Checked by `records.rs::aborted_transactions_are_hidden`.
 
 **K-3** (done) Data that is malformed or corrupted is an error, never a panic.
@@ -23,6 +24,14 @@ Checked by `assign.rs::more_instances_than_tasks`.
 
 *Why:* it works with every broker, and a rebalance does not stop our tasks (R-2). That is the main thing that
 the newer protocols are better at.
+
+**K-15** (done) If the group will never take a member, the application ends with the error: another protocol in
+the same group, a session timeout that the broker does not allow, no permission, or a group that is full.
+Everything else is tried again. A member that stops says goodbye, so that the others do not wait until its
+session is over.
+Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
+
+*Why:* these were tried again forever, and only the log said so.
 
 **K-14** (done) A connection is opened by a task of its own, and not by the one who needs it. So it does not
 matter if somebody asks for a connection and then does something else for a while.

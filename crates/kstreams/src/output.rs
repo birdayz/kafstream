@@ -119,14 +119,8 @@ impl Output {
         value: Option<&[u8]>,
         headers: HeadersRef<'_>,
     ) {
-        if self.held.on {
-            let to = Target::Topic(sink);
-            self.held
-                .push(self.keep, to, timestamp, key, value, headers);
-            return;
-        }
-        if let Some(was) = self.keep {
-            self.replace(Target::Topic(sink), timestamp, key, value, was);
+        if self.held.on || self.keep.is_some() {
+            self.send_later(sink, timestamp, key, value, headers);
             return;
         }
         let Sink { topic, parts, tail } = &mut self.sinks[sink];
@@ -143,6 +137,22 @@ impl Output {
         if parts[p].size() >= self.batch_bytes {
             self.full
                 .push((topic.clone(), p as i32, std::mem::take(&mut parts[p])));
+        }
+    }
+
+    #[cold]
+    fn send_later(
+        &mut self,
+        sink: usize,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
+        let to = Target::Topic(sink);
+        match self.keep {
+            Some(was) if !self.held.on => self.replace(to, timestamp, key, value, was),
+            keep => self.held.push(keep, to, timestamp, key, value, headers),
         }
     }
 

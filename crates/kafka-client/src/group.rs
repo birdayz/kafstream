@@ -48,8 +48,22 @@ pub trait Assignor: Send + 'static {
     fn confirmed(&mut self, _asked: Instant) {}
 }
 
+/// What does not get better by asking again: the configuration has to change, or that of somebody else.
+fn is_final(e: ResponseError) -> bool {
+    matches!(
+        e,
+        ResponseError::InconsistentGroupProtocol
+            | ResponseError::InvalidGroupId
+            | ResponseError::InvalidSessionTimeout
+            | ResponseError::GroupAuthorizationFailed
+            | ResponseError::GroupMaxSizeReached
+            | ResponseError::UnsupportedVersion
+    )
+}
+
 /// Stays in the group until `stop` becomes true, then leaves it. Ends with an error if somebody else has joined
-/// with the same [`GroupConfig::instance_id`]: taking it back would go on forever.
+/// with the same [`GroupConfig::instance_id`]: taking it back would go on forever. Also if the group will never take
+/// this member.
 pub async fn run(
     client: Client,
     config: GroupConfig,
@@ -73,6 +87,7 @@ pub async fn run(
                 assignor.assigned(None);
                 return Err(error);
             }
+            Some(e) if is_final(e) => return Err(error),
             Some(ResponseError::UnknownMemberId) => member_id.clear(),
             _ => client.forget_coordinator(Coordinator::Group, &config.group),
         }
@@ -89,11 +104,36 @@ pub async fn run(
             .with_members(vec![
                 MemberIdentity::default().with_member_id(str_bytes(&member_id)),
             ]);
-        if let Err(e) = send(&client, &config, &req, 3, Duration::from_secs(5)).await {
-            tracing::debug!("leaving group {} failed: {e}", config.group);
+        if let Err(e) = leave(&client, &config, &req).await {
+            tracing::warn!(
+                "leaving group {} failed, so others only notice it after {:?}: {e}",
+                config.group,
+                config.session_timeout
+            );
         }
     }
     Ok(())
+}
+
+async fn leave(client: &Client, config: &GroupConfig, req: &LeaveGroupRequest) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        let sent = send(client, config, req, 3, Duration::from_secs(5)).await;
+        let result = sent.and_then(|resp| {
+            check("LeaveGroup", resp.error_code)?;
+            let mut members = resp.members.iter();
+            members.try_for_each(|m| check("LeaveGroup", m.error_code))
+        });
+        tries += 1;
+        match result {
+            // It is gone already.
+            Err(e) if e.code() == Some(ResponseError::UnknownMemberId) => return Ok(()),
+            Err(e) if tries < 3 && e.is_retriable() => {
+                client.forget_coordinator(Coordinator::Group, &config.group);
+            }
+            result => return result,
+        }
+    }
 }
 
 async fn send<R: Request>(
