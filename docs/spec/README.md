@@ -41,7 +41,8 @@ To do, in this order:
 3. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
    average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to A-30). Then joins (J-\*).
 
-After that: sinks that write at least once (O-24), and one redo object per instance (C-8).
+After that: sinks that write at least once (O-24), one redo object per instance (C-8), and the number of
+partitions for the topic of a `key_by` (R-14).
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),

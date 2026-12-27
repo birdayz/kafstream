@@ -78,9 +78,22 @@ it.
 **R-13** (shelved) A topic that the application writes itself (A-12) can get another number of partitions while
 the application runs. How is in [14](14-repartitioning.md).
 
-**R-14** (open) How many partitions such a topic has at first. Today as many as its source, so a small input
-topic limits the number of tasks for good. More would be better, once a task does not cost requests of its own
-(C-8).
+**R-14** (planned) **The topic of a `key_by` can get its own number of partitions when it is created:**
+
+```rust
+orders.key_by("by-customer", |o| o.customer.clone()).partitions(32)
+```
+
+Without it, the topic has as many as its source. So a small input topic would limit the number of tasks for
+good.
+
+- The number only counts when the topic is created. If the topic already has another one, it stays, and a
+  warning names both numbers. *Why no error:* during an update, two versions of the code run, and each may have
+  its own number. To change it later is shelved (R-13).
+- If the sub-topology has several sources, all need the same number (M-3). If they do not have it, the
+  application does not start.
+
+*What it costs:* each partition is a task, with a database and a transaction of its own (C-8).
 
 ## Command line
 
