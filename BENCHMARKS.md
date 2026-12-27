@@ -68,8 +68,8 @@ during a month at S3 Standard prices, extrapolated from about a minute.
 | 1 s | 0.6 s | 1.4 s | about $470 |
 | 10 s | 5.1 s | 10.7 s | about $100 |
 
-Each task writes one object per checkpoint. See rule C-8 in the [specification](docs/spec/03-checkpoints.md) for how to get rid
-of that.
+Each task writes one object per checkpoint. A [draft](docs/spec/16-shared-redo.md) has a way to get rid of that, and why we do
+not do it for now.
 
 ## The price of exactly-once
 

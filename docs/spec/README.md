@@ -9,9 +9,9 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [02 API](02-api.md) | What users write: streams, tables, types, errors, tests | building |
 | [03 Checkpoints](03-checkpoints.md) | Transactions over state, input and output; takeover | done |
 | [04 State](04-state.md) | Stores, memory, changes between versions, reading from outside | partly |
-| [05 Time](05-time.md) | Event time, idle inputs, ticks, alarms | event time and ticks done, source order planned, alarms shelved |
-| [06 Windows](06-windows.md) | Tumbling, hopping, session and calendar windows | planned |
-| [07 Joins](07-joins.md) | Stream and table joins | planned |
+| [05 Time](05-time.md) | Event time, idle inputs, ticks, alarms | done, alarms shelved |
+| [06 Windows](06-windows.md) | Tumbling, hopping, session and calendar windows, tables in groups | done |
+| [07 Joins](07-joins.md) | Stream and table joins | done |
 | [08 Outputs](08-outputs.md) | Topics, Iceberg tables, other systems | partly |
 | [09 Operations](09-operations.md) | Starting, scaling, the command line, the agent skill | partly |
 | [10 Performance](10-performance.md) | Budgets, how we measure, what comes next | partly |
@@ -19,6 +19,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [13 Simulation](13-simulation.md) | The simulated world: Kafka, storage, faults | building |
 | [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | shelved, proven |
 | [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | shelved, proven |
+| [16 Shared redo objects](16-shared-redo.md) | One object per checkpoint for all tasks of an instance | shelved, a draft |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities
@@ -30,16 +31,20 @@ built. If the code does something else than a rule says, one of them is wrong an
 ## Order of work
 
 Done: the application refuses to start if a source has another number of partitions than before (R-5), the time
-of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), own aggregations (A-28 to A-30), joins (J-\*), sending
-less often (A-31), sinks that write at least once (O-24), and the number of partitions of a `key_by` (R-14).
+of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), own aggregations (A-28 to A-30),
+joins (J-\*), sending less often (A-31), sinks that write at least once (O-24), and the number of partitions of
+a `key_by` (R-14).
 
-To do: one redo object per instance (C-8).
+Nothing big is next. What is planned is in the documents.
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),
 the types that keep state movable for that (A-42 to A-44), alarms per key (T-9 to T-12), and batches and lookups
 (A-45 to A-50). *Why:* most applications do without, and it makes everything else harder to build. Until
 somebody needs it, a partition is the unit, as in Kafka Streams.
+
+Also shelved is one redo object for all tasks of an instance ([16](16-shared-redo.md)). *Why:* it saves
+requests, but ties tasks together that are independent today.
 
 ## Rules
 

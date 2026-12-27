@@ -98,7 +98,8 @@ Checked by `partitions.rs::the_topic_of_a_key_by_has_its_own_number`,
 `partitions.rs::an_existing_topic_stays_as_it_is`, `partitions.rs::partitions_only_after_key_by`,
 `sim.rs::output_is_correct_after_any_faults`.
 
-*What it costs:* each partition is a task, with a database and a transaction of its own (C-8).
+*What it costs:* each partition is a task, with a database and a transaction of its own, and an object per
+checkpoint ([03](03-checkpoints.md)).
 
 ## Command line
 

@@ -48,32 +48,6 @@ Checked by `Task.lean::way_forward`.
 drop committed state. `Task.lean::other_order_loses_state` is the proof,
 `protocol.rs::taking_the_producer_first_loses_state` shows it with the real database.
 
-## One redo object per instance
-
-**C-8** (planned) All tasks of an instance write their redo records into one object per checkpoint interval. The
-offset metadata of a task names the object and the range in it.
-
-**C-9** (planned) An object is deleted when all tasks in it have applied its changes durably. A task may have
-moved in the meantime, so what counts is what its database says, not what the instance remembers that wrote the
-object.
-
-**C-10** (planned) Rules C-1 to C-7 hold as before. SlateDB does not protect these objects against an old owner,
-and does not have to: an object counts only if a committed offset names it, and C-6 takes the right to commit
-away from the old owner. The Lean model gets this variant before the code does.
-
-**C-11** (planned) With one object per instance, the default interval is **250 ms**. An object is written when
-the interval is over or enough changes have piled up, whichever comes first, and none if nothing has changed.
-While one is being written, the next one collects. So under load, or when the storage is slow, objects get
-bigger and not more frequent.
-
-**C-12** (planned) A task never waits for another one. The object has the changes of all tasks that are ready,
-the others are in the next one. Each task still commits its own Kafka transaction once the object is durable.
-
-*What it costs:* 4 objects per second and instance, about $52 a month at S3 prices, for any number of tasks.
-Without C-8, 32 tasks would cost about $1,900. The number of Kafka transactions also grows by four: with 32
-tasks, 128 per second, each with a marker in every partition it has written to. It has been measured: without
-`key_by` 250 ms is fine, with it the transactions are too many (B-9). So this has to be solved before 250 ms
-becomes the default. WarpStream uses the same 250 ms for the same reason.
-
-*Why:* today each task writes an object per checkpoint. 32 tasks at one second cost about $470 a month in
-requests, one object for all about $13. And checkpoints several times per second become affordable.
+*What it costs:* S3 charges per request, and each task writes an object per checkpoint. 32 tasks at one second
+cost about $470 a month. Fewer partitions or a longer interval cost less. [16](16-shared-redo.md) is a draft for
+one object for all tasks of an instance.

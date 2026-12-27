@@ -76,10 +76,8 @@ is about to become free.
 
 ## Next, by expected effect
 
-1. **One redo object per instance** (C-8): S3 requests from about $470 to $13 a month for 32 tasks, and
-   checkpoints of 100 ms at a reasonable price.
-2. **Processing during preload** (S-5): a task with a large state starts in seconds instead of half a minute.
-3. **Updates without the old value** (S-19), so keys that are not in memory do not have to be read. Our
+1. **Processing during preload** (S-5): a task with a large state starts in seconds instead of half a minute.
+2. **Updates without the old value** (S-19), so keys that are not in memory do not have to be read. Our
    benchmark with random keys spent 200 s on that.
-4. **Batches of columns.** Decoding only the fields that a topology uses, for whole batches. This needs an idea
+3. **Batches of columns.** Decoding only the fields that a topology uses, for whole batches. This needs an idea
    of how it fits the API, where functions get whole values.
