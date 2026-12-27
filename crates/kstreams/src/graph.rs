@@ -76,6 +76,23 @@ pub(crate) fn root<V: Value>(topic: Arc<str>, extract: bool, next: Consumer<V>) 
     })
 }
 
+/// The same for a table, where a record without a value deletes the key.
+pub(crate) fn table_root<V: Value>(topic: Arc<str>, next: Consumer<Option<V>>) -> Root {
+    Arc::new(move |cx, r| {
+        let value = r.value.map(V::read).transpose();
+        let value = value.with_context(|| format!("cannot read a record of {topic}"))?;
+        cx.timestamp_by(|| r.timestamp);
+        let item = Item {
+            key: r.key,
+            value,
+            raw: None,
+            timestamp: r.timestamp,
+            headers: r.headers,
+        };
+        next(cx, item)
+    })
+}
+
 /// Passes values on to several consumers, which are known when the topology is complete.
 pub(crate) struct Tee<V> {
     new: Mutex<Vec<Consumer<V>>>,
@@ -230,6 +247,18 @@ impl Cx<'_> {
         (store, slot)
     }
 
+    /// The value of the current key in that store, without changing it.
+    pub fn peek<S: Value>(&self, store: usize) -> Option<&S> {
+        let s = &self.stores[self.parts.store_at[store]];
+        let store: &Cache<S> = (&*s.store as &dyn Any)
+            .downcast_ref()
+            .expect("the topology knows the type");
+        store.value(match self.at.checked_sub(FRAMES) {
+            None => s.slots[self.at],
+            Some(frame) => s.frames[frame],
+        })
+    }
+
     /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that
     /// key. If it is not in memory, this is an error like for a `Map`, and everything is done again.
     pub fn with_key<T>(
@@ -270,14 +299,29 @@ impl Cx<'_> {
         to.send(self.parts, self.output, key, value, at);
     }
 
-    /// The record came too late. It counts, and goes to the dead letters if there are any.
-    pub fn late(&mut self) -> Result<()> {
+    /// For a table without a store, where the next checkpoint could not find out what has changed. `was` tells whether
+    /// the key had a value before.
+    pub fn keep_newest<O>(
+        &mut self,
+        to: &Outputs<O>,
+        key: &[u8],
+        value: Option<&O>,
+        was: bool,
+        at: i64,
+    ) {
+        self.output.newest(Some(was));
+        self.send_output(to, key, value, at);
+        self.output.newest(None);
+    }
+
+    /// The record came too late for this store. It counts, and goes to the dead letters if there are any.
+    pub fn late(&mut self, store: &str) {
         self.output.late += 1;
-        if let (Policy::DeadLetters(_), Some((source, r))) = (&self.parts.on_error, self.record) {
-            let why = anyhow::anyhow!("late");
-            (self.parts).failed(self.partition, source, r, why, self.output)?;
+        if let (Policy::DeadLetters(sink), Some((source, r))) = (&self.parts.on_error, self.record)
+        {
+            let more = [("kstreams.store", store)];
+            (self.parts).dead_letter(*sink, self.partition, source, r, "late", &more, self.output);
         }
-        Ok(())
     }
 
     /// It came after the result of its window was sent.
@@ -378,6 +422,8 @@ pub(crate) struct SourcePart {
     pub times: Vec<ReadTime>,
     /// The time is in the value.
     pub extracts_time: bool,
+    /// Records without a value mean something.
+    pub table: bool,
     /// Stores that need the state of each key that comes from here.
     pub stores: Vec<usize>,
 }
@@ -544,16 +590,34 @@ impl Parts {
             Policy::Fail => return Err(e.context(at)),
             Policy::Skip => tracing::warn!("skipped a record of {at}: {e:#}"),
             Policy::DeadLetters(sink) => {
-                let mut headers: crate::Headers = r.headers.into();
-                headers.insert("kstreams.error", format!("{e:#}"));
-                headers.insert("kstreams.topic", topic);
-                headers.insert("kstreams.partition", partition.to_string());
-                headers.insert("kstreams.offset", r.offset.to_string());
-                output.send(sink, r.timestamp, r.key, r.value, headers.as_ref());
+                let why = format!("{e:#}");
+                self.dead_letter(sink, partition, source, r, &why, &[], output);
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dead_letter(
+        &self,
+        sink: usize,
+        partition: i32,
+        source: usize,
+        r: &RawRecord<'_>,
+        why: &str,
+        more: &[(&str, &str)],
+        output: &mut Output,
+    ) {
+        let mut headers: crate::Headers = r.headers.into();
+        headers.insert("kstreams.error", why);
+        headers.insert("kstreams.topic", &self.sources[source].topic);
+        headers.insert("kstreams.partition", partition.to_string());
+        headers.insert("kstreams.offset", r.offset.to_string());
+        for (name, value) in more {
+            headers.insert(name, value);
+        }
+        output.send(sink, r.timestamp, r.key, r.value, headers.as_ref());
     }
 }
 
@@ -735,7 +799,9 @@ impl TaskProcessor for Graph {
             }
         }
         // Decode before running any user step; errors still go through the ordinary source policy.
-        if let Some(raw) = record.value {
+        if record.value.is_none() && from.table {
+            output.slice.record(record.timestamp);
+        } else if let Some(raw) = record.value {
             self.extracted = self.parts.sources[source]
                 .times
                 .iter()
@@ -908,6 +974,7 @@ impl TaskProcessor for Graph {
                 flush(&self.parts, &mut *s.store, output, self.timestamp);
             }
         }
+        output.send_newest();
         Ok(())
     }
 }

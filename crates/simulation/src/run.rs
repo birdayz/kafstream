@@ -18,18 +18,19 @@ use tokio::time::Instant;
 use crate::app::{Destination, INPUTS, Shape};
 use crate::host::Health;
 use crate::iceberg::{ENDPOINTS, Lake};
+use crate::joins;
 use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::Storage;
 use crate::sink::{SimSink, Sinks};
-use crate::windows::Windows;
 use crate::{Cluster, Host, Sim};
 pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 13] = [
+pub const BUGS: [Bug; 14] = [
+    Bug::ForgetPairs,
     Bug::CloseLate,
     Bug::IgnoreGates,
     Bug::DeleteEarly,
@@ -224,7 +225,7 @@ impl Runner {
         let world = World::simulated(Arc::new(wire), self.sim.clock(), seed)
             .with_time_observer(Arc::new(move |t, p, pos, time| {
                 // Also check empty partitions, where there is no next record to compare with.
-                let upper = if INPUTS.contains(&t) {
+                let upper = if INPUTS.contains(&t) || joins::TOPICS.contains(&t) {
                     sim.now_ms() - delay
                 } else {
                     (0..cluster.partitions(INPUTS[0]))
@@ -515,6 +516,11 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     for topic in &INPUTS[..shape.inputs] {
         cluster.create_topic(topic, partitions);
     }
+    if shape.joins.is_some() {
+        for topic in joins::TOPICS {
+            cluster.create_topic(topic, partitions);
+        }
+    }
     let round = sim.dice().usize(1..6);
     let runner = Runner {
         sim: sim.clone(),
@@ -542,12 +548,21 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             let mut dice = sim.dice();
             let topic = dice.usize(..shape.inputs);
             let (key, value) = (format!("k{}", dice.u8(..12)), dice.u64(..10_000));
+            // For joins, there are changes of tables in between.
+            let table = shape.joins.is_some() && dice.u8(..3) == 0;
+            let (table, delete) = (table.then(|| dice.usize(..2)), dice.u8(..3) == 0);
             drop(dice);
             let partition = partition_for(key.as_bytes(), partitions as usize) as i32;
             let bytes = value.to_be_bytes();
             // Exactly on the boundary of T-3: even one millisecond too far can make a record late.
             let delay = runner.config.idle_after.unwrap().as_millis() as i64;
             let (topic_name, now) = (INPUTS[topic], sim.now_ms() - delay);
+            if let Some(table) = table {
+                let value = (!delete).then_some(&bytes[..]);
+                let topic = joins::TOPICS[table];
+                cluster.append(topic, partition, now, Some(key.as_bytes()), value);
+                continue;
+            }
             cluster.append(
                 topic_name,
                 partition,
@@ -593,12 +608,12 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         }
     }
     let calm = Instant::now();
-    // Until the windows are closed.
-    let target = sim.now_ms() + shape.windows.as_ref().map_or(0, Windows::settled_after);
+    // Until the windows are closed, for example.
+    let target = sim.now_ms() + shape.settled_after();
     // With ticks there is always something to do, and maybe never a moment without a transaction.
     let idle = runner.config.idle_after.unwrap_or_default().as_millis() as i64;
-    let behind = shape.windows.as_ref().map_or(0, Windows::behind);
-    runner.end_of_time.store(target + idle + behind, Relaxed);
+    let end = target + idle + shape.behind();
+    runner.end_of_time.store(end, Relaxed);
     loop {
         let left = runner.unprocessed(target)?;
         if left.is_empty() {
@@ -613,14 +628,12 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     if let Some(period) = shape.period {
         crate::ticks::check(&cluster, period).with_context(|| about.clone())?;
     }
-    if let Some(windows) = &shape.windows {
-        // They are closed step by step.
-        while let Err(e) = windows.check(&cluster, shape.inputs, target) {
-            if calm.elapsed() > PATIENCE {
-                return Err(e.context(about));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+    // Windows are closed step by step.
+    while let Err(e) = shape.check_branches(&cluster, target) {
+        if calm.elapsed() > PATIENCE {
+            return Err(e.context(about));
         }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     // Nothing more may come.
     tokio::time::sleep(Duration::from_secs(3)).await;

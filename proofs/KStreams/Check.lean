@@ -3,6 +3,7 @@ import KStreams.Time
 import KStreams.TaskTime
 import KStreams.Ticks
 import KStreams.Join
+import KStreams.TableJoin
 import KStreams.Windows
 import KStreams.Merge
 import KStreams.Events
@@ -203,5 +204,9 @@ namespace KStreams
 #guard_msgs in #print axioms Merge.can_go_on
 /-- info: 'KStreams.Merge.nobody_waits_forever' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Merge.nobody_waits_forever
+/-- info: 'KStreams.Join.alone_once' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Join.alone_once
+/-- info: 'KStreams.TableJoin.shows_both_sides' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms TableJoin.shows_both_sides
 
 end KStreams

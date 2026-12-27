@@ -17,6 +17,7 @@ use crate::output::Output;
 use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
 use crate::stream::{Flow, Stream};
+use crate::table::Table;
 use crate::tick::{Tick, Ticked};
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SinkRecord, Store, Topic, Value, ValueSchema,
@@ -80,8 +81,8 @@ struct SourceDef {
     same_as: usize,
     roots: Vec<Root>,
     times: Vec<graph::ReadTime>,
-    /// Whether somebody reads it as a table.
-    table: bool,
+    /// How many of the roots read it as a table. They come first.
+    tables: usize,
     tail: usize,
     timestamp_by: Option<&'static Location<'static>>,
     /// For topics that are created by `key_by`.
@@ -134,6 +135,54 @@ impl Topology {
         let mut stream = self.read(source);
         stream.direct = true;
         stream
+    }
+
+    /// Reads a topic as a table: the last value of each key counts, and a record without a value deletes the key.
+    ///
+    /// ```
+    /// # use kstreams::{Json, Topic, Topology, testing::TestDriver};
+    /// # use serde::{Deserialize, Serialize};
+    /// # #[derive(Json, Serialize, Deserialize)]
+    /// # struct Customer { name: String }
+    /// # const CUSTOMERS: Topic<u64, Customer> = Topic::new("customers");
+    /// # const ORDERS: Topic<u64, String> = Topic::new("orders");
+    /// # const LABELS: Topic<u64, String> = Topic::new("labels");
+    /// # let t = Topology::new("app");
+    /// let customers = t.table("customers", CUSTOMERS);
+    /// t.stream(ORDERS)
+    ///     .join(&customers, |order, customer| format!("{order} for {}", customer.name))
+    ///     .to(LABELS);
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(CUSTOMERS, 7u64, Customer { name: "ann".into() });
+    /// # app.send(ORDERS, 7u64, "shoes");
+    /// # assert_eq!(app.received(LABELS), [(7, "shoes for ann".into())]);
+    /// ```
+    ///
+    /// The state has all of them, so the topic does not have to be compacted.
+    #[track_caller]
+    pub fn table<K: Key, V: Value>(
+        &self,
+        store: impl Into<Store<K, V>>,
+        topic: Topic<K, V>,
+    ) -> Table<'_, K, V> {
+        let at = Location::caller();
+        let mut b = self.build.borrow_mut();
+        let known = b.sources.iter().position(|s| s.topic == topic.name());
+        let source = known.unwrap_or_else(|| b.source(topic.name(), topic.name().into(), None));
+        drop(b);
+        let store = self.store(store.into(), &Flow::from(source), at);
+        let (table, step) = Table::of_topic(self, source, store);
+        let s = &mut self.build.borrow_mut().sources[source];
+        s.tail = K::TAIL;
+        if s.timestamp_by.is_none() {
+            s.times
+                .push(Arc::new(|bytes, time| V::read(bytes).ok().map(|_| time)));
+        }
+        // Before all streams, so that a record of the same topic finds its own value.
+        s.roots
+            .insert(s.tables, graph::table_root(s.topic.as_str().into(), step));
+        s.tables += 1;
+        table
     }
 
     pub(crate) fn calls(&self, source: usize, max: usize) -> usize {
@@ -274,6 +323,21 @@ impl Topology {
         b.stores.len() - 1
     }
 
+    /// Another stream looks up its keys in this store.
+    pub(crate) fn read_by(&self, store: usize, flow: &Flow) {
+        let s = &mut self.build.borrow_mut().stores[store];
+        for source in &flow.sources {
+            if !s.sources.contains(source) {
+                s.sources.push(*source);
+            }
+        }
+        for scope in &flow.scopes {
+            if !s.part.scopes.contains(scope) {
+                s.part.scopes.push(*scope);
+            }
+        }
+    }
+
     pub(crate) fn problem(&self, problem: String) {
         self.build.borrow_mut().problems.push(problem);
     }
@@ -368,7 +432,7 @@ impl Build {
             same_as: self.sources.len(),
             roots: Vec::new(),
             times: Vec::new(),
-            table: false,
+            tables: 0,
             tail: 0,
             timestamp_by: None,
             at,
@@ -486,6 +550,7 @@ impl Build {
                 .map(|&s| SourcePart {
                     topic: self.sources[s].topic.clone(),
                     extracts_time: self.sources[s].timestamp_by.is_some(),
+                    table: self.sources[s].tables > 0,
                     roots: std::mem::take(&mut self.sources[s].roots),
                     times: std::mem::take(&mut self.sources[s].times),
                     stores: (stores.iter())
@@ -513,7 +578,10 @@ impl Build {
             name: (sources.iter().map(|s| self.sources[*s].name.clone()).min())
                 .expect("at least the first one"),
             sources: parts.sources.iter().map(|s| s.topic.clone()).collect(),
-            first: sources.iter().map(|s| self.sources[*s].table).collect(),
+            first: sources
+                .iter()
+                .map(|s| self.sources[*s].tables > 0)
+                .collect(),
             same_keys: stores.iter().any(|s| self.stores[*s].needs_same_keys()),
             source_tails: sources.iter().map(|s| self.sources[*s].tail).collect(),
             sinks,

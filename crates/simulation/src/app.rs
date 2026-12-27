@@ -9,11 +9,12 @@ use fastrand::Rng;
 use kstreams::testing::TestDriver;
 use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology};
 
-use crate::Sim;
 use crate::iceberg;
+use crate::joins::{self, Joins};
 use crate::kafka::Seen;
 use crate::sink::SimSink;
 use crate::windows::Windows;
+use crate::{Cluster, Sim};
 
 pub type In = Topic<String, u64>;
 
@@ -133,6 +134,7 @@ pub struct Shape {
     external: u8,
     pub(crate) period: Option<i64>,
     pub(crate) windows: Option<Windows>,
+    pub(crate) joins: Option<Joins>,
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
@@ -206,6 +208,7 @@ impl Shape {
             external: random.u8(..8),
             period: random.bool().then(|| random.i64(200..4000)),
             windows: random.bool().then(|| Windows::random(random)),
+            joins: random.bool().then(|| Joins::random(random)),
         }
     }
 
@@ -229,6 +232,9 @@ impl Shape {
         }
         if let Some(windows) = &self.windows {
             windows.branch(s.clone());
+        }
+        if let Some(joins) = &self.joins {
+            joins.branch(&t, s.clone());
         }
         s = apply(s, &self.before, sim);
         if self.moves {
@@ -301,12 +307,37 @@ impl Shape {
         format!("out-{i}")
     }
 
+    /// Checks what depends on the order in which the topics were read, and so has no reference.
+    pub(crate) fn check_branches(&self, cluster: &Cluster, now: i64) -> Result<()> {
+        if let Some(windows) = &self.windows {
+            windows.check(cluster, self.inputs, now)?;
+        }
+        match &self.joins {
+            Some(joins) => joins.check(cluster, self.inputs, now),
+            None => Ok(()),
+        }
+    }
+
+    /// How much time has to pass after the last record until nothing more can come.
+    pub(crate) fn settled_after(&self) -> i64 {
+        let windows = self.windows.as_ref().map_or(0, Windows::settled_after);
+        windows.max(self.joins.as_ref().map_or(0, Joins::behind))
+    }
+
+    /// How far the time of others is behind that of the first tasks.
+    pub(crate) fn behind(&self) -> i64 {
+        let windows = self.windows.as_ref().map_or(0, Windows::behind);
+        windows.max(self.joins.as_ref().map_or(0, Joins::behind))
+    }
+
     /// Topics whose records have to be processed until everything is done.
     pub fn sources(&self) -> Vec<String> {
         let inputs = INPUTS[..self.inputs].iter().map(|t| t.to_string());
         let moved = self.moves.then(|| "app-moved-repartition".to_string());
         let windows = self.windows.as_ref().and_then(Windows::source);
-        inputs.chain(moved).chain(windows).collect()
+        let tables = self.joins.iter().flat_map(|_| joins::TOPICS);
+        let tables = tables.map(str::to_string);
+        inputs.chain(moved).chain(windows).chain(tables).collect()
     }
 
     /// Compares the committed output with that of the test driver. `read` returns what is in a topic.
@@ -318,6 +349,7 @@ impl Shape {
         // What is late depends on when the tasks run.
         let shape = Shape {
             windows: None,
+            joins: None,
             ..self.clone()
         };
         let mut reference = TestDriver::new(shape.topology());

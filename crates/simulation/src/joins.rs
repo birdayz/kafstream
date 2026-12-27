@@ -1,0 +1,270 @@
+//! Joins with faults. The order in which a task reads its topics is not always the same, so there is no single right
+//! output. But each result says which values it was made of, and those have to be in the topics, in that order.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, ensure};
+use fastrand::Rng;
+use kstreams::{Json, Key, Record, Stream, Table, Timestamp, Topic, Topology, Value};
+use serde::{Deserialize, Serialize};
+
+use crate::Cluster;
+use crate::app::INPUTS;
+use crate::windows::time_of;
+
+/// They are read as tables.
+pub const TOPICS: [&str; 2] = ["names", "cities"];
+
+const LOOKED_UP: Topic<String, Both> = Topic::new("looked-up");
+const PROFILES: Topic<String, Both> = Topic::new("profiles");
+const AGAIN: Topic<String, Both> = Topic::new("profiles-again");
+const PAIRS: Topic<String, Pair> = Topic::new("pairs");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Inner,
+    Left,
+    Outer,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Joins {
+    tables: Kind,
+    streams: Kind,
+    distance: i64,
+    grace: i64,
+}
+
+/// The values of both sides, or of a record and a table.
+#[derive(Json, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Both(Option<u64>, Option<u64>);
+
+/// Time and value.
+type Item = (i64, u64);
+
+#[derive(Json, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Pair(Option<Item>, Option<Item>);
+
+#[derive(Json, Serialize, Deserialize, Debug, Clone, Copy)]
+struct Timed(i64, u64);
+
+impl Joins {
+    pub fn random(random: &mut Rng) -> Self {
+        let kind = |random: &mut Rng| match random.u8(..3) {
+            0 => Kind::Inner,
+            1 => Kind::Left,
+            _ => Kind::Outer,
+        };
+        Joins {
+            tables: kind(random),
+            streams: kind(random),
+            distance: random.i64(0..4000),
+            grace: random.i64(0..4000),
+        }
+    }
+
+    /// Everything that has to wait is sent up to a second later than possible.
+    pub fn behind(&self) -> i64 {
+        self.distance + self.grace + 2000
+    }
+
+    pub fn branch<'t>(&self, t: &'t Topology, s: Stream<'t, String, u64>) {
+        let [names, cities] = TOPICS.map(|name| t.table(name, Topic::<String, u64>::new(name)));
+        s.clone()
+            .left_join(&names, |v, name| Both(Some(v), name.copied()))
+            .to(LOOKED_UP);
+        let both = |a: Option<&u64>, b: Option<&u64>| Both(a.copied(), b.copied());
+        let profiles: Table<'_, _, _> = match self.tables {
+            Kind::Inner => names.join(&cities, move |a, b| both(Some(a), Some(b))),
+            Kind::Left => names.left_join(&cities, move |a, b| both(Some(a), b)),
+            Kind::Outer => names.outer_join(&cities, both),
+        };
+        profiles.to(PROFILES);
+        // One of the sides is there twice.
+        profiles
+            .join(&cities, |p, city| Both(p.0, Some(*city)))
+            .to(AGAIN);
+
+        let s = s.records().map(|r| {
+            let time = time_of(r.timestamp.as_millis(), r.value);
+            Record::<String, Timed>::new(r.key().clone(), Timed(time, r.value))
+                .at(Timestamp::from_millis(time))
+        });
+        let s = s.values();
+        let evens = s.clone().filter(|v| v.1 % 2 == 0);
+        let near = evens.near(
+            s.filter(|v| v.1 % 2 != 0),
+            Duration::from_millis(self.distance as u64),
+        );
+        let near = near.grace(Duration::from_millis(self.grace as u64));
+        let item = |v: &Timed| (v.0, v.1);
+        match self.streams {
+            Kind::Inner => near.join("pairs", move |a, b| Pair(Some(item(a)), Some(item(b)))),
+            Kind::Left => near.left_join("pairs", move |a, b| Pair(Some(item(a)), b.map(item))),
+            Kind::Outer => near.outer_join("pairs", move |a, b| Pair(a.map(item), b.map(item))),
+        }
+        .to(PAIRS);
+    }
+
+    /// `now` is the time that all tasks have reached.
+    pub fn check(&self, cluster: &Cluster, inputs: usize, now: i64) -> Result<()> {
+        for p in 0..cluster.partitions(INPUTS[0]) {
+            self.check_tables(cluster, inputs, p)
+                .and_then(|()| self.check_pairs(cluster, inputs, now, p))
+                .with_context(|| format!("joins of partition {p}"))?;
+        }
+        Ok(())
+    }
+
+    fn check_tables(&self, cluster: &Cluster, inputs: usize, p: i32) -> Result<()> {
+        // All values that a key has ever had.
+        let histories = |topic: &str| -> Result<BTreeMap<String, Vec<Option<u64>>>> {
+            let mut all = BTreeMap::new();
+            for (key, value) in read::<u64>(cluster, topic, p)? {
+                all.entry(key).or_insert_with(|| vec![None]).push(value);
+            }
+            Ok(all)
+        };
+        let (names, cities) = (histories(TOPICS[0])?, histories(TOPICS[1])?);
+        let mut want = Vec::new();
+        for topic in &INPUTS[..inputs] {
+            want.extend(read::<u64>(cluster, topic, p)?);
+        }
+        let mut got = Vec::new();
+        let mut at = BTreeMap::<String, usize>::new();
+        for (key, joined) in read::<Both>(cluster, LOOKED_UP.name(), p)? {
+            let Both(value, name) = joined.context("a join without a value")?;
+            let history = names.get(&key).map_or(&[None][..], |h| h);
+            let at = at.entry(key.clone()).or_default();
+            let next = history[*at..].iter().position(|n| *n == name);
+            let next = next.with_context(|| {
+                format!("{key} was joined with {name:?}, which is not in {history:?} after {at}")
+            })?;
+            *at += next;
+            got.push((key, value));
+        }
+        got.sort();
+        want.sort();
+        ensure!(
+            got == want,
+            "{got:?} were joined with a table, and not {want:?}"
+        );
+
+        let now = |all: &BTreeMap<String, Vec<Option<u64>>>, key: &str| {
+            all.get(key).and_then(|h| h.last().copied().flatten())
+        };
+        let mut want = BTreeMap::new();
+        let mut again = BTreeMap::new();
+        for key in names.keys().chain(cities.keys()) {
+            let (name, city) = (now(&names, key), now(&cities, key));
+            let there = match self.tables {
+                Kind::Inner => name.is_some() && city.is_some(),
+                Kind::Left => name.is_some(),
+                Kind::Outer => name.is_some() || city.is_some(),
+            };
+            if there {
+                want.insert(key.clone(), Both(name, city));
+            }
+            if there && city.is_some() {
+                again.insert(key.clone(), Both(name, city));
+            }
+        }
+        for (topic, want) in [(PROFILES, want), (AGAIN, again)] {
+            let mut table = BTreeMap::new();
+            for (key, value) in read::<Both>(cluster, topic.name(), p)? {
+                match value {
+                    Some(value) => drop(table.insert(key, value)),
+                    None => ensure!(table.remove(&key).is_some(), "{key} was not there"),
+                }
+            }
+            ensure!(table == want, "{topic:?} is {table:?}, not {want:?}");
+        }
+        Ok(())
+    }
+
+    fn check_pairs(&self, cluster: &Cluster, inputs: usize, now: i64, p: i32) -> Result<()> {
+        let mut late = cluster
+            .records("dead", p, |r| {
+                let headers: kstreams::Headers = r.headers.into();
+                let of = headers.text("kstreams.store") == Some("pairs");
+                of.then(|| item(&r)).transpose()
+            })?
+            .into_iter()
+            .filter_map(Result::transpose)
+            .collect::<Result<Vec<_>>>()?;
+        let mut kept = BTreeMap::<String, Vec<Item>>::new();
+        for topic in &INPUTS[..inputs] {
+            for r in cluster.records(topic, p, |r| item(&r))? {
+                let r = r?;
+                match late.iter().position(|l| *l == r) {
+                    Some(i) => drop(late.swap_remove(i)),
+                    None => kept.entry(r.0).or_default().push(r.1),
+                }
+            }
+        }
+        ensure!(
+            late.is_empty(),
+            "these are late, but were never written: {late:?}"
+        );
+        let mut want = Vec::new();
+        // Not yet, or only because of the end.
+        let mut maybe = Vec::new();
+        for (key, all) in &kept {
+            let (left, right): (Vec<Item>, Vec<_>) = all.iter().partition(|i| i.1 % 2 == 0);
+            let near = |a: &Item, b: &Item| (a.0 - b.0).abs() <= self.distance;
+            for a in &left {
+                let partners = right.iter().filter(|b| near(a, b));
+                want.extend(partners.map(|b| (key.clone(), Pair(Some(*a), Some(*b)))));
+            }
+            let mut alone =
+                |item: &Item, pair: Pair| match item.0 + self.distance + self.grace + 1000 < now {
+                    true => want.push((key.clone(), pair)),
+                    false => maybe.push((key.clone(), pair)),
+                };
+            let mut single = |of: &[Item], others: &[Item], pair: fn(Item) -> Pair| {
+                let of = of.iter().filter(|a| !others.iter().any(|b| near(a, b)));
+                of.for_each(|a| alone(a, pair(*a)));
+            };
+            if self.streams != Kind::Inner {
+                single(&left, &right, |a| Pair(Some(a), None));
+            }
+            if self.streams == Kind::Outer {
+                single(&right, &left, |b| Pair(None, Some(b)));
+            }
+        }
+        let mut got = Vec::new();
+        for (key, pair) in read::<Pair>(cluster, PAIRS.name(), p)? {
+            let pair = (key, pair.context("a pair without a value")?);
+            match maybe.iter().position(|m| *m == pair) {
+                Some(i) => drop(maybe.swap_remove(i)),
+                None => got.push(pair),
+            }
+        }
+        got.sort();
+        want.sort();
+        let missing: Vec<_> = want.iter().filter(|w| !got.contains(w)).collect();
+        let wrong: Vec<_> = got.iter().filter(|g| !want.contains(g)).collect();
+        ensure!(
+            got == want,
+            "{} pairs, not {}. Missing: {missing:?}, wrong: {wrong:?}",
+            got.len(),
+            want.len()
+        );
+        Ok(())
+    }
+}
+
+fn item(r: &kstreams::runtime::RawRecord<'_>) -> Result<(String, Item)> {
+    let value = <u64 as Value>::read(r.value.context("no value")?)?;
+    let key = <String as Key>::read(r.key.context("no key")?)?;
+    Ok((key, (time_of(r.timestamp, value), value)))
+}
+
+fn read<V: Value>(cluster: &Cluster, topic: &str, p: i32) -> Result<Vec<(String, Option<V>)>> {
+    let all = cluster.records(topic, p, |r| {
+        let key = <String as Key>::read(r.key.context("no key")?)?;
+        Ok((key, r.value.map(V::read).transpose()?))
+    })?;
+    all.into_iter().collect()
+}

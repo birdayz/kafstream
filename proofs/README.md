@@ -123,7 +123,7 @@ For the stores of a task, when versions of an application come and go (`Stores.l
 | `complete_since_added` | A store has all records since it was added |
 | `nothing_lost` | A version that has processed nothing has not destroyed anything |
 
-For rules of the specification that are not built yet:
+For time and joins:
 
 | Theorem | Meaning |
 |---|---|
@@ -133,6 +133,8 @@ For rules of the specification that are not built yet:
 | `TaskTime.lean`: `committed_time` | Committed time never goes back, also through takeover and time-only commits |
 | `TaskTime.lean`: `quiet_offer`, `quiet_chain` | After the last record, a lower bound from outside can pass through any number of layers |
 | `Join.lean`: `complete` | A join of streams loses no pair by forgetting old records (J-10) |
+| `Join.lean`: `alone_once` | Each record without a partner is sent once, when it is certain that none will come (J-11) |
+| `TableJoin.lean`: `shows_both_sides` | The table of two tables is the function of both, although it has no state of its own (J-7, J-8) |
 
 For the order of several sources (`Merge.lean`):
 

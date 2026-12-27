@@ -30,15 +30,10 @@ built. If the code does something else than a rule says, one of them is wrong an
 ## Order of work
 
 Done: the application refuses to start if a source has another number of partitions than before (R-5), the time
-of a task (T-1 to T-5, T-7 and T-8), ticks (T-14), windows (W-\*) and own aggregations (A-28 to A-30). The order
-of several sources (T-6) comes with joins.
+of a task (T-1 to T-8), ticks (T-14), windows (W-\*), own aggregations (A-28 to A-30) and joins (J-\*).
 
-To do, in this order:
-
-1. **Joins** (J-\*).
-
-After that: sinks that write at least once (O-24), one redo object per instance (C-8), and the number of
-partitions for the topic of a `key_by` (R-14).
+To do, in this order: the number of partitions for the topic of a `key_by` (R-14), sending less often (A-31),
+sinks that write at least once (O-24), and one redo object per instance (C-8).
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),

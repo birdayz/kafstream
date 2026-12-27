@@ -1,5 +1,6 @@
 //! Collects the output of a task until it can be sent.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use bytes::{Bytes, BytesMut};
@@ -29,6 +30,20 @@ pub struct Output {
     pub(crate) corrections: u64,
     /// What a record sends, until it is certain that this counts.
     held: Held,
+    /// If set, only the newest value of each key is sent, with the next checkpoint. It says whether the key had a value.
+    keep: Option<bool>,
+    newest: Vec<Newest>,
+    newest_at: HashMap<(Target, Bytes), usize>,
+}
+
+/// The value that a key of a table has now. In the order of the first changes.
+struct Newest {
+    sink: Target,
+    key: Bytes,
+    value: Option<Bytes>,
+    timestamp: i64,
+    /// Whether it had one at the last checkpoint.
+    was: bool,
 }
 
 #[derive(Default)]
@@ -40,13 +55,14 @@ struct Held {
     buf: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Target {
     Topic(usize),
     Outbox(usize),
 }
 
 struct HeldRecord {
+    keep: Option<bool>,
     sink: Target,
     timestamp: i64,
     key: Option<Range<usize>>,
@@ -104,8 +120,13 @@ impl Output {
         headers: HeadersRef<'_>,
     ) {
         if self.held.on {
+            let to = Target::Topic(sink);
             self.held
-                .push(Target::Topic(sink), timestamp, key, value, headers);
+                .push(self.keep, to, timestamp, key, value, headers);
+            return;
+        }
+        if let Some(was) = self.keep {
+            self.replace(Target::Topic(sink), timestamp, key, value, was);
             return;
         }
         let Sink { topic, parts, tail } = &mut self.sinks[sink];
@@ -169,12 +190,15 @@ impl Output {
     ) {
         if self.held.on {
             self.held.push(
+                self.keep,
                 Target::Outbox(sink),
                 timestamp,
                 key,
                 value,
                 HeadersRef::default(),
             );
+        } else if let Some(was) = self.keep {
+            self.replace(Target::Outbox(sink), timestamp, key, value, was);
         } else {
             stage_record(
                 &mut self.outbox[sink],
@@ -201,6 +225,51 @@ impl Output {
         self.scratch = buf;
     }
 
+    /// From here on, only the newest value of each key counts, until this is called with `None`.
+    pub(crate) fn newest(&mut self, was: Option<bool>) {
+        self.keep = was;
+    }
+
+    fn replace(
+        &mut self,
+        sink: Target,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        was: bool,
+    ) {
+        let key = Bytes::copy_from_slice(key.unwrap_or_default());
+        let value = value.map(Bytes::copy_from_slice);
+        let new = self.newest.len();
+        let at = *self.newest_at.entry((sink, key.clone())).or_insert(new);
+        match self.newest.get_mut(at) {
+            Some(old) => (old.value, old.timestamp) = (value, timestamp),
+            None => self.newest.push(Newest {
+                sink,
+                key,
+                value,
+                timestamp,
+                was,
+            }),
+        }
+    }
+
+    /// Before a checkpoint.
+    pub(crate) fn send_newest(&mut self) {
+        self.newest_at.clear();
+        for n in std::mem::take(&mut self.newest) {
+            let (key, value) = (Some(&n.key[..]), n.value.as_deref());
+            // A key that never had a value does not have to be deleted.
+            match n.sink {
+                _ if value.is_none() && !n.was => {}
+                Target::Topic(sink) => {
+                    self.send(sink, n.timestamp, key, value, HeadersRef::default());
+                }
+                Target::Outbox(sink) => self.send_external(sink, n.timestamp, key, value),
+            }
+        }
+    }
+
     /// Keeps what is sent from here on until `release` or `discard`.
     pub(crate) fn hold(&mut self) {
         self.held.on = true;
@@ -219,11 +288,13 @@ impl Output {
         for r in held.records.drain(..) {
             let bytes = |at: Option<Range<usize>>| at.map(|at| &held.buf[at]);
             let (key, value) = (bytes(r.key), bytes(r.value));
+            self.keep = r.keep;
             match r.sink {
                 Target::Topic(sink) => self.send(sink, r.timestamp, key, value, r.headers.as_ref()),
                 Target::Outbox(sink) => self.send_external(sink, r.timestamp, key, value),
             }
         }
+        self.keep = None;
         self.held = held;
         self.held.counts = (self.late, self.corrections);
         self.discard();
@@ -257,6 +328,7 @@ impl Output {
 impl Held {
     fn push(
         &mut self,
+        newest: Option<bool>,
         sink: Target,
         timestamp: i64,
         key: Option<&[u8]>,
@@ -270,6 +342,7 @@ impl Held {
         };
         let (key, value) = (keep(key), keep(value));
         self.records.push(HeldRecord {
+            keep: newest,
             sink,
             timestamp,
             key,

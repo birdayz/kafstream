@@ -212,6 +212,10 @@ impl<V: Value> Cache<V> {
         Ok(slot)
     }
 
+    pub(crate) fn value(&self, slot: Slot) -> Option<&V> {
+        self.entries[slot.0 as usize].value.as_ref()
+    }
+
     /// Whether it has changed since the last checkpoint.
     pub(crate) fn is_dirty(&self, slot: Slot) -> bool {
         self.entries[slot.0 as usize].dirty

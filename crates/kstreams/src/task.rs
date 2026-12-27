@@ -821,8 +821,10 @@ impl Task {
             }
             #[cfg(feature = "simulation")]
             if self.cx.world.observe_checkpoint.is_some() {
+                // Those of tables are not in any stream.
+                let key = r.key.filter(|_| !self.first[source]);
                 self.advances
-                    .push((output.slice.time, r.key.map(<[u8]>::to_vec)));
+                    .push((output.slice.time, key.map(<[u8]>::to_vec)));
             }
             #[cfg(feature = "simulation")]
             if let Some(observe) = &self.cx.world.observe_time {

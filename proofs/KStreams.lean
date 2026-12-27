@@ -10,6 +10,7 @@ import KStreams.Time
 import KStreams.TaskTime
 import KStreams.Ticks
 import KStreams.Join
+import KStreams.TableJoin
 import KStreams.Windows
 import KStreams.Merge
 import KStreams.Events

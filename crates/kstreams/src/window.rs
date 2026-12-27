@@ -21,7 +21,8 @@ use crate::key::split_window;
 use crate::processor::end_of;
 use crate::row::Accepts;
 use crate::store::Cache;
-use crate::stream::{Flow, Rest, Stream, add_or_begin, to_external, to_topic};
+use crate::stream::{Flow, Rest, Stream, add_or_begin};
+use crate::table::{to_external, to_topic};
 use crate::tick::{Fired, Tick};
 use crate::topology::{StoreInfo, Topology};
 use crate::world::Bug;
@@ -171,7 +172,7 @@ mod sealed {
 }
 use sealed::Opened;
 
-fn millis(d: Duration, what: &str) -> Result<i64> {
+pub(crate) fn millis(d: Duration, what: &str) -> Result<i64> {
     let ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
     ensure!(
         ms > 0 && ms < i64::MAX / 4 && d.subsec_nanos().is_multiple_of(1_000_000),
@@ -795,9 +796,9 @@ const SHARED: StoreKind = StoreKind::Map { keyed: false };
 
 // What is in the store next to that of the windows, by the first byte of the key.
 /// Which windows they are.
-const KIND: &[u8] = b"k";
+pub(crate) const KIND: &[u8] = b"k";
 /// How many records came too late, and how many after `closed`.
-const LATE: &[u8] = b"l";
+pub(crate) const LATE: &[u8] = b"l";
 const CORRECTIONS: &[u8] = b"c";
 /// Both of them, for tools.
 pub const COUNTERS: [&[u8]; 2] = [LATE, CORRECTIONS];
@@ -837,7 +838,7 @@ fn topic_key(key: &[u8], (start, end): (i64, i64)) -> SmallVec<[u8; 48]> {
 
 /// Goes through all of them even after an error. Each one that finds something missing asks for it, so that everything
 /// can be loaded at once. An error means that nothing of this counts.
-fn all_of(steps: impl Iterator<Item = Result<()>>) -> Result<()> {
+pub(crate) fn all_of(steps: impl Iterator<Item = Result<()>>) -> Result<()> {
     let mut all = Ok(());
     for step in steps {
         all = all.and(step);
@@ -845,7 +846,16 @@ fn all_of(steps: impl Iterator<Item = Result<()>>) -> Result<()> {
     all
 }
 
-fn note(tag: u8, rest: &[u8]) -> Vec<u8> {
+pub(crate) fn add_to_counter(notes: &mut Cache<Vec<u8>>, counter: &[u8]) -> Result<()> {
+    let slot = notes.slot(counter)?;
+    let n = notes.get_mut(slot);
+    let old = n.as_deref().and_then(|b| b.try_into().ok());
+    let new = old.map_or(0, u64::from_be_bytes) + 1;
+    *n = Some(new.to_be_bytes().to_vec());
+    Ok(())
+}
+
+pub(crate) fn note(tag: u8, rest: &[u8]) -> Vec<u8> {
     [&[tag], rest].concat()
 }
 
@@ -862,23 +872,14 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         cx.whole(self.notes)
     }
 
-    fn add_to(&self, cx: &mut Cx<'_>, counter: &[u8]) -> Result<()> {
-        let notes = self.notes(cx);
-        let slot = notes.slot(counter)?;
-        let n = notes.get_mut(slot);
-        let old = n.as_deref().and_then(|b| b.try_into().ok());
-        let new = old.map_or(0, u64::from_be_bytes) + 1;
-        *n = Some(new.to_be_bytes().to_vec());
+    fn late(&self, cx: &mut Cx<'_>) -> Result<()> {
+        add_to_counter(self.notes(cx), LATE)?;
+        cx.late(&self.name);
         Ok(())
     }
 
-    fn late(&self, cx: &mut Cx<'_>) -> Result<()> {
-        self.add_to(cx, LATE)?;
-        cx.late()
-    }
-
     fn corrects(&self, cx: &mut Cx<'_>) -> Result<()> {
-        self.add_to(cx, CORRECTIONS)?;
+        add_to_counter(self.notes(cx), CORRECTIONS)?;
         cx.corrects();
         Ok(())
     }

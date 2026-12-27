@@ -84,6 +84,11 @@ fn a_late_record_in_a_result_is_found() {
 }
 
 #[test]
+fn forgetting_partners_too_early_is_found() {
+    is_found(Bug::ForgetPairs, 200);
+}
+
+#[test]
 fn deleting_a_window_too_early_is_found() {
     is_found(Bug::DeleteEarly, 200);
 }

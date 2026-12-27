@@ -71,7 +71,7 @@ fn ms(ms: i64) -> Duration {
 }
 
 /// Some records are older than others that came before.
-fn time_of(timestamp: i64, value: u64) -> i64 {
+pub(crate) fn time_of(timestamp: i64, value: u64) -> i64 {
     match value.is_multiple_of(3) {
         true => timestamp - (value % 977 * 8) as i64,
         false => timestamp,
@@ -326,19 +326,18 @@ impl Windows {
         // Each record is in its windows, or it was late.
         let mut late = cluster.records("dead", p, |r| {
             let headers: kstreams::Headers = r.headers.into();
-            (headers.text("kstreams.error") == Some("late")).then(|| {
-                ensure!(
-                    headers
-                        .text("kstreams.topic")
-                        .is_some_and(|t| INPUTS.contains(&t)),
-                    "a closed window is late"
-                );
+            let is_late = headers.text("kstreams.error") == Some("late");
+            let store = headers.text("kstreams.store").filter(|_| is_late);
+            ensure!(store != Some("large"), "a closed window is late");
+            let read = || {
                 let value = <u64 as Value>::read(r.value.unwrap())?;
                 let key = <String as Key>::read(r.key.unwrap())?;
                 Ok((key, time_of(r.timestamp, value), value))
-            })
+            };
+            (store == Some("windows")).then(read).transpose()
         })?;
-        let late = late.drain(..).flatten().collect::<Result<Vec<Item>>>()?;
+        let late = late.drain(..).filter_map(Result::transpose);
+        let late = late.collect::<Result<Vec<Item>>>()?;
         for item in &late {
             let end = self.windows(item.1).iter().map(|w| w.1).max();
             let end = end.context("a record between the windows")?;

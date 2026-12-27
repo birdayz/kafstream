@@ -47,7 +47,7 @@ proof.
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
 | Time of a task | T-1 to T-5 | The minimum is safe, committed time never goes back, and quiet chains can advance | done |
 | Ticks | T-14 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover | done |
-| Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
+| Join of streams | J-9 to J-11 | Every pair once, none is lost by forgetting; a record without a partner is sent once, and only when none can come | done |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | done |
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
@@ -60,7 +60,7 @@ proof.
 | Top of a table | A-33 | The right entries, once all tasks have caught up | missing |
 | Dropping repeated records | A-34 | The first one stays, others within the time go | missing |
 | Alarms | T-8 to T-11 | Each rings once and in order | shelved |
-| Table joins | J-3 to J-8 | The result is the function of both sides | missing |
+| Table joins | J-7, J-8 | The result is the function of both sides after each checkpoint, and nothing is deleted that was not there | done |
 | Iceberg | O-3 to O-8, O-11, O-12, O-17 | A common commit is as good as one for each task; the index fits to the table, whoever commits; one row per key with the newest value; changes by others are noticed | done |
 | Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | shelved |
 | Another number of partitions | N-3 to N-9 | Each record counts once, in the order of its writer; a key never has two tasks; a cancellation changes nothing; no dead ends | done |
@@ -143,7 +143,8 @@ Replay only those whose transaction the coordinator commits. A checkpoint’s fi
 one jump from several. Compare the output, including keys, times and order, when all markers are visible. For
 windows, the application writes down the task time of each change and result, in one topic, so in order. Which
 records are late follows from that. Then every record has to be in its windows or in the dead letters, exactly
-once, and each result has to be what was in the window at its time.
+once, and each result has to be what was in the window at its time. The results of joins say which values they
+were made of. Those have to be in the topics, in that order.
 
 **V-16** (planned) Invariants are checked during the run, not only at the end: whatever a reader sees at any
 moment is a state that was committed.
@@ -161,14 +162,15 @@ up that nobody has thought of, such as a session window behind a join with a cac
 **V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
 using the clock too late (T-3), asking for the end too early (T-4), a checkpoint that does not wait for calls
 (A-52), a late record that gets into the result of a window that was due before it (W-7), windows that are
-deleted before their last change was written (W-9), or steps behind `closed()` with the time of the task (W-15).
-The simulation has to find each of them.
+deleted before their last change was written (W-9), steps behind `closed()` with the time of the task (W-15), or
+a join that forgets records too early (J-10). The simulation has to find each of them.
 Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
 `sim.rs::taking_over_in_the_wrong_order_is_found`, `sim.rs::advancing_by_the_own_clock_is_found`,
 `sim.rs::asking_for_the_end_first_is_found`, `sim.rs::a_forgotten_idle_tick_is_found`,
 `sim.rs::a_checkpoint_with_open_calls_is_found`, `sim.rs::a_late_record_in_a_result_is_found`,
-`sim.rs::deleting_a_window_too_early_is_found`, `sim.rs::forgetting_the_time_of_a_gate_is_found`.
+`sim.rs::deleting_a_window_too_early_is_found`, `sim.rs::forgetting_the_time_of_a_gate_is_found`,
+`sim.rs::forgetting_partners_too_early_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

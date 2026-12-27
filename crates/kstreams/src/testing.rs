@@ -349,6 +349,11 @@ impl Sub {
     }
 }
 
+#[track_caller]
+fn read<T>(topic: &str, result: crate::Result<T>) -> T {
+    result.unwrap_or_else(|e| panic!("cannot read a record of {topic}: {e:#}"))
+}
+
 #[derive(Clone)]
 struct Raw {
     key: Option<Vec<u8>>,
@@ -446,6 +451,25 @@ impl TestDriver {
         self.send_record(topic, Record::new(key, value));
     }
 
+    /// Writes a record without a value, which deletes the key of a [`table`](Topology::table).
+    #[track_caller]
+    pub fn delete<K: Key, V: Value>(&mut self, topic: Topic<K, V>, key: impl Into<K>) {
+        self.now = self.now + Duration::from_millis(1);
+        let mut bytes = BytesMut::new();
+        key.into().write(&mut bytes);
+        let raw = Raw {
+            key: Some(bytes.to_vec()),
+            value: None,
+            timestamp: self.now.as_millis(),
+            headers: Headers::default(),
+        };
+        self.topics
+            .entry(topic.name().into())
+            .or_default()
+            .push(raw);
+        self.run(false);
+    }
+
     /// Writes a record with headers or its own time, and processes it.
     #[track_caller]
     pub fn send_record<K: Key, V: Value>(&mut self, topic: Topic<K, V>, record: Record<K, V>) {
@@ -479,27 +503,43 @@ impl TestDriver {
         records.map(Record::into_key_value).collect()
     }
 
+    /// Like [`received`](Self::received), for the topic of a table: `None` deletes the key.
+    #[track_caller]
+    pub fn received_changes<K: Key, V: Value>(
+        &mut self,
+        topic: Topic<K, V>,
+    ) -> Vec<(K, Option<V>)> {
+        let name = topic.name();
+        let new = self.new_records(name).into_iter();
+        new.map(|r| {
+            let value = r.value.as_deref().map(|v| read(name, V::read(v)));
+            (
+                read(name, K::read(r.key.as_deref().unwrap_or_default())),
+                value,
+            )
+        })
+        .collect()
+    }
+
     /// Like [`received`](Self::received), with timestamps and headers.
     #[track_caller]
     pub fn received_records<K: Key, V: Value>(&mut self, topic: Topic<K, V>) -> Vec<Record<K, V>> {
-        self.run(true);
         let name = topic.name();
-        let all = self.topics.get(name).map_or(&[][..], |t| t);
-        let seen = self.received.insert(name.into(), all.len()).unwrap_or(0);
-        let record = |r: &Raw| {
-            let key = K::read(r.key.as_deref().unwrap_or_default());
-            let value = V::read(r.value.as_deref().unwrap_or_default());
-            match (key, value) {
-                (Ok(key), Ok(value)) => Record::with(
-                    key,
-                    value,
-                    Timestamp::from_millis(r.timestamp),
-                    r.headers.clone(),
-                ),
-                (Err(e), _) | (_, Err(e)) => panic!("cannot read a record of {name}: {e:#}"),
-            }
-        };
-        all[seen..].iter().map(record).collect()
+        let new = self.new_records(name).into_iter();
+        new.map(|r| {
+            let key = read(name, K::read(r.key.as_deref().unwrap_or_default()));
+            let value = read(name, V::read(r.value.as_deref().unwrap_or_default()));
+            Record::with(key, value, Timestamp::from_millis(r.timestamp), r.headers)
+        })
+        .collect()
+    }
+
+    #[track_caller]
+    fn new_records(&mut self, topic: &str) -> Vec<Raw> {
+        self.run(true);
+        let all = self.topics.get(topic).map_or(&[][..], |t| t);
+        let seen = self.received.insert(topic.into(), all.len());
+        all[seen.unwrap_or(0)..].to_vec()
     }
 
     /// Takes a checkpoint and returns the items sent to a named sink since the last call.

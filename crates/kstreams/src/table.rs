@@ -1,0 +1,390 @@
+//! Tables, and joins with them (`docs/spec/07-joins.md`).
+
+use std::marker::PhantomData;
+use std::panic::Location;
+use std::sync::Arc;
+
+use kafka_client::records::HeadersRef;
+
+use crate::graph::{Consumer, Cx, Out, Outputs, Tee, flush};
+use crate::stream::{Flow, Stream};
+use crate::topology::Topology;
+use crate::{ExactlyOnceSink, Key, SinkRecord, Topic, Value};
+
+/// One value per key, as the result of [`Topology::table`], [`Stream::aggregate`] and others.
+///
+/// The state is kept even if nothing is done with the table, and tools can read it.
+pub struct Table<'t, K, A> {
+    pub(crate) topology: &'t Topology,
+    pub(crate) flow: Flow,
+    pub(crate) outputs: Arc<Outputs<A>>,
+    pub(crate) changes: Arc<Tee<A>>,
+    pub(crate) view: View<A>,
+    pub(crate) key: PhantomData<fn() -> K>,
+}
+
+type Look<A> = dyn Fn(&Cx<'_>, &mut dyn FnMut(Option<&A>)) + Send + Sync;
+
+/// How to find the value of the current key.
+pub(crate) struct View<A> {
+    /// The state of the key has to be in memory in all of these. A table that joins others is told directly by each of
+    /// them, and not by the tables in between. So it hears of each change once, even if a store is there twice.
+    stores: Vec<Base>,
+    look: Arc<Look<A>>,
+    has: Arc<Has>,
+}
+
+/// Whether the key has a value, if in that store it still was as before the change.
+type Has = dyn Fn(&Cx<'_>, Changed) -> bool + Send + Sync;
+
+/// A store in which the current key has changed, and whether it had a value before.
+#[derive(Clone, Copy)]
+struct Changed {
+    store: usize,
+    was: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Base {
+    store: usize,
+    /// Whenever a key changes, also if it is deleted. The value tells whether there was one before.
+    pub touched: Arc<Tee<bool>>,
+}
+
+impl<A> Clone for View<A> {
+    fn clone(&self) -> Self {
+        View {
+            stores: self.stores.clone(),
+            look: self.look.clone(),
+            has: self.has.clone(),
+        }
+    }
+}
+
+impl<A: 'static> View<A> {
+    /// `show` makes the value from the state.
+    pub fn of_store<S: Value>(
+        topology: &Topology,
+        store: usize,
+        show: Arc<impl Fn(&S, &mut dyn FnMut(&A)) + Send + Sync + 'static>,
+    ) -> Self {
+        let touched = topology.tee(|was| *was);
+        View {
+            stores: vec![Base { store, touched }],
+            look: Arc::new(move |cx, f| match cx.peek::<S>(store) {
+                Some(state) => show(state, &mut |value| f(Some(value))),
+                None => f(None),
+            }),
+            has: Arc::new(move |cx, before| match before.store == store {
+                true => before.was,
+                false => cx.peek::<S>(store).is_some(),
+            }),
+        }
+    }
+
+    /// Of the only store.
+    pub fn touched(&self) -> Arc<Tee<bool>> {
+        self.stores[0].touched.clone()
+    }
+}
+
+impl<'t, K: Key, A: Value> Table<'t, K, A> {
+    /// Also returns what to do with the records of the topic.
+    pub(crate) fn of_topic(
+        topology: &'t Topology,
+        source: usize,
+        store: usize,
+    ) -> (Self, Consumer<Option<A>>) {
+        let table = Table {
+            topology,
+            flow: Flow::from(source),
+            outputs: topology.outputs(),
+            changes: topology.tee_without_clone(),
+            view: View::of_store(
+                topology,
+                store,
+                Arc::new(|a: &A, f: &mut dyn FnMut(&A)| f(a)),
+            ),
+            key: PhantomData,
+        };
+        let to = table.outputs.clone();
+        topology.flush(store, flush(to, |a: &A, f| f(a)));
+        let (changes, touched) = (table.changes.clone(), table.view.touched());
+        let step: Consumer<Option<A>> = Arc::new(move |cx, item| {
+            let (value, rest) = item.split();
+            rest.require_key()?;
+            let (store, slot) = cx.store::<A>(store);
+            let was = store.value(slot).is_some();
+            if !was && value.is_none() {
+                return Ok(());
+            }
+            let rest = rest.without_headers();
+            let copy = value.as_ref().filter(|_| changes.is_used());
+            let copy = copy.map(|v| changes.copy(v));
+            *store.get_mut(slot) = value;
+            if let Some(value) = copy {
+                changes.push(cx, rest.with(value))?;
+            }
+            touched.push(cx, rest.with(was))
+        });
+        (table, step)
+    }
+}
+
+impl<'t, K: Key, A: 'static> Table<'t, K, A> {
+    /// Writes the current value of each key that changed to a topic, once per checkpoint. If a key is deleted, it
+    /// writes a record without a value.
+    ///
+    /// This saves a lot of records if keys change often. If every single change matters, use
+    /// `changes().to(..)`.
+    pub fn to(&self, topic: Topic<K, A>)
+    where
+        A: Value,
+    {
+        let sink = self.topology.sink::<K>(topic.name(), &self.flow);
+        self.outputs.add(to_topic(sink));
+    }
+
+    /// Writes only the newest change of each key in each batch, after Kafka commits.
+    #[track_caller]
+    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>)
+    where
+        A: Value,
+    {
+        let sink =
+            self.topology
+                .external_sink(self.flow.source(), name, true, sink, Location::caller());
+        self.outputs.add(to_external(sink));
+    }
+
+    /// The new value of a key after each change. If a key is deleted, there is none.
+    #[track_caller]
+    pub fn changes(&self) -> Stream<'t, K, A>
+    where
+        A: Clone,
+    {
+        let changes = self.changes.clone();
+        changes.clone_with(A::clone);
+        Stream::new(self.topology, self.flow.clone(), move |next| {
+            changes.add(next)
+        })
+    }
+
+    /// A table with the result of `f` for each key that both tables have.
+    ///
+    /// If one of them changes, so does the result, and if one of them loses a key, the result does too. It has no state
+    /// of its own, and can be joined again.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology, testing::TestDriver};
+    /// # const NAMES: Topic<u64, String> = Topic::new("names");
+    /// # const CITIES: Topic<u64, String> = Topic::new("cities");
+    /// # const PROFILES: Topic<u64, String> = Topic::new("profiles");
+    /// # let t = Topology::new("app");
+    /// let names = t.table("names", NAMES);
+    /// let cities = t.table("cities", CITIES);
+    /// names.join(&cities, |name, city| format!("{name} from {city}")).to(PROFILES);
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(NAMES, 1u64, "ann");
+    /// # app.send(CITIES, 1u64, "Paris");
+    /// # assert_eq!(app.received(PROFILES), [(1, "ann from Paris".into())]);
+    /// ```
+    pub fn join<B: 'static, C: 'static>(
+        &self,
+        other: &Table<'t, K, B>,
+        f: impl Fn(&A, &B) -> C + Send + Sync + 'static,
+    ) -> Table<'t, K, C> {
+        self.combine(other, |a, b| a && b, move |a, b| Some(f(a?, b?)))
+    }
+
+    /// Like [`join`](Self::join), for all keys of this table.
+    pub fn left_join<B: 'static, C: 'static>(
+        &self,
+        other: &Table<'t, K, B>,
+        f: impl Fn(&A, Option<&B>) -> C + Send + Sync + 'static,
+    ) -> Table<'t, K, C> {
+        self.combine(other, |a, _| a, move |a, b| Some(f(a?, b)))
+    }
+
+    /// Like [`join`](Self::join), for the keys of both tables. At least one of the values is there.
+    pub fn outer_join<B: 'static, C: 'static>(
+        &self,
+        other: &Table<'t, K, B>,
+        f: impl Fn(Option<&A>, Option<&B>) -> C + Send + Sync + 'static,
+    ) -> Table<'t, K, C> {
+        self.combine(
+            other,
+            |a, b| a || b,
+            move |a, b| (a.is_some() || b.is_some()).then(|| f(a, b)),
+        )
+    }
+
+    /// `f` has a result exactly if `has` says so, for the sides that have a value.
+    fn combine<B: 'static, C: 'static>(
+        &self,
+        other: &Table<'t, K, B>,
+        has: fn(bool, bool) -> bool,
+        f: impl Fn(Option<&A>, Option<&B>) -> Option<C> + Send + Sync + 'static,
+    ) -> Table<'t, K, C> {
+        let topology = self.topology;
+        topology.same_task(self.flow.source(), other.flow.source());
+        // A change of one side needs the state of the other.
+        self.read_by(&other.flow);
+        other.read_by(&self.flow);
+        let (a, b) = (self.view.clone(), other.view.clone());
+        let (has_a, has_b) = (a.has.clone(), b.has.clone());
+        let mut stores = a.stores.clone();
+        for base in &b.stores {
+            if !stores.iter().any(|s| s.store == base.store) {
+                stores.push(base.clone());
+            }
+        }
+        let make = Arc::new(move |cx: &Cx<'_>| {
+            let mut result = None;
+            (a.look)(cx, &mut |a| {
+                (b.look)(cx, &mut |b| result = f(a, b));
+            });
+            result
+        });
+        let look = make.clone();
+        let table = Table {
+            topology,
+            flow: self.flow.merge(&other.flow),
+            outputs: topology.outputs(),
+            changes: topology.tee_without_clone(),
+            view: View {
+                stores,
+                look: Arc::new(move |cx, f| f(look(cx).as_ref())),
+                has: Arc::new(move |cx, before| has(has_a(cx, before), has_b(cx, before))),
+            },
+            key: PhantomData,
+        };
+        for base in &table.view.stores {
+            base.touched
+                .add(table.when_changed(base.store, make.clone()));
+        }
+        table
+    }
+
+    /// What to do if a key has changed in one of the stores.
+    fn when_changed(
+        &self,
+        store: usize,
+        make: Arc<impl Fn(&Cx<'_>) -> Option<A> + Send + Sync + 'static>,
+    ) -> Consumer<bool> {
+        let outputs = self.outputs.clone();
+        let (changes, has) = (self.changes.clone(), self.view.has.clone());
+        Arc::new(move |cx, item| {
+            let (was, rest) = item.split();
+            // Whether there was a result.
+            let was = has(cx, Changed { store, was });
+            let now = make(cx);
+            if !was && now.is_none() {
+                return Ok(());
+            }
+            if outputs.is_used() {
+                let key = rest.key.unwrap_or_default();
+                cx.keep_newest(&outputs, key, now.as_ref(), was, rest.timestamp);
+            }
+            match now {
+                Some(now) => changes.push(cx, rest.with(now)),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Records of this flow need the values of their keys.
+    fn read_by(&self, flow: &Flow) {
+        for base in &self.view.stores {
+            self.topology.read_by(base.store, flow);
+        }
+    }
+}
+
+impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+    /// Gives each record the value that the table has for its key. Records without one are dropped, see
+    /// [`left_join`](Self::left_join).
+    ///
+    /// A change of the table alone sends nothing. Both are processed in the order of the timestamps, as far as the records
+    /// are there: if the change arrives after a record that is newer, the record has got the old value.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology, testing::TestDriver};
+    /// # const PRICES: Topic<String, u64> = Topic::new("prices");
+    /// # const SALES: Topic<String, u64> = Topic::new("sales");
+    /// # const CENTS: Topic<String, u64> = Topic::new("cents");
+    /// # let t = Topology::new("app");
+    /// let prices = t.table("prices", PRICES);
+    /// t.stream(SALES).join(&prices, |pieces, price| pieces * price).to(CENTS);
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(PRICES, "tea", 300u64);
+    /// # app.send(SALES, "tea", 2u64);
+    /// # app.send(SALES, "milk", 1u64);
+    /// # assert_eq!(app.received(CENTS), [("tea".into(), 600)]);
+    /// ```
+    ///
+    /// If the keys are not the same, use [`key_by`](Self::key_by) first.
+    ///
+    /// ```compile_fail
+    /// # use kstreams::{Topic, Topology};
+    /// # let t = Topology::new("app");
+    /// let customers = t.table("customers", Topic::<u64, String>::new("customers"));
+    /// t.stream(Topic::<String, u64>::new("orders")).join(&customers, |order, name| order).ignore();
+    /// ```
+    pub fn join<T: 'static, W: 'static>(
+        self,
+        table: &Table<'t, K, T>,
+        f: impl Fn(V, &T) -> W + Send + Sync + 'static,
+    ) -> Stream<'t, K, W> {
+        self.look_up(table, move |value, t| Some(f(value, t?)))
+    }
+
+    /// Like [`join`](Self::join), but also with records whose key is not in the table.
+    pub fn left_join<T: 'static, W: 'static>(
+        self,
+        table: &Table<'t, K, T>,
+        f: impl Fn(V, Option<&T>) -> W + Send + Sync + 'static,
+    ) -> Stream<'t, K, W> {
+        self.look_up(table, move |value, t| Some(f(value, t)))
+    }
+
+    fn look_up<T: 'static, W: 'static>(
+        self,
+        table: &Table<'t, K, T>,
+        f: impl Fn(V, Option<&T>) -> Option<W> + Send + Sync + 'static,
+    ) -> Stream<'t, K, W> {
+        let (topology, flow) = self.parts();
+        topology.same_task(flow.source(), table.flow.source());
+        table.read_by(&flow);
+        let look = table.view.look.clone();
+        self.then(move |next| {
+            Arc::new(move |cx, item| {
+                let (value, rest) = item.split();
+                rest.require_key()?;
+                let (mut value, mut result) = (Some(value), None);
+                look(cx, &mut |t| {
+                    let value = value.take().expect("called once");
+                    result = f(value, t);
+                });
+                match result {
+                    Some(result) => next(cx, rest.with(result)),
+                    None => Ok(()),
+                }
+            })
+        })
+    }
+}
+
+/// Writes the values of a table to a topic.
+pub(crate) fn to_topic<A: Value>(sink: usize) -> Out<A> {
+    Box::new(move |parts, out, key, value, at| {
+        let sink = parts.sink_at[sink];
+        out.send_value(sink, at, Some(key), value, HeadersRef::default());
+    })
+}
+
+pub(crate) fn to_external<A: Value>(sink: usize) -> Out<A> {
+    Box::new(move |parts, out, key, value, at| {
+        out.send_external_value(parts.external_at[sink], at, Some(key), value);
+    })
+}

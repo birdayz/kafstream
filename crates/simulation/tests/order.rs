@@ -57,6 +57,16 @@ fn start(
         true => all.reduce("sums", |a, b| a + b).to(OUT),
         false => all.to(OUT),
     }
+    run(t, sim, cluster, bug, for_seconds)
+}
+
+fn run(
+    t: Topology,
+    sim: &Arc<Sim>,
+    cluster: &Arc<Cluster>,
+    bug: Option<Bug>,
+    for_seconds: u64,
+) -> impl Future<Output = StatsSnapshot> + use<> {
     let wire = Wire {
         sim: sim.clone(),
         host: Arc::new(Host::new("host".into())),
@@ -110,6 +120,27 @@ fn records_of_several_topics_are_in_the_order_of_their_times() {
     };
     assert!(run(None).is_sorted());
     assert!(!run(Some(Bug::AnySource)).is_sorted());
+}
+
+#[test]
+fn a_table_is_read_before_records_of_the_same_time() {
+    in_world(async |sim, cluster| {
+        for topic in ["a", "b"] {
+            cluster.create_topic(topic, 1);
+        }
+        // Each record finds the change that was made in the same millisecond, and not the next one.
+        for i in 0..500 {
+            write(&cluster, "a", 0, "key", i, 2000);
+            write(&cluster, "b", 0, "key", i, 10);
+        }
+        let t = Topology::new("app");
+        let stream = t.stream(SOURCES[0]);
+        let table = t.table("table", SOURCES[1]);
+        let joined = stream.left_join(&table, |v, of| of.map_or(u64::MAX, |of| of.n - v.n));
+        joined.to(OUT);
+        run(t, &sim, &cluster, None, 10).await;
+        assert_eq!(times(&cluster), [0; 500]);
+    });
 }
 
 #[test]

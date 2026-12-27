@@ -168,11 +168,10 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
             sub.sources.join(", "),
             sub.sinks.join(", ")
         );
-        // Next to a store with windows is one that says which of them are closed, and more.
+        // Next to a store with windows is one that says which of them are closed, and more. Joins have one too.
         let notes = |s: &StoreInfo| {
-            let of = s.name.strip_suffix(NOTES);
-            of.filter(|of| sub.stores.iter().any(|s| s.name == *of))
-                .map(str::to_string)
+            let of = s.name.strip_suffix(NOTES).map(str::to_string);
+            of.filter(|_| s.key == KeySchema::Struct(vec![KeySchema::Bytes]))
         };
         for s in sub.stores.iter().filter(|s| notes(s).is_none()) {
             println!("  store {}: {}", s.name, s.value);
@@ -194,7 +193,7 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
             let [late, corrections] = counters(&readers, name).await?;
             if late + corrections > 0 {
                 println!(
-                    "  {of}: {late} records came too late for any window, {corrections} after the result was sent"
+                    "  {of}: {late} records came too late and were dropped, {corrections} after the result was sent"
                 );
             }
         }

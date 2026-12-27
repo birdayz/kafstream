@@ -4,8 +4,8 @@ Stream processing for Rust, as a library on top of Kafka. Topologies, tasks and 
 like in Kafka Streams. State lives in SlateDB on object storage instead of changelog topics, and
 topologies can write to Iceberg.
 
-**Status:** prototype. It processes exactly once, also when instances get killed. Aggregations and windows work:
-no joins yet, no TLS or SASL. What it does and will do is in the
+**Status:** prototype. It processes exactly once, also when instances get killed. There are aggregations, windows and
+joins, but no TLS or SASL yet. What it does and will do is in the
 [specification](docs/spec/README.md), measurements are in [BENCHMARKS.md](BENCHMARKS.md). The checkpoint
 protocol and the topology are [proven correct](proofs/README.md) in Lean, as a model.
 
@@ -62,6 +62,18 @@ views
 Without `closed()`, a topic or a table of a database always has the current values. Late records correct them for 7 days,
 which costs little because the state is in object storage. Time follows the records and does not stand still when there are
 none. `cargo run -p kstreams --example page_views` shows all kinds of windows, without Kafka.
+
+## Joins
+
+```rust,ignore
+let customers = t.table("customers", CUSTOMERS);
+orders.join(&customers, |order, customer| Invoice::new(order, customer));  // or left_join
+customers.outer_join(&addresses, |customer, address| ..);                  // a table again
+views.near(clicks, Duration::from_mins(10)).join("clicked", |view, click| ..);
+```
+
+`cargo run -p kstreams --example shop` shows them, without Kafka. Topics that are read together are read in the order of the times in their records. So a replay joins each order with the
+customer as it was then.
 
 | Crate | What it is |
 |---|---|

@@ -10,10 +10,11 @@ use kafka_client::records::HeadersRef;
 
 use crate::calls::{Finish, repeat};
 use crate::gate::Gate;
-use crate::graph::{Consumer, Cx, Item, Out, Outputs, Tee, flush};
+use crate::graph::{Consumer, Cx, Item, Tee, flush};
 use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
+use crate::table::{Table, View};
 use crate::topology::Topology;
 use crate::{ExactlyOnceSink, SinkRecord};
 use crate::{Key, Record, Result, Store, Timestamp, Topic, Value, Windowed};
@@ -59,7 +60,7 @@ impl Flow {
         self
     }
 
-    fn merge(&self, other: &Self) -> Self {
+    pub fn merge(&self, other: &Self) -> Self {
         let union = |a: &[usize], b: &[usize]| {
             let mut all = [a, b].concat();
             all.sort();
@@ -214,6 +215,11 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         }
     }
 
+    /// One stream less that goes nowhere, for steps that make one from two.
+    pub(crate) fn take_end(&mut self) -> Option<End<'t>> {
+        self.end.take()
+    }
+
     pub(crate) fn problem(&self, problem: String) {
         self.topology.problem(problem);
     }
@@ -238,7 +244,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// A step that turns the consumer of its output into a consumer of its input.
-    fn then<W: 'static>(
+    pub(crate) fn then<W: 'static>(
         mut self,
         step: impl FnOnce(Consumer<W>) -> Consumer<V> + 't,
     ) -> Stream<'t, K, W> {
@@ -646,30 +652,36 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         let store = topology.store(store, &self.flow, at);
         let changes: Arc<Tee<O>> = topology.tee_without_clone();
         let outputs = topology.outputs();
-        topology.flush(store, flush(outputs.clone(), show));
-        let (flow, all) = (self.flow.clone(), changes.clone());
+        let show = Arc::new(show);
+        let look = show.clone();
+        topology.flush(store, flush(outputs.clone(), move |a, f| show(a, f)));
+        let table = Table {
+            flow: self.flow.clone(),
+            outputs,
+            changes,
+            view: View::of_store(topology, store, look),
+            topology,
+            key: PhantomData,
+        };
+        let (all, touched) = (table.changes.clone(), table.view.touched());
         self.attach(Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
             let (store, slot) = cx.store::<A>(store);
             let state = store.get_mut(slot);
+            let was = state.is_some();
             add(state, value)?;
-            match state {
-                Some(state) if all.is_used() => {
-                    let result = own(state, &all);
-                    // The headers belong to one record, and the state to many.
-                    all.push(cx, rest.without_headers().with(result))
-                }
-                _ => Ok(()),
+            // The headers belong to one record, and the state to many.
+            let rest = rest.without_headers();
+            if let Some(state) = state
+                && all.is_used()
+            {
+                let result = own(state, &all);
+                all.push(cx, rest.with(result))?;
             }
+            touched.push(cx, rest.with(was))
         }));
-        Table {
-            topology,
-            flow,
-            outputs,
-            changes,
-            key: PhantomData,
-        }
+        table
     }
 
     /// Uses an [`Aggregate`](crate::Aggregate), such as those in [`kstreams::aggregate`](crate::aggregate).
@@ -968,56 +980,6 @@ impl<W> Context<'_, W> {
     }
 }
 
-/// One value per key, as the result of [`Stream::aggregate`] and others.
-///
-/// The state is kept even if nothing is done with the table, and tools can read it.
-pub struct Table<'t, K, A> {
-    topology: &'t Topology,
-    flow: Flow,
-    outputs: Arc<Outputs<A>>,
-    changes: Arc<Tee<A>>,
-    key: PhantomData<fn() -> K>,
-}
-
-impl<'t, K: Key, A: 'static> Table<'t, K, A> {
-    /// Writes the current value of each key that changed to a topic, once per checkpoint.
-    ///
-    /// This saves a lot of records if keys change often. If every single change matters, use
-    /// `changes().to(..)`.
-    pub fn to(&self, topic: Topic<K, A>)
-    where
-        A: Value,
-    {
-        let sink = self.topology.sink::<K>(topic.name(), &self.flow);
-        self.outputs.add(to_topic(sink));
-    }
-
-    /// Writes only the newest change of each key in each batch, after Kafka commits.
-    #[track_caller]
-    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>)
-    where
-        A: Value,
-    {
-        let sink =
-            self.topology
-                .external_sink(self.flow.source(), name, true, sink, Location::caller());
-        self.outputs.add(to_external(sink));
-    }
-
-    /// The new value of a key after each change.
-    #[track_caller]
-    pub fn changes(&self) -> Stream<'t, K, A>
-    where
-        A: Clone,
-    {
-        let changes = self.changes.clone();
-        changes.clone_with(A::clone);
-        Stream::new(self.topology, self.flow.clone(), move |next| {
-            changes.add(next)
-        })
-    }
-}
-
 /// A key does not get any state if its first record is an error.
 pub(crate) fn add_or_begin<A: Default>(
     state: &mut Option<A>,
@@ -1032,20 +994,6 @@ pub(crate) fn add_or_begin<A: Default>(
             Ok(())
         }
     }
-}
-
-/// Writes the values of a table to a topic.
-pub(crate) fn to_topic<A: Value>(sink: usize) -> Out<A> {
-    Box::new(move |parts, out, key, value, at| {
-        let sink = parts.sink_at[sink];
-        out.send_value(sink, at, Some(key), value, HeadersRef::default());
-    })
-}
-
-pub(crate) fn to_external<A: Value>(sink: usize) -> Out<A> {
-    Box::new(move |parts, out, key, value, at| {
-        out.send_external_value(parts.external_at[sink], at, Some(key), value);
-    })
 }
 
 /// An item without its value.
@@ -1079,7 +1027,7 @@ impl<'a> Rest<'a> {
         }
     }
 
-    fn without_headers(self) -> Self {
+    pub fn without_headers(self) -> Self {
         Rest {
             headers: HeadersRef::default(),
             ..self
