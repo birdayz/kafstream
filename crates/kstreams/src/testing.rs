@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use kafka_client::compression::KafkaCompression;
-use kafka_client::records::{Record as RawRecord, Stamp, batches};
+use kafka_client::records::{HeadersRef, Record as RawRecord, Stamp, batches};
 use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 
+use crate::avro::Schemas;
 use crate::key::split_window;
 use crate::output::{Output, When};
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
@@ -380,6 +381,11 @@ fn read<T>(topic: &str, result: crate::Result<T>) -> T {
     result.unwrap_or_else(|e| panic!("cannot read a record of {topic}: {e:#}"))
 }
 
+/// A value that the application or the test has written to a topic.
+fn own<V: Value>(bytes: &[u8]) -> crate::Result<V> {
+    V::read_topic(bytes, HeadersRef::default(), &Schemas::own())
+}
+
 #[derive(Clone)]
 struct Raw {
     key: Option<Vec<u8>>,
@@ -412,8 +418,10 @@ impl TestDriver {
         let subs = topology.subs().unwrap_or_else(|e| panic!("{e:#}"));
         let written: std::collections::BTreeSet<_> =
             subs.iter().flat_map(|s| s.sinks.iter().cloned()).collect();
+        let schemas = Arc::new(Schemas::own());
         let subs = subs.into_iter().map(|s| {
-            let processor = (s.processor)(0);
+            let mut processor = (s.processor)(0);
+            processor.set_schemas(&schemas);
             let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
                 .with_tails(&s.tails)
                 .with_outbox(processor.external_sinks().len());
@@ -506,7 +514,7 @@ impl TestDriver {
         };
         let (mut key, mut value) = (BytesMut::new(), BytesMut::new());
         record.key().write(&mut key);
-        record.value.write(&mut value);
+        record.value.write_topic(&mut value);
         let has_key = K::schema() != <() as Key>::schema();
         let raw = Raw {
             key: has_key.then(|| key.to_vec()),
@@ -538,7 +546,7 @@ impl TestDriver {
         let name = topic.name();
         let new = self.new_records(name).into_iter();
         new.map(|r| {
-            let value = r.value.as_deref().map(|v| read(name, V::read(v)));
+            let value = r.value.as_deref().map(|v| read(name, own(v)));
             (
                 read(name, K::read(r.key.as_deref().unwrap_or_default())),
                 value,
@@ -556,7 +564,7 @@ impl TestDriver {
         for r in self.topics.get(name).into_iter().flatten() {
             let key = read(name, K::read(r.key.as_deref().unwrap_or_default()));
             match &r.value {
-                Some(value) => drop(table.insert(key, read(name, V::read(value)))),
+                Some(value) => drop(table.insert(key, read(name, own(value)))),
                 None => drop(table.remove(&key)),
             }
         }
@@ -570,7 +578,7 @@ impl TestDriver {
         let new = self.new_records(name).into_iter();
         new.map(|r| {
             let key = read(name, K::read(r.key.as_deref().unwrap_or_default()));
-            let value = read(name, V::read(r.value.as_deref().unwrap_or_default()));
+            let value = read(name, own(r.value.as_deref().unwrap_or_default()));
             Record::with(key, value, Timestamp::from_millis(r.timestamp), r.headers)
         })
         .collect()

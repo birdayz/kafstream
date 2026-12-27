@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Starts the schema registries of Redpanda and Confluent, and runs the tests in crates/schema-registry with each of them.
+# Starts the schema registries of Redpanda and Confluent, and runs the tests in crates/schema-registry and an application
+# with each of them.
 # With `keep`, they go on running afterwards.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,5 +24,7 @@ result=0
 for port in 28081 28082; do
     [ $port = 28081 ] && echo "== Redpanda" || echo "== Confluent"
     SCHEMA_REGISTRY_URL=http://127.0.0.1:$port cargo test -q -p schema-registry --test registries -- --ignored || result=1
+    SCHEMA_REGISTRY_URL=http://127.0.0.1:$port KAFKA_BROKERS=127.0.0.1:28092 \
+        cargo test -q -p kstreams --test registry_app -- --ignored || result=1
 done
 exit $result

@@ -9,14 +9,16 @@ use kafka_client::records::HeadersRef;
 use schema_registry::wire::VALUE_HEADER;
 use schema_registry::{ProtoSchemas, Schema, SchemaId, SchemaRegistry};
 
+use crate::avro::Type;
 use crate::{Headers, Result, ValueSchema};
 
 /// The type of a topic, as the topology knows it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct TopicSchema {
     pub topic: String,
     pub value: ValueSchema,
     pub json: Option<String>,
+    pub avro: Option<&'static Type>,
     /// Where the ID goes, if somebody has said it.
     pub place: Option<SchemaId>,
 }
@@ -110,6 +112,12 @@ pub(crate) async fn register(
                 t.place.is_none_or(|p| p == SchemaId::None),
                 "the topic {topic} has a schema ID, but there is no `Config::schema_registry`"
             );
+            ensure!(
+                t.avro.is_none() || t.place.is_some(),
+                "{} in the topic {topic} can only be read with its schema, and there is no `Config::schema_registry`. If all \
+                 readers have it from somewhere else, say `.schema_id(SchemaId::None)`",
+                t.value
+            );
             continue;
         };
         let place = t.place.unwrap_or(registry.default_schema_id());
@@ -130,6 +138,12 @@ pub(crate) async fn register(
                     ),
                     e => e.into(),
                 })
+            }
+            (ValueSchema::Avro(_), _) => {
+                let of = t.avro.expect("that is what makes it Avro");
+                let same = |stored: &str| of.same(stored);
+                let schema = Schema::Avro(&of.text, &same);
+                registry.register(&topic, schema).await.map_err(Into::into)
             }
             (ValueSchema::Json(_), Some(schema)) => registry
                 .register(&topic, Schema::Json(schema))

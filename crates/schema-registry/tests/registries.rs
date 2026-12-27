@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use prost::Message;
+use schema_registry::wire::Id;
 use schema_registry::{Error, ProtoSchemas, Registered, Schema, SchemaId, SchemaRegistry};
 use serde_json::{Value, json};
 
@@ -258,4 +259,92 @@ async fn json_gets_new_fields() {
     let stored: Value = serde_json::from_str(&test.by_guid(&first).await).unwrap();
     assert_eq!(stored, serde_json::from_str::<Value>(&old).unwrap());
     assert_eq!(first.mark(SchemaId::Header).unwrap().len(), 17);
+}
+
+#[tokio::test]
+#[ignore = "needs a registry"]
+async fn avro_can_be_registered_and_found() {
+    let test = Test::new("avro");
+    let registry = test.registry();
+    let avro = |more: &str| {
+        format!(
+            r#"{{"type":"record","name":"T","namespace":"n","fields":[{{"name":"a","type":"string"}}{more}]}}"#
+        )
+    };
+    let (old, new) = (
+        avro(""),
+        avro(r#",{"name":"b","type":["null","long"],"default":null}"#),
+    );
+    let different = |_: &str| false;
+    let first = registry
+        .register("sales", Schema::Avro(&old, &different))
+        .await
+        .unwrap();
+    assert_eq!((first.version, first.message.len()), (1, 0));
+    assert_eq!(
+        registry
+            .register("sales", Schema::Avro(&new, &different))
+            .await
+            .unwrap()
+            .version,
+        2
+    );
+    let error = registry
+        .register(
+            "sales",
+            Schema::Avro(&avro(r#",{"name":"c","type":"long"}"#), &different),
+        )
+        .await;
+    assert!(
+        matches!(error, Err(Error::Incompatible { .. })),
+        "{error:?}"
+    );
+    // With both kinds of IDs. The number alone means something else in every context.
+    for id in [Id::Number(first.id), Id::Guid(first.guid.unwrap())] {
+        let found = registry.find("sales", id).await.unwrap().unwrap();
+        assert_eq!((&found.kind[..], found.references.len()), ("AVRO", 0));
+        let same = |a: &str, b: &str| {
+            serde_json::from_str::<Value>(a).unwrap() == serde_json::from_str::<Value>(b).unwrap()
+        };
+        assert!(same(&found.schema, &old), "{}", found.schema);
+    }
+    assert_eq!(
+        registry.find("sales", Id::Number(1_000_000)).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        registry.find("sales", Id::Guid([7; 16])).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a registry"]
+async fn a_schema_comes_with_its_references() {
+    let test = Test::new("references");
+    let to = |name: &str| json!({"name": name, "subject": format!(":.{}:{name}", test.run), "version": 1});
+    let record = |name: &str, of: &str| {
+        json!({"type": "record", "name": name, "fields": [{"name": "x", "type": of}]}).to_string()
+    };
+    test.post("Leaf", json!({"schema": record("Leaf", "long")}))
+        .await;
+    test.post(
+        "Middle",
+        json!({"schema": record("Middle", "Leaf"), "references": [to("Leaf")]}),
+    )
+    .await;
+    let top = test
+        .post(
+            "t-value",
+            json!({"schema": record("Top", "Middle"), "references": [to("Middle")]}),
+        )
+        .await;
+    let id = Id::Number(top["id"].as_i64().unwrap() as i32);
+    let found = test.registry().find("t", id).await.unwrap().unwrap();
+    assert!(found.schema.contains("Top"));
+    assert_eq!(found.references.len(), 2);
+    assert!(
+        found.references[0].contains("long") && found.references[1].contains("Middle"),
+        "{found:?}"
+    );
 }

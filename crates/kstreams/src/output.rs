@@ -222,11 +222,14 @@ impl Output {
         key: Option<&[u8]>,
         value: Option<&impl Value>,
         headers: HeadersRef<'_>,
+        internal: bool,
     ) {
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
-        if let Some(value) = value {
-            value.write(&mut buf);
+        match value {
+            Some(value) if internal => value.write(&mut buf),
+            Some(value) => value.write_topic(&mut buf),
+            None => {}
         }
         self.send(sink, timestamp, key, value.map(|_| &buf[..]), headers);
         self.scratch = buf;

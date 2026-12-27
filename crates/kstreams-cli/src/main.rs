@@ -453,6 +453,8 @@ fn plain(schema: &ValueSchema, value: &[u8]) -> Result<Value> {
     }
     Ok(match schema {
         ValueSchema::Json(_) => serde_json::from_slice(value)?,
+        // State has the names of the fields, and not the format of the topics.
+        ValueSchema::Avro(_) => rmp_serde::from_slice(value)?,
         ValueSchema::Text => str::from_utf8(value)?.into(),
         ValueSchema::Number(name) => match name.as_str() {
             "u32" => number!(u32),

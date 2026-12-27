@@ -84,7 +84,8 @@ let config = Config { schema_registry: Some(registry), ..Config::from_env()? };
 
 The schemas of all topics are registered when the application starts. Each record has the ID of its schema in a header, so
 that tools such as [kaf](https://github.com/birdayz/kaf) can show it. Protobuf needs `Topology::descriptors`, and JSON
-`#[derive(schemars::JsonSchema)]`. For old consumers, `.to(topic).schema_id(SchemaId::Prefix)` writes it before the value.
+`#[derive(schemars::JsonSchema)]`. Avro needs `#[derive(kstreams::Avro, apache_avro::AvroSchema)]`, and values are read with the schema of whoever has
+written them. For old consumers, `.to(topic).schema_id(SchemaId::Prefix)` writes it before the value.
 
 | Crate | What it is |
 |---|---|

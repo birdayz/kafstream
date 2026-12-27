@@ -11,8 +11,9 @@ let config = Config {
 };
 ```
 
-`Config::from_env` takes it from `SCHEMA_REGISTRY_URL`. Protobuf needs `Topology::descriptors`, and JSON
-`#[derive(JsonSchema)]` of the crate `schemars`. Nothing else has to be done.
+`Config::from_env` takes it from `SCHEMA_REGISTRY_URL`. Protobuf needs `Topology::descriptors`, JSON
+`#[derive(JsonSchema)]` of the crate `schemars`, and Avro `#[derive(AvroSchema)]` of `apache-avro`. Nothing else
+has to be done.
 
 ## How a record says which schema it has
 
@@ -118,6 +119,49 @@ Checked by `value.rs::a_json_schema_comes_from_the_type`, `registries.rs::json_g
 *Why no other fields:* otherwise the registry of Confluent does not accept a new field later. It says that
 somebody could have written another type there before. Its client for Java does the same.
 
+## Avro
+
+```rust
+#[derive(kstreams::Avro, apache_avro::AvroSchema, Serialize, Deserialize)]
+struct Sale { shop: String, cents: i64, note: Option<String> }
+```
+
+**G-16** (done) **An Avro value is read with the schema of its writer**, which the registry has, and then
+becomes the type of the application. So a writer can have fields that we do not know, others in another order,
+and numbers that are smaller. Fields that it does not have get their default. The ID can be in the header or
+before the value. Schemas can refer to others.
+Checked by `avro.rs::a_value_is_read_with_the_schema_of_its_writer`,
+`registry_app.rs::writers_can_have_other_schemas`, `wire.rs::the_schema_of_a_record_is_found`,
+`client.rs::a_schema_is_found_with_what_it_needs`, `registries.rs::avro_can_be_registered_and_found`,
+`registries.rs::a_schema_comes_with_its_references`.
+
+**G-17** (done) **State and internal topics have another format**: MessagePack with the names of the fields. A
+type can get a new field with `Option` or `#[serde(default)]`, as with JSON, and what was saved before can still
+be read.
+Checked by `avro.rs::a_saved_value_can_get_new_fields`, `avro.rs::values_come_back`,
+`schemas.rs::avro_goes_through_all_kinds_of_steps`.
+
+*Why not Avro:* a value would need the schema that it was saved with, and we would have to keep all of them for
+as long as there is a value with it. *Why not JSON:* it has no way to write bytes, `NaN` and infinity.
+
+**G-18** (done) **The schemas of a chunk are there before its first record is processed**, and are asked for
+only once. A schema that the registry does not have, a value without an ID and one that does not fit are errors
+of the record (A-20), so they can go to the dead letters. If the registry is away and a new ID comes, the task
+tries again until it is back. IDs that are known need no registry.
+Checked by `registry_app.rs::writers_can_have_other_schemas`,
+`client.rs::a_registry_that_restarts_is_asked_again`.
+
+**G-19** (done) **Avro without a registry is an error at the start**, for topics that are read and for those
+that are written. `SchemaId::None` allows to write without, if the readers have the schema from somewhere else.
+Checked by `schemas.rs::avro_needs_a_registry`.
+
+**G-20** (done) An `Option` has the default `null` in the schema. The crate `apache-avro` does not say that by
+itself, and then the field could not be added to a type later.
+Checked by `avro.rs::an_option_has_a_default`.
+
+What a type does not have is lost when a record is only passed on: it is written again with our schema. Avro has
+no unsigned numbers, so `u64` becomes 8 bytes that other languages do not take for a number. Better use `i64`.
+
 ## What is not there
 
 **G-13** (planned) Schemas for keys. Keys are text, numbers or our own encoding (A-6), which no registry knows.
@@ -126,12 +170,14 @@ A key that has a schema, such as Avro, can be read as `Vec<u8>`.
 **G-14** (planned) Several types in one topic, with a subject for each. Today a topic has one type, and one
 schema.
 
-**G-15** (planned) Checking the ID of what is read. A protobuf message of another type can often be read without
-an error, and gives wrong values.
+**G-15** (planned) Checking the ID of protobuf that is read. A message of another type can often be read without
+an error, and gives wrong values. The schemas are loaded for Avro already, so this is only a comparison.
+
+**G-21** (planned) Avro types from `.avsc` files instead of the other way around.
 
 ## Tried with
 
-`dev/schema-registry.sh` runs `registries.rs` with Redpanda 26.3.2 and Confluent 8.1.0. On 2026-12-27, an
-application has also read 3,000 orders of the client for Python, a third of them with a prefix, a third with a
-header and a third without. The same client and `kaf` 1.1.0-rc.2 have read the output, in the default context
-and in another one. The header costs no CPU time that can be measured.
+`dev/schema-registry.sh` runs `registries.rs` and `registry_app.rs` with Redpanda 26.3.2 and Confluent 8.1.0. On
+2026-12-27, an application has also read 3,000 orders of the client for Python, a third of them with a prefix, a
+third with a header and a third without. The same client and `kaf` 1.1.0-rc.2 have read the output, in the
+default context and in another one. The header costs no CPU time that can be measured.

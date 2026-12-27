@@ -12,6 +12,7 @@ simulation = []
 
 [dependencies]
 anyhow = "1"
+apache-avro = "0.23"
 async-trait = "0.1"
 bytes = "1"
 fastrand = "2"
@@ -22,6 +23,7 @@ jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundl
 kafka-client = { path = "../kafka-client" }
 kstreams-derive = { path = "../kstreams-derive" }
 schema-registry = { path = "../schema-registry" }
+rmp-serde = "1"
 schemars = "1"
 parking_lot = "0.12"
 prost = "0.14"
@@ -34,3 +36,4 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 
 [dev-dependencies]
+apache-avro = { version = "0.23", features = ["derive"] }

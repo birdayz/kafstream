@@ -109,6 +109,53 @@ pub fn json(input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Makes a type a value that is Avro in topics. It also has to be `Serialize`, `Deserialize` and `apache_avro::AvroSchema`.
+#[proc_macro_derive(Avro)]
+pub fn avro(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+    if !input.generics.params.is_empty() {
+        let error = Error::new_spanned(
+            &input.generics,
+            "an Avro type has one schema, so it cannot be generic",
+        );
+        return error.into_compile_error().into();
+    }
+    let short = name.to_string();
+    quote! {
+        #[automatically_derived]
+        impl ::kstreams::Value for #name {
+            const OWN_FORMAT: bool = true;
+            fn write(&self, out: &mut ::kstreams::bytes::BytesMut) {
+                ::kstreams::__avro::save(self, out)
+            }
+            fn read(bytes: &[u8]) -> ::kstreams::Result<Self> {
+                ::kstreams::__avro::load(bytes)
+            }
+            fn schema() -> ::kstreams::ValueSchema {
+                ::kstreams::ValueSchema::Avro(#short.into())
+            }
+            fn write_topic(&self, out: &mut ::kstreams::bytes::BytesMut) {
+                let of = <Self as ::kstreams::Value>::avro_type().expect("defined right here");
+                ::kstreams::__avro::write(of, self, out)
+            }
+            fn read_topic(
+                bytes: &[u8],
+                headers: ::kstreams::__avro::HeadersRef<'_>,
+                schemas: &::kstreams::__avro::Schemas,
+            ) -> ::kstreams::Result<Self> {
+                let of = <Self as ::kstreams::Value>::avro_type().expect("defined right here");
+                ::kstreams::__avro::read(of, bytes, headers, schemas)
+            }
+            fn avro_type() -> ::std::option::Option<&'static ::kstreams::__avro::Type> {
+                static TYPE: ::std::sync::OnceLock<::kstreams::__avro::Type> = ::std::sync::OnceLock::new();
+                ::std::option::Option::Some(TYPE.get_or_init(::kstreams::__avro::Type::of::<#name>))
+            }
+        }
+    }
+    .into()
+}
+
 /// Makes a struct the state of a `Processor`. Its fields are `State<T>` and `Map<K, V>`.
 #[proc_macro_derive(Stores, attributes(store))]
 pub fn stores(input: TokenStream) -> TokenStream {

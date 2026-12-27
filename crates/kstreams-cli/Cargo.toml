@@ -18,6 +18,7 @@ comfy-table = "8"
 futures = "0.3"
 kafka-client = { path = "../kafka-client" }
 kstreams = { path = "../kstreams" }
+rmp-serde = "1"
 prost-reflect = { version = "0.16", features = ["serde"] }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }

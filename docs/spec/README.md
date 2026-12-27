@@ -21,7 +21,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | shelved, proven |
 | [16 Shared redo objects](16-shared-redo.md) | One object per checkpoint for all tasks of an instance | shelved, a draft |
 | [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `key_by` planned |
-| [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf and JSON | done, Avro is next |
+| [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf, JSON and Avro | done |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities

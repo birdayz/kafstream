@@ -68,8 +68,8 @@ Checked by `api.rs::state_needs_a_key`.
 
 ## Values
 
-**A-8** (done) Values are protobuf messages of `prost`, types with `#[derive(Json)]`, strings, bytes, numbers
-and `bool`. Other formats implement `Value`.
+**A-8** (done) Values are protobuf messages of `prost`, types with `#[derive(Json)]` or `#[derive(Avro)]`
+(G-16), strings, bytes, numbers and `bool`. Other formats implement `Value`.
 Checked by `value.rs::formats`.
 
 **A-9** (done) Strings and numbers look the same as from the Java serializers, not like protobuf wrappers.

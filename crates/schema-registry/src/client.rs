@@ -314,6 +314,7 @@ fn encode(subject: &str) -> String {
 pub enum SchemaType {
     Protobuf,
     Json,
+    Avro,
 }
 
 /// Another schema that this one imports.
@@ -325,12 +326,24 @@ pub struct Reference {
 }
 
 /// The schema of the values of a topic.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub enum Schema<'a> {
+    /// An Avro schema as JSON, and whether another one is the same for whoever writes with it.
+    Avro(&'a str, &'a (dyn Fn(&str) -> bool + Send + Sync)),
     /// A JSON schema.
     Json(&'a str),
     /// A message, by its full name.
     Protobuf(&'a ProtoSchemas, &'a str),
+}
+
+/// A schema from the registry, for reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// `AVRO`, `JSON` or `PROTOBUF`.
+    pub kind: String,
+    pub schema: String,
+    /// The schemas that it needs, each after those that it needs itself.
+    pub references: Vec<String>,
 }
 
 /// What the registry knows about a schema.
@@ -377,6 +390,10 @@ struct Found {
     id: Option<i32>,
     guid: Option<String>,
     schema: Option<String>,
+    /// Without one it is Avro, which was there first.
+    #[serde(rename = "schemaType")]
+    kind: Option<String>,
+    references: Option<Vec<Reference>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -397,19 +414,64 @@ struct Caller<'a> {
 }
 
 impl SchemaRegistry {
-    /// Makes sure that the values of a topic have this schema in the registry. This can be done as often as one wants,
-    /// and by several at the same time.
-    pub async fn register(&self, topic: &str, schema: Schema<'_>) -> Result<Registered> {
+    fn caller(&self) -> Result<Caller<'_>> {
         let transport = match &self.transport {
             Some(t) => t.clone(),
             None => Arc::new(Http::new(self.certificate.as_deref())?),
         };
-        let caller = Caller {
+        Ok(Caller {
             registry: self,
             transport,
+        })
+    }
+
+    /// The schema of a record in this topic, or `None` if the registry does not have it.
+    pub async fn find(&self, topic: &str, id: wire::Id) -> Result<Option<Stored>> {
+        let caller = self.caller()?;
+        let subject = self.qualified(&format!("{topic}-value"));
+        let path = match id {
+            wire::Id::Guid(_) => format!("/schemas/guids/{id}"),
+            // The subject says in which context this number is.
+            wire::Id::Number(id) => format!("/schemas/ids/{id}?subject={}", encode(&subject)),
         };
+        let mut answer = caller.call("GET", &path, None).await?;
+        if let (404, wire::Id::Number(id), Some(_)) = (answer.status, id, &self.context) {
+            // The producer may not use contexts.
+            answer = caller
+                .call("GET", &format!("/schemas/ids/{id}"), None)
+                .await?;
+        }
+        if answer.status == 404 {
+            return Ok(None);
+        }
+        let found: Found = read(&path, &answer)?;
+        let mut references = Vec::new();
+        caller
+            .references(&found, &mut Vec::new(), &mut references)
+            .await?;
+        let schema = found.schema.ok_or_else(|| Error::Strange {
+            what: path,
+            message: "there is no schema".into(),
+        })?;
+        Ok(Some(Stored {
+            kind: found.kind.unwrap_or_else(|| "AVRO".into()),
+            schema,
+            references,
+        }))
+    }
+
+    /// Makes sure that the values of a topic have this schema in the registry. This can be done as often as one wants,
+    /// and by several at the same time.
+    pub async fn register(&self, topic: &str, schema: Schema<'_>) -> Result<Registered> {
+        let caller = self.caller()?;
         let subject = self.qualified(&format!("{topic}-value"));
         match schema {
+            Schema::Avro(text, same) => {
+                let same = |stored: &str| same(stored).then(Vec::new);
+                caller
+                    .ensure(&subject, SchemaType::Avro, text, &[], &[], &same)
+                    .await
+            }
             Schema::Json(text) => {
                 let ours: Option<serde_json::Value> = serde_json::from_str(text).ok();
                 let same = |stored: &str| {
@@ -478,6 +540,32 @@ fn pick(all: &[Reference], names: &[String]) -> Vec<Reference> {
 type Same<'a> = &'a (dyn Fn(&str) -> Option<Vec<i32>> + Send + Sync);
 
 impl Caller<'_> {
+    /// Adds the schemas that one needs, and those that they need.
+    async fn references(
+        &self,
+        of: &Found,
+        seen: &mut Vec<(String, i32)>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        for r in of.references.iter().flatten() {
+            let subject = match r.subject.starts_with(':') {
+                true => r.subject.clone(),
+                false => self.registry.qualified(&r.subject),
+            };
+            let this = (subject, r.version);
+            // Also if they go around in a circle.
+            if seen.contains(&this) {
+                continue;
+            }
+            let path = format!("/subjects/{}/versions/{}", encode(&this.0), this.1);
+            seen.push(this);
+            let found: Found = read(&path, &self.call("GET", &path, None).await?)?;
+            Box::pin(self.references(&found, seen, out)).await?;
+            out.extend(found.schema);
+        }
+        Ok(())
+    }
+
     /// Finds a schema, or registers it. `same` looks at one that is stored already, and says where the message is in it.
     async fn ensure(
         &self,
@@ -724,8 +812,7 @@ mod tests {
     impl State {
         fn found(&self, subject: &str, i: usize) -> Value {
             let (id, body) = &self.subjects[subject][i];
-            let mut v =
-                json!({"subject": subject, "version": i + 1, "id": id, "schema": body["schema"]});
+            let mut v = json!({"subject": subject, "version": i + 1, "id": id, "schema": body["schema"], "references": body["references"]});
             if !self.old {
                 v["guid"] = json!(format!("{id:032x}"));
             }
@@ -743,6 +830,23 @@ mod tests {
             let subject = decode(parts[1]);
             let body: Option<Value> = r.body.map(|b| serde_json::from_str(&b).unwrap());
             let versions = self.subjects.get(&subject).cloned().unwrap_or_default();
+            if parts[0] == "schemas" {
+                let id = match parts[1] {
+                    "guids" => i32::from_str_radix(&parts[2].replace('-', ""), 16).unwrap(),
+                    _ => parts[2].parse().unwrap(),
+                };
+                // Contexts have the same numbers.
+                let context = path.contains("staging");
+                let all = self
+                    .subjects
+                    .iter()
+                    .filter(|s| parts[1] == "guids" || s.0.contains("staging") == context);
+                let found = all.flat_map(|s| s.1).find(|v| v.0 == id);
+                return match found {
+                    Some((_, body)) => answer(200, body.clone()),
+                    None => no(404, NO_SCHEMA),
+                };
+            }
             let same = |b: &Value| versions.iter().position(|v| v.1 == *b);
             match (r.method, parts.get(2), parts.get(3)) {
                 ("POST", None, _) if versions.is_empty() => no(404, NO_SUBJECT),
@@ -1007,6 +1111,48 @@ mod tests {
             (20..=30).contains(&start.elapsed().as_secs()),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_schema_is_found_with_what_it_needs() {
+        let (fake, registry) = fake(|s| {
+            let mut add = |subject: &str, id: i32, schema: &str, references: Value| {
+                let body = json!({"schema": schema, "references": references});
+                s.subjects.insert(subject.into(), vec![(id, body)]);
+            };
+            let to = |subject: &str| json!({"name": subject, "subject": subject, "version": 1});
+            add(":.staging:a", 1, "A", json!([to("b"), to("c")]));
+            // Both need the same one, which refers back.
+            add(":.staging:b", 2, "B", json!([to(":.staging:d")]));
+            add(":.staging:c", 3, "C", json!([to("d")]));
+            add(":.staging:d", 4, "D", json!([to("b")]));
+            add("plain", 9, "P", Value::Null);
+            s.subjects.get_mut("plain").unwrap()[0].1["schemaType"] = json!("JSON");
+        });
+        let registry = registry.context("staging");
+        let mut guid = [0; 16];
+        guid[15] = 1;
+        for id in [wire::Id::Number(1), wire::Id::Guid(guid)] {
+            let found = registry.find("t", id).await.unwrap().unwrap();
+            assert_eq!((&found.kind[..], &found.schema[..]), ("AVRO", "A"));
+            assert_eq!(found.references, ["D", "B", "C"]);
+        }
+        // From a producer that knows no contexts.
+        let plain = registry
+            .find("t", wire::Id::Number(9))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((&plain.kind[..], plain.references.len()), ("JSON", 0));
+        assert_eq!(
+            registry.find("t", wire::Id::Number(77)).await.unwrap(),
+            None
+        );
+        let calls = &fake.0.lock().unwrap().calls;
+        assert!(
+            calls[0].ends_with("/schemas/ids/1?subject=%3A.staging%3At-value"),
+            "{calls:?}"
         );
     }
 

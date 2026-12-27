@@ -9,7 +9,7 @@ pub mod wire;
 
 pub use client::{
     Answer, Error, Http, Reference, Registered, Request, Result, Schema, SchemaRegistry,
-    SchemaType, Transport,
+    SchemaType, Stored, Transport,
 };
 pub use proto::{ProtoError, ProtoSchemas};
 

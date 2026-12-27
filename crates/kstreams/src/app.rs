@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::assign::assign_tasks;
+use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
 use crate::schemas::{self, Marks};
 use crate::task::{self, RESTART_DELAY};
@@ -178,6 +179,8 @@ pub(crate) struct Shared {
     pub block_cache_ids: AtomicU64,
     /// For the topics with a schema.
     pub marks: Marks,
+    /// Of the topics that are read.
+    pub schemas: Arc<Schemas>,
     pub world: World,
     pub stats: Arc<Stats>,
     pub membership: Arc<Membership>,
@@ -295,7 +298,7 @@ impl App {
             world,
         } = self;
         // First what can be wrong without looking at anything else.
-        let schemas = topology.schemas();
+        let (schemas, needs_schemas) = (topology.schemas(), topology.needs_schemas());
         let subs = topology.subs()?;
         let Topology {
             app_id,
@@ -303,6 +306,12 @@ impl App {
             ..
         } = topology;
         let registry = config.schema_registry.as_ref();
+        if let (None, Some((topic, value))) = (registry, needs_schemas.first()) {
+            bail!(
+                "{value} in the topic {topic} can only be read with the schemas of its writers, and there is no \
+                 `Config::schema_registry`"
+            );
+        }
         let marks = schemas::register(registry, &descriptors, schemas).await?;
         let store = match store {
             Some(store) => store,
@@ -357,6 +366,7 @@ impl App {
             block_cache: Arc::new(FoyerCache::new_with_opts(cache)),
             block_cache_ids: AtomicU64::new(0),
             stats,
+            schemas: Arc::new(Schemas::new(config.schema_registry.clone())),
             config,
             marks,
             world,

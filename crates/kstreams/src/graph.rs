@@ -9,6 +9,7 @@ use kafka_client::records::{Headers, HeadersRef, Record as RawRecord};
 use schema_registry::wire::{KEY_HEADER, VALUE_HEADER};
 use smallvec::SmallVec;
 
+use crate::avro::Schemas;
 use crate::calls::{Answered, Call, Calls, Origin, Work};
 use crate::gate::{Gate, Gates, time_behind};
 use crate::output::{Output, When};
@@ -17,7 +18,7 @@ use crate::store::{Cache, Slot, StateStore, not_loaded};
 use crate::stream::Rest;
 use crate::tick::{Fired, Ticked};
 use crate::topology::TaskProcessor;
-use crate::value::{is_bytes, read_record};
+use crate::value::is_bytes;
 use crate::world::Bug;
 use crate::{Key, Result, Value};
 
@@ -61,26 +62,48 @@ fn without(headers: HeadersRef<'_>, name: &str) -> Option<Headers> {
 pub(crate) type Consumer<V> =
     Arc<dyn for<'c, 'a> Fn(&mut Cx<'c>, Item<'a, V>) -> Result<()> + Send + Sync>;
 
-pub(crate) type ReadTime = Arc<dyn Fn(&[u8], i64) -> Option<i64> + Send + Sync>;
+/// Reads the time of a record that has a value.
+pub(crate) type ReadTime = Arc<dyn Fn(&Origins<'_>, &RawRecord<'_>) -> Option<i64> + Send + Sync>;
+
+/// How to read the values of topics.
+pub(crate) struct Origins<'a> {
+    pub schemas: &'a Schemas,
+}
+
+impl Origins<'_> {
+    /// `internal` is for topics that only this application writes.
+    pub fn read<V: Value>(&self, raw: &[u8], r: &RawRecord<'_>, internal: bool) -> Result<V> {
+        match internal {
+            true => V::read(raw),
+            false => V::read_topic(raw, r.headers, self.schemas),
+        }
+    }
+}
 
 /// Reads a record from a topic and passes it on.
 pub(crate) type Root = Arc<dyn Fn(&mut Cx<'_>, &RawRecord<'_>) -> Result<()> + Send + Sync>;
 
-pub(crate) fn root<V: Value>(topic: Arc<str>, extract: bool, next: Consumer<V>) -> Root {
+pub(crate) fn root<V: Value>(
+    topic: Arc<str>,
+    internal: bool,
+    extract: bool,
+    next: Consumer<V>,
+) -> Root {
     Arc::new(move |cx, r| {
         // A record without a value deletes a key in a table. In a stream it means nothing.
         let Some(raw) = r.value else {
             return Ok(());
         };
-        let raw = V::bare(raw);
-        let value = V::read(raw).with_context(|| format!("cannot read a record of {topic}"))?;
+        let value = (cx.parts.origins().read(raw, r, internal))
+            .with_context(|| format!("cannot read a record of {topic}"))?;
         if !extract {
             cx.timestamp_by(|| r.timestamp);
         }
         let item = Item {
             key: r.key,
             value,
-            raw: Some(raw),
+            // One with a format of its own has the schema of its writer, and our topics have ours.
+            raw: (!V::OWN_FORMAT).then(|| V::bare(raw)),
             timestamp: r.timestamp,
             headers: r.headers,
         };
@@ -91,7 +114,10 @@ pub(crate) fn root<V: Value>(topic: Arc<str>, extract: bool, next: Consumer<V>) 
 /// The same for a table, where a record without a value deletes the key.
 pub(crate) fn table_root<V: Value>(topic: Arc<str>, next: Consumer<Option<V>>) -> Root {
     Arc::new(move |cx, r| {
-        let value = r.value.map(read_record::<V>).transpose();
+        let value = r
+            .value
+            .map(|raw| cx.parts.origins().read(raw, r, false))
+            .transpose();
         let value = value.with_context(|| format!("cannot read a record of {topic}"))?;
         cx.timestamp_by(|| r.timestamp);
         let item = Item {
@@ -421,6 +447,7 @@ impl Cx<'_> {
             timestamp,
             headers,
         } = item;
+        let internal = self.parts.internal[sink];
         let sink = self.parts.sink_at[sink];
         // It names the schema of the value that it came with. Whoever writes bytes has to know what is in there (G-2).
         let clean = match raw {
@@ -430,7 +457,7 @@ impl Cx<'_> {
         let headers = clean.as_ref().map_or(headers, Headers::as_ref);
         match raw {
             Some(raw) => (self.output).send(sink, timestamp, key, Some(raw), headers),
-            None => (self.output).send_value(sink, timestamp, key, Some(&value), headers),
+            None => (self.output).send_value(sink, timestamp, key, Some(&value), headers, internal),
         }
     }
 
@@ -481,6 +508,10 @@ pub(crate) struct Parts {
     /// From the number of a store or sink in the topology to the one in this part of it.
     pub store_at: Vec<usize>,
     pub sink_at: Vec<usize>,
+    /// Whether only this application reads it, for each sink of the topology.
+    pub internal: Vec<bool>,
+    /// Set before the first record.
+    pub schemas: OnceLock<Arc<Schemas>>,
     pub external_at: Vec<usize>,
     pub external: Vec<Binding>,
     pub on_error: Policy,
@@ -498,6 +529,8 @@ pub(crate) struct SourcePart {
     pub extracts_time: bool,
     /// Records without a value mean something.
     pub table: bool,
+    /// Its values can only be read with the schemas of their writers.
+    pub needs_schemas: bool,
     /// Stores that need the state of each key that comes from here.
     pub stores: Vec<usize>,
 }
@@ -828,7 +861,23 @@ impl Graph {
     }
 }
 
+impl Parts {
+    pub fn origins(&self) -> Origins<'_> {
+        Origins {
+            schemas: self.schemas.get().expect("set before the first record"),
+        }
+    }
+}
+
 impl TaskProcessor for Graph {
+    fn set_schemas(&mut self, schemas: &Arc<Schemas>) {
+        self.parts.schemas.get_or_init(|| schemas.clone());
+    }
+
+    fn needs_schemas(&self, source: usize) -> bool {
+        self.parts.sources[source].needs_schemas
+    }
+
     fn external_sinks(&self) -> &[Binding] {
         &self.parts.external
     }
@@ -869,9 +918,10 @@ impl TaskProcessor for Graph {
 
     fn timestamp(&self, source: usize, r: &RawRecord<'_>) -> i64 {
         let from = &self.parts.sources[source];
-        let read = |raw| from.times.iter().find_map(|t| t(raw, r.timestamp));
+        let origins = self.parts.origins();
+        let read = || from.times.iter().find_map(|t| t(&origins, r));
         match r.value {
-            Some(raw) if from.extracts_time => read(raw).unwrap_or(r.timestamp),
+            Some(_) if from.extracts_time => read().unwrap_or(r.timestamp),
             _ => r.timestamp,
         }
     }
@@ -934,11 +984,12 @@ impl TaskProcessor for Graph {
         // Decode before running any user step; errors still go through the ordinary source policy.
         if record.value.is_none() && from.table {
             output.slice.record(record.timestamp);
-        } else if let Some(raw) = record.value {
+        } else if record.value.is_some() {
+            let origins = self.parts.origins();
             self.extracted = self.parts.sources[source]
                 .times
                 .iter()
-                .find_map(|read| read(raw, record.timestamp));
+                .find_map(|read| read(&origins, record));
             if let Some(time) = self.extracted {
                 output.slice.record(time);
             }

@@ -8,6 +8,7 @@ use anyhow::bail;
 use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
+use crate::avro::Schemas;
 use crate::every::Later;
 use crate::gate::Gate;
 use crate::graph::{
@@ -21,7 +22,6 @@ use crate::store::{Cache, StateStore};
 use crate::stream::{Flow, Stream};
 use crate::table::Table;
 use crate::tick::{Tick, Ticked};
-use crate::value::read_record;
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SchemaId, SchemaRegistry, SinkRecord, Store, Topic,
     Value, ValueSchema,
@@ -79,6 +79,14 @@ struct Build {
     gates: usize,
 }
 
+/// The time of a record, if it can be read.
+fn can_read<V: Value>(internal: bool) -> graph::ReadTime {
+    Arc::new(move |origins, r| {
+        let value = origins.read::<V>(r.value?, r, internal);
+        value.ok().map(|_| r.timestamp)
+    })
+}
+
 struct SourceDef {
     /// Names the sub-topology.
     name: String,
@@ -93,6 +101,8 @@ struct SourceDef {
     timestamp_by: Option<&'static Location<'static>>,
     /// For topics that are created by `key_by`.
     at: Option<&'static Location<'static>>,
+    /// The type of the values, if they can only be read with the schemas of their writers.
+    needs_schemas: Option<String>,
 }
 
 struct StoreDef {
@@ -125,6 +135,7 @@ struct SinkDef {
     waits: bool,
     value: ValueSchema,
     json: Option<String>,
+    avro: Option<&'static crate::avro::Type>,
     schema_id: Option<SchemaId>,
 }
 
@@ -189,9 +200,10 @@ impl Topology {
         let s = &mut self.build.borrow_mut().sources[source];
         s.tail = K::TAIL;
         if s.timestamp_by.is_none() {
-            s.times.push(Arc::new(|bytes, time| {
-                read_record::<V>(bytes).ok().map(|_| time)
-            }));
+            s.times.push(can_read::<V>(s.at.is_some()));
+        }
+        if V::OWN_FORMAT {
+            s.needs_schemas = Some(V::schema().to_string());
         }
         // Before all streams, so that a record of the same topic finds its own value.
         s.roots
@@ -267,12 +279,14 @@ impl Topology {
             let s = &mut self.build.borrow_mut().sources[source];
             s.tail = K::TAIL;
             if s.timestamp_by.is_none() {
-                s.times.push(Arc::new(|bytes, time| {
-                    read_record::<V>(bytes).ok().map(|_| time)
-                }));
+                s.times.push(can_read::<V>(s.at.is_some()));
+            }
+            if V::OWN_FORMAT && s.at.is_none() {
+                s.needs_schemas = Some(V::schema().to_string());
             }
             s.roots.push(graph::root(
                 s.topic.as_str().into(),
+                s.at.is_some(),
                 s.timestamp_by.is_some(),
                 next,
             ));
@@ -318,6 +332,7 @@ impl Topology {
             waits: false,
             value: V::schema(),
             json: V::json_schema(),
+            avro: V::avro_type(),
             schema_id: None,
         });
         b.sinks.len() - 1
@@ -340,9 +355,17 @@ impl Topology {
             topic: s.topic.clone(),
             value: s.value.clone(),
             json: s.json.clone(),
+            avro: s.avro,
             place: s.schema_id,
         };
         written.map(schema).collect()
+    }
+
+    /// Topics whose values can only be read with the schemas of their writers, and the types of these.
+    pub(crate) fn needs_schemas(&self) -> Vec<(String, String)> {
+        let b = self.build.borrow();
+        let of = |s: &SourceDef| Some((s.topic.clone(), s.needs_schemas.clone()?));
+        b.sources.iter().filter_map(of).collect()
     }
 
     /// Registers the schemas of all topics that this application writes. That happens anyway when it starts, unless the
@@ -501,7 +524,7 @@ impl Topology {
     pub(crate) fn forward<K: Key>(&self, source: usize, external: usize) {
         let s = &mut self.build.borrow_mut().sources[source];
         s.tail = K::TAIL;
-        s.times.push(Arc::new(|_, time| Some(time)));
+        s.times.push(Arc::new(|_, r| Some(r.timestamp)));
         s.roots.insert(s.tables, graph::forward(external));
         s.tables += 1;
     }
@@ -550,6 +573,7 @@ impl Build {
             tail: 0,
             timestamp_by: None,
             at,
+            needs_schemas: None,
         });
         self.sources.len() - 1
     }
@@ -674,6 +698,7 @@ impl Build {
                     topic: self.sources[s].topic.clone(),
                     extracts_time: self.sources[s].timestamp_by.is_some(),
                     table: self.sources[s].tables > 0,
+                    needs_schemas: self.sources[s].needs_schemas.is_some(),
                     roots: std::mem::take(&mut self.sources[s].roots),
                     times: std::mem::take(&mut self.sources[s].times),
                     stores: (stores.iter())
@@ -689,6 +714,8 @@ impl Build {
                 .collect(),
             store_at,
             sink_at,
+            internal: self.sinks.iter().map(|s| s.moves).collect(),
+            schemas: Default::default(),
             external,
             external_at,
             on_error,
@@ -758,6 +785,15 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
 
 /// The work of one task. Each task has its own instance, so there is no need for locks.
 pub trait TaskProcessor: Send {
+    #[doc(hidden)]
+    fn set_schemas(&mut self, _schemas: &Arc<Schemas>) {}
+
+    /// Whether the schemas of the records have to be loaded before anything else is done with them.
+    #[doc(hidden)]
+    fn needs_schemas(&self, _source: usize) -> bool {
+        false
+    }
+
     #[doc(hidden)]
     fn external_sinks(&self) -> &[Binding] {
         &[]

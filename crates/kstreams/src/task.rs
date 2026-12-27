@@ -12,6 +12,7 @@ use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::{Batch, Record as RawRecord};
+use schema_registry::wire::{self, VALUE_HEADER};
 use slatedb::IterationOrder;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -65,6 +66,8 @@ struct Source {
     dry: bool,
     /// When it was chosen last.
     chosen: u64,
+    /// The schemas of all records before this offset are there.
+    schemas_to: i64,
 }
 
 struct Task {
@@ -209,10 +212,12 @@ async fn run_with(
             chunk: None,
             dry: false,
             chosen: 0,
+            schemas_to: 0,
         });
     }
     let mut processor = (sub.processor)(id.partition);
     processor.set_round(cx.world.round, cx.world.bug);
+    processor.set_schemas(&cx.schemas);
     // Each task has a partition of its own in these topics (O-47).
     let partitions = cx.partitions[&sub.sources[0]];
     let early: Vec<_> = (sub.sinks.iter().zip(&sub.own_sinks))
@@ -547,6 +552,11 @@ impl Task {
         for (batch, buf) in batches.iter().zip(&mut buffers) {
             records.push(batch.records(buf)?);
         }
+        if self.processor.needs_schemas(source) {
+            let new = records.iter().flat_map(Clone::clone);
+            let source = &mut self.sources[source];
+            load_schemas(&self.cx, source, fetched.next_offset, new).await?;
+        }
         // A batch may start before the position, if we continue in the middle of it.
         let (mut skip, mut count) = (0, 0);
         // Where the next slice starts, if there is one.
@@ -593,12 +603,19 @@ impl Task {
         buffers.resize_with(n.max(buffers.len()), Vec::new);
         let mut buffer = buffers.iter_mut();
         let mut heads = Vec::with_capacity(batches.len());
-        for (batches, source) in batches.iter().zip(&self.sources) {
+        for (i, batches) in batches.iter().enumerate() {
             let mut records = Vec::with_capacity(batches.len());
             for batch in batches {
                 records.push(batch.records(buffer.next().expect("one for each batch"))?);
             }
-            let position = source.position;
+            let position = self.sources[i].position;
+            if let Some(chunk) = chunks[i]
+                .as_ref()
+                .filter(|_| self.processor.needs_schemas(i))
+            {
+                let new = records.iter().flat_map(Clone::clone);
+                load_schemas(&self.cx, &mut self.sources[i], chunk.next_offset, new).await?;
+            }
             let new = move |r: &kafka_client::Result<RawRecord<'_>>| {
                 r.as_ref().is_ok_and(|r| r.offset < position)
             };
@@ -1227,6 +1244,31 @@ async fn load_missing(
             cx.stats.loaded.fetch_add(loaded, Relaxed);
         }
     }
+    Ok(())
+}
+
+/// Gets the schemas that these records have and that nobody has asked for yet. Records of a chunk come here with each of its
+/// slices, and are only looked at once.
+async fn load_schemas(
+    cx: &Shared,
+    source: &mut Source,
+    end: i64,
+    records: impl Iterator<Item = kafka_client::Result<RawRecord<'_>>>,
+) -> Result<()> {
+    if source.schemas_to >= end {
+        return Ok(());
+    }
+    let mut ids = BTreeSet::new();
+    for r in records {
+        let r = r?;
+        if r.offset < source.position {
+            continue;
+        }
+        let header = r.headers.get(VALUE_HEADER);
+        ids.extend(r.value.and_then(|v| Some(wire::find(header, v)?.0)));
+    }
+    cx.schemas.load(&source.topic, ids).await?;
+    source.schemas_to = end;
     Ok(())
 }
 

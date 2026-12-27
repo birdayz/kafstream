@@ -80,6 +80,7 @@ extern crate self as kstreams;
 pub mod aggregate;
 mod app;
 mod assign;
+mod avro;
 mod calls;
 mod dedupe;
 mod every;
@@ -121,7 +122,7 @@ pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use every::{Sending, ToTopic};
 pub use groups::Groups;
 pub use key::{Key, KeySchema};
-pub use kstreams_derive::{Json, Key, Row, Split, Stores};
+pub use kstreams_derive::{Avro, Json, Key, Row, Split, Stores};
 pub use loose::Delivering;
 pub use near::Near;
 pub use processor::{Map, PartitionOf, Processor, Stores, TickContext};
@@ -167,6 +168,13 @@ pub mod runtime {
 
 #[doc(hidden)]
 pub use value::json as __json;
+
+/// For the code that `#[derive(Avro)]` generates.
+#[doc(hidden)]
+pub mod __avro {
+    pub use crate::avro::{Schemas, Type, load, read, save, write};
+    pub use kafka_client::records::HeadersRef;
+}
 
 /// For the code that `#[derive(Stores)]` and `#[derive(Split)]` generate.
 #[doc(hidden)]

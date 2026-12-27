@@ -13,6 +13,50 @@ const MAX_DEPTH: i64 = 64;
 
 pub type Guid = [u8; 16];
 
+/// The schema of a record, as the record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Id {
+    Guid(Guid),
+    /// Only in one context.
+    Number(i32),
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Id::Guid(guid) => f.write_str(&show_guid(guid)),
+            Id::Number(id) => write!(f, "{id}"),
+        }
+    }
+}
+
+/// Like `83b70c12-34fb-1e39-d0be-42ff2ba76a80`.
+fn show_guid(guid: &Guid) -> String {
+    let mut out = String::new();
+    for (i, byte) in guid.iter().enumerate() {
+        let dash = if [4, 6, 8, 10].contains(&i) { "-" } else { "" };
+        out += &format!("{dash}{byte:02x}");
+    }
+    out
+}
+
+/// The ID of the schema and the value without it, for formats that have nothing between the two, such as Avro. The header
+/// counts more, as in the clients of Confluent.
+pub fn find<'a>(header: Option<&[u8]>, value: &'a [u8]) -> Option<(Id, &'a [u8])> {
+    let read = |bytes: &[u8]| match bytes {
+        [GUID, guid @ ..] => Some(Id::Guid(*guid.first_chunk()?)),
+        [ID, id @ ..] => {
+            let id = i32::from_be_bytes(*id.first_chunk()?);
+            (id > 0).then_some(Id::Number(id))
+        }
+        _ => None,
+    };
+    match header {
+        Some(header) => Some((read(header)?, value)),
+        None => Some((read(value)?, behind_id(value)?)),
+    }
+}
+
 /// Reads `83b70c12-34fb-1e39-d0be-42ff2ba76a80`.
 pub fn parse_guid(text: &str) -> Option<Guid> {
     let digits: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
@@ -143,6 +187,39 @@ mod tests {
         }
         for id in [prefix(7, &[]), header([9; 16], &[])] {
             assert_eq!(bare_json(&[&id[..], b"{}"].concat()), b"{}");
+        }
+    }
+
+    #[test]
+    fn the_schema_of_a_record_is_found() {
+        let guid = parse_guid("22ddf5cd-2488-c02c-2bee-4fea48724e9f").unwrap();
+        assert_eq!(
+            Id::Guid(guid).to_string(),
+            "22ddf5cd-2488-c02c-2bee-4fea48724e9f"
+        );
+        let (by_guid, by_number) = (header(guid, &[]), prefix(7, &[]));
+        // In the header, the value stays as it is, also if it looks like something else.
+        for value in [&b"abc"[..], b"", &by_number] {
+            assert_eq!(find(Some(&by_guid), value), Some((Id::Guid(guid), value)));
+            assert_eq!(find(Some(&by_number), value), Some((Id::Number(7), value)));
+        }
+        assert_eq!(
+            find(None, b"\0\0\0\0\x07abc"),
+            Some((Id::Number(7), &b"abc"[..]))
+        );
+        assert_eq!(
+            find(None, &[&by_guid[..], b"abc"].concat()),
+            Some((Id::Guid(guid), &b"abc"[..]))
+        );
+        for (header, value) in [
+            (None, &b"abc"[..]),
+            (None, b""),
+            (None, &[0, 0, 0]),
+            (None, &[0; 9]),
+            (Some(&b"x"[..]), &by_number),
+            (Some(b""), b""),
+        ] {
+            assert_eq!(find(header, value), None);
         }
     }
 

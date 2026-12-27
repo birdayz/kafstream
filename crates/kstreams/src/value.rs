@@ -4,8 +4,10 @@ use std::any::{Any, TypeId};
 
 use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
+use kafka_client::records::HeadersRef;
 use serde::{Deserialize, Serialize};
 
+use crate::avro::Schemas;
 use crate::{KeySchema, Result};
 
 /// A type that can be the value of a [`Topic`](crate::Topic) and of the state.
@@ -13,6 +15,8 @@ use crate::{KeySchema, Result};
 /// - **Protobuf** messages are values as they are, if `prost_build` generates their names
 ///   (`Config::enable_type_names`).
 /// - **JSON**: derive [`Json`](derive@crate::Json) for a type that is `Serialize` and `Deserialize`.
+/// - **Avro**: derive [`Avro`](derive@crate::Avro) for a type that is also `apache_avro::AvroSchema`. It needs a
+///   [schema registry](crate::Config::schema_registry).
 /// - Strings, bytes and numbers are values too, and look like those of the Java serializers.
 /// - For anything else, implement this trait.
 ///
@@ -51,11 +55,27 @@ pub trait Value: Sized + Send + Sync + 'static {
     fn json_schema() -> Option<String> {
         None
     }
-}
 
-/// A value from a topic.
-pub(crate) fn read_record<V: Value>(bytes: &[u8]) -> Result<V> {
-    V::read(V::bare(bytes))
+    /// Whether topics have another format than state, which needs the schema of the writer.
+    #[doc(hidden)]
+    const OWN_FORMAT: bool = false;
+
+    /// Appends the value as it is in a topic that others read too.
+    #[doc(hidden)]
+    fn write_topic(&self, out: &mut BytesMut) {
+        self.write(out);
+    }
+
+    /// Reads a value of a topic that others write too.
+    #[doc(hidden)]
+    fn read_topic(bytes: &[u8], _headers: HeadersRef<'_>, _schemas: &Schemas) -> Result<Self> {
+        Self::read(Self::bare(bytes))
+    }
+
+    #[doc(hidden)]
+    fn avro_type() -> Option<&'static crate::avro::Type> {
+        None
+    }
 }
 
 /// Whether the application only sees bytes, and has to know itself what they mean.
@@ -72,6 +92,8 @@ pub enum ValueSchema {
     Proto(String),
     /// Name of the Rust type.
     Json(String),
+    /// Name of the Rust type. In state, it is MessagePack with the names of the fields.
+    Avro(String),
     Text,
     Bytes,
     /// Name of the Rust type. Big-endian, and one byte for `bool`.
@@ -93,9 +115,9 @@ pub enum ValueSchema {
 impl ValueSchema {
     /// Whether state of one can be read as the other. Names of types may change.
     pub(crate) fn same_format(&self, other: &ValueSchema) -> bool {
-        use ValueSchema::{Group, Json, List, Member, Proto, Sessions};
+        use ValueSchema::{Avro, Group, Json, List, Member, Proto, Sessions};
         match (self, other) {
-            (Proto(_), Proto(_)) | (Json(_), Json(_)) => true,
+            (Proto(_), Proto(_)) | (Json(_), Json(_)) | (Avro(_), Avro(_)) => true,
             (List(a), List(b)) | (Sessions(a), Sessions(b)) | (Group(a), Group(b)) => {
                 a.same_format(b)
             }
@@ -110,6 +132,7 @@ impl std::fmt::Display for ValueSchema {
         match self {
             ValueSchema::Proto(name) => f.write_str(name),
             ValueSchema::Json(name) => write!(f, "{name} (JSON)"),
+            ValueSchema::Avro(name) => write!(f, "{name} (Avro)"),
             ValueSchema::Text => f.write_str("text"),
             ValueSchema::Bytes => f.write_str("bytes"),
             ValueSchema::Number(name) | ValueSchema::Other(name) => f.write_str(name),
@@ -409,6 +432,9 @@ mod tests {
 
     #[test]
     fn an_id_of_a_schema_before_the_value_is_not_part_of_it() {
+        fn read_record<V: Value>(bytes: &[u8]) -> Result<V> {
+            V::read_topic(bytes, HeadersRef::default(), &Schemas::default())
+        }
         let id = schema_registry::wire::prefix(7, &[0]);
         let point: Point = read_record(&[&id[..], &[8, 5]].concat()).unwrap();
         assert_eq!(point, Point { x: 5 });

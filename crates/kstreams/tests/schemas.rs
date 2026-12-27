@@ -155,3 +155,129 @@ async fn what_cannot_be_registered_says_why() {
     let e = error(t).await;
     assert!(e.contains("Topology::descriptors"), "{e}");
 }
+
+#[derive(
+    kstreams::Avro, apache_avro::AvroSchema, Serialize, Deserialize, Clone, Debug, PartialEq,
+)]
+struct Sale {
+    shop: String,
+    cents: i64,
+    at_ms: i64,
+    note: Option<String>,
+}
+
+#[derive(
+    kstreams::Avro,
+    apache_avro::AvroSchema,
+    Serialize,
+    Deserialize,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+)]
+struct Sum {
+    cents: i64,
+    last: Option<String>,
+}
+
+fn sale(shop: &str, cents: i64) -> Sale {
+    Sale {
+        shop: shop.into(),
+        cents,
+        at_ms: 5_000,
+        note: None,
+    }
+}
+
+/// State and the topics between the parts have another format than the topics for others (G-17).
+#[test]
+fn avro_goes_through_all_kinds_of_steps() {
+    const SALES: Topic<String, Sale> = Topic::new("sales");
+    const SUMS: Topic<String, Sum> = Topic::new("sums");
+    const LARGE: Topic<String, Sale> = Topic::new("large");
+    let t = Topology::new("app");
+    let sales = t
+        .stream(SALES)
+        .timestamp_by(|s| kstreams::Timestamp::from_millis(s.at_ms));
+    sales.clone().filter(|s| s.cents > 100).to(LARGE);
+    let last = t.table("last", Topic::<String, Sale>::new("other"));
+    sales
+        .clone()
+        .join(&last, |a, b| Sum {
+            cents: a.cents + b.cents,
+            last: None,
+        })
+        .to(Topic::new("joined"));
+    let sums = sales
+        .key_by("shop", |s| s.shop.clone())
+        .aggregate("sums", |sum: &mut Sum, s| {
+            sum.cents += s.cents;
+            sum.last = s.note;
+        });
+    sums.to(SUMS);
+    let mut app = TestDriver::new(t);
+    app.send(Topic::<String, Sale>::new("other"), "k", sale("x", 1));
+    let mut other = Record::new("k".to_string(), sale("tea", 200));
+    other.headers.append("trace", "1");
+    app.send_record(SALES, other);
+    app.send(SALES, "k", sale("tea", 50));
+    let large = app.received_records(LARGE);
+    assert_eq!(
+        (large.len(), &large[0].value, large[0].timestamp.as_millis()),
+        (1, &sale("tea", 200), 5_000)
+    );
+    assert_eq!(names(&large[0].headers), ["trace"]);
+    assert_eq!(
+        app.received(SUMS),
+        [(
+            "tea".to_string(),
+            Sum {
+                cents: 250,
+                last: None
+            }
+        )]
+    );
+    let joined: Vec<_> = app
+        .received(Topic::<String, Sum>::new("joined"))
+        .into_iter()
+        .map(|r| r.1.cents)
+        .collect();
+    assert_eq!(joined, [201, 51]);
+    assert_eq!(
+        app.state(kstreams::Store::<String, Sum>::new("sums"), "tea")
+            .unwrap()
+            .cents,
+        250
+    );
+}
+
+#[tokio::test]
+async fn avro_needs_a_registry() {
+    let run = async |t: Topology| {
+        let config = kstreams::Config::new("nowhere:1", "memory:///");
+        let app = kstreams::App::new(t, config);
+        format!(
+            "{:#}",
+            app.run_until(std::future::pending()).await.unwrap_err()
+        )
+    };
+    let t = Topology::new("app");
+    t.stream(Topic::<String, Sale>::new("sales"))
+        .map(|s| s.shop)
+        .to(Topic::<String, String>::new("shops"));
+    let e = run(t).await;
+    assert!(
+        e.contains("Sale") && e.contains("sales") && e.contains("schema_registry"),
+        "{e}"
+    );
+    let t = Topology::new("app");
+    t.stream(IN)
+        .map(|c| sale(&c.page, 1))
+        .to(Topic::<String, Sale>::new("sales"));
+    let e = run(t).await;
+    assert!(
+        e.contains("Sale") && e.contains("sales") && e.contains("schema_registry"),
+        "{e}"
+    );
+}

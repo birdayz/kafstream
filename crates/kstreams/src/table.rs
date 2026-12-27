@@ -450,8 +450,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
 /// Writes the values of a table to a topic.
 pub(crate) fn to_topic<A: Value>(sink: usize) -> Out<A> {
     let write = move |parts: &Parts, out: &mut Output, key: &[u8], value: Option<&A>, at| {
-        let sink = parts.sink_at[sink];
-        out.send_value(sink, at, Some(key), value, HeadersRef::default());
+        let (internal, sink) = (parts.internal[sink], parts.sink_at[sink]);
+        out.send_value(sink, at, Some(key), value, HeadersRef::default(), internal);
     };
     Out {
         sink: Some(sink),
