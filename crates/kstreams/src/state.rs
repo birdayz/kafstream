@@ -306,6 +306,13 @@ impl TaskDb {
         if !drop.is_empty() {
             self.db.write(drop).await?;
         }
+        // Others may have had the database since it was opened, and then `committed` is not about what is in here. If
+        // this write works, there was nobody (O-39).
+        if !by_sink.is_empty() {
+            self.publish(committed)
+                .await
+                .context("another owner may have the output of the last checkpoint")?;
+        }
         Ok(by_sink)
     }
 
@@ -821,6 +828,38 @@ mod tests {
         let db = open(&store).await;
         assert!(db.recover_output(2).await.unwrap().is_empty());
         db.close().await.unwrap();
+    }
+
+    /// Like `Outbox.lean::unchecked_sends_what_has_failed`.
+    #[tokio::test]
+    async fn an_owner_that_was_away_does_not_send_what_has_failed() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let empty = FrozenChanges::default();
+        let output = |b: u8| [(Arc::from("destination"), Bytes::from(vec![b]))];
+        let first = open(&store).await;
+        first
+            .stage_with_output(1, &empty, &output(1))
+            .await
+            .unwrap();
+        // The second one opens the database, but then it takes long until it reaches Kafka.
+        let second = open(&store).await;
+        let third = open(&store).await;
+        third.recover(0).await.unwrap();
+        assert!(third.recover_output(0).await.unwrap().is_empty());
+        third
+            .stage_with_output(1, &empty, &output(3))
+            .await
+            .unwrap();
+        // Now Kafka says that checkpoint 1 is committed. The second one has only seen the first attempt.
+        let found = async {
+            second.recover(1).await?;
+            second.recover_output(1).await
+        };
+        assert!(found.await.is_err());
+        let fourth = open(&store).await;
+        fourth.recover(1).await.unwrap();
+        let found = fourth.recover_output(1).await.unwrap();
+        assert_eq!(found["destination"][0].data, output(3)[0].1);
     }
 
     #[tokio::test]

@@ -97,6 +97,13 @@ whether it has worked:
 | `way_forward` | One write is always enough to catch up |
 | `careless_writes_twice` | Without comparing the number, rows are written twice |
 
+What an owner may send, if others can take over at any time and it only gets to know later (`Outbox.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `sends_what_is_committed` | If the owner has written to its database after it asked Kafka, it sends what was committed, for each checkpoint |
+| `unchecked_sends_what_has_failed` | Without that, it can send the output of an attempt that has failed. The simulation has found this |
+
 For a table that many tasks write to, with one commit for all of them (`SharedSink.lean`), such as Iceberg:
 
 | Theorem | Meaning |

@@ -269,6 +269,21 @@ many old owners still try. Proven by `Sink.lean::exactly_once`, `Sink.lean::way_
 If that never comes, it holds locks, or gives up and data is lost. Here the decision has been made before the
 system hears of it, and what is prepared is in our own state. So one step is enough, and most systems can do it.
 
+**O-39** (done) **A new owner sends what it finds only if the database is still its own.** Before it sends
+output of its predecessors, it writes something and waits until that is durable. This has to be after it has
+asked Kafka which checkpoint is the last one. Then nobody else can have had the database in between, and what is
+in it is what was committed. Proven by `Outbox.lean::sends_what_is_committed`.
+Checked by `state.rs::an_owner_that_was_away_does_not_send_what_has_failed` and
+`sim.rs::output_is_correct_after_any_faults`.
+
+*Why it is a rule:* an owner can open the database and then take long to reach Kafka. Meanwhile another one
+takes over and commits a checkpoint. The first one now gets to know its number, but what it has under that
+number can be an attempt that has failed. Its state does no harm, because it cannot commit any more (C-6).
+Another system does not know that. It would get the wrong rows, and the right ones would count as written. The
+simulation has found this. `Outbox.lean::unchecked_sends_what_has_failed` is the same as a proof.
+
+*What it costs:* one write when a task starts, and only if there is output that waits.
+
 **O-27** (building) **Sinks always write batches.** There is no function for a single item. A batch is what has
 piled up, subject to the sink's byte limit and O-32, and never waits for more.
 

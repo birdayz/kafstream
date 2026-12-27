@@ -15,6 +15,7 @@ import KStreams.Stores
 import KStreams.Loading
 import KStreams.Repartition
 import KStreams.Sink
+import KStreams.Outbox
 import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership

@@ -8,6 +8,7 @@ import KStreams.Stores
 import KStreams.Loading
 import KStreams.Repartition
 import KStreams.Sink
+import KStreams.Outbox
 import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
@@ -166,5 +167,9 @@ namespace KStreams
 #guard_msgs in #print axioms SharedSink.index_from_rows
 /-- info: 'KStreams.SharedSink.same_base' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms SharedSink.same_base
+/-- info: 'KStreams.Outbox.sends_what_is_committed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Outbox.sends_what_is_committed
+/-- info: 'KStreams.Outbox.unchecked_sends_what_has_failed' does not depend on any axioms -/
+#guard_msgs in #print axioms Outbox.unchecked_sends_what_has_failed
 
 end KStreams
