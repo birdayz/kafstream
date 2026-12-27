@@ -88,15 +88,24 @@ commit. At the defaults, 32 quiet tasks cost at most 32 such transactions per 30
 Checked by `sim.rs::an_empty_partition_commits_its_first_position_and_releases_all_readers`,
 `sim.rs::output_is_correct_after_any_faults`.
 
-**T-6** (planned) **Separate step, with M-7.** Choose the smallest timestamp among the next records, rotating on
-ties. For each missing head, wait for a fetch that gives a head or confirms there is nothing readable at its
-position (last stable offset). An open transaction need not finish. Later arrivals can have earlier timestamps.
-Ordered input on each source gives timestamp order only among records already available. Progress assumes
-fetches finish and only finitely many records have a timestamp below any given one.
+**T-6** (done) A task with several sources chooses the smallest timestamp among their next records (T-7). On a
+tie, topics that are read as a table (J-2) come first, and then the one that was chosen longest ago. For each
+source without a next record, wait for a fetch that gives one, or that confirms there is nothing readable at its
+position (last stable offset). An open transaction need not finish. If a fetch has reached the end, there is no
+need to ask again before the next record of others is processed. Otherwise a quiet topic would hold up the
+others by the time of a fetch each time.
 
-Keep one decoded chunk per source, merge with a heap (logarithmic work per record), and prefetch in that order.
-End the slice at the A-51 limit or before waiting for a head. Keep servicing checkpoints and stop while waiting.
-This chooses one of the orders allowed by `Events.lean::exactly_once_sources`; it does not change offset order.
+Later arrivals can have earlier timestamps. If the records of each source are in order, all those that are
+available together are processed in order. Progress assumes that fetches finish and only finitely many records
+have a timestamp below any given one.
+
+Merge the chunks of the sources, one for each, and prefetch in that order. End the slice at the A-51 limit or
+before waiting for a next record. Keep servicing checkpoints and stop while waiting. This chooses one of the
+orders allowed by `Events.lean::exactly_once_sources`; it does not change offset order.
+
+Proven by `Merge.lean::in_order`, `Merge.lean::each_source_in_its_order`, `Merge.lean::nobody_waits_forever`.
+Checked by `order.rs::records_of_several_topics_are_in_the_order_of_their_times`,
+`order.rs::a_quiet_topic_does_not_hold_up_others`.
 
 ## Timestamps
 
@@ -124,7 +133,7 @@ Checked by `time.rs::time_moves_before_the_record_and_never_back`,
 
 The minimum over the sources, commits during processing, takeover and progress after the last record are proven
 by `TaskTime.lean::outside_source`, `TaskTime.lean::written_source`, `TaskTime.lean::committed_time`,
-`TaskTime.lean::quiet_offer` and `TaskTime.lean::quiet_chain`. T-6 needs its own order and progress proof.
+`TaskTime.lean::quiet_offer` and `TaskTime.lean::quiet_chain`. `Merge.lean` is about T-6.
 
 In simulation: check every advance against unread records, including transactions that commit later. Check
 progress within a bound after faults and input stop, and catch both bugs from `Time.lean` (V-20).

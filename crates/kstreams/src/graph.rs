@@ -646,7 +646,13 @@ impl TaskProcessor for Graph {
             (self.chunk_is_over, self.at) = (false, 0);
             self.stores.iter_mut().for_each(|s| s.slots.clear());
         }
-        for &i in &self.parts.sources[source].stores {
+        let from = &self.parts.sources[source].stores;
+        if self.parts.sources.len() > 1 {
+            // The records of a chunk come from different sources, and each of them has a place in every store.
+            let others = (0..self.stores.len()).filter(|i| !from.contains(i));
+            others.for_each(|i| self.stores[i].slots.push(Slot::UNUSED));
+        }
+        for &i in from {
             let s = &mut self.stores[i];
             match self.parts.stores[i].kind {
                 StoreKind::Keyed => s.slots.push(s.store.want(record.key.unwrap_or_default())),
@@ -662,6 +668,15 @@ impl TaskProcessor for Graph {
         self.run(source, r, output, (false, false))?;
         self.done_with();
         Ok(())
+    }
+
+    fn timestamp(&self, source: usize, r: &RawRecord<'_>) -> i64 {
+        let from = &self.parts.sources[source];
+        let read = |raw| from.times.iter().find_map(|t| t(raw, r.timestamp));
+        match r.value {
+            Some(raw) if from.extracts_time => read(raw).unwrap_or(r.timestamp),
+            _ => r.timestamp,
+        }
     }
 
     fn may_miss(&self) -> bool {

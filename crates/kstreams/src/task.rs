@@ -11,6 +11,7 @@ use kafka_client::client::{CommittedOffset, EARLIEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
+use kafka_client::records::{Batch, Record as RawRecord};
 use slatedb::IterationOrder;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -18,7 +19,7 @@ use tokio::time::Instant;
 
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
-use crate::output::Output;
+use crate::output::{Output, partition_for};
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
 use crate::tick::Ticked;
@@ -34,6 +35,8 @@ const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
 const SLICE: Duration = Duration::from_millis(100);
 const FIRST_SLICE: usize = 64;
+/// Of each source, if its keys have to be in the same partition as those of others.
+const KEYS_TO_CHECK: usize = 1000;
 /// Several rounds of calls (A-52) should not take longer than that together.
 const CALL_ROUNDS: Duration = Duration::from_secs(1);
 /// How long open calls may hold up a task that is asked to stop.
@@ -55,6 +58,12 @@ struct Source {
     /// Next offset to process.
     position: i64,
     stream: PartitionStream,
+    /// Of several sources, each has one here, so that their records can be put in order (T-6).
+    chunk: Option<Fetched>,
+    /// When the broker was asked last, there was nothing after `position`.
+    dry: bool,
+    /// When it was chosen last.
+    chosen: u64,
 }
 
 struct Task {
@@ -92,6 +101,13 @@ struct Task {
     buffers: Vec<Vec<u8>>,
     /// What is not processed yet of the last chunk, and its source.
     rest: Option<(usize, Fetched)>,
+    /// How many records were chosen from several sources.
+    chosen: u64,
+    /// For each source, whether its records come before others with the same time.
+    first: Vec<bool>,
+    /// How many keys of each source have to be checked.
+    unchecked: Vec<usize>,
+    source_tails: Vec<usize>,
     /// Records to process before the task looks at other things again.
     slice: usize,
     /// About functions that block the thread. Once is enough.
@@ -184,6 +200,9 @@ async fn run_with(
             topic: topic.clone(),
             position,
             stream,
+            chunk: None,
+            dry: false,
+            chosen: 0,
         });
     }
     let mut processor = (sub.processor)(id.partition);
@@ -272,6 +291,10 @@ async fn run_with(
         complete,
         buffers: Vec::new(),
         rest: None,
+        chosen: 0,
+        first: sub.first.clone(),
+        unchecked: vec![if sub.same_keys { KEYS_TO_CHECK } else { 0 }; sub.sources.len()],
+        source_tails: sub.source_tails.clone(),
         slice: FIRST_SLICE,
         warned: false,
         stop: stop.clone(),
@@ -300,6 +323,7 @@ impl Task {
         let offset = interval.mul_f64((self.id.partition as f64 * 0.618).fract());
         let mut timer = tokio::time::interval_at(Instant::now() + offset, interval);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let merged = self.sources.len() > 1 && !self.cx.world.has(Bug::AnySource);
         // What was left undone, before anything new.
         if self.processor.has_ticks() {
             self.output.slice.time = self.clock.now;
@@ -342,9 +366,10 @@ impl Task {
                     }
                     self.idle_advance(before).await?;
                 }
-                (source, fetched) = next(&mut self.rest, &mut self.sources), if room => {
-                    self.process(source, fetched?).await?;
-                }
+                chunk = next(&mut self.rest, &mut self.sources, merged), if room => match chunk? {
+                    Some((source, fetched)) => self.process(source, fetched).await?,
+                    None => self.process_merged().await?,
+                },
                 // There are no records right now.
                 () = tokio::task::yield_now(), if room && !self.unfinished.is_empty() => {
                     self.finish_ticks().await?;
@@ -381,8 +406,6 @@ impl Task {
         self.limit_calls();
         let wall = self.cx.world.clock.now().timestamp_millis();
         let end = self.clock.sources[source].end();
-        // Waiting for the state says nothing about how much work a record is.
-        let mut waited = Duration::ZERO;
         let limit = match self.cx.world.has(Bug::WholeChunks) {
             true => usize::MAX,
             false => self.slice,
@@ -408,9 +431,143 @@ impl Task {
                 break;
             } else {
                 self.processor.prefetch(source, &r)?;
+                self.check_partition(source, &r)?;
                 count += 1;
             }
         }
+        let records = (records.iter().flat_map(Clone::clone))
+            .skip(skip)
+            .take(count)
+            .map(|r| r.map(|r| (source, r)));
+        self.output.slice = self.clock.slice(source, wall);
+        let waited = self.run_slice::<false>(records, wall).await?;
+        self.clock.finish(source, self.output.slice);
+        self.buffers = buffers;
+        self.sources[source].position = next.unwrap_or(fetched.next_offset);
+        self.rest = next.map(|_| (source, fetched));
+        let more = self.rest.is_some();
+        self.slice_done(source, count, started, waited, more).await
+    }
+
+    /// The same for several sources: the oldest record of all of them comes first (T-6).
+    async fn process_merged(&mut self) -> Result<()> {
+        let started = Instant::now();
+        self.limit_calls();
+        let wall = self.cx.world.clock.now().timestamp_millis();
+        let chunks: Vec<_> = self.sources.iter_mut().map(|s| s.chunk.take()).collect();
+        let mut batches: Vec<Vec<Batch>> = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            batches.push(chunk.as_ref().map_or(Ok(Vec::new()), Fetched::batches)?);
+        }
+        let mut buffers = std::mem::take(&mut self.buffers);
+        let n = batches.iter().map(Vec::len).sum::<usize>();
+        buffers.resize_with(n.max(buffers.len()), Vec::new);
+        let mut buffer = buffers.iter_mut();
+        let mut heads = Vec::with_capacity(batches.len());
+        for (batches, source) in batches.iter().zip(&self.sources) {
+            let mut records = Vec::with_capacity(batches.len());
+            for batch in batches {
+                records.push(batch.records(buffer.next().expect("one for each batch"))?);
+            }
+            let position = source.position;
+            let new = move |r: &kafka_client::Result<RawRecord<'_>>| {
+                r.as_ref().is_ok_and(|r| r.offset < position)
+            };
+            heads.push(records.into_iter().flatten().skip_while(new).peekable());
+        }
+        let limit = match self.cx.world.has(Bug::WholeChunks) {
+            true => usize::MAX,
+            false => self.slice,
+        };
+        let mut chosen: Vec<_> = self.sources.iter().map(|s| s.chosen).collect();
+        let mut slice = Vec::new();
+        // Which one is next stays as it is until its record is taken.
+        let mut next: Vec<Option<(i64, RawRecord<'_>)>> = vec![None; heads.len()];
+        let mut look = 0..heads.len();
+        'slice: while slice.len() < limit {
+            for i in look {
+                next[i] = match heads[i].next_if(|r| r.is_err()) {
+                    Some(Err(e)) => return Err(e.into()),
+                    _ => heads[i].peek().map(|r| {
+                        let r = *r.as_ref().expect("checked right before");
+                        (self.processor.timestamp(i, &r), r)
+                    }),
+                };
+                // Whether its next record is older than those of others is only known when it is here.
+                let over = |f: &Fetched| f.next_offset < f.end_offset;
+                if next[i].is_none() && chunks[i].as_ref().is_some_and(over) {
+                    break 'slice;
+                }
+            }
+            let oldest = (next.iter().enumerate())
+                .filter_map(|(i, r)| r.map(|(time, r)| (time, self.first[i], chosen[i], i, r)))
+                .min_by_key(|(time, first, chosen, ..)| (*time, !first, *chosen));
+            let Some((.., i, r)) = oldest else {
+                break;
+            };
+            if r.offset >= self.clock.sources[i].end() {
+                break;
+            }
+            self.processor.prefetch(i, &r)?;
+            self.check_partition(i, &r)?;
+            slice.push((i, r));
+            heads[i].next();
+            self.chosen += 1;
+            chosen[i] = self.chosen;
+            look = i..i + 1;
+        }
+        let positions: Vec<_> = (heads.iter_mut().zip(&chunks).zip(&self.sources))
+            .map(|((rest, chunk), s)| match (rest.peek(), chunk) {
+                (Some(Ok(r)), _) => (r.offset, false),
+                (Some(Err(_)), _) => (s.position, false),
+                (None, Some(chunk)) => (chunk.next_offset, true),
+                (None, None) => (s.position, true),
+            })
+            .collect();
+        let records = slice.iter().map(|r| Ok(*r));
+        let waited = self.run_slice::<true>(records, wall).await?;
+        let count = slice.len();
+        drop(slice);
+        self.buffers = buffers;
+        let parts = self.sources.iter_mut().zip(chunks).zip(positions);
+        for (((s, chunk), (position, over)), chosen) in parts.zip(chosen) {
+            (s.position, s.chosen) = (position, chosen);
+            match over {
+                false => s.chunk = chunk,
+                true => s.dry = chunk.map_or(s.dry, |c| c.next_offset >= c.end_offset),
+            }
+        }
+        let more = self.sources.iter().any(|s| s.chunk.is_some());
+        self.slice_done(0, count, started, waited, more).await
+    }
+
+    /// Whether the first keys of each source are where this application expects them (M-10).
+    fn check_partition(&mut self, source: usize, r: &RawRecord<'_>) -> Result<()> {
+        if self.unchecked[source] == 0 {
+            return Ok(());
+        }
+        self.unchecked[source] -= 1;
+        let Some(key) = r.key else { return Ok(()) };
+        let topic = &self.sources[source].topic;
+        let of = key.len().saturating_sub(self.source_tails[source]);
+        let p = partition_for(&key[..of], self.cx.partitions[topic] as usize) as i32;
+        anyhow::ensure!(
+            p == self.id.partition,
+            "{topic} has a key in partition {} that belongs to partition {p}, so its records cannot meet those of other \
+             topics. Its producer does not use the default partitioner of the Java client (murmur2). Change that, or use \
+             `key_by` first",
+            self.id.partition
+        );
+        Ok(())
+    }
+
+    /// Processes records that are prefetched. Returns how long it has waited.
+    async fn run_slice<'a, const MERGED: bool>(
+        &mut self,
+        records: impl Iterator<Item = kafka_client::Result<(usize, RawRecord<'a>)>> + Clone,
+        wall: i64,
+    ) -> Result<Duration> {
+        // Waiting for the state says nothing about how much work a record is.
         let before = Instant::now();
         if self.complete {
             self.processor
@@ -424,38 +581,52 @@ impl Task {
                 self.cx.stats.loaded.fetch_add(loaded, Relaxed);
             }
         }
-        waited += before.elapsed();
+        let mut waited = before.elapsed();
         let careful = self.processor.may_miss() && !self.complete;
         for store in self.processor.stores() {
             store.set_complete(!careful || self.cx.world.has(Bug::IgnoreMissing));
         }
-        let slice = self.clock.slice(source, wall);
-        self.output.slice = slice;
         if careful {
             // Most of what is missing can be loaded at once.
-            for r in (records.iter().flat_map(Clone::clone))
-                .skip(skip)
-                .take(count)
-            {
+            let (slice, clock) = (self.output.slice, self.clock.clone());
+            for r in records.clone() {
+                let (source, r) = r?;
+                if MERGED {
+                    self.output.slice = self.clock.slice(source, wall);
+                }
                 let output = &mut self.output;
-                self.processor.try_process(source, &r?, output, true)?;
+                self.processor.try_process(source, &r, output, true)?;
+                if MERGED {
+                    self.clock.finish(source, self.output.slice);
+                }
             }
             self.processor.rewind();
-            self.output.slice = slice;
+            (self.output.slice, self.clock) = (slice, clock);
             let before = Instant::now();
             load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
             waited += before.elapsed();
         }
-        let records = records.into_iter().flatten().skip(skip).take(count);
         waited += if self.processor.has_ticks() {
-            self.records::<true>(source, records, careful).await?
+            self.records::<true, MERGED>(records, careful, wall).await?
         } else {
-            self.records::<false>(source, records, careful).await?
+            self.records::<false, MERGED>(records, careful, wall)
+                .await?
         };
         if !self.cx.world.has(Bug::OpenCalls) {
             waited += self.calls().await?;
         }
-        self.buffers = buffers;
+        Ok(waited)
+    }
+
+    /// `more` says that there are records which could be processed right away.
+    async fn slice_done(
+        &mut self,
+        source: usize,
+        count: usize,
+        started: Instant,
+        mut waited: Duration,
+        more: bool,
+    ) -> Result<()> {
         if !self.warned && blocks(started.elapsed().saturating_sub(waited), count) {
             self.warned = true;
             tracing::warn!(
@@ -466,24 +637,23 @@ impl Task {
                 self.sources[source].topic
             );
         }
-        self.clock.finish(source, self.output.slice);
         self.cx.world.work(count).await;
-        self.sources[source].position = next.unwrap_or(fetched.next_offset);
         let before = self.clock.now;
-        self.clock.reached(source, self.sources[source].position);
+        for (i, s) in self.sources.iter().enumerate() {
+            self.clock.reached(i, s.position);
+        }
         waited += self.idle_advance(before).await?;
         waited += self.finish_ticks().await?;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
             Some(c) => slice_with_calls(self.slice, count, started.elapsed(), c.parallel()),
         };
-        self.rest = next.map(|_| (source, fetched));
         // Transaction markers alone are no reason for a checkpoint. In a chain of sub-topologies they
         // would keep each other busy forever.
         self.progressed |= count > 0;
         self.cx.stats.processed(count as u64, started.elapsed());
         self.count_late();
-        if self.rest.is_some() {
+        if more {
             // Others want to run too.
             tokio::task::yield_now().await;
         }
@@ -620,15 +790,18 @@ impl Task {
     }
 
     /// Select once per slice. The usual loop does not check schedules or decode twice.
-    async fn records<'a, const TICKS: bool>(
+    async fn records<'a, const TICKS: bool, const MERGED: bool>(
         &mut self,
-        source: usize,
-        records: impl Iterator<Item = kafka_client::Result<kafka_client::records::Record<'a>>>,
+        records: impl Iterator<Item = kafka_client::Result<(usize, RawRecord<'a>)>>,
         careful: bool,
+        wall: i64,
     ) -> Result<Duration> {
         let mut waited = Duration::ZERO;
         for r in records {
-            let r = r?;
+            let (source, r) = r?;
+            if MERGED {
+                self.output.slice = self.clock.slice(source, wall);
+            }
             if TICKS {
                 let before = self.output.slice.time;
                 self.processor.advance_record(source, &r, &mut self.output);
@@ -657,6 +830,10 @@ impl Task {
                     let pos = if i == source { r.offset } else { s.position };
                     observe(&s.topic, self.id.partition, pos, output.slice.time);
                 }
+            }
+            if MERGED {
+                self.clock.finish(source, self.output.slice);
+                self.sources[source].position = r.offset + 1;
             }
         }
         Ok(waited)
@@ -979,17 +1156,46 @@ async fn sink_room(backlog: &Option<Arc<crate::sink::Backlog>>) {
     }
 }
 
+/// Waits until it is known which record comes next: each source has a chunk, or there is nothing at its position. At least
+/// one of them has a chunk.
+async fn chunks(sources: &mut [Source]) -> kafka_client::Result<()> {
+    loop {
+        for s in sources.iter_mut().filter(|s| s.chunk.is_none()) {
+            if let Some(fetched) = s.stream.try_recv() {
+                s.chunk = Some(fetched?);
+            } else if !s.dry {
+                match s.stream.recv_now(s.position).await {
+                    Some(fetched) => s.chunk = Some(fetched?),
+                    None => s.dry = true,
+                }
+            }
+        }
+        if sources.iter().any(|s| s.chunk.is_some()) {
+            return Ok(());
+        }
+        let streams = sources.iter_mut().map(|s| Box::pin(s.stream.recv()));
+        let (fetched, i, _) = futures::future::select_all(streams).await;
+        sources[i].chunk = Some(fetched?);
+    }
+}
+
 /// The rest of the last chunk, or a new one.
+/// `None` if the sources themselves have the chunks.
 async fn next(
     rest: &mut Option<(usize, Fetched)>,
     sources: &mut [Source],
-) -> (usize, kafka_client::Result<Fetched>) {
-    if let Some((source, fetched)) = rest.take() {
-        return (source, Ok(fetched));
+    merged: bool,
+) -> kafka_client::Result<Option<(usize, Fetched)>> {
+    if merged {
+        chunks(sources).await?;
+        return Ok(None);
+    }
+    if let Some(next) = rest.take() {
+        return Ok(Some(next));
     }
     let streams = sources.iter_mut().map(|s| Box::pin(s.stream.recv()));
     let (fetched, index, _) = futures::future::select_all(streams).await;
-    (index, fetched)
+    Ok(Some((index, fetched?)))
 }
 
 pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {

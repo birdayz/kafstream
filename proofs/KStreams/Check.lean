@@ -4,6 +4,7 @@ import KStreams.TaskTime
 import KStreams.Ticks
 import KStreams.Join
 import KStreams.Windows
+import KStreams.Merge
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
@@ -194,5 +195,13 @@ namespace KStreams
 #guard_msgs in #print axioms Windows.Session.in_one_result
 /-- info: 'KStreams.Windows.any_split' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Windows.any_split
+/-- info: 'KStreams.Merge.in_order' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Merge.in_order
+/-- info: 'KStreams.Merge.each_source_in_its_order' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Merge.each_source_in_its_order
+/-- info: 'KStreams.Merge.can_go_on' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Merge.can_go_on
+/-- info: 'KStreams.Merge.nobody_waits_forever' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Merge.nobody_waits_forever
 
 end KStreams

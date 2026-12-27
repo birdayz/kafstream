@@ -18,6 +18,7 @@ pub(crate) struct Mark {
     pub time: i64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Partition {
     pub time: i64,
     written: bool,
@@ -40,6 +41,7 @@ impl Partition {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Clock {
     pub now: i64,
     pub sources: Vec<Partition>,

@@ -33,8 +33,9 @@ Checked by `crash.rs::at_random`, `Task.lean::exactly_once`.
 different tasks.
 Checked by `Network.lean::channel_order`.
 
-**M-7** (planned) A task with several sources processes their records in the order of their timestamps, as far
-as they are out of order only between the sources. See T-6.
+**M-7** (done) A task with several sources processes their records in the order of their timestamps, as far as
+they are out of order only between the sources. See T-6.
+Checked by `order.rs::records_of_several_topics_are_in_the_order_of_their_times`.
 
 ## Keys and partitions
 
@@ -45,9 +46,11 @@ Checked by `Aggregate.lean::key_has_one_partition`.
 **M-9** (done) A record without a key goes to any partition.
 Checked by `output.rs::records_without_a_key_are_spread`.
 
-**M-10** (planned) A task compares the first 1,000 keys of each source with M-8. If they are in the wrong
-partition, the producer of that topic uses another partitioner. A task with state or a join then fails, and the
-error says so.
+**M-10** (done) If the sources of a task share state for each key, as in a join, the task compares the first
+1,000 keys of each source with M-8 when it starts. If one is in the wrong partition, the producer of that topic
+uses another partitioner. The task then fails, and the error says so. With a single source it only matters that
+a key is always in the same partition, whichever that is.
+Checked by `order.rs::a_topic_with_another_partitioner_is_refused`.
 
 *Why:* in Kafka Streams, a join with such a topic silently finds nothing.
 

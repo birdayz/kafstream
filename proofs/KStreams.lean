@@ -11,6 +11,7 @@ import KStreams.TaskTime
 import KStreams.Ticks
 import KStreams.Join
 import KStreams.Windows
+import KStreams.Merge
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading

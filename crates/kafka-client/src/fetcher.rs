@@ -11,7 +11,7 @@ use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::fetch_response::PartitionData;
 use kafka_protocol::messages::{BrokerId, FetchRequest, FetchResponse};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::client::{Client, Lane, request_timeout, topic_name};
@@ -78,6 +78,8 @@ struct Part {
     id: u64,
     offset: i64,
     tx: mpsc::Sender<Result<Fetched>>,
+    /// The offset at which the last answer had nothing.
+    dry: watch::Sender<i64>,
     fetching: bool,
     not_before: Option<Instant>,
     /// Partitions that were served longest ago go first.
@@ -96,6 +98,7 @@ pub struct PartitionStream {
     key: Key,
     id: u64,
     rx: mpsc::Receiver<Result<Fetched>>,
+    dry: watch::Receiver<i64>,
     commands: mpsc::UnboundedSender<Command>,
     wake: Arc<Notify>,
 }
@@ -105,6 +108,29 @@ impl PartitionStream {
         let item = self.rx.recv().await;
         self.wake.notify_one();
         item.unwrap_or(Err(Error::Closed))
+    }
+
+    /// Like `recv`, but does not wait for something that is not there yet: `None` means that the broker has been asked
+    /// for `offset`, and had nothing. That has to be the offset where the last chunk ended.
+    pub async fn recv_now(&mut self, offset: i64) -> Option<Result<Fetched>> {
+        let item = tokio::select! {
+            biased;
+            item = self.rx.recv() => item,
+            Ok(_) = self.dry.wait_for(|dry| *dry == offset) => return None,
+        };
+        self.wake.notify_one();
+        Some(item.unwrap_or(Err(Error::Closed)))
+    }
+
+    /// Only what has arrived already.
+    pub fn try_recv(&mut self) -> Option<Result<Fetched>> {
+        let item = match self.rx.try_recv() {
+            Ok(item) => item,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(Error::Closed),
+        };
+        self.wake.notify_one();
+        Some(item)
     }
 }
 
@@ -136,10 +162,12 @@ impl Fetcher {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.buffered);
+        let (dry, is_dry) = watch::channel(-1);
         let part = Part {
             id,
             offset,
             tx,
+            dry,
             fetching: false,
             not_before: None,
             served: 0,
@@ -150,6 +178,7 @@ impl Fetcher {
             key,
             id,
             rx,
+            dry: is_dry,
             commands: self.commands.clone(),
             wake: self.wake.clone(),
         }
@@ -335,6 +364,7 @@ async fn finish(
         }
         let records = p.records.unwrap_or_default();
         let Some(next_offset) = records::next_offset(&records) else {
+            part.dry.send_replace(part.offset);
             continue;
         };
         part.offset = next_offset;

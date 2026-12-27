@@ -262,6 +262,8 @@ struct Sub {
     processor: Box<dyn TaskProcessor>,
     /// Topics, and how many of their records are processed.
     sources: Vec<(String, usize)>,
+    /// Whether it is before others with the same time.
+    first: Vec<bool>,
     sinks: Vec<String>,
     clock: Clock,
     stores: Vec<StoreInfo>,
@@ -272,6 +274,15 @@ struct Sub {
 }
 
 impl Sub {
+    /// The source with the oldest record (T-6).
+    fn next(&self, topics: &HashMap<String, Vec<Raw>>) -> Option<usize> {
+        let next = self.sources.iter().enumerate().filter_map(|(i, s)| {
+            let record = topics.get(&s.0)?.get(s.1)?.record(s.1);
+            Some((self.processor.timestamp(i, &record), !self.first[i], i))
+        });
+        next.min().map(|(.., i)| i)
+    }
+
     fn ticks(&mut self, before: i64) {
         let mut start = 0;
         while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
@@ -346,6 +357,18 @@ struct Raw {
     headers: Headers,
 }
 
+impl Raw {
+    fn record(&self, offset: usize) -> RawRecord<'_> {
+        RawRecord {
+            offset: offset as i64,
+            timestamp: self.timestamp,
+            key: self.key.as_deref(),
+            value: self.value.as_deref(),
+            headers: self.headers.as_ref(),
+        }
+    }
+}
+
 impl TestDriver {
     #[track_caller]
     pub fn new(topology: Topology) -> Self {
@@ -372,6 +395,7 @@ impl TestDriver {
                         .map(|t| Partition::new(0, written.contains(t))),
                 ),
                 sinks: s.sinks,
+                first: s.first,
                 sources: s.sources.into_iter().map(|t| (t, 0)).collect(),
                 stores: s.stores,
                 output,
@@ -553,37 +577,26 @@ impl TestDriver {
     fn process(&mut self, checkpoint: bool, outside: i64) {
         let mut written = HashMap::new();
         for sub in &mut self.subs {
-            for source in 0..sub.sources.len() {
-                let (topic, done) = &sub.sources[source];
-                let records = self.topics.get(topic).map_or(&[][..], |t| t);
+            while let Some(source) = sub.next(&self.topics) {
+                let (topic, done) = &mut sub.sources[source];
+                let record = self.topics[topic][*done].record(*done);
+                *done += 1;
                 sub.output.slice = sub.clock.slice(source, self.now.as_millis());
-                for (offset, raw) in records.iter().enumerate().skip(*done) {
-                    let record = RawRecord {
-                        offset: offset as i64,
-                        timestamp: raw.timestamp,
-                        key: raw.key.as_deref(),
-                        value: raw.value.as_deref(),
-                        headers: raw.headers.as_ref(),
-                    };
-                    if sub.processor.has_ticks() {
-                        let before = sub.output.slice.time;
-                        sub.processor
-                            .advance_record(source, &record, &mut sub.output);
-                        sub.ticks(before);
-                    }
-                    let p = &mut sub.processor;
-                    let prefetched = p.prefetch(source, &record);
-                    // Everything is in memory, so other keys do not exist.
-                    p.stores().into_iter().for_each(|s| drop(s.take_wanted()));
-                    let done =
-                        prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
-                    done.unwrap_or_else(|e| panic!("{e:#}"));
-                    sub.calls();
-                    sub.clock.finish(source, sub.output.slice);
-                    sub.finish_ticks();
+                if sub.processor.has_ticks() {
+                    let before = sub.output.slice.time;
+                    sub.processor
+                        .advance_record(source, &record, &mut sub.output);
+                    sub.ticks(before);
                 }
+                let p = &mut sub.processor;
+                let prefetched = p.prefetch(source, &record);
+                // Everything is in memory, so other keys do not exist.
+                p.stores().into_iter().for_each(|s| drop(s.take_wanted()));
+                let done = prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
+                done.unwrap_or_else(|e| panic!("{e:#}"));
+                sub.calls();
                 sub.clock.finish(source, sub.output.slice);
-                sub.sources[source].1 = records.len();
+                sub.finish_ticks();
             }
             if checkpoint {
                 let before = sub.clock.now;

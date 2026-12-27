@@ -80,6 +80,9 @@ struct SourceDef {
     same_as: usize,
     roots: Vec<Root>,
     times: Vec<graph::ReadTime>,
+    /// Whether somebody reads it as a table.
+    table: bool,
+    tail: usize,
     timestamp_by: Option<&'static Location<'static>>,
     /// For topics that are created by `key_by`.
     at: Option<&'static Location<'static>>,
@@ -90,6 +93,17 @@ struct StoreDef {
     sources: Vec<usize>,
     part: StorePart,
     at: &'static Location<'static>,
+}
+
+impl StoreDef {
+    /// It has state for the keys from several topics.
+    fn needs_same_keys(&self) -> bool {
+        let keyed = matches!(
+            self.part.kind,
+            StoreKind::Keyed | StoreKind::Map { keyed: true }
+        );
+        keyed && self.sources.len() > 1
+    }
 }
 
 struct SinkDef {
@@ -171,6 +185,7 @@ impl Topology {
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, Flow::from(source), move |next: Consumer<V>| {
             let s = &mut self.build.borrow_mut().sources[source];
+            s.tail = K::TAIL;
             if s.timestamp_by.is_none() {
                 s.times
                     .push(Arc::new(|bytes, time| V::read(bytes).ok().map(|_| time)));
@@ -353,6 +368,8 @@ impl Build {
             same_as: self.sources.len(),
             roots: Vec::new(),
             times: Vec::new(),
+            table: false,
+            tail: 0,
             timestamp_by: None,
             at,
         });
@@ -496,6 +513,9 @@ impl Build {
             name: (sources.iter().map(|s| self.sources[*s].name.clone()).min())
                 .expect("at least the first one"),
             sources: parts.sources.iter().map(|s| s.topic.clone()).collect(),
+            first: sources.iter().map(|s| self.sources[*s].table).collect(),
+            same_keys: stores.iter().any(|s| self.stores[*s].needs_same_keys()),
+            source_tails: sources.iter().map(|s| self.sources[*s].tail).collect(),
             sinks,
             tails,
             stores: stores
@@ -540,6 +560,12 @@ pub trait TaskProcessor: Send {
     /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
     fn prefetch(&mut self, _source: usize, _record: &RawRecord<'_>) -> Result<()> {
         Ok(())
+    }
+
+    /// What decides about the order of records from several sources (T-6).
+    #[doc(hidden)]
+    fn timestamp(&self, _source: usize, record: &RawRecord<'_>) -> i64 {
+        record.timestamp
     }
 
     /// Called for the same records in the same order.
@@ -655,6 +681,12 @@ pub struct SubTopology {
     pub name: String,
     /// All need the same number of partitions.
     pub sources: Vec<String>,
+    /// For each source, whether its records come before others with the same time: if it is read as a table.
+    pub first: Vec<bool>,
+    /// Whether they share state for each key, such as those of a join. Then a key has to be in the same partition of all.
+    pub same_keys: bool,
+    /// See `Key::TAIL`, for each source.
+    pub source_tails: Vec<usize>,
     /// Topics to write to. They are created if they do not exist.
     pub sinks: Vec<String>,
     /// See `Key::TAIL`, for each of them.
@@ -672,6 +704,9 @@ mod tests {
         SubTopology {
             name: name.into(),
             sources: names(sources),
+            first: vec![false; sources.len()],
+            same_keys: false,
+            source_tails: vec![0; sources.len()],
             tails: vec![0; sinks.len()],
             sinks: names(sinks),
             stores: Vec::new(),

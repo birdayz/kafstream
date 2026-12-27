@@ -74,6 +74,8 @@ pub enum Bug {
     CloseLate,
     /// Steps behind `closed` have the time of the task.
     IgnoreGates,
+    /// A task with several sources reads whatever comes first.
+    AnySource,
     /// A window is deleted before its last change was written to the topic of the table.
     DeleteEarly,
 }

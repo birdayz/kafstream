@@ -49,7 +49,7 @@ proof.
 | Ticks | T-14 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover | done |
 | Join of streams | J-9, J-10 | Every pair once, none is lost by forgetting | done, without J-11 |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
-| Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | missing, needed for joins |
+| Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | done |
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-3, W-5 to W-10, W-15 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time; it does not matter when the work is done; steps behind `closed()` never get a result too late; the order of records does not change sessions | done |

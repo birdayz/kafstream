@@ -134,6 +134,14 @@ For rules of the specification that are not built yet:
 | `TaskTime.lean`: `quiet_offer`, `quiet_chain` | After the last record, a lower bound from outside can pass through any number of layers |
 | `Join.lean`: `complete` | A join of streams loses no pair by forgetting old records (J-10) |
 
+For the order of several sources (`Merge.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `in_order` | What is available together is processed in the order of the times (T-6) |
+| `each_source_in_its_order` | The order within a source never changes, and nothing gets lost |
+| `can_go_on`, `nobody_waits_forever` | There is always a next record, and each one has its turn after those that are not later |
+
 For windows (`Windows.lean`):
 
 | Theorem | Meaning |
@@ -188,7 +196,7 @@ And all together for `filter`, `rekey`, `aggregate`, `to` with any number of par
   them is `crates/kstreams/src/protocol.rs`, which runs the same steps in random order against the real
   database, and the tests that kill instances.
 - That work gets done in time. Proven is that it is always possible, not that it always happens.
-- The order in which a task with several sources reads them. Joins do not exist yet.
+- That a task with several sources knows what is available. This is up to Kafka and to our client.
 - Several aggregations in a row, where the second one uses results of the first. For those, each task
   processes exactly once, but `drained_content` does not say what the final result is.
 - The Iceberg sink, although it uses the same protocol, the assignment of tasks, and the Kafka client.
