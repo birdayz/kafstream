@@ -93,6 +93,15 @@ pub(crate) fn table_root<V: Value>(topic: Arc<str>, next: Consumer<Option<V>>) -
     })
 }
 
+pub(crate) fn forward(external: usize) -> Root {
+    Arc::new(move |cx, r| {
+        cx.timestamp_by(|| r.timestamp);
+        let sink = cx.parts.external_at[external];
+        cx.output.send_external(sink, r.timestamp, r.key, r.value);
+        Ok(())
+    })
+}
+
 /// Passes values on to several consumers, which are known when the topology is complete.
 pub(crate) struct Tee<V> {
     new: Mutex<Vec<Consumer<V>>>,

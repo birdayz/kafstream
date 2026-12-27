@@ -291,7 +291,7 @@ piled up, subject to the sink's byte limit and O-32, and never waits for more.
   left. Checked by `sink.rs::whole_checkpoints_and_latest_table_values`.
 - For the others, a batch has **at most one item of each key**. So they can all be written at the same time,
   some may fail, and the order within a key is still right. Items that fail are tried again, and the next batch
-  waits for them.
+  waits for them. Checked by `sink.rs::a_loose_sink_gets_each_key_once_in_a_batch`.
 - If an exactly-once sink refuses an item, such as a row that breaks a constraint, the batch is tried again and
   again, and the task stops reading when too much is waiting (O-23). To hold up only the key instead is shelved
   (B-1).
@@ -327,7 +327,7 @@ It is not part of the checkpoints, because it is about the other system and not 
 changes count is for the sink to find out, for example with the number that it finds there. O-11 shows how.
 Checked by `state.rs::the_storage_of_a_sink_belongs_to_the_newest_owner`.
 
-**O-24** (planned) Everything else is an `AtLeastOnceSink`, with one function:
+**O-24** (done) Everything else is an `AtLeastOnceSink`, with one function:
 
 ```rust
 trait AtLeastOnceSink {
@@ -350,9 +350,19 @@ Without either, an item can arrive twice after a crash. Nothing can do better: i
 knows whether it has happened. These sinks get a topic in front of them, which is created like that of `key_by`,
 so that a slow service holds up nobody. `.direct()` leaves it out.
 
+The ID is made of the application, the sink, the task, the checkpoint and the number of the item in it, and the
+version of the last two. How far it got is saved in the state of the task (O-29), after everything before that
+has arrived. What has failed is tried again after 100 ms, and then after twice as long each time, up to 10 s,
+for as long as it takes.
+
+Proven by `LooseSink.lean::at_least_once`, `LooseSink.lean::same_id_same_item`,
+`LooseSink.lean::last_value_wins`.
+Checked by `sink.rs::a_loose_sink_gets_each_key_once_in_a_batch`,
+`sinks.rs::a_loose_sink_has_a_topic_in_front_of_it`, `sim.rs::output_is_correct_after_any_faults`.
+
 **O-25** (done) `to(..)` takes topics. `to_sink(name, sink)` takes exactly-once sinks with the key and value
-types of the stream or table. For the others there will be `to_at_least_once(..)`. So nobody leaves exactly-once
-without writing it down, and the compiler checks it.
+types of the stream or table. For the others there is `to_at_least_once(name, sink)` (O-24). So nobody leaves
+exactly-once without writing it down, and the compiler checks it.
 Checked by `sinks.rs::driver_captures_sinks_without_connections`.
 
 **O-26** (done) `testing::check_sink(sink)` tries a sink against the real system: the same write twice, answers

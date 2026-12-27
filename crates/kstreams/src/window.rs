@@ -740,6 +740,10 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
         self.sending(format!("{name}.sink"), to_external(sink), at)
     }
 
+    pub(crate) fn parts(&self) -> (&'t Topology, &Flow, Arc<Outputs<O>>) {
+        (self.topology, &self.flow, self.outputs.clone())
+    }
+
     fn sending(&self, name: String, out: Out<O>, at: &'static Location<'static>) -> Sending<'t> {
         let i = self.outputs.add(out);
         let outputs = self.outputs.clone();

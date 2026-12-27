@@ -136,6 +136,14 @@ For time and joins:
 | `Join.lean`: `alone_once` | Each record without a partner is sent once, when it is certain that none will come (J-11) |
 | `TableJoin.lean`: `shows_both_sides` | The table of two tables is the function of both, although it has no state of its own (J-7, J-8) |
 
+For systems that only take items (`LooseSink.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `at_least_once` | Whatever is not sent again has arrived (O-24) |
+| `same_id_same_item` | An ID always stands for the same item, so ignoring known ones gives each item once |
+| `last_value_wins` | A database that compares versions ends up with the last value of each key |
+
 For the order of several sources (`Merge.lean`):
 
 | Theorem | Meaning |

@@ -14,6 +14,7 @@ import KStreams.TableJoin
 import KStreams.Windows
 import KStreams.Merge
 import KStreams.Later
+import KStreams.LooseSink
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading

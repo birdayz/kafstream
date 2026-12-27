@@ -5,13 +5,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use kstreams::{ExactlyOnceSink, SinkRecord, SinkTask, SinkWriter, TaskId, Written};
+use kstreams::{
+    AtLeastOnceSink, Delivery, ExactlyOnceSink, Failed, SinkRecord, SinkTask, SinkWriter, TaskId,
+    Written,
+};
 
 use crate::kafka::Seen;
 use crate::{Cluster, Host, Sim};
 
 #[derive(Default)]
-pub(crate) struct Sinks(Mutex<BTreeMap<(String, TaskId), Progress>>);
+pub(crate) struct Sinks(
+    Mutex<BTreeMap<(String, TaskId), Progress>>,
+    /// Everything that has arrived at a system without progress, see [`LooseSink`].
+    Mutex<BTreeMap<String, Vec<Arrived>>>,
+);
+
+/// ID, version, key and value.
+type Arrived = (String, u64, String, u64);
 
 #[derive(Default)]
 struct Progress {
@@ -20,6 +30,33 @@ struct Progress {
 }
 
 impl Sinks {
+    /// What a system has that ignores an ID that it knows, or for a table, versions that are not newer.
+    pub(crate) fn read_loose(&self, name: &str, table: bool) -> Result<Vec<Seen>> {
+        let all = self.1.lock().unwrap();
+        let mut ids = BTreeMap::new();
+        let mut newest = BTreeMap::new();
+        let mut rows = Vec::new();
+        for (id, version, key, value) in all.get(name).into_iter().flatten() {
+            let row = (*version, key.clone(), *value);
+            let known = ids.entry(id).or_insert_with(|| row.clone());
+            ensure!(*known == row, "{id} is {known:?}, and then {row:?}");
+            if table {
+                let old = newest.entry(key).or_insert((*version, *value));
+                *old = (*old).max((*version, *value));
+            } else if known.0 == *version && !rows.contains(&(id, key, value)) {
+                rows.push((id, key, value));
+            }
+        }
+        let table = newest.iter().map(|(key, (_, value))| (*key, value));
+        let rows = rows.iter().map(|(_, key, value)| (*key, *value));
+        let seen = |(i, (key, value)): (usize, (&String, &u64))| Seen {
+            offset: i as i64,
+            key: Some(key.as_bytes().into()),
+            value: Some(value.to_be_bytes().into()),
+        };
+        Ok(rows.chain(table).enumerate().map(seen).collect())
+    }
+
     pub(crate) fn read(&self, name: &str, part: Option<i32>) -> Vec<Seen> {
         let all = self.0.lock().unwrap();
         all.iter()
@@ -43,6 +80,46 @@ pub(crate) struct SimSink {
     pub sinks: Arc<Sinks>,
     pub name: String,
     pub table: bool,
+}
+
+/// A system that only takes items. Some requests fail in part, and some answers get lost.
+pub(crate) struct LooseSink(pub SimSink);
+
+impl AtLeastOnceSink for LooseSink {
+    type Item = SinkRecord<String, u64>;
+
+    async fn write(&self, items: &[Delivery<Self::Item>]) -> Result<Vec<Failed>> {
+        let LooseSink(sink) = self;
+        sink.request().await?;
+        let keys: BTreeSet<_> = items.iter().map(|i| &i.item.key).collect();
+        if keys.len() != items.len() {
+            sink.sim
+                .fail(format!("{}: a key twice in one batch", sink.name));
+        }
+        let mut failed = Vec::new();
+        let broken = sink.sim.fault(0.1);
+        for (index, i) in items.iter().enumerate() {
+            if broken && sink.sim.dice().bool() {
+                let error = anyhow::anyhow!("not this one");
+                failed.push(Failed { index, error });
+                continue;
+            }
+            let value = i.item.value.expect("no deletions in this topology");
+            let row = (i.id.clone(), i.version, i.item.key.clone(), value);
+            let mut all = sink.sinks.1.lock().unwrap();
+            all.entry(sink.name.clone()).or_default().push(row);
+        }
+        if sink.sim.fault(0.05) {
+            std::future::pending::<()>().await;
+        }
+        sink.host.pass().await;
+        Ok(failed)
+    }
+
+    fn batch_items(&self) -> usize {
+        // Always the same for the same instance.
+        1 + self.0.host.name.len() % 5
+    }
 }
 
 impl SimSink {

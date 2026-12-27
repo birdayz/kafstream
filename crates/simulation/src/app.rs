@@ -12,7 +12,7 @@ use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, 
 use crate::iceberg;
 use crate::joins::{self, Joins};
 use crate::kafka::Seen;
-use crate::sink::SimSink;
+use crate::sink::{LooseSink, SimSink};
 use crate::windows::Windows;
 use crate::{Cluster, Sim};
 
@@ -136,6 +136,8 @@ pub struct Shape {
     /// How often tables are written, if not with each checkpoint.
     every: Option<u64>,
     external: u8,
+    /// Which of these only take items, and whether there is no topic in front of them.
+    loose: (u8, bool),
     pub(crate) period: Option<i64>,
     pub(crate) windows: Option<Windows>,
     pub(crate) joins: Option<Joins>,
@@ -190,6 +192,7 @@ fn apply<'t>(
 pub(crate) enum Destination {
     Sim(SimSink),
     Iceberg(Box<iceberg::Target>),
+    Loose(LooseSink),
 }
 
 impl Shape {
@@ -212,6 +215,7 @@ impl Shape {
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
             every: random.bool().then(|| random.u64(1..5000)),
             external: random.u8(..8),
+            loose: (random.u8(..8), random.bool()),
             period: random.bool().then(|| random.i64(200..4000)),
             windows: random.bool().then(|| Windows::random(random)),
             joins: random.bool().then(|| Joins::random(random)),
@@ -253,6 +257,11 @@ impl Shape {
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
             let (s, out, store) = (s.clone(), In::named(self.output(i)), STORES[i]);
+            let deliver = |to: kstreams::Delivering<'_>| {
+                if self.loose.1 {
+                    to.direct();
+                }
+            };
             let stream = |s: Stream<'_, String, u64>| {
                 if self.sends_external(i)
                     && let Some(sink) = external(out.name(), false)
@@ -260,6 +269,9 @@ impl Shape {
                     match sink {
                         Destination::Sim(sink) => s.clone().to_sink(out.name(), sink),
                         Destination::Iceberg(sink) => s.clone().to_sink(out.name(), *sink),
+                        Destination::Loose(sink) => {
+                            deliver(s.clone().to_at_least_once(out.name(), sink));
+                        }
                     }
                 }
                 s.to(out);
@@ -273,10 +285,13 @@ impl Shape {
                 if self.sends_external(i)
                     && let Some(sink) = external(out.name(), true)
                 {
-                    every(match sink {
-                        Destination::Sim(sink) => t.to_sink(out.name(), sink),
-                        Destination::Iceberg(sink) => t.to_sink(out.name(), *sink),
-                    });
+                    match sink {
+                        Destination::Sim(sink) => every(t.to_sink(out.name(), sink)),
+                        Destination::Iceberg(sink) => every(t.to_sink(out.name(), *sink)),
+                        Destination::Loose(sink) => {
+                            deliver(t.to_at_least_once(out.name(), sink));
+                        }
+                    }
                 }
                 every(t.to(out));
             };
@@ -309,11 +324,20 @@ impl Shape {
         self.sends_external(i).then(|| self.ends[i].is_table())
     }
 
+    pub(crate) fn is_loose(&self, name: &str) -> bool {
+        let i = name.strip_prefix("out-").and_then(|i| i.parse().ok());
+        i.is_some_and(|i| self.loose_at(i))
+    }
+
+    fn loose_at(&self, i: usize) -> bool {
+        self.sends_external(i) && self.loose.0 & (1 << i) != 0
+    }
+
     pub(crate) fn external_outputs(&self) -> impl Iterator<Item = (String, bool)> + '_ {
         self.ends
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.sends_external(*i))
+            .filter(|(i, _)| self.sends_external(*i) && !self.loose_at(*i))
             .map(|(i, end)| (self.output(i), end.is_table()))
     }
 
@@ -354,7 +378,10 @@ impl Shape {
         let windows = self.windows.as_ref().and_then(Windows::source);
         let tables = self.joins.iter().flat_map(|_| joins::TOPICS);
         let tables = tables.map(str::to_string);
-        inputs.chain(moved).chain(windows).chain(tables).collect()
+        let loose = (0..self.ends.len()).filter(|i| self.loose_at(*i) && !self.loose.1);
+        let loose = loose.map(|i| format!("app-{}-repartition", self.output(i)));
+        let all = inputs.chain(moved).chain(windows).chain(tables);
+        all.chain(loose).collect()
     }
 
     /// Compares the committed output with that of the test driver. `read` returns what is in a topic.

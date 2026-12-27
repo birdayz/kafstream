@@ -7,6 +7,7 @@ import KStreams.TableJoin
 import KStreams.Windows
 import KStreams.Merge
 import KStreams.Later
+import KStreams.LooseSink
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
@@ -211,5 +212,11 @@ namespace KStreams
 #guard_msgs in #print axioms TableJoin.shows_both_sides
 /-- info: 'KStreams.Later.nothing_stays_outdated' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Later.nothing_stays_outdated
+/-- info: 'KStreams.LooseSink.at_least_once' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms LooseSink.at_least_once
+/-- info: 'KStreams.LooseSink.same_id_same_item' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms LooseSink.same_id_same_item
+/-- info: 'KStreams.LooseSink.last_value_wins' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms LooseSink.last_value_wins
 
 end KStreams

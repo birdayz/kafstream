@@ -86,6 +86,7 @@ mod gate;
 mod graph;
 mod key;
 pub mod layout;
+mod loose;
 pub mod meter;
 mod near;
 mod output;
@@ -116,11 +117,14 @@ pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use every::Sending;
 pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Row, Split, Stores};
+pub use loose::Delivering;
 pub use near::Near;
 pub use processor::{Map, PartitionOf, Processor, Stores, TickContext};
 pub use record::{Headers, Record, Timestamp};
 pub use row::Row;
-pub use sink::{ExactlyOnceSink, SinkRecord, SinkTask, SinkWriter, Written};
+pub use sink::{
+    AtLeastOnceSink, Delivery, ExactlyOnceSink, Failed, SinkRecord, SinkTask, SinkWriter, Written,
+};
 pub use split::Split;
 pub use state::SinkStorage;
 pub use stream::{Context, State, Stream};

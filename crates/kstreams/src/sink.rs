@@ -1,6 +1,6 @@
 //! Exactly-once delivery into another system, after the Kafka commit (O-16).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -161,19 +161,30 @@ fn encoded_record(mut row: &[u8]) -> Result<EncodedRecord<'_>> {
     })
 }
 
-fn rows(batches: &[Pending], table: bool) -> Result<Vec<&[u8]>> {
+/// A record, its checkpoint and its number in it.
+struct Row<'a> {
+    at: (u64, u64),
+    data: &'a [u8],
+}
+
+fn rows(batches: &[Pending], table: bool) -> Result<Vec<Row<'_>>> {
     let mut stream = Vec::new();
     let mut latest = BTreeMap::new();
     for batch in batches {
         let mut data = batch.data.as_ref();
-        while !data.is_empty() {
+        for i in 0.. {
+            if data.is_empty() {
+                break;
+            }
             let len = data.try_get_u32()? as usize;
             let (row, rest) = data
                 .split_at_checked(len)
                 .context("truncated sink record")?;
             data = rest;
+            let at = (batch.epoch, i);
+            let row = Row { at, data: row };
             if table {
-                latest.insert(encoded_record(row)?.key, row);
+                latest.insert(encoded_record(row.data)?.key, row);
             } else {
                 stream.push(row);
             }
@@ -191,18 +202,18 @@ pub(crate) fn decode<K: Key, V: Value>(
 ) -> Result<Vec<SinkRecord<K, V>>> {
     rows(batches, table)?
         .into_iter()
-        .map(SinkRecord::read)
+        .map(|row| SinkRecord::read(row.data))
         .collect()
 }
 
 trait Destination: Send + Sync {
-    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Delivery>>>;
+    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Connection>>>;
     fn batch_bytes(&self) -> usize;
     fn timeout(&self) -> Duration;
 }
 
 /// A [`SinkWriter`] without its types.
-trait Delivery: Send {
+trait Connection: Send {
     fn position(&mut self) -> BoxFuture<'_, Result<u64>>;
     fn write<'a>(
         &'a mut self,
@@ -217,11 +228,11 @@ trait Delivery: Send {
 struct Typed<K, V, S>(S, bool, std::marker::PhantomData<fn() -> (K, V)>);
 
 impl<K: Key, V: Value, S: ExactlyOnceSink<Item = SinkRecord<K, V>>> Destination for Typed<K, V, S> {
-    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Delivery>>> {
+    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Connection>>> {
         Box::pin(async move {
             let writer = self.0.open(task).await?;
             let typed: Typed<K, V, _> = Typed(writer, self.1, std::marker::PhantomData);
-            Ok(Box::new(typed) as Box<dyn Delivery>)
+            Ok(Box::new(typed) as Box<dyn Connection>)
         })
     }
 
@@ -234,7 +245,7 @@ impl<K: Key, V: Value, S: ExactlyOnceSink<Item = SinkRecord<K, V>>> Destination 
     }
 }
 
-impl<K: Key, V: Value, W: SinkWriter<Item = SinkRecord<K, V>>> Delivery for Typed<K, V, W> {
+impl<K: Key, V: Value, W: SinkWriter<Item = SinkRecord<K, V>>> Connection for Typed<K, V, W> {
     fn position(&mut self) -> BoxFuture<'_, Result<u64>> {
         Box::pin(self.0.position())
     }
@@ -253,6 +264,216 @@ impl<K: Key, V: Value, W: SinkWriter<Item = SinkRecord<K, V>>> Delivery for Type
     }
 }
 
+/// A system that cannot keep the progress of a task next to the rows (O-24 in `docs/spec`): most services, queues and
+/// databases without transactions.
+///
+/// It gets every item at least once, and some of them twice: if an answer gets lost, nobody knows whether something has
+/// happened. What it can do about that is in [`Delivery`].
+pub trait AtLeastOnceSink: Send + Sync + 'static {
+    type Item: Value;
+
+    /// Writes the items, and returns those that have failed. They are tried again, and an error means all of them.
+    ///
+    /// There is at most one item for each key, so they can all be written at the same time. The next ones wait until
+    /// all of these are written.
+    fn write(
+        &self,
+        items: &[Delivery<Self::Item>],
+    ) -> impl Future<Output = Result<Vec<Failed>>> + Send;
+
+    /// How many items `write` gets at most.
+    fn batch_items(&self) -> usize {
+        500
+    }
+
+    /// How long `write` may take. Then it is dropped and tried again.
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+}
+
+/// An item for an [`AtLeastOnceSink`]. If it comes twice, `id` and `version` are the same.
+///
+/// - A service that recognizes the `id` does nothing the second time.
+/// - A database that compares the `version` of each row never goes back to an older value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery<T> {
+    pub item: T,
+    /// Different for all items of all applications.
+    pub id: String,
+    /// Higher for each later item with the same key.
+    pub version: u64,
+}
+
+/// An item that could not be written.
+#[derive(Debug)]
+pub struct Failed {
+    /// Its place in what `write` was given.
+    pub index: usize,
+    pub error: crate::Error,
+}
+
+/// The sink, and whether only the last value of each key counts.
+struct Loose<S>(Arc<S>, bool);
+
+struct LooseWriter<S> {
+    sink: Arc<S>,
+    table: bool,
+    task: SinkTask,
+    /// What was written since the last position that was saved. Only to do less again.
+    done: HashSet<(u64, u64)>,
+}
+
+/// In the storage of the sink.
+const POSITION: &[u8] = b"position";
+/// Before what has failed is tried again. It grows up to the second one.
+const PAUSE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
+
+impl<K: Key, V: Value, S: AtLeastOnceSink<Item = SinkRecord<K, V>>> Destination for Loose<S> {
+    fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Connection>>> {
+        let writer = LooseWriter {
+            sink: self.0.clone(),
+            table: self.1,
+            task,
+            done: HashSet::new(),
+        };
+        Box::pin(std::future::ready(Ok(
+            Box::new(writer) as Box<dyn Connection>
+        )))
+    }
+
+    fn batch_bytes(&self) -> usize {
+        4 << 20
+    }
+
+    /// Writing takes as long as it takes: each call has its own limit.
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(3600)
+    }
+}
+
+impl<K: Key, V: Value, S: AtLeastOnceSink<Item = SinkRecord<K, V>>> Connection for LooseWriter<S> {
+    fn position(&mut self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async {
+            let saved = self.task.storage.get(POSITION).await?;
+            Ok(match saved {
+                Some(bytes) => u64::from_be_bytes(bytes[..].try_into()?),
+                None => 0,
+            })
+        })
+    }
+
+    fn write<'a>(
+        &'a mut self,
+        _from: u64,
+        to: u64,
+        batches: &'a [Pending],
+    ) -> BoxFuture<'a, Result<Written>> {
+        Box::pin(async move {
+            let mut left = VecDeque::from(rows(batches, self.table)?);
+            left.retain(|row| !self.done.contains(&row.at));
+            while !left.is_empty() {
+                self.write_some(&mut left).await?;
+            }
+            // Durable at some time, and in any case before the output is deleted.
+            let position = Bytes::copy_from_slice(&to.to_be_bytes());
+            let position = (Bytes::from_static(POSITION), Some(position));
+            self.task.storage.write([position]).await?;
+            self.done.clear();
+            Ok(Written::Applied)
+        })
+    }
+
+    fn ready(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+impl<K: Key, V: Value, S: AtLeastOnceSink<Item = SinkRecord<K, V>>> LooseWriter<S> {
+    /// Writes the first rows with different keys, as often as it takes.
+    async fn write_some(&mut self, left: &mut VecDeque<Row<'_>>) -> Result<()> {
+        let mut keys = HashSet::new();
+        let mut later = VecDeque::new();
+        let mut now = Vec::new();
+        while let Some(row) = left.pop_front() {
+            let is_new = keys.insert(encoded_record(row.data)?.key);
+            match is_new && now.len() < self.sink.batch_items().max(1) {
+                true => now.push(row),
+                // Everything with its key has to wait too, also if there is room again. It stays in `keys`.
+                false => later.push_back(row),
+            }
+            if later.len() >= self.sink.batch_items() {
+                break;
+            }
+        }
+        later.append(left);
+        *left = later;
+        let SinkTask {
+            application,
+            sink,
+            id,
+            ..
+        } = &self.task;
+        let deliver = |row: &Row<'_>| {
+            let (checkpoint, n) = row.at;
+            Ok(Delivery {
+                item: SinkRecord::read(row.data)?,
+                id: format!(
+                    "{application}/{sink}/{}/{}/{checkpoint}/{n}",
+                    id.sub, id.partition
+                ),
+                // Fewer than four billion records per checkpoint, and checkpoints.
+                version: checkpoint << 32 | n,
+            })
+        };
+        let mut items = now.iter().map(deliver).collect::<Result<Vec<_>>>()?;
+        let mut pause = PAUSE.0;
+        loop {
+            let write = self.sink.write(&items);
+            let failed = match tokio::time::timeout(self.sink.timeout(), write).await {
+                Ok(Ok(failed)) => failed,
+                Ok(Err(e)) => all_failed(&items, &e),
+                Err(e) => all_failed(&items, &e.into()),
+            };
+            let again: HashSet<_> = failed.iter().map(|f| f.index).collect();
+            let written = (0..now.len()).filter(|i| !again.contains(i));
+            self.done.extend(written.map(|i| now[i].at));
+            let Some(first) = failed.first() else {
+                return Ok(());
+            };
+            tracing::warn!(
+                "{id}: sink {sink:?}: {} of {} items have failed and are tried again. The first one: {:#}",
+                again.len(),
+                items.len(),
+                first.error
+            );
+            // Another owner may have it by now.
+            self.task.storage.flush().await?;
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(PAUSE.1);
+            let keep = |i: usize| again.contains(&i);
+            retain(&mut items, keep);
+            retain(&mut now, keep);
+        }
+    }
+}
+
+fn all_failed<T>(items: &[T], error: &crate::Error) -> Vec<Failed> {
+    let failed = |index| Failed {
+        index,
+        error: anyhow::anyhow!("{error:#}"),
+    };
+    (0..items.len()).map(failed).collect()
+}
+
+fn retain<T>(all: &mut Vec<T>, keep: impl Fn(usize) -> bool) {
+    let mut i = 0;
+    all.retain(|_| {
+        i += 1;
+        keep(i - 1)
+    });
+}
+
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct Binding {
@@ -262,6 +483,18 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn at_least_once<K: Key, V: Value>(
+        name: &str,
+        table: bool,
+        sink: impl AtLeastOnceSink<Item = SinkRecord<K, V>>,
+    ) -> Self {
+        Self {
+            name: Arc::from(name),
+            destination: Arc::new(Loose(Arc::new(sink), table)),
+            table,
+        }
+    }
+
     pub fn new<K: Key, V: Value>(
         name: &str,
         table: bool,

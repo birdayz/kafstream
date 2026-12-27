@@ -22,7 +22,7 @@ use crate::joins;
 use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::Storage;
-use crate::sink::{SimSink, Sinks};
+use crate::sink::{LooseSink, SimSink, Sinks};
 use crate::{Cluster, Host, Sim};
 pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 
@@ -278,6 +278,16 @@ impl Runner {
             while !*stopped.borrow() && !gone.load(Relaxed) {
                 let app = App::new(
                     shape.topology_with_sinks(Some(&sim), |name, table| {
+                        if shape.is_loose(name) {
+                            return Some(Destination::Loose(LooseSink(SimSink {
+                                host: for_sink.clone(),
+                                sim: sim.clone(),
+                                cluster: cluster.clone(),
+                                sinks: sinks.clone(),
+                                name: name.into(),
+                                table,
+                            })));
+                        }
                         if let Some(lake) = &lake {
                             return Some(Destination::Iceberg(Box::new(lake.sink(
                                 for_sink.clone(),
@@ -671,6 +681,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             continue;
         }
         let check = shape.check(&input, |topic| match shape.external(topic) {
+            Some(table) if shape.is_loose(topic) => runner.sinks.read_loose(topic, table),
             Some(false) => {
                 for p in 0..cluster.partitions(topic) {
                     let got = runner.sinks.read(topic, Some(p));

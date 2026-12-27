@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use kstreams::runtime::World;
 use kstreams::{
-    App, Config, ExactlyOnceSink, Result, SinkRecord, SinkTask, SinkWriter, Topic, Topology,
-    Written,
+    App, AtLeastOnceSink, Config, Delivery, ExactlyOnceSink, Failed, Result, SinkRecord, SinkTask,
+    SinkWriter, Topic, Topology, Written,
 };
 use simulation::network::Wire;
 use simulation::{Cluster, Host, Sim};
@@ -67,12 +67,20 @@ const RECORDS: u64 = 200;
 
 /// An application that has `RECORDS` to send to this destination.
 fn app(gate: &Gate) -> App {
+    app_with(1, |topology| {
+        topology.stream(INPUT).to_sink("blocked", gate.clone());
+    })
+}
+
+fn app_with(keys: u64, build: impl FnOnce(&Topology)) -> App {
     let sim = Sim::new(1);
     sim.calm();
     let cluster = Cluster::start(sim.clone());
     cluster.create_topic(INPUT.name(), 1);
     for value in 0..RECORDS {
-        cluster.append(INPUT.name(), 0, 0, Some(b"key"), Some(&value.to_be_bytes()));
+        let key = format!("key{}", value % keys);
+        let bytes = value.to_be_bytes();
+        cluster.append(INPUT.name(), 0, 0, Some(key.as_bytes()), Some(&bytes));
     }
     let wire = Wire {
         sim: sim.clone(),
@@ -83,7 +91,7 @@ fn app(gate: &Gate) -> App {
         .with_slow(Duration::from_millis(1))
         .with_sink_backlog_bytes(1);
     let topology = Topology::new("app");
-    topology.stream(INPUT).to_sink("blocked", gate.clone());
+    build(&topology);
     let mut config = Config::new(Cluster::address(), "unused");
     config.checkpoint_interval = Duration::from_millis(100);
     App::new(topology, config)
@@ -314,4 +322,74 @@ async fn high_fixed_cost_does_not_keep_batches_small() {
     })
     .await;
     assert_eq!(attempts, [100, 50, 25, 12, 6, 3, 1, 1, 2, 4, 8, 16, 32, 36]);
+}
+
+type Arrived = Delivery<SinkRecord<String, u64>>;
+
+/// A system that only takes items. Some of them fail the first times.
+#[derive(Clone, Default)]
+struct Loose {
+    calls: Arc<Mutex<Vec<usize>>>,
+    arrived: Arc<Mutex<Vec<Arrived>>>,
+    tries: Arc<Mutex<u64>>,
+}
+
+impl AtLeastOnceSink for Loose {
+    type Item = SinkRecord<String, u64>;
+
+    async fn write(&self, items: &[Delivery<Self::Item>]) -> Result<Vec<Failed>> {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        self.calls.lock().unwrap().push(items.len());
+        let keys: std::collections::BTreeSet<_> = items.iter().map(|i| &i.item.key).collect();
+        assert_eq!(keys.len(), items.len());
+        let mut failed = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let is_bad = item.item.value.unwrap() % 50 == 7;
+            let mut tries = self.tries.lock().unwrap();
+            *tries += u64::from(is_bad);
+            if is_bad && !tries.is_multiple_of(4) {
+                let error = anyhow::anyhow!("not now");
+                failed.push(Failed { index, error });
+                continue;
+            }
+            self.arrived.lock().unwrap().push(item.clone());
+        }
+        Ok(failed)
+    }
+
+    fn batch_items(&self) -> usize {
+        3
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loose_sink_gets_each_key_once_in_a_batch() {
+    for direct in [true, false] {
+        let sink = Loose::default();
+        let app = app_with(4, |topology| {
+            let to = topology.stream(INPUT);
+            let to = to.to_at_least_once("loose", sink.clone());
+            if direct {
+                to.direct();
+            }
+        });
+        let run = tokio::spawn(app.run_until(std::future::pending()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        run.abort();
+        assert!(sink.calls.lock().unwrap().iter().all(|n| *n <= 3));
+        let arrived = sink.arrived.lock().unwrap();
+        // Without crashes, everything comes once. What failed holds up what comes after it.
+        assert_eq!(arrived.len(), RECORDS as usize);
+        for key in 0..4 {
+            let of_key = arrived.iter().filter(|i| i.item.key == format!("key{key}"));
+            let of_key: Vec<_> = of_key.map(|i| (i.version, i.item.value.unwrap())).collect();
+            let sorted = of_key.is_sorted_by(|a, b| a.0 < b.0 && a.1 < b.1);
+            assert!(sorted, "{of_key:?}");
+        }
+        let ids: std::collections::BTreeSet<_> = arrived.iter().map(|i| &i.id).collect();
+        assert_eq!(ids.len(), RECORDS as usize);
+        let sub = if direct { "in" } else { "loose" };
+        let start = format!("app/loose/{sub}/0/");
+        assert!(arrived[0].id.starts_with(&start), "{}", arrived[0].id);
+    }
 }

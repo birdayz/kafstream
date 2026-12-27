@@ -393,19 +393,39 @@ impl Topology {
         at: &'static Location<'static>,
     ) -> usize {
         let mut b = self.build.borrow_mut();
-        if name.is_empty() || name.contains('\0') {
-            b.problems.push(format!("invalid sink name {name:?}: {at}"));
-        }
-        if let Some((_, _, other)) = b.external.iter().find(|(_, b, _)| b.name.as_ref() == name) {
-            let problem = format!("two sinks have the name {name:?}: {other} and {at}");
-            b.problems.push(problem);
-        }
         if let Err(e) = sink.validate_binding(&self.app_id, name, table) {
             b.problems.push(format!("sink {name:?}: {e:#}: {at}"));
         }
-        b.external
-            .push((source, Binding::new(name, table, sink), at));
+        drop(b);
+        self.add_external(source, Binding::new(name, table, sink), at)
+    }
+
+    pub(crate) fn add_external(
+        &self,
+        source: usize,
+        binding: Binding,
+        at: &'static Location<'static>,
+    ) -> usize {
+        let mut b = self.build.borrow_mut();
+        let name = &binding.name;
+        if name.is_empty() || name.contains('\0') {
+            b.problems.push(format!("invalid sink name {name:?}: {at}"));
+        }
+        if let Some((_, _, other)) = b.external.iter().find(|(_, b, _)| b.name == *name) {
+            let problem = format!("two sinks have the name {name:?}: {other} and {at}");
+            b.problems.push(problem);
+        }
+        b.external.push((source, binding, at));
         b.external.len() - 1
+    }
+
+    /// Everything in this topic goes to that sink, also records without a value.
+    pub(crate) fn forward<K: Key>(&self, source: usize, external: usize) {
+        let s = &mut self.build.borrow_mut().sources[source];
+        s.tail = K::TAIL;
+        s.times.push(Arc::new(|_, time| Some(time)));
+        s.roots.insert(s.tables, graph::forward(external));
+        s.tables += 1;
     }
 
     /// Both sources have to be in the same task.
