@@ -6,7 +6,7 @@ use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
+use crate::{KeySchema, Result};
 
 /// A type that can be the value of a [`Topic`](crate::Topic) and of the state.
 ///
@@ -59,6 +59,10 @@ pub enum ValueSchema {
     List(Box<ValueSchema>),
     /// The sessions of a key, see [`Session`](crate::Session).
     Sessions(Box<ValueSchema>),
+    /// The number of members as `u64`, and what they add up to, see [`Group`](crate::aggregate::Group).
+    Group(Box<ValueSchema>),
+    /// The length of a group as `u32`, the group, and what the key has added to it.
+    Member(KeySchema, Box<ValueSchema>),
     /// Anything else, with a name.
     Other(String),
 }
@@ -66,10 +70,13 @@ pub enum ValueSchema {
 impl ValueSchema {
     /// Whether state of one can be read as the other. Names of types may change.
     pub(crate) fn same_format(&self, other: &ValueSchema) -> bool {
-        use ValueSchema::{Json, List, Proto, Sessions};
+        use ValueSchema::{Group, Json, List, Member, Proto, Sessions};
         match (self, other) {
             (Proto(_), Proto(_)) | (Json(_), Json(_)) => true,
-            (List(a), List(b)) | (Sessions(a), Sessions(b)) => a.same_format(b),
+            (List(a), List(b)) | (Sessions(a), Sessions(b)) | (Group(a), Group(b)) => {
+                a.same_format(b)
+            }
+            (Member(k, a), Member(l, b)) => k == l && a.same_format(b),
             _ => self == other,
         }
     }
@@ -89,6 +96,8 @@ impl std::fmt::Display for ValueSchema {
             }
             ValueSchema::List(of) => write!(f, "list of {of}"),
             ValueSchema::Sessions(of) => write!(f, "sessions with {of}"),
+            ValueSchema::Group(of) => write!(f, "group with {of}"),
+            ValueSchema::Member(_, of) => write!(f, "member with {of}"),
         }
     }
 }

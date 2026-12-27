@@ -8,6 +8,7 @@ import KStreams.Windows
 import KStreams.Merge
 import KStreams.Later
 import KStreams.Dedupe
+import KStreams.Groups
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted
@@ -237,5 +238,9 @@ namespace KStreams
 #guard_msgs in #print axioms Dedupe.forgetting_changes_nothing
 /-- info: 'KStreams.Dedupe.far_apart' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Dedupe.far_apart
+/-- info: 'KStreams.Groups.group_is_its_members' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Groups.group_is_its_members
+/-- info: 'KStreams.Groups.skipping_is_wrong' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Groups.skipping_is_wrong
 
 end KStreams

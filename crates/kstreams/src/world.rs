@@ -78,6 +78,8 @@ pub enum Bug {
     ForgetPairs,
     /// A task with several sources reads whatever comes first.
     AnySource,
+    /// The old value of a key stays in its group.
+    KeepOld,
     /// A window is deleted before its last change was written to the topic of the table.
     DeleteEarly,
 }

@@ -279,7 +279,11 @@ impl Store {
         };
         let info = sub.stores[index].clone();
         let mut schema = &info.value;
-        while let ValueSchema::List(of) | ValueSchema::Sessions(of) = schema {
+        while let ValueSchema::List(of)
+        | ValueSchema::Sessions(of)
+        | ValueSchema::Group(of)
+        | ValueSchema::Member(_, of) = schema
+        {
             schema = of;
         }
         let message = match schema {
@@ -326,6 +330,20 @@ impl Store {
             ValueSchema::Sessions(of) => {
                 let all = self.sessions(of, value)?.into_iter();
                 return Ok(all.map(|(_, fields)| Value::Object(fields)).collect());
+            }
+            ValueSchema::Group(of) => {
+                let (members, state) = value.split_first_chunk().context("a group is cut off")?;
+                let members = u64::from_be_bytes(*members).into();
+                let mut fields = Map::from_iter([("members".to_string(), members)]);
+                fields.extend(self.fields(of, state)?);
+                return Ok(fields.into());
+            }
+            ValueSchema::Member(key, of) => {
+                let (group, value) = kstreams::runtime::member_of(value)?;
+                let group = key_text(key, group).into();
+                let mut fields = Map::from_iter([("group".to_string(), group)]);
+                fields.extend(self.fields(of, value)?);
+                return Ok(fields.into());
             }
             ValueSchema::Proto(_) => self.message.as_ref().context("no message")?,
             _ => return plain(schema, value),

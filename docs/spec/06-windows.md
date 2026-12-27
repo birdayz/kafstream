@@ -163,11 +163,11 @@ one entry.
 whole files during compaction. The price is that all windows of one key are not next to each other, which only
 matters to readers.
 
-Next to a store `x` is a store `x.notes` of the partition. It has the definition of the windows, the place up
-to which windows are closed, those behind it that were closed because of a late record, the two counts of W-6
-and W-7, and for sessions, when to look at which key again. If the definition is another one than before, the
-task does not start and says so: old state would be mixed with new windows. A new name for the store starts with
-an empty one.
+Next to a store `x` is a store `x.notes` of the partition. It has the definition of the windows, the place up to
+which windows are closed, those behind it that were closed because of a late record, the two counts of W-6 and
+W-7, and for sessions, when to look at which key again. If the definition is another one than before, the task
+does not start and says so: old state would be mixed with new windows. A new name for the store starts with an
+empty one.
 
 Checked by `windows.rs::another_kind_of_window_needs_another_store`, `key.rs::tools_find_windows`.
 
@@ -202,6 +202,34 @@ Proven by `Windows.lean::results_are_never_late`.
 Checked by `gate.rs::each_gate_adds_its_wait`, `windows.rs::windows_of_windows_have_everything_when_they_close`,
 `sim.rs::forgetting_the_time_of_a_gate_is_found`, `sim.rs::output_is_correct_after_any_faults`.
 
-**W-14** (open) Tables that are grouped by another key, with the old value taken out and the new one put in.
-That is what Kafka Streams calls a subtractor and Flink `retract`. Needed for the number of customers per city,
-when one of them moves.
+**W-14** (done) **Tables that are grouped by another key.** `table.group_by(name, |key, value| ..)` puts the
+entries of a table into groups, for example customers by city. `count`, `aggregate_with` and `aggregate` make a
+table of the groups. It is always about the values that the table has now: if a customer moves, the old city has
+one less.
+
+- The task of a key remembers in the store `<name>.members` to which group the key belongs and which value it
+  has added. If one of them changes, it sends the old one to be taken back and the new one to be added, through
+  a topic as with `key_by`. If the group stays the same, this is a single message, so nobody sees a result in
+  between.
+- The aggregation needs a `remove` that undoes `add` (`trait Reversible`), and the order must not matter.
+  `testing::check_reversible` checks it, together with `check_any_order`. `count`, `sum` and `avg` have one.
+  `max` cannot have one, since nobody knows the second largest value any more, so it does not compile.
+- The number of keys in each group is part of its state. A group without any is deleted. If it came and went
+  between two checkpoints, its topic gets a deletion of something that was never there.
+- An error in such an aggregation always stops the application, also with `OnError::Skip`. Otherwise a value
+  that was never added would be taken back later, and the group would be wrong for good.
+
+While changes are on their way, a key that moves can be in neither of the two groups for a moment, or in both.
+When all have arrived, each key counts exactly once.
+
+Windows have no `group_by`: they are deleted after some time, and that is not a change. The results of
+`closed()` are sent once and stay, so `key_by` and any aggregation do the same for them.
+
+Proven by `Groups.lean::group_is_its_members`. `Groups.lean::skipping_is_wrong` shows why errors cannot be
+skipped.
+Checked by `groups.rs`, `sim.rs::an_old_value_that_stays_in_its_group_is_found`,
+`sim.rs::output_is_correct_after_any_faults`.
+
+*Why a store of its own, and not the old value from the table:* joined tables have no state, so there the old
+value is gone. And if the function that chooses the group is changed in a new version, the store still knows
+where the value was added.

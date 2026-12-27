@@ -2,7 +2,7 @@
 //!
 //! See the [crate documentation](crate) for an example.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
@@ -190,6 +190,32 @@ pub fn check_aggregate<In: Clone + Debug, A: Aggregate<In>>(aggregate: &A, value
                 assert!(
                     bytes_of(&state) == all,
                     "{first:?} merged with {later:?} is not the same as {part:?}"
+                );
+            }
+        }
+    }
+}
+/// Checks that an aggregation can take back values, see [`Reversible`](crate::Reversible): adding all of them and taking
+/// one back is the same as adding only the others.
+///
+/// It panics with the shortest example that is wrong. This compares the encoded state, so use numbers that are not rounded.
+///
+/// ```
+/// use kstreams::{aggregate, testing};
+///
+/// testing::check_reversible(&aggregate::sum(|v: &i64| *v), &[3, -1, 7, 7, 0]);
+/// ```
+pub fn check_reversible<In: Clone + Debug, A: crate::Reversible<In>>(aggregate: &A, values: &[In]) {
+    for len in 1..=values.len() {
+        for part in values.windows(len) {
+            for (at, value) in part.iter().enumerate() {
+                let mut state = add_all(aggregate, part);
+                let removed = aggregate.remove(&mut state, value.clone());
+                removed.unwrap_or_else(|e| panic!("cannot take back {value:?}: {e:#}"));
+                let others = [&part[..at], &part[at + 1..]].concat();
+                assert!(
+                    bytes_of(&state) == bytes_of(&add_all(aggregate, &others)),
+                    "{part:?} without {value:?} is not the same as {others:?}"
                 );
             }
         }
@@ -519,6 +545,22 @@ impl TestDriver {
             )
         })
         .collect()
+    }
+
+    /// The newest value of each key that the application has ever written to a topic, without those that were deleted.
+    /// This is what a reader of the topic of a table has in the end.
+    pub fn table<K: Key + Ord, V: Value>(&mut self, topic: Topic<K, V>) -> BTreeMap<K, V> {
+        self.run(true);
+        let name = topic.name();
+        let mut table = BTreeMap::new();
+        for r in self.topics.get(name).into_iter().flatten() {
+            let key = read(name, K::read(r.key.as_deref().unwrap_or_default()));
+            match &r.value {
+                Some(value) => drop(table.insert(key, read(name, V::read(value)))),
+                None => drop(table.remove(&key)),
+            }
+        }
+        table
     }
 
     /// Like [`received`](Self::received), with timestamps and headers.

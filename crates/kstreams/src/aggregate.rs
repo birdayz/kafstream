@@ -80,6 +80,48 @@ pub trait Aggregate<In>: Send + Sync + 'static {
     fn result(&self, state: &Self::State) -> Self::Out;
 }
 
+/// An aggregation that can also take back a value, for tables that are grouped by another key. See
+/// [`Table::group_by`](crate::Table::group_by).
+///
+/// Adding a value and taking it back must not change anything, and the order of the values must not matter.
+/// [`testing::check_reversible`](crate::testing::check_reversible) can check that.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot take back a value",
+    note = "the largest value of a group is not known any more if it is taken back, so `max` and others do not work \
+            here; implement `Reversible` for a type that remembers enough"
+)]
+pub trait Reversible<In>: Aggregate<In> {
+    /// Takes back a value that was added before.
+    fn remove(&self, state: &mut Self::State, value: In) -> Result<()>;
+}
+
+/// The state of a group of keys, see [`Table::group_by`](crate::Table::group_by).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Group<S> {
+    /// How many keys are in it. A group without any is deleted.
+    pub members: u64,
+    pub state: S,
+}
+
+impl<S: Value> Value for Group<S> {
+    fn write(&self, out: &mut BytesMut) {
+        out.put_u64(self.members);
+        self.state.write(out);
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let (members, state) = bytes.split_first_chunk().context("a group is cut off")?;
+        Ok(Group {
+            members: u64::from_be_bytes(*members),
+            state: S::read(state)?,
+        })
+    }
+
+    fn schema() -> ValueSchema {
+        ValueSchema::Group(Box::new(S::schema()))
+    }
+}
+
 /// The number of values.
 pub fn count() -> Count {
     Count
@@ -106,10 +148,20 @@ impl<In> Aggregate<In> for Count {
     }
 }
 
+impl<In> Reversible<In> for Count {
+    fn remove(&self, n: &mut u64, _: In) -> Result<()> {
+        *n = n.checked_sub(1).context("there is nothing to take back")?;
+        Ok(())
+    }
+}
+
 /// A type that can be summed up.
 pub trait Number: Value + Copy + Default {
     /// `None` if the result does not fit.
     fn plus(self, other: Self) -> Option<Self>;
+
+    /// The reverse of it.
+    fn minus(self, other: Self) -> Option<Self>;
 }
 
 macro_rules! whole_numbers {
@@ -117,6 +169,10 @@ macro_rules! whole_numbers {
         impl Number for $t {
             fn plus(self, other: Self) -> Option<Self> {
                 self.checked_add(other)
+            }
+
+            fn minus(self, other: Self) -> Option<Self> {
+                self.checked_sub(other)
             }
         }
     )*};
@@ -128,6 +184,10 @@ macro_rules! floats {
         impl Number for $t {
             fn plus(self, other: Self) -> Option<Self> {
                 Some(self + other)
+            }
+
+            fn minus(self, other: Self) -> Option<Self> {
+                Some(self - other)
             }
         }
     )*};
@@ -159,6 +219,14 @@ impl<In, N: Number, F: Fn(&In) -> N + Send + Sync + 'static> Aggregate<In> for S
 
     fn result(&self, sum: &N) -> N {
         *sum
+    }
+}
+
+impl<In, N: Number, F: Fn(&In) -> N + Send + Sync + 'static> Reversible<In> for Sum<F> {
+    fn remove(&self, sum: &mut N, value: In) -> Result<()> {
+        let less = sum.minus((self.0)(&value));
+        *sum = less.context("the sum is too small")?;
+        Ok(())
     }
 }
 
@@ -216,6 +284,15 @@ impl<In, F: Fn(&In) -> f64 + Send + Sync + 'static> Aggregate<In> for Avg<F> {
 
     fn result(&self, mean: &Mean) -> f64 {
         mean.sum / mean.count as f64
+    }
+}
+
+impl<In, F: Fn(&In) -> f64 + Send + Sync + 'static> Reversible<In> for Avg<F> {
+    fn remove(&self, mean: &mut Mean, value: In) -> Result<()> {
+        mean.sum -= (self.0)(&value);
+        let less = mean.count.checked_sub(1);
+        mean.count = less.context("there is nothing to take back")?;
+        Ok(())
     }
 }
 

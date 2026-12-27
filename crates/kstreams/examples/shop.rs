@@ -1,4 +1,4 @@
-//! Orders, customers and payments: joins of every kind.
+//! Orders, customers and payments: joins of every kind, and a table in groups.
 //!
 //! Without arguments it shows what comes out for a few records, and needs nothing else. With arguments it runs for real:
 //!
@@ -40,6 +40,7 @@ const ADDRESSES: Topic<u64, Address> = Topic::new("addresses");
 const ORDERS: Topic<String, Order> = Topic::new("orders");
 const PAYMENTS: Topic<String, Payment> = Topic::new("payments");
 
+const PER_CITY: Topic<String, u64> = Topic::new("customers-per-city");
 const PROFILES: Topic<u64, String> = Topic::new("profiles");
 const LABELS: Topic<u64, String> = Topic::new("labels");
 const REMINDERS: Topic<String, String> = Topic::new("reminders");
@@ -55,6 +56,12 @@ fn topology() -> Topology {
         format!("{} from {city}", customer.name)
     });
     profiles.to(PROFILES);
+
+    // A table in groups: who moves is taken out of the old city.
+    addresses
+        .group_by("by-city", |_customer, address| address.city.clone())
+        .count("per-city")
+        .to(PER_CITY);
 
     // Stream with table: each order gets the profile as it was at that time.
     let orders = t.stream(ORDERS);
@@ -120,6 +127,7 @@ async fn main() -> kstreams::Result<()> {
     show("profiles", app.received(PROFILES));
     show("labels", app.received(LABELS));
     show("reminders", app.received(REMINDERS));
+    println!("customers per city: {:?}", app.table(PER_CITY));
     Ok(())
 }
 
@@ -138,6 +146,7 @@ fn each_kind_of_join() {
         reminders,
         [("A-2".to_string(), "please pay for the hat".to_string())]
     );
+    assert_eq!(app.table(PER_CITY), [("Rome".to_string(), 1)].into());
     let profiles = app.received(PROFILES);
     assert_eq!(profiles.last().unwrap().1, "ann from Rome");
 }

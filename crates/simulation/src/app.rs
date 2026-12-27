@@ -385,7 +385,8 @@ impl Shape {
         let inputs = INPUTS[..self.inputs].iter().map(|t| t.to_string());
         let moved = self.moves.then(|| "app-moved-repartition".to_string());
         let windows = self.windows.as_ref().and_then(Windows::source);
-        let tables = self.joins.iter().flat_map(|_| joins::TOPICS);
+        let tables = self.joins.iter();
+        let tables = tables.flat_map(|_| joins::TOPICS.into_iter().chain([joins::MOVED]));
         let tables = tables.map(str::to_string);
         let loose = (0..self.ends.len()).filter(|i| self.loose_at(*i) && !self.loose.1);
         let loose = loose.map(|i| format!("app-{}-repartition", self.output(i)));

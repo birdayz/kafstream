@@ -10,7 +10,7 @@ use kafka_client::records::HeadersRef;
 
 use crate::calls::{Finish, repeat};
 use crate::gate::Gate;
-use crate::graph::{Consumer, Cx, Item, Tee, flush};
+use crate::graph::{Consumer, Cx, Item, Tee, both, flush};
 use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
@@ -217,6 +217,12 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             end,
             key: PhantomData,
         }
+    }
+
+    /// Its records come from this sink, so `partitions` works.
+    pub(crate) fn moved_by(mut self, sink: usize) -> Self {
+        self.moved = Some(sink);
+        self
     }
 
     /// One stream less that goes nowhere, for steps that make one from two.
@@ -509,9 +515,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             cx.send_to(sink, &key(&item.value), item);
             Ok(())
         }));
-        let mut stream = topology.read(source);
-        stream.moved = Some(sink);
-        stream
+        topology.read(source).moved_by(sink)
     }
 
     /// Directly after [`key_by`](Self::key_by): how many partitions its topic gets when it is created. Without it, as many
@@ -678,7 +682,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// `show` and `own` make the result from the state: one to look at, or one to keep.
-    fn fold<A: Value, O: 'static>(
+    pub(crate) fn fold<A: Value, O: 'static>(
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
@@ -711,13 +715,14 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             add(state, value)?;
             // The headers belong to one record, and the state to many.
             let rest = rest.without_headers();
+            let mut sent = Ok(());
             if let Some(state) = state
                 && all.is_used()
             {
                 let result = own(state, &all);
-                all.push(cx, rest.with(result))?;
+                sent = all.push(cx, rest.with(result));
             }
-            touched.push(cx, rest.with(was))
+            both(sent, touched.push_to_all(cx, rest.with(was)))
         }));
         table
     }

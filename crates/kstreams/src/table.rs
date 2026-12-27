@@ -7,10 +7,10 @@ use std::sync::Arc;
 use kafka_client::records::HeadersRef;
 
 use crate::every::Sending;
-use crate::graph::{Consumer, Cx, Out, Outputs, Tee, flush};
-use crate::stream::{Flow, Stream};
+use crate::graph::{Consumer, Cx, Out, Outputs, Tee, both, flush};
+use crate::stream::{Flow, Rest, Stream};
 use crate::topology::Topology;
-use crate::{ExactlyOnceSink, Key, SinkRecord, Topic, Value};
+use crate::{ExactlyOnceSink, Key, Result, SinkRecord, Topic, Value};
 
 /// One value per key, as the result of [`Topology::table`], [`Stream::aggregate`] and others.
 ///
@@ -24,7 +24,7 @@ pub struct Table<'t, K, A> {
     pub(crate) key: PhantomData<fn() -> K>,
 }
 
-type Look<A> = dyn Fn(&Cx<'_>, &mut dyn FnMut(Option<&A>)) + Send + Sync;
+pub(crate) type Look<A> = dyn Fn(&Cx<'_>, &mut dyn FnMut(Option<&A>)) + Send + Sync;
 
 /// How to find the value of the current key.
 pub(crate) struct View<A> {
@@ -128,10 +128,11 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
             let copy = value.as_ref().filter(|_| changes.is_used());
             let copy = copy.map(|v| changes.copy(v));
             *store.get_mut(slot) = value;
-            if let Some(value) = copy {
-                changes.push(cx, rest.with(value))?;
-            }
-            touched.push(cx, rest.with(was))
+            let sent = match copy {
+                Some(value) => changes.push(cx, rest.with(value)),
+                None => Ok(()),
+            };
+            both(sent, touched.push_to_all(cx, rest.with(was)))
         });
         (table, step)
     }
@@ -335,6 +336,19 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
                 None => Ok(()),
             }
         })
+    }
+
+    /// Calls `f` with the current value whenever a key may have changed.
+    pub(crate) fn when_touched(
+        &self,
+        f: impl Fn(&mut Cx<'_>, Rest<'_>, &Look<A>) -> Result<()> + Send + Sync + 'static,
+    ) {
+        let f = Arc::new(f);
+        for base in &self.view.stores {
+            let (f, look) = (f.clone(), self.view.look.clone());
+            base.touched
+                .add(Arc::new(move |cx, item| f(cx, item.split().1, &*look)));
+        }
     }
 
     /// Records of this flow need the values of their keys.

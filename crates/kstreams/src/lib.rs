@@ -85,6 +85,7 @@ mod dedupe;
 mod every;
 mod gate;
 mod graph;
+mod groups;
 mod key;
 pub mod layout;
 mod loose;
@@ -113,9 +114,10 @@ mod value;
 mod window;
 mod world;
 
-pub use aggregate::Aggregate;
+pub use aggregate::{Aggregate, Reversible};
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use every::Sending;
+pub use groups::Groups;
 pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Row, Split, Stores};
 pub use loose::Delivering;
@@ -149,6 +151,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Shared with the command line, examples and simulation.
 pub mod runtime {
     pub use crate::aggregate::list_of;
+    pub use crate::groups::member_of;
     pub use crate::key::show_bounds;
     pub use crate::output::partition_for;
     pub use crate::topology::StoreInfo;

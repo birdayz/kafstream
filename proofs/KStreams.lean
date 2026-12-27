@@ -15,6 +15,7 @@ import KStreams.Windows
 import KStreams.Merge
 import KStreams.Later
 import KStreams.Dedupe
+import KStreams.Groups
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted

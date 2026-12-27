@@ -142,6 +142,21 @@ impl<V> Tee<V> {
     }
 
     #[inline]
+    /// All of them get it, even if one fails. Otherwise a table that depends on this one would miss a change for good
+    /// when the error is skipped.
+    pub fn push_to_all(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()>
+    where
+        V: Copy,
+    {
+        let (value, rest) = item.split();
+        let all = self.consumers.get().map_or(&[][..], |c| c);
+        let mut result = Ok(());
+        for next in all {
+            result = both(result, next(cx, rest.with(value)));
+        }
+        result
+    }
+
     pub fn push(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()> {
         let Some((last, others)) = self.consumers.get().and_then(|c| c.split_last()) else {
             return Ok(());
@@ -667,6 +682,14 @@ pub(crate) struct HeldBack(pub String);
 impl std::fmt::Display for HeldBack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// The result of two steps that both have to run. An error that cannot be skipped counts more.
+pub(crate) fn both(a: Result<()>, b: Result<()>) -> Result<()> {
+    match (a, b) {
+        (Err(a), Err(b)) if b.is::<HeldBack>() && !a.is::<HeldBack>() => Err(b),
+        (a, b) => a.and(b),
     }
 }
 

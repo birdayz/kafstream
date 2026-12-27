@@ -89,6 +89,11 @@ fn forgetting_partners_too_early_is_found() {
 }
 
 #[test]
+fn an_old_value_that_stays_in_its_group_is_found() {
+    is_found(Bug::KeepOld, 200);
+}
+
+#[test]
 fn deleting_a_window_too_early_is_found() {
     is_found(Bug::DeleteEarly, 200);
 }

@@ -19,6 +19,9 @@ pub const TOPICS: [&str; 2] = ["names", "cities"];
 const LOOKED_UP: Topic<String, Both> = Topic::new("looked-up");
 const PROFILES: Topic<String, Both> = Topic::new("profiles");
 const AGAIN: Topic<String, Both> = Topic::new("profiles-again");
+const GROUPS: Topic<u64, Sums> = Topic::new("groups");
+/// Of the changes of the groups.
+pub(crate) const MOVED: &str = "app-by-city-repartition";
 const PAIRS: Topic<String, Pair> = Topic::new("pairs");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,17 @@ pub(crate) struct Joins {
 /// The values of both sides, or of a record and a table.
 #[derive(Json, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Both(Option<u64>, Option<u64>);
+
+/// How many entries of the joined table are in a group, and the sums of both sides.
+#[derive(Json, Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+struct Sums(u64, u64, u64);
+
+impl Both {
+    /// Often another one when one of the sides changes.
+    fn group(&self) -> u64 {
+        self.1.or(self.0).unwrap_or(0) % 5
+    }
+}
 
 /// Time and value.
 type Item = (i64, u64);
@@ -81,6 +95,16 @@ impl Joins {
             Kind::Outer => names.outer_join(&cities, both),
         };
         profiles.to(PROFILES);
+        let sum = |a: &mut Sums, b: Both| {
+            *a = Sums(a.0 + 1, a.1 + b.0.unwrap_or(0), a.2 + b.1.unwrap_or(0));
+        };
+        let less = |a: &mut Sums, b: Both| {
+            *a = Sums(a.0 - 1, a.1 - b.0.unwrap_or(0), a.2 - b.1.unwrap_or(0));
+        };
+        profiles
+            .group_by("by-city", |_, both| both.group())
+            .aggregate("groups", sum, less)
+            .to(GROUPS);
         // One of the sides is there twice.
         profiles
             .join(&cities, |p, city| Both(p.0, Some(*city)))
@@ -109,19 +133,39 @@ impl Joins {
 
     /// `now` is the time that all tasks have reached.
     pub fn check(&self, cluster: &Cluster, inputs: usize, now: i64) -> Result<()> {
+        let mut groups = BTreeMap::<u64, Sums>::new();
         for p in 0..cluster.partitions(INPUTS[0]) {
-            self.check_tables(cluster, inputs, p)
-                .and_then(|()| self.check_pairs(cluster, inputs, now, p))
-                .with_context(|| format!("joins of partition {p}"))?;
+            let both = self.check_tables(cluster, inputs, p).and_then(|both| {
+                self.check_pairs(cluster, inputs, now, p)?;
+                Ok(both)
+            });
+            for both in both.with_context(|| format!("joins of partition {p}"))? {
+                let group = groups.entry(both.group()).or_default();
+                group.0 += 1;
+                group.1 += both.0.unwrap_or(0);
+                group.2 += both.1.unwrap_or(0);
+            }
         }
+        let mut got = BTreeMap::new();
+        for p in 0..cluster.partitions(GROUPS.name()) {
+            for (group, sums) in read::<u64, Sums>(cluster, GROUPS.name(), p)? {
+                match sums {
+                    Some(sums) => drop(got.insert(group, sums)),
+                    // Perhaps it came and went between two checkpoints.
+                    None => drop(got.remove(&group)),
+                }
+            }
+        }
+        ensure!(got == groups, "the groups are {got:?}, not {groups:?}");
         Ok(())
     }
 
-    fn check_tables(&self, cluster: &Cluster, inputs: usize, p: i32) -> Result<()> {
+    /// Returns what the table of both has to be.
+    fn check_tables(&self, cluster: &Cluster, inputs: usize, p: i32) -> Result<Vec<Both>> {
         // All values that a key has ever had.
         let histories = |topic: &str| -> Result<BTreeMap<String, Vec<Option<u64>>>> {
             let mut all = BTreeMap::new();
-            for (key, value) in read::<u64>(cluster, topic, p)? {
+            for (key, value) in read::<String, u64>(cluster, topic, p)? {
                 all.entry(key).or_insert_with(|| vec![None]).push(value);
             }
             Ok(all)
@@ -129,11 +173,11 @@ impl Joins {
         let (names, cities) = (histories(TOPICS[0])?, histories(TOPICS[1])?);
         let mut want = Vec::new();
         for topic in &INPUTS[..inputs] {
-            want.extend(read::<u64>(cluster, topic, p)?);
+            want.extend(read::<String, u64>(cluster, topic, p)?);
         }
         let mut got = Vec::new();
         let mut at = BTreeMap::<String, usize>::new();
-        for (key, joined) in read::<Both>(cluster, LOOKED_UP.name(), p)? {
+        for (key, joined) in read::<String, Both>(cluster, LOOKED_UP.name(), p)? {
             let Both(value, name) = joined.context("a join without a value")?;
             let history = names.get(&key).map_or(&[None][..], |h| h);
             let at = at.entry(key.clone()).or_default();
@@ -170,9 +214,10 @@ impl Joins {
                 again.insert(key.clone(), Both(name, city));
             }
         }
+        let both = want.values().cloned().collect();
         for (topic, want) in [(PROFILES, want), (AGAIN, again)] {
             let mut table = BTreeMap::new();
-            for (key, value) in read::<Both>(cluster, topic.name(), p)? {
+            for (key, value) in read::<String, Both>(cluster, topic.name(), p)? {
                 match value {
                     Some(value) => drop(table.insert(key, value)),
                     None => ensure!(table.remove(&key).is_some(), "{key} was not there"),
@@ -180,7 +225,7 @@ impl Joins {
             }
             ensure!(table == want, "{topic:?} is {table:?}, not {want:?}");
         }
-        Ok(())
+        Ok(both)
     }
 
     fn check_pairs(&self, cluster: &Cluster, inputs: usize, now: i64, p: i32) -> Result<()> {
@@ -234,7 +279,7 @@ impl Joins {
             }
         }
         let mut got = Vec::new();
-        for (key, pair) in read::<Pair>(cluster, PAIRS.name(), p)? {
+        for (key, pair) in read::<String, Pair>(cluster, PAIRS.name(), p)? {
             let pair = (key, pair.context("a pair without a value")?);
             match maybe.iter().position(|m| *m == pair) {
                 Some(i) => drop(maybe.swap_remove(i)),
@@ -261,9 +306,9 @@ fn item(r: &kstreams::runtime::RawRecord<'_>) -> Result<(String, Item)> {
     Ok((key, (time_of(r.timestamp, value), value)))
 }
 
-fn read<V: Value>(cluster: &Cluster, topic: &str, p: i32) -> Result<Vec<(String, Option<V>)>> {
+fn read<K: Key, V: Value>(cluster: &Cluster, topic: &str, p: i32) -> Result<Vec<(K, Option<V>)>> {
     let all = cluster.records(topic, p, |r| {
-        let key = <String as Key>::read(r.key.context("no key")?)?;
+        let key = K::read(r.key.context("no key")?)?;
         Ok((key, r.value.map(V::read).transpose()?))
     })?;
     all.into_iter().collect()

@@ -30,7 +30,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 ## Order of work
 
 Done: the application refuses to start if a source has another number of partitions than before (R-5), the time
-of a task (T-1 to T-8), ticks (T-14), windows (W-\*), own aggregations (A-28 to A-30), joins (J-\*), sending
+of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), own aggregations (A-28 to A-30), joins (J-\*), sending
 less often (A-31), sinks that write at least once (O-24), and the number of partitions of a `key_by` (R-14).
 
 To do: one redo object per instance (C-8).

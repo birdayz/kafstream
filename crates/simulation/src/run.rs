@@ -29,7 +29,8 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 14] = [
+pub const BUGS: [Bug; 15] = [
+    Bug::KeepOld,
     Bug::ForgetPairs,
     Bug::CloseLate,
     Bug::IgnoreGates,
