@@ -25,4 +25,4 @@ zstd = "0.13"
 
 [dev-dependencies]
 base64 = "0.22"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }

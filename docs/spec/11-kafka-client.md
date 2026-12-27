@@ -24,6 +24,14 @@ Checked by `assign.rs::more_instances_than_tasks`.
 *Why:* it works with every broker, and a rebalance does not stop our tasks (R-2). That is the main thing that
 the newer protocols are better at.
 
+**K-14** (done) A connection is opened by a task of its own, and not by the one who needs it. So it does not
+matter if somebody asks for a connection and then does something else for a while.
+Checked by `client.rs::a_connection_does_not_depend_on_who_asked_first`.
+
+*Why it is a rule:* only one can connect to a broker at a time. When it was the first one who asked, and nobody
+polled it any more, all others waited for it forever. A task could neither start nor stop. The simulation found
+it.
+
 **K-13** (open) **Keep the classic group as the default.** Our comparison on Kafka 4.4.0 is in [the KIP-1071
 experiment](../kip-1071.md). Both protocols moved the minimum number of tasks in that workload. Streams did not
 assign a task to two members at once, but it usually had longer gaps on a scale-up. We can tolerate overlapping

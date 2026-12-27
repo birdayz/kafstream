@@ -236,6 +236,12 @@ impl Poller {
         } else {
             sent
         };
+        #[cfg(feature = "simulation")]
+        let at = at.min(
+            cx.world
+                .end_of_time
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         let outside = quiet(at, cx.config.idle_after);
         let mut marks = inputs.into_iter().map(|(topic, p)| Mark {
             end: ends[&(topic.to_string(), p)],

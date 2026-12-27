@@ -2,6 +2,8 @@
 //! `docs/spec/12-correctness.md`). Object storage is separate, as it is replaceable anyway.
 
 use std::sync::Arc;
+#[cfg(feature = "simulation")]
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -29,6 +31,9 @@ pub struct World {
     bug: Option<Bug>,
     #[cfg(feature = "simulation")]
     pub(crate) observe_time: Option<Observer>,
+    /// Quiet topics do not get past it, so that an application with ticks comes to rest.
+    #[cfg(feature = "simulation")]
+    pub(crate) end_of_time: Arc<AtomicI64>,
     #[cfg(feature = "simulation")]
     pub(crate) observe_checkpoint: Option<CheckpointObserver>,
     /// How long the functions of the user take for each record. Simulated time stands still while code runs.
@@ -72,6 +77,8 @@ impl World {
             #[cfg(feature = "simulation")]
             observe_time: None,
             #[cfg(feature = "simulation")]
+            end_of_time: Arc::new(AtomicI64::new(i64::MAX)),
+            #[cfg(feature = "simulation")]
             observe_checkpoint: None,
             bug: None,
             slow: Duration::ZERO,
@@ -88,6 +95,8 @@ impl World {
             clock,
             seeds: Some(Arc::new(AtomicU64::new(seed))),
             observe_time: None,
+            #[cfg(feature = "simulation")]
+            end_of_time: Arc::new(AtomicI64::new(i64::MAX)),
             #[cfg(feature = "simulation")]
             observe_checkpoint: None,
             bug: None,
@@ -108,6 +117,13 @@ impl World {
     #[cfg(feature = "simulation")]
     pub fn with_checkpoint_observer(mut self, observe: CheckpointObserver) -> Self {
         self.observe_checkpoint = Some(observe);
+        self
+    }
+
+    /// Milliseconds since 1970, shared by all instances.
+    #[cfg(feature = "simulation")]
+    pub fn with_end_of_time(mut self, end: Arc<AtomicI64>) -> Self {
+        self.end_of_time = end;
         self
     }
 

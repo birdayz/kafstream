@@ -56,9 +56,9 @@ fn a_merge_with_old_deletions_is_found() {
 
 /// `SharedSink.lean::hasty_loses_the_index`. The table stays right, because the index is built again.
 #[test]
-#[ignore = "takes some hundred seeds"]
+#[ignore = "takes some thousand seeds"]
 fn a_forgotten_attempt_is_found() {
-    is_found(IcebergBug::ForgetAttempts, 2000, "lost track");
+    is_found(IcebergBug::ForgetAttempts, 4000, "lost track");
 }
 
 /// `SharedSink.lean::careless_writes_twice`.

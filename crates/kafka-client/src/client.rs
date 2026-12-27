@@ -115,21 +115,27 @@ impl Client {
             .entry((addr.to_string(), lane))
             .or_default()
             .clone();
-        let mut slot = slot.lock().await;
-        if let Some(conn) = slot.as_ref().filter(|c| !c.is_closed()) {
+        let is_open = |c: &&Arc<Conn>| !c.is_closed();
+        if let Ok(slot) = slot.try_lock()
+            && let Some(conn) = slot.as_ref().filter(is_open)
+        {
             return Ok(conn.clone());
         }
+        // Not by the caller: nobody may poll it for a while, for example because it is one of several requests
+        // and the others are not needed any more. Everybody else would wait for its lock (K-14).
         let (to, inner) = (addr.to_string(), self.0.clone());
-        let connect = async move { Conn::connect(&*inner.network, &to, &inner.client_id).await };
-        let conn = self
-            .0
-            .runtime
-            .spawn(connect)
-            .await
-            .map_err(Error::protocol)??;
-        let conn = Arc::new(conn);
-        *slot = Some(conn.clone());
-        Ok(conn)
+        let connect = async move {
+            let mut slot = slot.lock().await;
+            if let Some(conn) = slot.as_ref().filter(is_open) {
+                return Ok(conn.clone());
+            }
+            let conn = Conn::connect(&*inner.network, &to, &inner.client_id).await?;
+            let conn = Arc::new(conn);
+            *slot = Some(conn.clone());
+            Ok(conn)
+        };
+        let connect = self.0.runtime.spawn(connect);
+        connect.await.map_err(Error::protocol)?
     }
 
     pub async fn conn(&self, broker: i32, lane: Lane) -> Result<Arc<Conn>> {
@@ -579,5 +585,48 @@ pub async fn retry<T, F: Future<Output = Result<T>>>(mut f: impl FnMut() -> F) -
             }
             r => return r,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody answers, and connections fail after a second.
+    struct Away;
+
+    impl Network for Away {
+        fn connect<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures::future::BoxFuture<
+            'a,
+            std::io::Result<(crate::network::ReadHalf, crate::network::WriteHalf)>,
+        > {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_does_not_depend_on_who_asked_first() {
+        let client = Client(Arc::new(Inner {
+            seeds: Vec::new(),
+            client_id: String::new(),
+            runtime: tokio::runtime::Handle::current(),
+            network: Arc::new(Away),
+            metadata: Mutex::default(),
+            conns: Mutex::default(),
+            coordinators: Mutex::default(),
+        }));
+        let mut first = Box::pin(client.conn_to("a", Lane::Control));
+        assert!(futures::poll!(&mut first).is_pending());
+        // From here on, nobody looks at the first one.
+        let second = client.conn_to("a", Lane::Control);
+        let second = tokio::time::timeout(Duration::from_secs(10), second).await;
+        assert!(second.expect("it does not hang").is_err());
+        assert!(first.await.is_err());
     }
 }

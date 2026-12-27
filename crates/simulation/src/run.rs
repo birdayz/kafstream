@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -168,6 +168,7 @@ struct Runner {
     sinks: Arc<Sinks>,
     lake: Option<Arc<Lake>>,
     times: Arc<Monitor>,
+    end_of_time: Arc<AtomicI64>,
     config: Config,
     bug: Option<Bug>,
     /// What the functions of the user take for a record.
@@ -225,6 +226,7 @@ impl Runner {
                 }
                 times.note(t, p, pos, time);
             }))
+            .with_end_of_time(self.end_of_time.clone())
             .with_bug(self.bug)
             .with_slow(self.slow)
             .with_batch_bytes(self.batch_bytes);
@@ -505,6 +507,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         lake: (options.iceberg || options.iceberg_bug.is_some())
             .then(|| Lake::new(sim.clone(), cluster.clone(), options.iceberg_bug)),
         times: Arc::default(),
+        end_of_time: Arc::new(AtomicI64::new(i64::MAX)),
         config,
         bug: options.bug,
         slow,
@@ -572,6 +575,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     let calm = Instant::now();
     let target = sim.now_ms();
+    // With ticks there is always something to do, and maybe never a moment without a transaction.
+    let idle = runner.config.idle_after.unwrap_or_default().as_millis() as i64;
+    runner.end_of_time.store(target + idle, Relaxed);
     loop {
         let left = runner.unprocessed(target)?;
         if left.is_empty() {
