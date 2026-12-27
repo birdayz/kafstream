@@ -68,6 +68,23 @@ gets longer, up to 10 s.
 | Adds up what it reads, or sends an e-mail or a payment for each record | committed, or early with the markers |
 | Another application of ours that counts or joins | committed |
 
+## Why it is not the default
+
+- **Readers would get what they did not ask for.** Kafka's Java client reads what is not committed, unless it is
+  told otherwise. An application that is exactly-once only is a promise, and nobody should lose it without
+  writing it down (O-25).
+- **The transaction is open all the time.** Today a task collects its output and opens the transaction with the
+  checkpoint, if no partition has got 900 KB before that. So it is open for a moment. With `early()` it is open
+  for the whole interval, and holds up all `read_committed` readers of the partitions that it has written to
+  (B-9). If only one task writes to a partition, as behind an aggregation, that makes no difference. If several
+  do, committed results come later, and after a crash not before somebody has taken over.
+- **There is more to write.** A table sends values in between, and batches are smaller. With one record for
+  every change, which is the worst case, 20 instances did 23M/s instead of 47M/s, because the disks of the
+  brokers were full ([BENCHMARKS.md](../../BENCHMARKS.md#more-instances)).
+
+While a checkpoint is being committed, the next transaction cannot begin. So results of that moment wait until
+it is done.
+
 ## Does Kafka really do this?
 
 Tried on 2026-12-27 with Redpanda 26.3.2 and Apache Kafka 4.4.0, one broker each on the same machine:
@@ -123,14 +140,17 @@ committed, as today, until there was none for a minute. Otherwise a single recor
 task reads its input again from there. The database stays open. Opening it again takes from 0.2 s to some
 seconds.
 
-*Does it tie tasks together?* Behind a `key_by`, they are already: each task writes to all tasks of the next
-step, and if one of them dies, its open transaction holds up all of them until somebody takes over (B-9). With
-this, they also have to do the work since their last checkpoint again. That is the price, and it is limited by
-the interval.
+*Does it tie tasks together?* Yes, more than today. Each task writes to all tasks of the next step, and its
+transaction is open all the time. If one dies, the others go on, and their early results too, but none of the
+next step can commit until somebody has taken over. Then they do the work since their last checkpoint again.
+Today that only happens if a task dies during its checkpoint, or with so much load that its batches are full
+before.
 
-*What it does not change:* committed results do not come much sooner. Before a task can commit, all tasks that
-wrote its input have to, which is the same wait as today. What would help there is that all tasks take their
-checkpoints at the same time, with or without this.
+*Committed results come later with it, not sooner.* A task can only commit when all tasks that wrote its input
+have. Today their transactions are short. What would help is that all tasks take their checkpoints at the same
+time.
+
+So this is for applications whose readers want early results. For others it only has disadvantages.
 
 **Before it is built:** a proof that a checkpoint never has input that is aborted later, that nobody goes back
 further than to its own last checkpoint, and that there are no dead ends if several steps go back at once. In
@@ -151,8 +171,8 @@ checkpoint. And the one who crashed cannot send it anyway.
 
 ## Open questions
 
-1. **Who decides about the second step?** Either every `early()` includes the steps before it, or it is a
-   setting of the application for those who accept that tasks do work again after an error of another one.
+1. **Who decides about the second step?** Better a setting of the application than a part of each `early()`,
+   since it makes committed results later and ties tasks together.
 2. **Do we need a reader that shows the markers?** Ordinary Kafka clients hide them. A small one in this
    repository could give `Early(record)`, `Confirmed` and `TakenBack`. Without it, only the simple use is
    possible, and that covers dashboards.
