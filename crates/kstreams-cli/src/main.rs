@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::presets::UTF8_BORDERS_ONLY;
 use comfy_table::{CellAlignment, ContentArrangement, Table};
 use futures::{StreamExt, TryStreamExt};
-use kafka_client::Client;
 use kafka_client::client::LATEST;
+use kafka_client::{Client, Security};
 use kstreams::layout::{AppInfo, Layout, SubInfo, open_store};
 use kstreams::runtime::{
     COUNTERS, NOTES, StoreInfo, list_of, partition_for, sessions_of, show_bounds,
@@ -46,7 +46,8 @@ enum Command {
     /// Show the topology, tasks and stores of an application
     Show {
         app: String,
-        /// Also show how far each task is behind
+        /// Also show how far each task is behind. For TLS and a login, set KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_MECHANISM,
+        /// KAFKA_SASL_USERNAME, KAFKA_SASL_PASSWORD and KAFKA_SSL_CA_LOCATION
         #[arg(long, env = "KAFKA_BROKERS")]
         brokers: Option<String>,
     },
@@ -234,7 +235,7 @@ async fn counters(tasks: &[Option<Reader>], notes: &str) -> Result<[u64; 2]> {
 
 /// Records per partition that are not covered by a checkpoint yet.
 async fn lags(brokers: &str, app: &str, sub: &SubInfo) -> Result<Vec<i64>> {
-    let client = Client::connect(brokers, "kstreams-cli").await?;
+    let client = Client::connect_with(brokers, "kstreams-cli", Security::from_env()?).await?;
     let mut lags = vec![0; sub.partitions as usize];
     for topic in &sub.sources {
         let parts: Vec<_> = (0..sub.partitions).map(|p| (topic.as_str(), p)).collect();

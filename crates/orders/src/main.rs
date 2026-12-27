@@ -10,12 +10,12 @@ use std::time::{Duration, Instant, SystemTime};
 use ::iceberg::{Catalog, TableIdent};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use kafka_client::Client;
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{FetchConfig, Fetcher};
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
+use kafka_client::{Client, Security};
 use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{RawRecord, partition_for};
@@ -298,7 +298,9 @@ fn main() -> Result<()> {
                 None => latency(&cli.brokers, &output, seconds).await,
             },
             Command::Drop { topics } => {
-                let client = Client::connect(&cli.brokers, "orders-drop").await?;
+                let client =
+                    Client::connect_with(&cli.brokers, "orders-drop", Security::from_env()?)
+                        .await?;
                 for t in topics {
                     client.delete_topic(&t).await?;
                 }
@@ -335,7 +337,7 @@ async fn generate(
     rate: u64,
     threads: u64,
 ) -> Result<()> {
-    let client = Client::connect(brokers, "orders-gen").await?;
+    let client = Client::connect_with(brokers, "orders-gen", Security::from_env()?).await?;
     client
         .create_topic(&orders.topic, partitions, 1, &[])
         .await?;
@@ -489,6 +491,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut config = Config::new(brokers, &args.state);
+    config.security = Security::from_env()?;
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.threads = threads;
     config.apply_every = args.apply_every;
@@ -506,7 +509,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     let stats = app.stats();
     let started = Instant::now();
 
-    let client = Client::connect(brokers, "orders-run").await?;
+    let client = Client::connect_with(brokers, "orders-run", Security::from_env()?).await?;
     let end = async {
         if !args.until_end {
             return std::future::pending().await;
@@ -648,7 +651,7 @@ async fn read_all(
     topic: &str,
     mut f: impl FnMut(&RawRecord<'_>) -> Result<()>,
 ) -> Result<()> {
-    let client = Client::connect(brokers, "orders-read").await?;
+    let client = Client::connect_with(brokers, "orders-read", Security::from_env()?).await?;
     let fetcher = Fetcher::new(client.clone(), FetchConfig::default());
     let n = client
         .partition_count(topic)
@@ -990,7 +993,7 @@ fn checkpoints(table: &::iceberg::table::Table, app: &str) -> Result<HashMap<i32
 }
 
 async fn latency(brokers: &str, topic: &str, seconds: u64) -> Result<()> {
-    let client = Client::connect(brokers, "orders-latency").await?;
+    let client = Client::connect_with(brokers, "orders-latency", Security::from_env()?).await?;
     let config = FetchConfig {
         max_wait: Duration::from_millis(20),
         ..Default::default()

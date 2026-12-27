@@ -13,9 +13,11 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use crate::error::check;
 use crate::network::{Network, ReadHalf, WriteHalf};
+use crate::security::Security;
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +52,8 @@ pub struct Conn {
     next_id: AtomicI32,
     versions: HashMap<i16, (i16, i16)>,
     loops: [AbortHandle; 2],
+    /// From here on, use another one: the broker closes this one when the login has expired.
+    expires: Option<Instant>,
 }
 
 /// A response that is still on its way.
@@ -69,8 +73,17 @@ impl<T: Decodable + HeaderVersion> Reply<T> {
 }
 
 impl Conn {
-    pub async fn connect(network: &dyn Network, addr: &str, client_id: &str) -> Result<Self> {
-        let (r, w) = tokio::time::timeout(CONNECT_TIMEOUT, network.connect(addr))
+    pub async fn connect(
+        network: &dyn Network,
+        addr: &str,
+        client_id: &str,
+        security: &Security,
+    ) -> Result<Self> {
+        let connect = async {
+            let (r, w) = network.connect(addr).await?;
+            security.encrypt(addr, r, w).await
+        };
+        let (r, w) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .map_err(|_| Error::Timeout("connect"))??;
         let inflight = Arc::new(Mutex::new(Inflight::default()));
@@ -84,6 +97,7 @@ impl Conn {
             next_id: AtomicI32::new(0),
             versions: HashMap::from([(ApiVersionsRequest::KEY, (0, 3))]),
             loops: [write.abort_handle(), read.abort_handle()],
+            expires: None,
         };
         let req = ApiVersionsRequest::default()
             .with_client_software_name(StrBytes::from_static_str("kstreams-rs"))
@@ -97,11 +111,20 @@ impl Conn {
             .iter()
             .map(|k| (k.api_key, (k.min_version, k.max_version)))
             .collect();
+        let login = tokio::time::timeout(CONNECT_TIMEOUT, security.log_in(&conn));
+        let lifetime = login.await.map_err(|_| Error::Timeout("login"))??;
+        // Not at the last moment, because requests that were sent before have to be answered.
+        conn.expires = lifetime.map(|l| Instant::now() + l.mul_f64(0.8));
         Ok(conn)
     }
 
     pub fn is_closed(&self) -> bool {
         self.inflight.lock().closed
+    }
+
+    /// Whether new requests can use it.
+    pub fn is_usable(&self) -> bool {
+        !self.is_closed() && self.expires.is_none_or(|at| Instant::now() < at)
     }
 
     /// Ends the connection. Whoever waits for an answer gets [`Error::Closed`].
@@ -171,7 +194,8 @@ async fn write_loop(
             }
             inflight.queue.push_back((out.id, out.reply));
         }
-        if w.write_all(&out.frame).await.is_err() {
+        // With TLS, a part can still be in a buffer after the write.
+        if w.write_all(&out.frame).await.is_err() || w.flush().await.is_err() {
             // The read loop sees the same failure and fails everything in flight.
             return;
         }

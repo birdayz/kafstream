@@ -5,7 +5,7 @@ like in Kafka Streams. State lives in SlateDB on object storage instead of chang
 topologies can write to Iceberg.
 
 **Status:** prototype. It processes exactly once, also when instances get killed. There are aggregations, windows and
-joins, but no TLS or SASL yet. What it does and will do is in the
+joins. What it does and will do is in the
 [specification](docs/spec/README.md), measurements are in [BENCHMARKS.md](BENCHMARKS.md). The checkpoint
 protocol and the topology are [proven correct](proofs/README.md) in Lean, as a model.
 

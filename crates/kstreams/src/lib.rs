@@ -137,6 +137,9 @@ pub use window::{
     Calendar, Hopping, Session, Tumbling, Window, WindowTable, Windowed, WindowedStream,
 };
 
+/// How to connect to Kafka with TLS and a login, see [`Config::security`].
+pub use kafka_client::security::{Login, Security, Tls};
+
 /// For keys and values that are encoded by hand.
 pub use bytes;
 

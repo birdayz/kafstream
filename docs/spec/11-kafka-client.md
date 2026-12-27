@@ -65,7 +65,19 @@ Checked by `crash.rs::at_random`.
 *Why:* Kafka Streams went away from one producer per task because each was expensive. Here it is an ID and some
 counters.
 
-**K-7** (planned) TLS, and SASL with PLAIN, SCRAM and OAUTHBEARER.
+**K-7** (done) TLS, and SASL with PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER, with `Config::security`
+or the variables of `Security::from_env`. A broker must have a certificate for its name from somebody that we
+trust. With SCRAM, it must also show that it knows the password, and it cannot ask for so few rounds that the
+password is easy to guess. If a login ends after some time, new requests use a new connection after 80% of it,
+because the broker closes the old one.
+Checked by `security.rs::scram_messages_are_those_of_the_rfc`,
+`security.rs::a_broker_cannot_make_it_easy_for_itself`, `security.rs::the_environment_says_how_to_connect`,
+`kafka_client.rs::clients_log_in_with_a_password` and `kafka_client.rs::connections_are_encrypted`. No test:
+OAUTHBEARER with a real broker and the end of a login, because the test brokers have no server for tokens.
+
+*Why not a second login on the same connection (KIP-368):* it would need a pause of all requests. The new
+connection can overtake a request of the producer on the old one. Then the broker refuses it, and the task goes
+back to its last checkpoint.
 
 **K-8** (planned) The producer retries after a lost connection. Today that costs a restart from the last
 checkpoint.

@@ -2,7 +2,7 @@
 //!
 //! Keys and values are written as columns. The compiler checks that Postgres can store each field, and opening
 //! a destination checks that it fits the column of the table. Use a separate table per destination.
-//! Connections use `NoTls`: use a local server or a trusted transport. `sslmode=require` is not supported.
+//! Connections are encrypted if the server can do it, see [`Postgres::new`].
 //!
 //! ```no_run
 //! use kstreams::{Json, Row, Topic, Topology};
@@ -51,9 +51,11 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use futures::future::BoxFuture;
 use kstreams::bytes::BytesMut;
 use kstreams::{
-    ExactlyOnceSink, Key, Result, SinkRecord, SinkTask, SinkWriter, TaskId, Value, Written,
+    ExactlyOnceSink, Key, Result, SinkRecord, SinkTask, SinkWriter, TaskId, Tls, Value, Written,
 };
 use tokio_postgres::NoTls;
+use tokio_postgres::config::SslMode;
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub use columns::Pg;
 /// Like that of `tokio_postgres`, with a cache for statements.
@@ -74,16 +76,35 @@ pub struct Postgres {
 }
 
 impl Postgres {
+    /// Encrypts the connections if the server can do it, and always with `sslmode=require` in the URL. The
+    /// certificate must be from somebody whom the operating system trusts, and for the host in the URL. So
+    /// `require` is as strict as `verify-full`. For another authority, see [`with_tls`](Self::with_tls), and
+    /// `sslmode=disable` never encrypts.
     pub fn new(url: &str, application: impl Into<String>) -> Result<Self> {
-        let manager = Manager::new(url.parse()?, NoTls);
+        let config = config(url)?;
+        let manager = match config.get_ssl_mode() {
+            SslMode::Disable => Manager::new(config, NoTls),
+            _ => {
+                let tls = Tls::system().context("use `with_tls` or sslmode=disable");
+                Manager::new(config, encrypted(&tls?))
+            }
+        };
+        Self::connect(manager, application.into())
+    }
+
+    /// Always encrypted, with your own choice of whom to trust.
+    pub fn with_tls(url: &str, application: impl Into<String>, tls: &Tls) -> Result<Self> {
+        let mut config = config(url)?;
+        config.ssl_mode(SslMode::Require);
+        Self::connect(Manager::new(config, encrypted(tls)), application.into())
+    }
+
+    fn connect(manager: Manager, application: String) -> Result<Self> {
         let pool = Pool::builder(manager)
             .runtime(Runtime::Tokio1)
             .max_size(32)
             .build()?;
-        Ok(Self {
-            pool,
-            application: application.into(),
-        })
+        Ok(Self { pool, application })
     }
 
     /// One row per key, with the newest value. `await` it to open it.
@@ -142,6 +163,21 @@ impl Postgres {
         tx.commit().await?;
         Ok(PostgresSink::new(self, name, Write::With(Box::new(write))))
     }
+}
+
+/// The client only knows `require`, which is as strict for us.
+fn config(url: &str) -> Result<tokio_postgres::Config> {
+    let url = url.replace("sslmode=verify-full", "sslmode=require");
+    Ok(url
+        .replace("sslmode=verify-ca", "sslmode=require")
+        .parse()?)
+}
+
+fn encrypted(tls: &Tls) -> MakeRustlsConnect {
+    let mut config = (**tls.config()).clone();
+    // Needed for `sslnegotiation=direct`.
+    config.alpn_protocols = vec![b"postgresql".to_vec()];
+    MakeRustlsConnect::new(config)
 }
 
 async fn create_progress(tx: &Transaction<'_>) -> Result<()> {

@@ -438,6 +438,13 @@ Checked by `columns.rs::a_table_of_the_user_is_checked_and_never_changed`.
 
 *Why not change it:* `ALTER TABLE` locks the table, and most teams have their own way to do migrations.
 
+**O-40** (done) Connections to Postgres are encrypted if the server can do it. With `sslmode=require` nothing
+else is possible. The certificate is always checked, with its name, against the authorities of the operating
+system or those of `Postgres::with_tls`. `sslmode=disable` never encrypts.
+Checked by `tls.rs::connections_are_encrypted_and_the_server_is_checked`.
+
+*Why stricter than `libpq`:* its `require` accepts every certificate, so also that of an attacker.
+
 **O-36** (done) **Own SQL.** `Postgres::with(name, function)` calls the function with the transaction that also
 saves the progress. So whatever it does in the database happens exactly once, for example adding to a balance or
 writing to several tables. It may be called again if the transaction did not commit. So it must not do anything

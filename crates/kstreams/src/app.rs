@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
-use kafka_client::Client;
 use kafka_client::fetcher::{FetchConfig, Fetcher};
 use kafka_client::group::{self, Assignor, GroupConfig};
+use kafka_client::{Client, Security};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use slatedb::db_cache::DbCache;
@@ -47,6 +47,8 @@ use crate::{Result, Timestamp};
 pub struct Config {
     /// Addresses of some Kafka brokers, separated by commas.
     pub brokers: String,
+    /// TLS and the login, by default none of both.
+    pub security: Security,
     /// Where the state is: `s3://bucket/path`, or `file:///path` for experiments. Credentials and other
     /// options come from the environment, such as `AWS_ACCESS_KEY_ID` and `AWS_ENDPOINT_URL`.
     pub state: String,
@@ -91,6 +93,7 @@ impl Config {
     pub fn new(brokers: impl Into<String>, state: impl Into<String>) -> Self {
         Config {
             brokers: brokers.into(),
+            security: Security::default(),
             state: state.into(),
             checkpoint_interval: Duration::from_secs(1),
             idle_after: Some(Duration::from_secs(30)),
@@ -110,10 +113,14 @@ impl Config {
         }
     }
 
-    /// Takes the brokers from `KAFKA_BROKERS` and the location of the state from `KSTREAMS_STATE`.
+    /// Takes the brokers from `KAFKA_BROKERS` and the location of the state from `KSTREAMS_STATE`. For TLS and the
+    /// login, see [`Security::from_env`].
     pub fn from_env() -> Result<Self> {
         let var = |name| std::env::var(name).with_context(|| format!("{name} is not set"));
-        Ok(Config::new(var("KAFKA_BROKERS")?, var("KSTREAMS_STATE")?))
+        Ok(Config {
+            security: Security::from_env()?,
+            ..Config::new(var("KAFKA_BROKERS")?, var("KSTREAMS_STATE")?)
+        })
     }
 }
 
@@ -279,7 +286,9 @@ impl App {
         let store: Arc<dyn ObjectStore> =
             Arc::new(LimitStore::new(store, config.storage_requests.max(1)));
         let connect = async |on: Handle| {
-            Client::connect_on(on, world.network.clone(), &config.brokers, &app_id).await
+            let network = world.network.clone();
+            let security = config.security.clone();
+            Client::connect_on(on, network, &config.brokers, &app_id, security).await
         };
         let client = connect(Handle::current()).await?;
         let partitions = prepare_topics(&client, &subs, config.replication).await?;

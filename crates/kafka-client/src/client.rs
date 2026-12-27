@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use crate::conn::{Conn, Reply};
 use crate::error::check;
 use crate::network::{Network, Tcp};
+use crate::security::Security;
 use crate::{Error, Result};
 
 pub const EARLIEST: i64 = -2;
@@ -62,6 +63,7 @@ struct Inner {
     client_id: String,
     runtime: tokio::runtime::Handle,
     network: Arc<dyn Network>,
+    security: Security,
     metadata: Mutex<Metadata>,
     conns: Mutex<HashMap<(String, Lane), Slot>>,
     coordinators: Mutex<HashMap<(Coordinator, String), i32>>,
@@ -82,8 +84,13 @@ impl Client {
     /// `brokers` is a comma-separated list of `host:port`. The connections run on the current tokio
     /// runtime.
     pub async fn connect(brokers: &str, client_id: &str) -> Result<Self> {
+        Self::connect_with(brokers, client_id, Security::default()).await
+    }
+
+    /// With TLS or a login.
+    pub async fn connect_with(brokers: &str, client_id: &str, security: Security) -> Result<Self> {
         let runtime = tokio::runtime::Handle::current();
-        Self::connect_on(runtime, Arc::new(Tcp), brokers, client_id).await
+        Self::connect_on(runtime, Arc::new(Tcp), brokers, client_id, security).await
     }
 
     /// Like [`connect`](Self::connect), with connections on another runtime. So they are not held up
@@ -93,12 +100,14 @@ impl Client {
         network: Arc<dyn Network>,
         brokers: &str,
         client_id: &str,
+        security: Security,
     ) -> Result<Self> {
         let client = Client(Arc::new(Inner {
             seeds: brokers.split(',').map(|s| s.trim().to_string()).collect(),
             client_id: client_id.to_string(),
             runtime,
             network,
+            security,
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),
@@ -115,7 +124,7 @@ impl Client {
             .entry((addr.to_string(), lane))
             .or_default()
             .clone();
-        let is_open = |c: &&Arc<Conn>| !c.is_closed();
+        let is_open = |c: &&Arc<Conn>| c.is_usable();
         if let Ok(slot) = slot.try_lock()
             && let Some(conn) = slot.as_ref().filter(is_open)
         {
@@ -129,7 +138,8 @@ impl Client {
             if let Some(conn) = slot.as_ref().filter(is_open) {
                 return Ok(conn.clone());
             }
-            let conn = Conn::connect(&*inner.network, &to, &inner.client_id).await?;
+            let conn =
+                Conn::connect(&*inner.network, &to, &inner.client_id, &inner.security).await?;
             let conn = Arc::new(conn);
             *slot = Some(conn.clone());
             Ok(conn)
@@ -163,7 +173,7 @@ impl Client {
             let conns = self.0.conns.lock();
             let slot = conns.get(&(addr.clone(), Lane::Control));
             let conn = slot.and_then(|s| s.try_lock().ok()?.clone());
-            conn.is_some_and(|c| !c.is_closed())
+            conn.is_some_and(|c| c.is_usable())
         };
         addrs.sort_by_cached_key(|addr| !open(addr));
         let mut last = Error::protocol("no brokers configured");
@@ -617,6 +627,7 @@ mod tests {
             client_id: String::new(),
             runtime: tokio::runtime::Handle::current(),
             network: Arc::new(Away),
+            security: Security::default(),
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),

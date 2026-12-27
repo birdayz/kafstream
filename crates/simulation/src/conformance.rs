@@ -13,7 +13,7 @@ use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::network::Network;
 use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::BatchBuilder;
-use kafka_client::{Client, Result};
+use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -31,7 +31,14 @@ pub struct Env {
 impl Env {
     async fn client(&self) -> Client {
         let (on, network) = (Handle::current(), self.network.clone());
-        let client = Client::connect_on(on, network, &self.brokers, "conformance").await;
+        let client = Client::connect_on(
+            on,
+            network,
+            &self.brokers,
+            "conformance",
+            Security::default(),
+        )
+        .await;
         client.expect("can connect")
     }
 

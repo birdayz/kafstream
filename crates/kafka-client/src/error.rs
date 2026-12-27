@@ -16,6 +16,9 @@ pub enum Error {
         context: &'static str,
         error: ResponseError,
     },
+    /// The broker does not know us, or is not the one that it says.
+    #[error("cannot log in: {0}")]
+    Login(String),
     #[error("protocol: {0}")]
     Protocol(String),
 }
@@ -52,7 +55,7 @@ impl Error {
             Error::Broker { error, .. } => {
                 error.is_retriable() || *error == ResponseError::ConcurrentTransactions
             }
-            Error::Protocol(_) => false,
+            Error::Protocol(_) | Error::Login(_) => false,
         }
     }
 }

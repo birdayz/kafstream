@@ -1,6 +1,6 @@
 //! Kafka client for kstreams-rs, built on the `kafka-protocol` message definitions.
 //!
-//! Not supported yet: TLS, SASL, message formats before v2.
+//! Not supported: message formats before v2.
 
 // The order of a hash map is different in each run, so nothing may depend on it (V-10).
 #![warn(clippy::iter_over_hash_type)]
@@ -20,6 +20,8 @@ pub mod network;
 pub mod partitioner;
 pub mod producer;
 pub mod records;
+pub mod security;
 
 pub use client::Client;
 pub use error::{Error, Result};
+pub use security::{Login, Security, Tls};

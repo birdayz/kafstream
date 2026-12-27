@@ -4,7 +4,8 @@ A Kafka checkpoint makes its sink output durable in the task's state. The sink d
 Postgres changes the rows and advances the task's progress in the same transaction. Use a Postgres primary,
 a separate relation per sink and the same application ID in both places. The guarantee needs durable
 Postgres commits (`fsync` and `synchronous_commit` on) and a failover policy that preserves them.
-The connector uses `NoTls`.
+Connections are encrypted if the server can do it, and always with `sslmode=require` in the URL. The certificate is
+always checked, against the authorities of the operating system or those of `Postgres::with_tls`.
 
 ```rust,ignore
 let db = kstreams_postgres::Postgres::new(url, "shop")?;
