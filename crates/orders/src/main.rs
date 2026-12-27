@@ -19,7 +19,7 @@ use kafka_client::{Client, Security};
 use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{RawRecord, World, partition_for};
-use kstreams::{App, Config, Topic, Topology};
+use kstreams::{App, Config, SchemaRegistry, Topic, Topology};
 use prost::Message;
 
 mod postgres_latency;
@@ -518,6 +518,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut config = Config::new(brokers, &args.state);
     config.security = Security::from_env()?;
+    config.schema_registry = SchemaRegistry::from_env()?;
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.threads = threads;
     config.apply_every = args.apply_every;

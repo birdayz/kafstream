@@ -26,11 +26,12 @@ use tokio::time::Instant;
 
 use crate::assign::assign_tasks;
 use crate::layout::{AppInfo, Layout, open_store};
+use crate::schemas::{self, Marks};
 use crate::task::{self, RESTART_DELAY};
 use crate::time::Poller;
 use crate::topology::{SubTopology, Topology};
 use crate::world::{Bug, World};
-use crate::{Result, Timestamp};
+use crate::{Result, SchemaRegistry, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
 ///
@@ -49,6 +50,22 @@ pub struct Config {
     pub brokers: String,
     /// TLS and the login, by default none of both.
     pub security: Security,
+    /// Where the schemas of the topics are registered that are written, so that other tools can read them. By default
+    /// nowhere.
+    ///
+    /// ```
+    /// use kstreams::{Config, SchemaRegistry};
+    ///
+    /// let registry = SchemaRegistry::new("http://localhost:8081").context("staging");
+    /// let config = Config {
+    ///     schema_registry: Some(registry),
+    ///     ..Config::new("localhost:9092", "s3://bucket/state")
+    /// };
+    /// ```
+    ///
+    /// Values that are protobuf messages or JSON get the ID of their schema in the header `__value_schema_id`. Topics that
+    /// are read can have it there or before the value, also without a registry.
+    pub schema_registry: Option<SchemaRegistry>,
     /// Where the state is: `s3://bucket/path`, or `file:///path` for experiments. Credentials and other
     /// options come from the environment, such as `AWS_ACCESS_KEY_ID` and `AWS_ENDPOINT_URL`.
     pub state: String,
@@ -94,6 +111,7 @@ impl Config {
         Config {
             brokers: brokers.into(),
             security: Security::default(),
+            schema_registry: None,
             state: state.into(),
             checkpoint_interval: Duration::from_secs(1),
             idle_after: Some(Duration::from_secs(30)),
@@ -114,11 +132,12 @@ impl Config {
     }
 
     /// Takes the brokers from `KAFKA_BROKERS` and the location of the state from `KSTREAMS_STATE`. For TLS and the
-    /// login, see [`Security::from_env`].
+    /// login, see [`Security::from_env`], and for the schema registry [`SchemaRegistry::from_env`].
     pub fn from_env() -> Result<Self> {
         let var = |name| std::env::var(name).with_context(|| format!("{name} is not set"));
         Ok(Config {
             security: Security::from_env()?,
+            schema_registry: SchemaRegistry::from_env()?,
             ..Config::new(var("KAFKA_BROKERS")?, var("KSTREAMS_STATE")?)
         })
     }
@@ -157,6 +176,8 @@ pub(crate) struct Shared {
     pub sinks: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_ids: AtomicU64,
+    /// For the topics with a schema.
+    pub marks: Marks,
     pub world: World,
     pub stats: Arc<Stats>,
     pub membership: Arc<Membership>,
@@ -274,12 +295,15 @@ impl App {
             world,
         } = self;
         // First what can be wrong without looking at anything else.
+        let schemas = topology.schemas();
         let subs = topology.subs()?;
         let Topology {
             app_id,
             descriptors,
             ..
         } = topology;
+        let registry = config.schema_registry.as_ref();
+        let marks = schemas::register(registry, &descriptors, schemas).await?;
         let store = match store {
             Some(store) => store,
             None => open_store(&config.state)
@@ -334,6 +358,7 @@ impl App {
             block_cache_ids: AtomicU64::new(0),
             stats,
             config,
+            marks,
             world,
             membership: Arc::default(),
             times: Poller::new(&info),

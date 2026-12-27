@@ -96,6 +96,14 @@ pub fn json(input: TokenStream) -> TokenStream {
             fn schema() -> ::kstreams::ValueSchema {
                 ::kstreams::__json::schema::<Self>()
             }
+            fn bare(bytes: &[u8]) -> &[u8] {
+                ::kstreams::__json::bare(bytes)
+            }
+            fn json_schema() -> ::std::option::Option<::std::string::String> {
+                #[allow(unused_imports)]
+                use ::kstreams::__json::{WithSchema as _, WithoutSchema as _};
+                (&::kstreams::__json::Probe::<Self>::new()).json_schema()
+            }
         }
     }
     .into()

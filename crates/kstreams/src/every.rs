@@ -12,7 +12,7 @@ use crate::stream::Flow;
 use crate::tick::{Fired, Tick};
 use crate::topology::{StoreInfo, Topology};
 use crate::window::{NOTES, SHARED, all_of, millis};
-use crate::{KeySchema, Result, Value};
+use crate::{KeySchema, Result, SchemaId, Value};
 
 pub(crate) type Start = Box<dyn FnOnce(&Topology, i64)>;
 
@@ -43,8 +43,24 @@ impl<'t> ToTopic<'t> {
     /// # let t = Topology::new("app");
     /// t.stream(PAYMENTS).filter(|cents| *cents > 100_000).to(LARGE).confirmed();
     /// ```
-    pub fn confirmed(self) {
+    pub fn confirmed(self) -> Self {
         self.topology.sink_waits(self.sink);
+        self
+    }
+
+    /// Where records of this topic have the ID of their schema, if this is another place than for
+    /// [the others](crate::SchemaRegistry::schema_id).
+    ///
+    /// ```
+    /// # use kstreams::{SchemaId, Topic, Topology};
+    /// # const PAYMENTS: Topic<String, u64> = Topic::new("payments");
+    /// # const LARGE: Topic<String, u64> = Topic::new("large");
+    /// # let t = Topology::new("app");
+    /// t.stream(PAYMENTS).to(LARGE).schema_id(SchemaId::Prefix);
+    /// ```
+    pub fn schema_id(self, place: SchemaId) -> Self {
+        self.topology.sink_schema_id(self.sink, place);
+        self
     }
 }
 
@@ -122,6 +138,18 @@ impl<'t> Sending<'t> {
     pub fn confirmed(self) -> Self {
         if let Some(sink) = self.sink {
             self.topology.sink_waits(sink);
+        }
+        self
+    }
+
+    /// Where records of this topic have the ID of their schema, see [`ToTopic::schema_id`].
+    pub fn schema_id(self, place: SchemaId) -> Self {
+        match self.sink {
+            Some(sink) => self.topology.sink_schema_id(sink, place),
+            None => (self.topology).problem(format!(
+                "schema_id, for {}: only topics have schemas in the registry",
+                self.at
+            )),
         }
         self
     }

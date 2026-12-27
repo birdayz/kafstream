@@ -99,6 +99,7 @@ mod record;
 mod registry;
 mod repair;
 pub mod row;
+mod schemas;
 mod sink;
 mod split;
 pub mod state;
@@ -142,6 +143,9 @@ pub use window::{
 
 /// How to connect to Kafka with TLS and a login, see [`Config::security`].
 pub use kafka_client::security::{Login, Security, Tls};
+
+/// Where the schemas of topics are, so that other tools can read them, see [`Config::schema_registry`].
+pub use schema_registry::{SchemaId, SchemaRegistry};
 
 /// For keys and values that are encoded by hand.
 pub use bytes;

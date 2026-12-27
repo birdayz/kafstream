@@ -21,6 +21,8 @@ hashbrown = { version = "0.16", default-features = false }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 kafka-client = { path = "../kafka-client" }
 kstreams-derive = { path = "../kstreams-derive" }
+schema-registry = { path = "../schema-registry" }
+schemars = "1"
 parking_lot = "0.12"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }

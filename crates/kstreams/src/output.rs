@@ -8,6 +8,7 @@ use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
 
+use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
 use crate::{Headers, Result, Value};
 
@@ -25,6 +26,7 @@ pub struct Output {
     /// Batches that are complete, in order.
     full: Vec<(Topic, i32, BatchBuilder)>,
     scratch: BytesMut,
+    marked: BytesMut,
     outbox: Vec<BytesMut>,
     pub(crate) records: u64,
     /// Records that came too late for all windows, and those that came after the result of theirs was sent.
@@ -80,6 +82,8 @@ struct Sink {
     /// Only this task writes to its partition of this topic. So nobody has to wait if its transaction is open for a
     /// long time, and results are sent before the checkpoint (O-47).
     early: bool,
+    /// Says which schema the values have.
+    mark: Option<std::sync::Arc<Mark>>,
 }
 
 /// Which outputs of a table.
@@ -103,6 +107,7 @@ impl Output {
             parts: (0..n).map(|_| Default::default()).collect(),
             tail: 0,
             early: false,
+            mark: None,
         };
         Output {
             sinks: sinks.into_iter().map(sink).collect(),
@@ -115,6 +120,13 @@ impl Output {
     pub(crate) fn with_tails(mut self, tails: &[usize]) -> Self {
         for (sink, tail) in self.sinks.iter_mut().zip(tails) {
             sink.tail = *tail;
+        }
+        self
+    }
+
+    pub(crate) fn with_marks(mut self, marks: &Marks) -> Self {
+        for sink in &mut self.sinks {
+            sink.mark = marks.get(&*sink.topic).cloned();
         }
         self
     }
@@ -159,6 +171,7 @@ impl Output {
             parts,
             tail,
             early,
+            mark,
         } = &mut self.sinks[sink];
         let p = match key {
             Some(key) => {
@@ -169,7 +182,15 @@ impl Output {
             None if *early => self.own,
             None => self.records as usize % parts.len(),
         };
-        parts[p].push_with(timestamp, key, value, headers);
+        match (mark, value) {
+            (Some(mark), Some(value)) => {
+                mark.apply(value, headers, &mut self.marked, |value, headers| {
+                    parts[p].push_with(timestamp, key, Some(value), headers);
+                });
+            }
+            // A deletion has no schema.
+            _ => parts[p].push_with(timestamp, key, value, headers),
+        }
         self.records += 1;
         if parts[p].size() >= self.batch_bytes {
             self.full

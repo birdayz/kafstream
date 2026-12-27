@@ -1,6 +1,6 @@
 //! Types that can be the value of a topic or store.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 
 use anyhow::Context;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -39,6 +39,29 @@ pub trait Value: Sized + Send + Sync + 'static {
 
     /// For tools that show values.
     fn schema() -> ValueSchema;
+
+    /// The value without the ID of a schema, which some producers write before it (G-1). `read` and `write` never have one.
+    #[doc(hidden)]
+    fn bare(bytes: &[u8]) -> &[u8] {
+        bytes
+    }
+
+    /// For the schema registry, if this is JSON.
+    #[doc(hidden)]
+    fn json_schema() -> Option<String> {
+        None
+    }
+}
+
+/// A value from a topic.
+pub(crate) fn read_record<V: Value>(bytes: &[u8]) -> Result<V> {
+    V::read(V::bare(bytes))
+}
+
+/// Whether the application only sees bytes, and has to know itself what they mean.
+pub(crate) fn is_bytes<V: 'static>() -> bool {
+    let of = TypeId::of::<V>();
+    of == TypeId::of::<Vec<u8>>() || of == TypeId::of::<Bytes>()
 }
 
 /// What a value looks like, so that tools can show it.
@@ -120,6 +143,14 @@ impl<T: prost::Message + prost::Name + Default + 'static> Value for T {
         }
     }
 
+    #[inline]
+    fn bare(bytes: &[u8]) -> &[u8] {
+        match is_plain::<T>() {
+            true => bytes,
+            false => schema_registry::wire::bare_protobuf(bytes),
+        }
+    }
+
     fn schema() -> ValueSchema {
         let plain = T::default();
         let plain = &plain as &dyn Any;
@@ -142,6 +173,15 @@ macro_rules! numbers {
     ($do:ident) => {
         $do!(u32, u64, i32, i64, f32, f64)
     };
+}
+
+#[inline(always)]
+fn is_plain<T: 'static>() -> bool {
+    let of = TypeId::of::<T>();
+    macro_rules! any {
+        ($($t:ty),*) => { $(of == TypeId::of::<$t>())||* };
+    }
+    numbers!(any) || any!(bool, String) || is_bytes::<T>()
 }
 
 #[inline(always)]
@@ -218,6 +258,74 @@ pub mod json {
         serde_json::from_slice(bytes).with_context(|| format!("this is not a {} in JSON", name()))
     }
 
+    pub use schema_registry::wire::bare_json as bare;
+
+    /// Finds out whether a type is `JsonSchema`. The compiler takes the first one of the two traits that fits.
+    pub struct Probe<T>(std::marker::PhantomData<T>);
+
+    impl<T> Probe<T> {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            Probe(std::marker::PhantomData)
+        }
+    }
+
+    pub trait WithSchema {
+        fn json_schema(&self) -> Option<String>;
+    }
+
+    impl<T: schemars::JsonSchema> WithSchema for Probe<T> {
+        fn json_schema(&self) -> Option<String> {
+            Some(schema_text::<T>())
+        }
+    }
+
+    pub trait WithoutSchema {
+        fn json_schema(&self) -> Option<String> {
+            None
+        }
+    }
+
+    impl<T> WithoutSchema for &Probe<T> {}
+
+    /// Says what can be read, so a field with `#[serde(default)]` is optional. Then a new one can be added (G-12).
+    fn schema_text<T: schemars::JsonSchema>() -> String {
+        let settings = schemars::generate::SchemaSettings::draft07();
+        let schema = settings.into_generator().into_root_schema_for::<T>();
+        let mut schema = schema.to_value();
+        close(&mut schema, true);
+        schema.to_string()
+    }
+
+    /// Says for each object that it has no other fields. Otherwise the registry of Confluent takes a new field for a change
+    /// of the type of one that was there before.
+    fn close(schema: &mut serde_json::Value, alone: bool) {
+        let serde_json::Value::Object(schema) = schema else {
+            return;
+        };
+        // The fields of an object can be in several parts that all describe the same one.
+        let parts = ["allOf", "anyOf", "oneOf"];
+        let has_fields = schema.contains_key("properties");
+        let split = has_fields && parts.iter().any(|p| schema.contains_key(*p));
+        for (key, part) in schema.iter_mut() {
+            use serde_json::Value::{Array, Object};
+            match (&key[..], part) {
+                ("properties" | "definitions" | "patternProperties", Object(all)) => {
+                    all.values_mut().for_each(|s| close(s, true));
+                }
+                ("allOf" | "anyOf" | "oneOf", Array(all)) => {
+                    all.iter_mut().for_each(|s| close(s, alone && !split));
+                }
+                ("items", Array(all)) => all.iter_mut().for_each(|s| close(s, true)),
+                ("items" | "additionalProperties", s) => close(s, true),
+                _ => {}
+            }
+        }
+        if has_fields && alone && !split {
+            schema.entry("additionalProperties").or_insert(false.into());
+        }
+    }
+
     pub fn schema<T>() -> ValueSchema {
         let name = std::any::type_name::<T>();
         let short = name.rsplit("::").next().filter(|_| !name.contains('<'));
@@ -251,6 +359,68 @@ mod tests {
     #[derive(Json, Serialize, Deserialize, PartialEq, Debug)]
     struct Click {
         page: String,
+    }
+
+    #[derive(Json, Serialize, Deserialize, schemars::JsonSchema)]
+    struct Visit {
+        page: String,
+        #[serde(default)]
+        seconds: u32,
+        by: Option<Person>,
+        #[serde(flatten)]
+        how: How,
+        tags: std::collections::BTreeMap<String, Vec<Person>>,
+    }
+
+    #[derive(Serialize, Deserialize, schemars::JsonSchema)]
+    struct Person {
+        name: String,
+    }
+
+    #[derive(Serialize, Deserialize, schemars::JsonSchema)]
+    #[serde(tag = "how")]
+    enum How {
+        Phone { model: String },
+        Desktop,
+    }
+
+    #[test]
+    fn a_json_schema_comes_from_the_type() {
+        assert_eq!(Click::json_schema(), None);
+        let schema: serde_json::Value =
+            serde_json::from_str(&Visit::json_schema().unwrap()).unwrap();
+        assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+        // What may be missing does not have to be there.
+        assert!(!schema["required"].to_string().contains("seconds"));
+        assert!(!schema["required"].to_string().contains("by"));
+        // The fields of `how` are described in another place, so this must not say that there are no others.
+        assert_eq!(schema.get("additionalProperties"), None, "{schema:#}");
+        assert!(
+            !schema["oneOf"].to_string().contains("additionalProperties"),
+            "{schema:#}"
+        );
+        assert_eq!(
+            schema["definitions"]["Person"]["additionalProperties"],
+            false
+        );
+        let tags = &schema["properties"]["tags"]["additionalProperties"];
+        assert_eq!(tags["type"], "array", "{schema:#}");
+    }
+
+    #[test]
+    fn an_id_of_a_schema_before_the_value_is_not_part_of_it() {
+        let id = schema_registry::wire::prefix(7, &[0]);
+        let point: Point = read_record(&[&id[..], &[8, 5]].concat()).unwrap();
+        assert_eq!(point, Point { x: 5 });
+        let click: Click = read_record(b"\0\0\0\0\x07{\"page\":\"/a\"}").unwrap();
+        assert_eq!(click.page, "/a");
+        // Here it could be the value itself.
+        assert_eq!(read_record::<Vec<u8>>(&id).unwrap(), id);
+        assert_eq!(
+            read_record::<u64>(&[0, 0, 0, 0, 7, 0, 0, 1]).unwrap(),
+            7 << 24 | 1
+        );
+        assert_eq!(read_record::<String>(&id).unwrap().as_bytes(), id);
     }
 
     #[test]

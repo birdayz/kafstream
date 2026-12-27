@@ -16,6 +16,7 @@ use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
 use crate::table::{Table, View};
 use crate::topology::Topology;
+use crate::value::read_record;
 use crate::{ExactlyOnceSink, SinkRecord};
 use crate::{Key, Record, Result, Store, Timestamp, Topic, Value, Windowed};
 
@@ -290,7 +291,9 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             topology.timestamp_by(
                 source,
                 at,
-                Arc::new(move |bytes, _| V::read(bytes).ok().map(|v| read(&v).as_millis())),
+                Arc::new(move |bytes, _| {
+                    read_record::<V>(bytes).ok().map(|v| read(&v).as_millis())
+                }),
             );
             Arc::new(move |cx, mut item| {
                 item.timestamp = cx.timestamp_by(|| f(&item.value).as_millis());
@@ -564,7 +567,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         V: Value,
     {
         let topology = self.topology;
-        let sink = topology.sink::<K>(topic.name(), &self.flow);
+        let sink = topology.sink::<K, V>(topic.name(), &self.flow);
         self.attach(Arc::new(move |cx, item| {
             cx.send(sink, item);
             Ok(())

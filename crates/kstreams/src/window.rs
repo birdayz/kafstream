@@ -728,7 +728,9 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
     where
         O: Value,
     {
-        let sink = self.topology.sink::<Windowed<K>>(topic.name(), &self.flow);
+        let sink = self
+            .topology
+            .sink::<Windowed<K>, O>(topic.name(), &self.flow);
         if self.later.is_none() {
             // It gets another key with each record, so there would be a lot to delete again (O-47).
             self.topology.sink_waits(sink);

@@ -15,13 +15,16 @@ use crate::graph::{
     StorePart, Tee,
 };
 use crate::output::{Output, When};
+use crate::schemas::{self, TopicSchema};
 use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
 use crate::stream::{Flow, Stream};
 use crate::table::Table;
 use crate::tick::{Tick, Ticked};
+use crate::value::read_record;
 use crate::{
-    ExactlyOnceSink, Key, KeySchema, Result, SinkRecord, Store, Topic, Value, ValueSchema,
+    ExactlyOnceSink, Key, KeySchema, Result, SchemaId, SchemaRegistry, SinkRecord, Store, Topic,
+    Value, ValueSchema,
 };
 
 /// What an application does. See the [crate documentation](crate) for an example.
@@ -120,6 +123,9 @@ struct SinkDef {
     moves: bool,
     /// It is only written with the checkpoint for another reason.
     waits: bool,
+    value: ValueSchema,
+    json: Option<String>,
+    schema_id: Option<SchemaId>,
 }
 
 impl Topology {
@@ -183,8 +189,9 @@ impl Topology {
         let s = &mut self.build.borrow_mut().sources[source];
         s.tail = K::TAIL;
         if s.timestamp_by.is_none() {
-            s.times
-                .push(Arc::new(|bytes, time| V::read(bytes).ok().map(|_| time)));
+            s.times.push(Arc::new(|bytes, time| {
+                read_record::<V>(bytes).ok().map(|_| time)
+            }));
         }
         // Before all streams, so that a record of the same topic finds its own value.
         s.roots
@@ -230,8 +237,24 @@ impl Topology {
         self
     }
 
-    /// An encoded `FileDescriptorSet` with the protobuf messages in the state. It is saved next to the
-    /// state, so that the `kstreams` command can show it.
+    /// An encoded `FileDescriptorSet` with the protobuf messages of the application. It is saved next to the state, so
+    /// that the `kstreams` command can show it, and the [schema registry](crate::Config::schema_registry) gets its schemas
+    /// from there.
+    ///
+    /// `prost_build` writes it in `build.rs`:
+    ///
+    /// ```ignore
+    /// let out = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+    /// prost_build::Config::new()
+    ///     .enable_type_names()
+    ///     .file_descriptor_set_path(out.join("descriptors.pb"))
+    ///     .compile_protos(&["proto/shop.proto"], &["proto"])?;
+    /// ```
+    ///
+    /// ```ignore
+    /// const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
+    /// let t = Topology::new("shop").descriptors(DESCRIPTORS);
+    /// ```
     pub fn descriptors(mut self, file_descriptor_set: &[u8]) -> Self {
         // Protobuf messages can be merged by appending them.
         self.descriptors.extend_from_slice(file_descriptor_set);
@@ -244,8 +267,9 @@ impl Topology {
             let s = &mut self.build.borrow_mut().sources[source];
             s.tail = K::TAIL;
             if s.timestamp_by.is_none() {
-                s.times
-                    .push(Arc::new(|bytes, time| V::read(bytes).ok().map(|_| time)));
+                s.times.push(Arc::new(|bytes, time| {
+                    read_record::<V>(bytes).ok().map(|_| time)
+                }));
             }
             s.roots.push(graph::root(
                 s.topic.as_str().into(),
@@ -263,7 +287,7 @@ impl Topology {
         at: &'static Location<'static>,
     ) -> (usize, usize) {
         let topic = format!("{}-{name}-repartition", self.app_id);
-        let sink = self.sink::<K>(&topic, from);
+        let sink = self.sink::<K, Vec<u8>>(&topic, from);
         let mut b = self.build.borrow_mut();
         b.sinks[sink].moves = true;
         if let Some(SourceDef {
@@ -277,7 +301,7 @@ impl Topology {
         (sink, b.source(name, topic, Some(at)))
     }
 
-    pub(crate) fn sink<K: Key>(&self, topic: &str, flow: &Flow) -> usize {
+    pub(crate) fn sink<K: Key, V: Value>(&self, topic: &str, flow: &Flow) -> usize {
         let mut b = self.build.borrow_mut();
         let same = |s: &&SinkDef| s.topic == topic && s.tail != K::TAIL;
         if b.sinks.iter().any(|s| same(&s)) {
@@ -292,6 +316,9 @@ impl Topology {
             partitions: None,
             moves: false,
             waits: false,
+            value: V::schema(),
+            json: V::json_schema(),
+            schema_id: None,
         });
         b.sinks.len() - 1
     }
@@ -299,6 +326,39 @@ impl Topology {
     /// `repair` writes the value that a key has now. If several steps write to a topic, nobody knows whose it is.
     pub(crate) fn repair(&self, sink: usize, scope: usize, repair: Repair) {
         self.build.borrow_mut().repairs.push((sink, scope, repair));
+    }
+
+    pub(crate) fn sink_schema_id(&self, sink: usize, place: SchemaId) {
+        self.build.borrow_mut().sinks[sink].schema_id = Some(place);
+    }
+
+    /// The types of all topics that are written, except for those that are only for the application itself.
+    pub(crate) fn schemas(&self) -> Vec<TopicSchema> {
+        let b = self.build.borrow();
+        let written = b.sinks.iter().filter(|s| !s.moves);
+        let schema = |s: &SinkDef| TopicSchema {
+            topic: s.topic.clone(),
+            value: s.value.clone(),
+            json: s.json.clone(),
+            place: s.schema_id,
+        };
+        written.map(schema).collect()
+    }
+
+    /// Registers the schemas of all topics that this application writes. That happens anyway when it starts, unless the
+    /// registry is [`lookup_only`](SchemaRegistry::lookup_only). Then CI can do it with this, before the new version is
+    /// deployed.
+    pub fn register_schemas(
+        &self,
+        registry: &SchemaRegistry,
+    ) -> impl Future<Output = Result<()>> + Send + use<> {
+        let (topics, descriptors) = (self.schemas(), self.descriptors.clone());
+        let registry = registry.clone().registering();
+        async move {
+            schemas::register(Some(&registry), &descriptors, topics)
+                .await
+                .map(drop)
+        }
     }
 
     pub(crate) fn sink_waits(&self, sink: usize) {

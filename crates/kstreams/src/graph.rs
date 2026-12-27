@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context as _;
 use bytes::BytesMut;
-use kafka_client::records::{HeadersRef, Record as RawRecord};
+use kafka_client::records::{Headers, HeadersRef, Record as RawRecord};
+use schema_registry::wire::{KEY_HEADER, VALUE_HEADER};
 use smallvec::SmallVec;
 
 use crate::calls::{Answered, Call, Calls, Origin, Work};
@@ -16,6 +17,7 @@ use crate::store::{Cache, Slot, StateStore, not_loaded};
 use crate::stream::Rest;
 use crate::tick::{Fired, Ticked};
 use crate::topology::TaskProcessor;
+use crate::value::{is_bytes, read_record};
 use crate::world::Bug;
 use crate::{Key, Result, Value};
 
@@ -47,6 +49,14 @@ impl<'a, V> Item<'a, V> {
     }
 }
 
+/// The headers without one of them, if it is there.
+fn without(headers: HeadersRef<'_>, name: &str) -> Option<Headers> {
+    headers.get(name)?;
+    let mut headers = Headers::from(headers);
+    headers.remove(name);
+    Some(headers)
+}
+
 /// What happens next with a value. It has no state of its own, so all tasks can share it.
 pub(crate) type Consumer<V> =
     Arc<dyn for<'c, 'a> Fn(&mut Cx<'c>, Item<'a, V>) -> Result<()> + Send + Sync>;
@@ -62,6 +72,7 @@ pub(crate) fn root<V: Value>(topic: Arc<str>, extract: bool, next: Consumer<V>) 
         let Some(raw) = r.value else {
             return Ok(());
         };
+        let raw = V::bare(raw);
         let value = V::read(raw).with_context(|| format!("cannot read a record of {topic}"))?;
         if !extract {
             cx.timestamp_by(|| r.timestamp);
@@ -80,7 +91,7 @@ pub(crate) fn root<V: Value>(topic: Arc<str>, extract: bool, next: Consumer<V>) 
 /// The same for a table, where a record without a value deletes the key.
 pub(crate) fn table_root<V: Value>(topic: Arc<str>, next: Consumer<Option<V>>) -> Root {
     Arc::new(move |cx, r| {
-        let value = r.value.map(V::read).transpose();
+        let value = r.value.map(read_record::<V>).transpose();
         let value = value.with_context(|| format!("cannot read a record of {topic}"))?;
         cx.timestamp_by(|| r.timestamp);
         let item = Item {
@@ -411,6 +422,12 @@ impl Cx<'_> {
             headers,
         } = item;
         let sink = self.parts.sink_at[sink];
+        // It names the schema of the value that it came with. Whoever writes bytes has to know what is in there (G-2).
+        let clean = match raw {
+            None if !headers.is_empty() && !is_bytes::<V>() => without(headers, VALUE_HEADER),
+            _ => None,
+        };
+        let headers = clean.as_ref().map_or(headers, Headers::as_ref);
         match raw {
             Some(raw) => (self.output).send(sink, timestamp, key, Some(raw), headers),
             None => (self.output).send_value(sink, timestamp, key, Some(&value), headers),
@@ -434,10 +451,16 @@ impl Cx<'_> {
         let mut buf = std::mem::take(self.scratch);
         buf.clear();
         key.write(&mut buf);
+        // It is about the key that the record had.
+        let clean = match item.headers.is_empty() {
+            true => None,
+            false => without(item.headers, KEY_HEADER),
+        };
         self.send(
             sink,
             Item {
                 key: Some(&buf),
+                headers: clean.as_ref().map_or(item.headers, Headers::as_ref),
                 ..item
             },
         );

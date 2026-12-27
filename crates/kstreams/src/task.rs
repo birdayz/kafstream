@@ -292,6 +292,7 @@ async fn run_with(
         },
         output: Output::new(sinks)
             .with_tails(&sub.tails)
+            .with_marks(&cx.marks)
             .with_early(id.partition, early.into_iter())
             .with_batch_bytes(cx.world.batch_bytes)
             .with_outbox(external_count),

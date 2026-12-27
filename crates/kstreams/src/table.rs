@@ -155,7 +155,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     where
         A: Value,
     {
-        let sink = self.topology.sink::<K>(topic.name(), &self.flow);
+        let sink = self.topology.sink::<K, A>(topic.name(), &self.flow);
         let (look, scope, out) = (self.view.look.clone(), self.flow.scopes[0], to_topic(sink));
         let repair = move |cx: &mut Cx<'_>, key: &[u8]| {
             cx.with_key(scope, Some(key), |cx| {

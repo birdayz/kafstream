@@ -75,12 +75,24 @@ views.near(clicks, Duration::from_mins(10)).join("clicked", |view, click| ..);
 `cargo run -p kstreams --example shop` shows them, without Kafka. Topics that are read together are read in the order of the times in their records. So a replay joins each order with the
 customer as it was then.
 
+## Schema registry
+
+```rust,ignore
+let registry = SchemaRegistry::new("http://localhost:8081").context("staging");
+let config = Config { schema_registry: Some(registry), ..Config::from_env()? };
+```
+
+The schemas of all topics are registered when the application starts. Each record has the ID of its schema in a header, so
+that tools such as [kaf](https://github.com/birdayz/kaf) can show it. Protobuf needs `Topology::descriptors`, and JSON
+`#[derive(schemars::JsonSchema)]`. For old consumers, `.to(topic).schema_id(SchemaId::Prefix)` writes it before the value.
+
 | Crate | What it is |
 |---|---|
 | `kafka-client` | Our own Kafka client on `kafka-protocol`: fetch, transactional producer, consumer groups |
 | `kstreams` | The library |
 | `kstreams-iceberg` | Iceberg sink: appends every change, or keeps one row per key |
 | `kstreams-cli` | The `kstreams` command, which looks into applications and their state |
+| `schema-registry` | Client for the schema registries of Confluent and Redpanda |
 | `orders` | Example application, load generator and checker |
 | `simulation` | Runs whole applications with faults in simulated time, repeatable from a seed. `dev/simulate.sh` runs many |
 | `testcontainers-redpanda` | Redpanda module for testcontainers, for tests. To be moved to `testcontainers-modules` |
