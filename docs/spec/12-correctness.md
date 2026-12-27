@@ -58,7 +58,7 @@ proof.
 | Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
 | Sending less often | A-31 | The newest value of each key is sent whenever it is due, and at most once | done |
 | Top of a table | A-33 | The right entries, once all tasks have caught up | missing |
-| Dropping repeated records | A-34 | The first one stays, others within the time go | missing |
+| Dropping repeated records | A-34 | The first one stays, others within the time go, whenever old ones are forgotten | done |
 | Alarms | T-8 to T-11 | Each rings once and in order | shelved |
 | Table joins | J-7, J-8 | The result is the function of both sides after each checkpoint, and nothing is deleted that was not there | done |
 | Iceberg | O-3 to O-8, O-11, O-12, O-17 | A common commit is as good as one for each task; the index fits to the table, whoever commits; one row per key with the newest value; changes by others are noticed | done |

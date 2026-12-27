@@ -494,8 +494,14 @@ that.
 all is also among the first `n` of its task. This does not hold for counts that are incomplete, so it is not an
 aggregation as in A-28.
 
-**A-34** (planned) `dedupe_by(store, keep, |v| id)` drops a record if one with the same key and ID was there
-within `keep`. Without it, two records in Kafka are two records.
+**A-34** (done) `dedupe_by(store, keep, |v| id)` drops a record if one with the same key and ID was there within
+`keep`. Without it, two records in Kafka are two records. The first one stays. `keep` counts from its own time,
+or from that of the task if it was further already. (A task's time is zero until it knows something about each
+of its topics, T-1.) IDs are any type that can be a key. They are forgotten 1000 at a time, as in W-10, which
+makes no difference to what passes. Proven by `Dedupe.lean::forgetting_changes_nothing`,
+`Dedupe.lean::far_apart`.
+Checked by `dedupe.rs::the_first_one_stays`, `dedupe.rs::ids_are_not_too_old_when_the_time_begins`,
+`sim.rs::output_is_correct_after_any_faults`.
 
 ## Errors
 

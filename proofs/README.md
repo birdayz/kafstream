@@ -172,6 +172,7 @@ For windows (`Windows.lean`):
 | `together`, `any_order` | Which records are in a session does not depend on their order (W-3) |
 | `bounds_are_enough` | The first and the last time of a session tell which records belong to it |
 | `in_one_result` | Each record that came in time is in the result of one session (W-16) |
+| `Dedupe.lean`: `forgetting_changes_nothing`, `far_apart` | Which records pass does not depend on when IDs are forgotten, and two with the same ID are at least `keep` apart (A-34) |
 | `Later.lean`: `nothing_stays_outdated` | With `every(..)`, the newest value is written each time that it is due, and once at most (A-31) |
 | `any_split` | An aggregation that can be split gives the same result, however it was split (A-29) |
 

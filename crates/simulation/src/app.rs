@@ -31,6 +31,9 @@ enum Step {
     Call,
 }
 
+/// How long IDs are remembered: longer than any run, so that it does not matter when the records come.
+const FOREVER: Duration = Duration::from_hours(1000);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     /// All records, as they are.
@@ -132,6 +135,7 @@ pub struct Shape {
     /// Of the topic for that, if it is another number than that of the input.
     partitions: Option<u32>,
     after: Vec<Step>,
+    dedupes: bool,
     ends: Vec<End>,
     /// How often tables are written, if not with each checkpoint.
     every: Option<u64>,
@@ -212,6 +216,7 @@ impl Shape {
             moves: random.bool(),
             partitions: random.bool().then(|| random.u32(1..6)),
             after: steps(random),
+            dedupes: random.u8(..4) == 0,
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
             every: random.bool().then(|| random.u64(1..5000)),
             external: random.u8(..8),
@@ -254,6 +259,10 @@ impl Shape {
             }
         }
         s = apply(s, &self.after, sim);
+        if self.dedupes {
+            // Many come more than once, and which of them is the first one makes no difference.
+            s = s.map(|v| v % 200).dedupe_by("seen", FOREVER, |v| *v);
+        }
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
             let (s, out, store) = (s.clone(), In::named(self.output(i)), STORES[i]);

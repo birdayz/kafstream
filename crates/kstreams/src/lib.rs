@@ -81,6 +81,7 @@ pub mod aggregate;
 mod app;
 mod assign;
 mod calls;
+mod dedupe;
 mod every;
 mod gate;
 mod graph;

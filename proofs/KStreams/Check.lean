@@ -7,6 +7,7 @@ import KStreams.TableJoin
 import KStreams.Windows
 import KStreams.Merge
 import KStreams.Later
+import KStreams.Dedupe
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted
@@ -232,5 +233,9 @@ namespace KStreams
 #guard_msgs in #print axioms Keys.different
 /-- info: 'KStreams.Aborted.exactly_the_committed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Aborted.exactly_the_committed
+/-- info: 'KStreams.Dedupe.forgetting_changes_nothing' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Dedupe.forgetting_changes_nothing
+/-- info: 'KStreams.Dedupe.far_apart' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Dedupe.far_apart
 
 end KStreams
