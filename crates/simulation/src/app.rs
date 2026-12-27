@@ -13,6 +13,7 @@ use crate::Sim;
 use crate::iceberg;
 use crate::kafka::Seen;
 use crate::sink::SimSink;
+use crate::windows::Windows;
 
 pub type In = Topic<String, u64>;
 
@@ -131,6 +132,7 @@ pub struct Shape {
     ends: Vec<End>,
     external: u8,
     pub(crate) period: Option<i64>,
+    pub(crate) windows: Option<Windows>,
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
@@ -203,6 +205,7 @@ impl Shape {
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
             external: random.u8(..8),
             period: random.bool().then(|| random.i64(200..4000)),
+            windows: random.bool().then(|| Windows::random(random)),
         }
     }
 
@@ -223,6 +226,9 @@ impl Shape {
         }
         if let Some(period) = self.period {
             crate::ticks::branch(s.clone(), period);
+        }
+        if let Some(windows) = &self.windows {
+            windows.branch(s.clone());
         }
         s = apply(s, &self.before, sim);
         if self.moves {
@@ -299,7 +305,8 @@ impl Shape {
     pub fn sources(&self) -> Vec<String> {
         let inputs = INPUTS[..self.inputs].iter().map(|t| t.to_string());
         let moved = self.moves.then(|| "app-moved-repartition".to_string());
-        inputs.chain(moved).collect()
+        let windows = self.windows.as_ref().and_then(Windows::source);
+        inputs.chain(moved).chain(windows).collect()
     }
 
     /// Compares the committed output with that of the test driver. `read` returns what is in a topic.
@@ -308,7 +315,12 @@ impl Shape {
         input: &[(usize, String, u64)],
         read: impl Fn(&str) -> Result<Vec<Seen>>,
     ) -> Result<()> {
-        let mut reference = TestDriver::new(self.topology());
+        // What is late depends on when the tasks run.
+        let shape = Shape {
+            windows: None,
+            ..self.clone()
+        };
+        let mut reference = TestDriver::new(shape.topology());
         for (topic, key, value) in input {
             reference.send(In::new(INPUTS[*topic]), key.clone(), *value);
         }

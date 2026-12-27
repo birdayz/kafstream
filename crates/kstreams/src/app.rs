@@ -617,6 +617,8 @@ pub struct Stats {
     pub(crate) sink_backlog_bytes: AtomicU64,
     pub(crate) times: Mutex<BTreeMap<TaskId, Timestamp>>,
     pub(crate) ticks: AtomicU64,
+    pub(crate) late: AtomicU64,
+    pub(crate) corrections: AtomicU64,
     /// Until the changes of a checkpoint are durable.
     pub stage: Histogram,
     /// Until the checkpoint is committed in Kafka.
@@ -629,6 +631,10 @@ pub struct Stats {
 pub struct StatsSnapshot {
     /// Successful calls to on_tick, including no-ops. Not a commit count.
     pub ticks: u64,
+    /// Records that no window has accepted, because their time was too long ago. They are dropped.
+    pub late: u64,
+    /// Records that changed a window after its result was sent by [`WindowTable::closed`](crate::WindowTable::closed).
+    pub corrections: u64,
     pub input: u64,
     pub output: u64,
     pub processing: Duration,
@@ -663,6 +669,8 @@ impl Stats {
         StatsSnapshot {
             input: self.input.load(Relaxed),
             ticks: self.ticks.load(Relaxed),
+            late: self.late.load(Relaxed),
+            corrections: self.corrections.load(Relaxed),
             output: self.output.load(Relaxed),
             processing: Duration::from_nanos(self.processing_nanos.load(Relaxed)),
             changed_keys: self.changed_keys.load(Relaxed),

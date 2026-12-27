@@ -77,9 +77,11 @@
 // So that the derives work inside of this crate too.
 extern crate self as kstreams;
 
+pub mod aggregate;
 mod app;
 mod assign;
 mod calls;
+mod gate;
 mod graph;
 mod key;
 pub mod layout;
@@ -103,8 +105,10 @@ mod time;
 mod topic;
 mod topology;
 mod value;
+mod window;
 mod world;
 
+pub use aggregate::Aggregate;
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
 pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Row, Split, Stores};
@@ -118,6 +122,9 @@ pub use stream::{Context, State, Stream, Table};
 pub use topic::{Store, Topic};
 pub use topology::{OnError, Topology};
 pub use value::{Value, ValueSchema};
+pub use window::{
+    Calendar, Hopping, Session, Tumbling, Window, WindowTable, Windowed, WindowedStream,
+};
 
 /// For keys and values that are encoded by hand.
 pub use bytes;
@@ -127,8 +134,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Shared with the command line, examples and simulation.
 pub mod runtime {
+    pub use crate::aggregate::list_of;
+    pub use crate::key::show_bounds;
     pub use crate::output::partition_for;
     pub use crate::topology::StoreInfo;
+    pub use crate::window::{COUNTERS, NOTES, sessions_of};
     pub use crate::world::{Bug, World};
     pub use kafka_client::records::Record as RawRecord;
 }

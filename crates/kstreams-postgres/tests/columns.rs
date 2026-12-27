@@ -3,7 +3,8 @@
 use chrono::{DateTime, Utc};
 use kstreams::testing::TestTask;
 use kstreams::{
-    ExactlyOnceSink, Json, Key, Result, Row, SinkRecord, SinkWriter, TaskId, Timestamp, Written,
+    ExactlyOnceSink, Json, Key, Result, Row, SinkRecord, SinkWriter, TaskId, Timestamp, Windowed,
+    Written,
 };
 use kstreams_postgres::{Postgres, PostgresSink};
 use postgres_types::ToSql;
@@ -354,6 +355,32 @@ async fn own_sql_happens_exactly_once() -> Result<()> {
     assert_eq!(
         rows(&client, "SELECT * FROM accounts ORDER BY id").await?,
         ["(a,5)", "(b,7)"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_window_is_part_of_the_key() -> Result<()> {
+    let (_pg, db, client) = start().await?;
+    client.batch_execute("SET timezone = 'UTC'").await?;
+    let sink = db
+        .table::<Windowed<String>, i64>("views")
+        .key("page")
+        .value("views");
+    let sink = sink.await?;
+    let mut to = writer(&sink, "views").await?;
+    let key = |minute: i64| {
+        let time = |minute| Timestamp::from_millis(minute * 60_000);
+        Windowed::<String>::new("/", time(minute), time(minute + 1))
+    };
+    let first = [row(key(0), Some(1), 1), row(key(1), Some(2), 60_001)];
+    assert_eq!(to.write(0, 1, &first).await?, Written::Applied);
+    let next = [row(key(1), Some(5), 60_002), row(key(0), None, 60_002)];
+    assert_eq!(to.write(1, 2, &next).await?, Written::Applied);
+    let sql = "SELECT page, window_start, window_end, views FROM views";
+    assert_eq!(
+        rows(&client, sql).await?,
+        ["(/,\"1970-01-01 00:01:00+00\",\"1970-01-01 00:02:00+00\",5)"]
     );
     Ok(())
 }

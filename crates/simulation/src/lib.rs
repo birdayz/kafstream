@@ -11,6 +11,7 @@ pub mod run;
 pub mod sim;
 mod sink;
 mod ticks;
+mod windows;
 
 pub use host::Host;
 pub use kafka::Cluster;

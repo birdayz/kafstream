@@ -24,6 +24,9 @@ pub struct Output {
     scratch: BytesMut,
     outbox: Vec<BytesMut>,
     pub(crate) records: u64,
+    /// Records that came too late for all windows, and those that came after the result of theirs was sent.
+    pub(crate) late: u64,
+    pub(crate) corrections: u64,
     /// What a record sends, until it is certain that this counts.
     held: Held,
 }
@@ -31,6 +34,8 @@ pub struct Output {
 #[derive(Default)]
 struct Held {
     on: bool,
+    /// `late` and `corrections` before.
+    counts: (u64, u64),
     records: Vec<HeldRecord>,
     buf: Vec<u8>,
 }
@@ -52,6 +57,8 @@ struct HeldRecord {
 struct Sink {
     topic: Topic,
     parts: Vec<BatchBuilder>,
+    /// Bytes at the end of each key that say nothing about its partition.
+    tail: usize,
 }
 
 /// Partition of a key, the same as in the Java client.
@@ -64,12 +71,21 @@ impl Output {
         let sink = |(topic, n)| Sink {
             topic,
             parts: (0..n).map(|_| Default::default()).collect(),
+            tail: 0,
         };
         Output {
             sinks: sinks.into_iter().map(sink).collect(),
             batch_bytes: BATCH_BYTES,
             ..Default::default()
         }
+    }
+
+    /// See `Key::TAIL`, for each sink.
+    pub(crate) fn with_tails(mut self, tails: &[usize]) -> Self {
+        for (sink, tail) in self.sinks.iter_mut().zip(tails) {
+            sink.tail = *tail;
+        }
+        self
     }
 
     pub(crate) fn with_batch_bytes(mut self, bytes: usize) -> Self {
@@ -92,9 +108,12 @@ impl Output {
                 .push(Target::Topic(sink), timestamp, key, value, headers);
             return;
         }
-        let Sink { topic, parts } = &mut self.sinks[sink];
+        let Sink { topic, parts, tail } = &mut self.sinks[sink];
         let p = match key {
-            Some(key) => partition_for(key, parts.len()),
+            Some(key) => {
+                let of = key.len().saturating_sub(*tail);
+                partition_for(&key[..of], parts.len())
+            }
             // Without a key, any partition will do.
             None => self.records as usize % parts.len(),
         };
@@ -185,10 +204,12 @@ impl Output {
     /// Keeps what is sent from here on until `release` or `discard`.
     pub(crate) fn hold(&mut self) {
         self.held.on = true;
+        self.held.counts = (self.late, self.corrections);
     }
 
     pub(crate) fn discard(&mut self) {
         self.held.on = false;
+        (self.late, self.corrections) = self.held.counts;
         self.held.records.clear();
         self.held.buf.clear();
     }
@@ -204,6 +225,7 @@ impl Output {
             }
         }
         self.held = held;
+        self.held.counts = (self.late, self.corrections);
         self.discard();
     }
 

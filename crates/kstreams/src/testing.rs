@@ -2,7 +2,8 @@
 //!
 //! See the [crate documentation](crate) for an example.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,14 +15,19 @@ use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 
+use crate::key::split_window;
 use crate::output::Output;
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
 use crate::time::{Clock, Mark, Partition, quiet};
 use crate::topology::{StoreInfo, TaskProcessor};
+use crate::window::session;
 use crate::world::World;
-use crate::{Headers, Key, Record, SinkRecord, Store, TaskId, Timestamp, Topic, Topology, Value};
+use crate::{
+    Aggregate, Headers, Key, KeySchema, Record, SinkRecord, Store, TaskId, Timestamp, Topic,
+    Topology, Value,
+};
 
 /// A task that can change its owner, to test sinks.
 pub struct TestTask {
@@ -140,6 +146,103 @@ where
     Ok(())
 }
 
+/// Checks that it does not matter how the values are split: whether an [`Aggregate`] adds all of them, or adds the
+/// first ones and the others apart and merges both. Panics with the shortest example for which it does.
+///
+/// The states have to be the same byte by byte. So use numbers that are not rounded.
+///
+/// ```should_panic
+/// use kstreams::{Aggregate, Result, testing};
+///
+/// struct Average;
+///
+/// impl Aggregate<f64> for Average {
+///     type State = f64;
+///     type Out = f64;
+///
+///     fn add(&self, mean: &mut f64, value: f64) -> Result<()> {
+///         self.merge(mean, value)
+///     }
+///
+///     /// Wrong, because it does not know how many values there were.
+///     fn merge(&self, mean: &mut f64, later: f64) -> Result<()> {
+///         *mean = (*mean + later) / 2.0;
+///         Ok(())
+///     }
+///
+///     fn result(&self, mean: &f64) -> f64 {
+///         *mean
+///     }
+/// }
+///
+/// testing::check_aggregate(&Average, &[1.0, 2.0, 4.0]);
+/// ```
+#[track_caller]
+pub fn check_aggregate<In: Clone + Debug, A: Aggregate<In>>(aggregate: &A, values: &[In]) {
+    for len in 0..=values.len() {
+        for part in values.windows(len.max(1)).map(|part| &part[..len]) {
+            let all = bytes_of(&add_all(aggregate, part));
+            for at in 0..=len {
+                let (first, later) = part.split_at(at);
+                let mut state = add_all(aggregate, first);
+                let merged = aggregate.merge(&mut state, add_all(aggregate, later));
+                merged.unwrap_or_else(|e| panic!("cannot merge {first:?} and {later:?}: {e:#}"));
+                assert!(
+                    bytes_of(&state) == all,
+                    "{first:?} merged with {later:?} is not the same as {part:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Checks that the order of the values does not matter: that of any two of them, and any three. Panics with the
+/// shortest example for which it does.
+///
+/// Records of a key have an order. But if they come from several partitions, after [`Stream::key_by`](crate::Stream),
+/// that order can be another one each time.
+#[track_caller]
+pub fn check_any_order<In: Clone + Debug, A: Aggregate<In>>(aggregate: &A, values: &[In]) {
+    let same = |a: &[&In], b: &[&In]| {
+        let state = |v: &[&In]| {
+            let v: Vec<In> = v.iter().map(|v| (*v).clone()).collect();
+            bytes_of(&add_all(aggregate, &v))
+        };
+        assert!(state(a) == state(b), "{a:?} is not the same as {b:?}");
+    };
+    for (i, a) in values.iter().enumerate() {
+        values[..i].iter().for_each(|b| same(&[b, a], &[a, b]));
+    }
+    // Every order of three comes from these.
+    for (i, c) in values.iter().enumerate() {
+        for (j, b) in values[..i].iter().enumerate() {
+            for a in &values[..j] {
+                same(&[a, b, c], &[b, a, c]);
+                same(&[a, b, c], &[a, c, b]);
+                same(&[a, b, c], &[c, b, a]);
+            }
+        }
+    }
+    let (all, back): (Vec<_>, Vec<_>) = (values.iter().collect(), values.iter().rev().collect());
+    same(&all, &back);
+}
+
+#[track_caller]
+fn add_all<In: Clone + Debug, A: Aggregate<In>>(aggregate: &A, values: &[In]) -> A::State {
+    let mut state = A::State::default();
+    for value in values {
+        let added = aggregate.add(&mut state, value.clone());
+        added.unwrap_or_else(|e| panic!("cannot add {value:?}: {e:#}"));
+    }
+    state
+}
+
+fn bytes_of(state: &impl Value) -> BytesMut {
+    let mut bytes = BytesMut::new();
+    state.write(&mut bytes);
+    bytes
+}
+
 /// Processes records one after the other, right when they are sent.
 ///
 /// All topics have a single partition. Real sinks do not run. All methods panic if something goes wrong, so
@@ -164,19 +267,38 @@ struct Sub {
     stores: Vec<StoreInfo>,
     output: Output,
     delivered: HashMap<String, Vec<Pending>>,
+    /// Ticks that have more to do.
+    unfinished: BTreeSet<usize>,
 }
 
 impl Sub {
     fn ticks(&mut self, before: i64) {
         let mut start = 0;
         while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
-            self.processor
-                .try_tick(i, 1, &mut self.output)
-                .unwrap_or_else(|e| panic!("{e:#}"))
-                .expect("everything is in memory");
+            self.tick(i);
             start = i + 1;
         }
+    }
+
+    fn tick(&mut self, i: usize) {
+        let ticked = self.processor.try_tick(i, 1, &mut self.output);
+        let ticked = ticked.unwrap_or_else(|e| panic!("{e:#}"));
+        match ticked.expect("everything is in memory").again {
+            true => self.unfinished.insert(i),
+            false => self.unfinished.remove(&i),
+        };
         self.calls();
+    }
+
+    /// Goes on with ticks that have more to do.
+    fn finish_ticks(&mut self) {
+        if !self.unfinished.is_empty() {
+            self.output.slice.time = self.clock.now;
+            for i in self.unfinished.clone() {
+                self.tick(i);
+            }
+            self.ticks(self.clock.now);
+        }
     }
 
     /// Runs the functions of `map_async`. Elsewhere, because a test may be async itself.
@@ -239,6 +361,7 @@ impl TestDriver {
         let subs = subs.into_iter().map(|s| {
             let processor = (s.processor)(0);
             let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
+                .with_tails(&s.tails)
                 .with_outbox(processor.external_sinks().len());
             Sub {
                 processor,
@@ -253,6 +376,7 @@ impl TestDriver {
                 stores: s.stores,
                 output,
                 delivered: HashMap::new(),
+                unfinished: BTreeSet::new(),
             }
         });
         TestDriver {
@@ -267,6 +391,15 @@ impl TestDriver {
     /// Same as [`Config::idle_after`](crate::Config::idle_after).
     pub fn idle_after(mut self, idle: Option<Duration>) -> Self {
         self.idle_after = idle;
+        self
+    }
+
+    /// How many windows are closed between two records. This must not make a difference.
+    #[doc(hidden)]
+    pub fn round(mut self, windows: usize) -> Self {
+        self.subs
+            .iter_mut()
+            .for_each(|s| s.processor.set_round(windows, None));
         self
     }
 
@@ -372,7 +505,7 @@ impl TestDriver {
         items
     }
 
-    /// The state of a key.
+    /// The state of a key. For windows, that is a [`Windowed`](crate::Windowed) key.
     #[track_caller]
     pub fn state<K: Key, V: Value + Clone>(
         &mut self,
@@ -380,15 +513,29 @@ impl TestDriver {
         key: impl Into<K>,
     ) -> Option<V> {
         let store = store.name();
-        let mut bytes = BytesMut::new();
-        key.into().write(&mut bytes);
+        let (mut bytes, mut part) = (BytesMut::new(), BytesMut::new());
+        let key = key.into();
+        key.write(&mut bytes);
+        key.write_part(&mut part);
+        let schema = K::schema();
         for sub in &mut self.subs {
             let Some(i) = sub.stores.iter().position(|s| s.name == store) else {
                 continue;
             };
             let info = &sub.stores[i];
-            assert_eq!(info.key, K::schema(), "{store:?} has other keys");
             let any = sub.processor.stores().swap_remove(i) as &mut dyn std::any::Any;
+            if let KeySchema::Windowed(of) = &schema {
+                if info.key == **of {
+                    let (key, window) = split_window(&bytes).expect("written right here");
+                    let found = session::<V>(any, key, window);
+                    return found
+                        .unwrap_or_else(|| panic!("the values of {store:?} are {}", info.value));
+                }
+                assert_eq!(info.key, KeySchema::Struct(vec![schema]), "{store:?}");
+                bytes = part;
+            } else {
+                assert_eq!(info.key, schema, "{store:?} has other keys");
+            }
             let Some(store) = any.downcast_mut::<Cache<V>>() else {
                 panic!("the values of {store:?} are of type {}", info.value);
             };
@@ -432,6 +579,8 @@ impl TestDriver {
                         prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
                     done.unwrap_or_else(|e| panic!("{e:#}"));
                     sub.calls();
+                    sub.clock.finish(source, sub.output.slice);
+                    sub.finish_ticks();
                 }
                 sub.clock.finish(source, sub.output.slice);
                 sub.sources[source].1 = records.len();
@@ -445,9 +594,13 @@ impl TestDriver {
                 }
                 sub.output.slice.time = sub.clock.now;
                 sub.ticks(before);
+                while !sub.unfinished.is_empty() {
+                    sub.finish_ticks();
+                }
                 for sink in &sub.sinks {
-                    let t = written.entry(sink.as_str()).or_insert(sub.clock.now);
-                    *t = (*t).min(sub.clock.now);
+                    let time = sub.processor.sent_time(sub.clock.now);
+                    let t = written.entry(sink.as_str()).or_insert(time);
+                    *t = (*t).min(time);
                 }
                 let done = sub.processor.before_checkpoint(&mut sub.output);
                 done.unwrap_or_else(|e| panic!("{e:#}"));

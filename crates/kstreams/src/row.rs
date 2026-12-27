@@ -5,7 +5,7 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use bytes::Bytes;
 use serde::Serialize;
 
@@ -137,22 +137,22 @@ where
     }
 }
 
-/// The names of the columns of a `key` or `value`. The one of a single value is `given` or `what`.
+/// The names of the columns of a `key` or `value`. One without a name gets `given`, or else `what`: that is a single
+/// value, or the key of a [`Windowed`](crate::Windowed) one.
 pub fn names<'a>(
     columns: impl IntoIterator<Item = Option<&'a str>>,
     given: Option<&str>,
     what: &str,
 ) -> Result<Vec<String>> {
     let columns: Vec<_> = columns.into_iter().collect();
-    if columns == [None] {
-        return Ok(vec![given.unwrap_or(what).to_string()]);
-    }
+    let unnamed = columns.iter().filter(|c| c.is_none()).count();
     ensure!(
-        given.is_none(),
+        given.is_none() || unnamed == 1,
         "the {what} is a struct, and its fields are the names of the columns"
     );
-    let names: Option<_> = columns.iter().map(|c| c.map(str::to_string)).collect();
-    names.with_context(|| format!("a column of the {what} has no name"))
+    ensure!(unnamed <= 1, "a column of the {what} has no name");
+    let name = |c: &Option<&str>| c.unwrap_or(given.unwrap_or(what)).to_string();
+    Ok(columns.iter().map(name).collect())
 }
 
 /// For the code that `#[derive(Row)]` generates.
@@ -316,6 +316,19 @@ mod tests {
         assert_eq!(names, expected);
         let expected = "[ \"a\" [ 1 2 ] \"b\" [ 3 4 ] ]";
         assert_eq!(cells.join(" "), expected);
+    }
+
+    #[test]
+    fn one_column_can_get_its_name_later() {
+        let ok = |columns: &[_], given| names(columns.iter().copied(), given, "key").unwrap();
+        assert_eq!(ok(&[None], None), ["key"]);
+        assert_eq!(
+            ok(&[None, Some("window_start")], Some("page")),
+            ["page", "window_start"]
+        );
+        assert_eq!(ok(&[Some("a"), Some("b")], None), ["a", "b"]);
+        assert!(names([Some("a")], Some("page"), "key").is_err());
+        assert!(names([None, None], None, "key").is_err());
     }
 
     #[test]

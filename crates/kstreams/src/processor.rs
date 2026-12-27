@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 
 use crate::graph::{Cx, StoreKind};
 use crate::store::{Cache, KeyRange};
+use crate::stream::Flow;
 use crate::topology::{StoreInfo, Topology};
 use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 
@@ -232,7 +233,11 @@ impl<K: Key, V: Value> Map<K, V> {
             Bound::Excluded(key) => Some(bytes(key)),
             Bound::Unbounded => end_of(&self.prefix),
         };
-        let entries = self.cache.read_range(KeyRange { from, to })?;
+        let entries = self.cache.read_range(KeyRange {
+            from,
+            to,
+            limit: None,
+        })?;
         let read = |(key, value): (&[u8], _)| {
             let mut key = &key[self.prefix.len()..];
             Ok((K::read_part(&mut key)?, value))
@@ -261,7 +266,7 @@ impl<K: Key, V: Value> Map<K, V> {
 }
 
 /// The first key that does not start with this, if there is one.
-fn end_of(prefix: &[u8]) -> Option<Bytes> {
+pub(crate) fn end_of(prefix: &[u8]) -> Option<Bytes> {
     let last = prefix.iter().rposition(|b| *b != 0xff)?;
     let mut end = prefix[..=last].to_vec();
     end[last] += 1;
@@ -271,7 +276,7 @@ fn end_of(prefix: &[u8]) -> Option<Bytes> {
 /// Collects the stores of a processor.
 pub struct Declare<'a> {
     topology: &'a Topology,
-    sources: &'a [usize],
+    flow: &'a Flow,
     at: &'static Location<'static>,
     /// Instead of that of the struct.
     name: Option<&'a str>,
@@ -292,13 +297,13 @@ pub struct Options {
 impl<'a> Declare<'a> {
     pub(crate) fn stores<K: Key, S: Stores>(
         topology: &'a Topology,
-        sources: &'a [usize],
+        flow: &'a Flow,
         name: Option<&'a str>,
         at: &'static Location<'static>,
     ) -> Vec<usize> {
         let mut declare = Declare {
             topology,
-            sources,
+            flow,
             at,
             name,
             prefix: String::new(),
@@ -321,9 +326,7 @@ impl<'a> Declare<'a> {
             may_be_renamed: !options.new,
             ..StoreInfo::new(name, key, V::schema())
         };
-        let store = self
-            .topology
-            .add_store::<V>(info, kind, self.sources, self.at);
+        let store = self.topology.add_store::<V>(info, kind, self.flow, self.at);
         self.stores.push(store);
     }
 }

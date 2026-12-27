@@ -28,7 +28,7 @@ pub struct World {
     pub(crate) clock: Arc<dyn SystemClock>,
     /// The last seed that was handed out, if this is a simulation.
     seeds: Option<Arc<AtomicU64>>,
-    bug: Option<Bug>,
+    pub(crate) bug: Option<Bug>,
     #[cfg(feature = "simulation")]
     pub(crate) observe_time: Option<Observer>,
     /// Quiet topics do not get past it, so that an application with ticks comes to rest.
@@ -41,6 +41,8 @@ pub struct World {
     /// See `Output`.
     pub(crate) batch_bytes: usize,
     pub(crate) sink_backlog_bytes: usize,
+    /// How many windows are closed at once.
+    pub(crate) round: usize,
 }
 
 /// Bugs that the simulation has to find (V-20).
@@ -68,6 +70,12 @@ pub enum Bug {
     ForgetIdleTick,
     /// A checkpoint covers records whose calls are still open.
     OpenCalls,
+    /// A late record changes the result of a window that has not been sent yet, although it is due.
+    CloseLate,
+    /// Steps behind `closed` have the time of the task.
+    IgnoreGates,
+    /// A window is deleted before its last change was written to the topic of the table.
+    DeleteEarly,
 }
 
 impl World {
@@ -86,6 +94,7 @@ impl World {
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
             sink_backlog_bytes: 32 << 20,
+            round: 1000,
         }
     }
 
@@ -105,6 +114,7 @@ impl World {
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
             sink_backlog_bytes: 32 << 20,
+            round: 1000,
         }
     }
 
@@ -147,6 +157,13 @@ impl World {
     #[cfg(feature = "simulation")]
     pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
         self.batch_bytes = bytes;
+        self
+    }
+
+    /// Closes windows in small steps.
+    #[cfg(feature = "simulation")]
+    pub fn with_round(mut self, windows: usize) -> Self {
+        self.round = windows.max(1);
         self
     }
 

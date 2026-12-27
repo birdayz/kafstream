@@ -21,6 +21,7 @@ use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use parking_lot::Mutex;
+use slatedb::IterationOrder;
 use slatedb::config::{CompactorOptions, DbReaderOptions, ScanOptions, Settings};
 use slatedb::db_cache::DbCache;
 use slatedb::object_store::ObjectStore;
@@ -427,8 +428,9 @@ impl TaskDb {
         parallel: usize,
     ) -> Result<u64> {
         let mut count = 0;
-        for range in store.want_missing() {
-            let KeyRange { from, to } = &range;
+        for mut range in store.want_missing() {
+            let KeyRange { from, to, limit } = &range;
+            let mut left = limit.unwrap_or(usize::MAX);
             let from = Bound::Included(store_key(id, from));
             let to = match to {
                 Some(to) => Bound::Excluded(store_key(id, to)),
@@ -439,6 +441,12 @@ impl TaskDb {
             while let Some(kv) = entries.next().await? {
                 store.loaded_entry(&kv.key[1..], &kv.value)?;
                 count += 1;
+                left -= 1;
+                if left == 0 {
+                    // Up to here, and not further.
+                    range.to = Some([&kv.key[1..], &[0]].concat().into());
+                    break;
+                }
             }
             store.loaded_range(range);
         }
@@ -446,12 +454,13 @@ impl TaskDb {
     }
 
     /// Reads a whole store in large pieces, which is much faster than one key at a time.
-    pub async fn scan(&self, store: u8) -> Result<DbIterator> {
-        self.scan_prefix(&[store]).await
+    pub async fn scan(&self, store: u8, order: IterationOrder) -> Result<DbIterator> {
+        self.scan_prefix(&[store], order).await
     }
 
-    async fn scan_prefix(&self, prefix: &[u8]) -> Result<DbIterator> {
+    async fn scan_prefix(&self, prefix: &[u8], order: IterationOrder) -> Result<DbIterator> {
         let options = ScanOptions {
+            order,
             read_ahead_bytes: 4 << 20,
             max_fetch_tasks: 4,
             cache_blocks: false,
@@ -503,7 +512,10 @@ impl SinkStorage {
     /// All entries with keys that start like this, in their order.
     pub async fn scan(&self, start: &[u8]) -> Result<SinkEntries> {
         Ok(SinkEntries {
-            entries: self.db.scan_prefix(&self.key(start)).await?,
+            entries: self
+                .db
+                .scan_prefix(&self.key(start), IterationOrder::Ascending)
+                .await?,
             prefix: self.prefix.len(),
         })
     }

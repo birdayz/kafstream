@@ -79,16 +79,30 @@ fn a_checkpoint_with_open_calls_is_found() {
 }
 
 #[test]
+fn a_late_record_in_a_result_is_found() {
+    is_found(Bug::CloseLate, 200);
+}
+
+#[test]
+fn deleting_a_window_too_early_is_found() {
+    is_found(Bug::DeleteEarly, 200);
+}
+
+#[test]
+fn forgetting_the_time_of_a_gate_is_found() {
+    is_found(Bug::IgnoreGates, 200);
+}
+
+#[test]
 fn a_forgotten_idle_tick_is_found() {
     let options = Options {
         bug: Some(Bug::ForgetIdleTick),
         ..Default::default()
     };
     let (seed, e) = find_failure(0..500, &options).expect("must miss a tick");
-    assert!(
-        format!("{e:#}").contains("wrong ticks"),
-        "seed {seed}: {e:#}"
-    );
+    let e = format!("{e:#}");
+    let missing = e.contains("wrong ticks") || e.contains("is not closed");
+    assert!(missing, "seed {seed}: {e}");
 }
 
 #[test]

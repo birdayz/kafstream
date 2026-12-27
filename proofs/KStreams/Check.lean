@@ -3,6 +3,7 @@ import KStreams.Time
 import KStreams.TaskTime
 import KStreams.Ticks
 import KStreams.Join
+import KStreams.Windows
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
@@ -171,5 +172,27 @@ namespace KStreams
 #guard_msgs in #print axioms Outbox.sends_what_is_committed
 /-- info: 'KStreams.Outbox.unchecked_sends_what_has_failed' does not depend on any axioms -/
 #guard_msgs in #print axioms Outbox.unchecked_sends_what_has_failed
+/-- info: 'KStreams.Windows.closed_once' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.closed_once
+/-- info: 'KStreams.Windows.table_is_complete' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.table_is_complete
+/-- info: 'KStreams.Windows.not_deleted_early' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Windows.not_deleted_early
+/-- info: 'KStreams.Windows.rounds_do_not_matter' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.rounds_do_not_matter
+/-- info: 'KStreams.Windows.careless_depends_on_rounds' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Windows.careless_depends_on_rounds
+/-- info: 'KStreams.Windows.Gate.results_are_never_late' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.Gate.results_are_never_late
+/-- info: 'KStreams.Windows.Session.together' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.Session.together
+/-- info: 'KStreams.Windows.Session.any_order' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.Session.any_order
+/-- info: 'KStreams.Windows.Session.bounds_are_enough' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.Session.bounds_are_enough
+/-- info: 'KStreams.Windows.Session.in_one_result' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Windows.Session.in_one_result
+/-- info: 'KStreams.Windows.any_split' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Windows.any_split
 
 end KStreams

@@ -72,11 +72,11 @@ impl<'t, K: Key, V: 'static> Splitter<'t, K, V> {
     }
 
     pub fn output<W: 'static>(&self, name: &str) -> (Stream<'t, K, W>, Port<W>) {
-        let (topology, roots) = self.stream.parts();
+        let (topology, flow) = self.stream.parts();
         let tee = topology.tee_without_clone();
         let end = End::new(topology, self.at, Some(format!("the output `{name}`")));
         let port = Port(tee.clone());
-        let stream = Stream::with_end(topology, roots, Some(end), move |next| tee.add(next));
+        let stream = Stream::with_end(topology, flow, Some(end), move |next| tee.add(next));
         (stream, port)
     }
 

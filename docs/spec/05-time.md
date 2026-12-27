@@ -17,12 +17,12 @@ has seen. That has three well-known problems, which T-2 to T-5 avoid:
 time of its source partitions. Each partition also starts at zero. Neither time goes back. A crash undoes only
 what was not committed. The statistics show each task's committed time.
 
-Each input offset has metadata `t1:checkpoint:task_time:partition_time sub-topology`. Take all of them together
-when the checkpoint **starts**, not when it finishes (C-4). After takeover (C-6), restore the greatest
-checkpoint number and task time, and each partition's own time with its own offset. Read the old `checkpoint
-sub-topology` with both times zero. Reject a wrong name or unknown format. Old binaries cannot read the new
-format: stop them before upgrading. If one says that the offset “was not committed by kstreams” after the
-upgrade, check the binary version first.
+Each input offset has metadata `t1:checkpoint:task_time:partition_time sub-topology`, with `:sent_time` before
+the space if that is lower than the task time (W-15). Take all of them together when the checkpoint **starts**,
+not when it finishes (C-4). After takeover (C-6), restore the greatest checkpoint number and task time, and each
+partition's own time with its own offset. Read the old `checkpoint sub-topology` with both times zero. Reject a
+wrong name or unknown format. Old binaries cannot read the new format: stop them before upgrading. If one says
+that the offset “was not committed by kstreams” after the upgrade, check the binary version first.
 
 A new source (S-15) starts at its first available offset and time zero. Like an empty partition, it holds up
 further progress until its time catches up. Its backlog can already be late. The guarantees below are for
@@ -48,9 +48,10 @@ answer or any later clock reading is unsafe.
 Checked by `sim.rs::advancing_by_the_own_clock_is_found`,
 `time.rs::the_slowest_partition_counts_even_when_empty`.
 
-**T-4** (done) For a topic written by the application, use **only** the lowest committed time of all its writing
-tasks, even those on other instances. A missing commit counts as zero. Neither a fast writer's records nor
-silence can move it on. The set of writers must stay the same, with no outside writers.
+**T-4** (done) For a topic written by the application, use **only** the lowest committed sent time (W-15,
+normally the task time) of all its writing tasks, even those on other instances. A missing commit counts as
+zero. Neither a fast writer's records nor silence can move it on. The set of writers must stay the same, with no
+outside writers.
 
 Time is always on, even for applications that do not use it. One poller per instance runs every checkpoint
 interval (default once per second), without overlapping rounds:
@@ -77,13 +78,13 @@ Checked by `time.rs::a_chain_waits_for_every_writer_even_with_idle_time_disabled
 **T-5** (done) A normal checkpoint saves time too. State changes or output from a window or tick count as
 progress just like a record: take a normal checkpoint with a new number.
 
-If nothing but time has changed, commit only if task time has advanced. Even a partition that has never had a
-record commits its first position with its time. Otherwise the tasks after it could wait forever. Check every
-`idle_after`, but no faster than the checkpoint interval. For `None`, check every checkpoint interval for
-progress from T-4. Use the same producer and one commit at a time. Commit just the input offsets and metadata,
-**without increasing the checkpoint number**. Otherwise recovery would look for a missing redo record. No object
-write, no output and therefore no markers for the next task. Markers alone never trigger a commit. At the
-defaults, 32 quiet tasks cost at most 32 such transactions per 30 s.
+If nothing but time has changed, commit only if task time or sent time has advanced. Even a partition that has
+never had a record commits its first position with its time. Otherwise the tasks after it could wait forever.
+Check every `idle_after`, but no faster than the checkpoint interval. For `None`, check every checkpoint
+interval for progress from T-4. Use the same producer and one commit at a time. Commit just the input offsets
+and metadata, **without increasing the checkpoint number**. Otherwise recovery would look for a missing redo
+record. No object write, no output and therefore no markers for the next task. Markers alone never trigger a
+commit. At the defaults, 32 quiet tasks cost at most 32 such transactions per 30 s.
 Checked by `sim.rs::an_empty_partition_commits_its_first_position_and_releases_all_readers`,
 `sim.rs::output_is_correct_after_any_faults`.
 

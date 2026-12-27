@@ -1,6 +1,6 @@
 //! Runs one task: reads its partitions, processes, and takes checkpoints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
@@ -11,6 +11,7 @@ use kafka_client::client::{CommittedOffset, EARLIEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
+use slatedb::IterationOrder;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -20,6 +21,7 @@ use crate::calls::Limits;
 use crate::output::Output;
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
+use crate::tick::Ticked;
 use crate::time::{Clock, Partition, metadata, parse};
 use crate::topology::{SubTopology, TaskProcessor};
 use crate::world::Bug;
@@ -65,6 +67,8 @@ struct Task {
     sources: Vec<Source>,
     clock: Clock,
     committed_time: i64,
+    /// What readers of the output may use as the time of this task, in the last commit that was started.
+    sent_time: i64,
     last_commit: Instant,
     output: Output,
     writer: Option<Writer>,
@@ -92,6 +96,8 @@ struct Task {
     slice: usize,
     /// About functions that block the thread. Once is enough.
     warned: bool,
+    /// Ticks that have more to do.
+    unfinished: BTreeSet<usize>,
     stop: watch::Receiver<bool>,
 }
 
@@ -181,12 +187,19 @@ async fn run_with(
         });
     }
     let mut processor = (sub.processor)(id.partition);
+    processor.set_round(cx.world.round, cx.world.bug);
     let store_ids = stores.ids;
     let mut complete = true;
-    for (store, id) in processor.stores().into_iter().zip(&store_ids) {
+    let infos = store_ids.iter().zip(&sub.stores);
+    for (store, (id, info)) in processor.stores().into_iter().zip(infos) {
         store.set_capacity(cx.config.cached_entries);
         if epoch > 0 {
-            let mut entries = db.scan(*id).await?;
+            // Of windows, the newest ones will be needed (W-12).
+            let order = match info.key.by_time() {
+                true => IterationOrder::Descending,
+                false => IterationOrder::Ascending,
+            };
+            let mut entries = db.scan(*id, order).await?;
             let mut left = cx.config.preloaded_entries;
             while let Some(kv) = entries.next().await? {
                 if left == 0 || !store.preload(&kv.key[1..], &kv.value)? {
@@ -235,12 +248,15 @@ async fn run_with(
     let mut task = Task {
         clock,
         committed_time: saved_time.time,
+        sent_time: saved_time.sent,
         last_commit: Instant::now(),
         output: Output::new(sinks)
+            .with_tails(&sub.tails)
             .with_batch_bytes(cx.world.batch_bytes)
             .with_outbox(external_count),
         writer,
         db,
+        unfinished: BTreeSet::new(),
         processor,
         store_ids,
         sources,
@@ -284,6 +300,11 @@ impl Task {
         let offset = interval.mul_f64((self.id.partition as f64 * 0.618).fract());
         let mut timer = tokio::time::interval_at(Instant::now() + offset, interval);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // What was left undone, before anything new.
+        if self.processor.has_ticks() {
+            self.output.slice.time = self.clock.now;
+            self.ticks(self.clock.now).await?;
+        }
         loop {
             let backlog = self.writer.as_ref().map(|w| w.backlog.clone());
             let sink_room_now = backlog.as_ref().is_none_or(|b| {
@@ -306,7 +327,10 @@ impl Task {
                     } else if self.unpublished {
                         self.db.publish(self.epoch).await?;
                         self.unpublished = false;
-                    } else if self.clock.now > self.committed_time && self.last_commit.elapsed() >= idle {
+                    } else if self.last_commit.elapsed() >= idle
+                        && (self.clock.now > self.committed_time
+                            || self.processor.sent_time(self.clock.now) > self.sent_time)
+                    {
                         self.commit_time()?;
                     }
                 }
@@ -320,6 +344,10 @@ impl Task {
                 }
                 (source, fetched) = next(&mut self.rest, &mut self.sources), if room => {
                     self.process(source, fetched?).await?;
+                }
+                // There are no records right now.
+                () = tokio::task::yield_now(), if room && !self.unfinished.is_empty() => {
+                    self.finish_ticks().await?;
                 }
             }
             if let Some(producer) = &mut self.producer {
@@ -444,6 +472,7 @@ impl Task {
         let before = self.clock.now;
         self.clock.reached(source, self.sources[source].position);
         waited += self.idle_advance(before).await?;
+        waited += self.finish_ticks().await?;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
             Some(c) => slice_with_calls(self.slice, count, started.elapsed(), c.parallel()),
@@ -453,6 +482,7 @@ impl Task {
         // would keep each other busy forever.
         self.progressed |= count > 0;
         self.cx.stats.processed(count as u64, started.elapsed());
+        self.count_late();
         if self.rest.is_some() {
             // Others want to run too.
             tokio::task::yield_now().await;
@@ -489,24 +519,57 @@ impl Task {
             self.limit_calls();
         }
         while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
-            let partitions = self.cx.partitions[&self.sources[0].topic];
-            // A tick can introduce a non-prefetched key even when there are no maps.
-            for s in self.processor.stores() {
-                s.set_complete(self.complete);
-            }
-            loop {
-                if let Some(changed) = self.processor.try_tick(i, partitions, &mut self.output)? {
-                    self.progressed |= changed;
-                    self.cx.stats.ticks.fetch_add(1, Relaxed);
-                    break;
-                }
-                let at = Instant::now();
-                load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
-                waited += at.elapsed();
-            }
+            waited += self.tick(i).await?;
+            // The steps behind it have to see everything before their own time goes on.
+            waited += self.calls().await?;
             start = i + 1;
         }
-        waited += self.calls().await?;
+        Ok(waited)
+    }
+
+    /// Runs a tick once. If there is more to do, it is remembered.
+    async fn tick(&mut self, i: usize) -> Result<Duration> {
+        let partitions = self.cx.partitions[&self.sources[0].topic];
+        // A tick can introduce a non-prefetched key even when there are no maps.
+        for s in self.processor.stores() {
+            s.set_complete(self.complete);
+        }
+        let mut waited = Duration::ZERO;
+        loop {
+            let ticked = self.processor.try_tick(i, partitions, &mut self.output)?;
+            if let Some(Ticked {
+                changed,
+                again,
+                counts,
+            }) = ticked
+            {
+                self.progressed |= changed;
+                match again {
+                    true => self.unfinished.insert(i),
+                    false => self.unfinished.remove(&i),
+                };
+                self.cx.stats.ticks.fetch_add(counts.into(), Relaxed);
+                return Ok(waited);
+            }
+            let at = Instant::now();
+            load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+            waited += at.elapsed();
+        }
+    }
+
+    /// Goes on with ticks that have more to do. One round only, because records do not have to wait for all of it.
+    async fn finish_ticks(&mut self) -> Result<Duration> {
+        let mut waited = Duration::ZERO;
+        if !self.unfinished.is_empty() {
+            self.output.slice.time = self.clock.now;
+            self.limit_calls();
+            for i in self.unfinished.clone() {
+                waited += self.tick(i).await?;
+                waited += self.calls().await?;
+            }
+            // Now the time can go on for those behind them.
+            waited += self.ticks(self.clock.now).await?;
+        }
         Ok(waited)
     }
 
@@ -599,6 +662,16 @@ impl Task {
         Ok(waited)
     }
 
+    fn count_late(&mut self) {
+        let late = std::mem::take(&mut self.output.late);
+        let corrections = std::mem::take(&mut self.output.corrections);
+        if late + corrections > 0 {
+            self.cx.stats.late.fetch_add(late, Relaxed);
+            let all = &self.cx.stats.corrections;
+            all.fetch_add(corrections, Relaxed);
+        }
+    }
+
     fn observe(&self) {
         #[cfg(feature = "simulation")]
         if let Some(observe) = &self.cx.world.observe_time {
@@ -622,6 +695,8 @@ impl Task {
             );
         }
         let time = self.clock.now;
+        let sent = self.processor.sent_time(time).max(0);
+        self.sent_time = sent;
         let positions = self
             .sources
             .iter()
@@ -630,7 +705,7 @@ impl Task {
                 (
                     s.topic.clone(),
                     s.position,
-                    metadata(self.epoch, &self.id.sub, time, at.time),
+                    metadata(self.epoch, &self.id.sub, time, at.time, sent),
                 )
             })
             .collect();
@@ -868,6 +943,7 @@ impl Offsets {
 struct Checkpoint {
     epoch: u64,
     time: i64,
+    sent: i64,
     sources: BTreeMap<String, i64>,
 }
 
@@ -878,10 +954,11 @@ fn last_checkpoint(
 ) -> Result<Checkpoint> {
     let mut last = Checkpoint::default();
     for ((topic, p), c) in committed {
-        let (epoch, time, source) = parse(sub, topic, *p, &c.metadata)?;
-        last.epoch = last.epoch.max(epoch);
-        last.time = last.time.max(time);
-        last.sources.insert(topic.clone(), source);
+        let saved = parse(sub, topic, *p, &c.metadata)?;
+        last.epoch = last.epoch.max(saved.epoch);
+        last.time = last.time.max(saved.time);
+        last.sent = last.sent.max(saved.sent);
+        last.sources.insert(topic.clone(), saved.source);
     }
     Ok(last)
 }
@@ -977,8 +1054,14 @@ mod tests {
         for _ in 0..20 {
             assert_eq!(last_checkpoint("in", &offsets(&old)).unwrap().epoch, 19);
         }
-        assert_eq!(parse("in", "in", 0, "19 in").unwrap(), (19, 0, 0));
-        assert_eq!(metadata(19, "in", 4, 7), "t1:19:4:7 in");
+        let read = |metadata: &str| {
+            let saved = parse("in", "in", 0, metadata).unwrap();
+            (saved.epoch, saved.time, saved.source, saved.sent)
+        };
+        assert_eq!(read("19 in"), (19, 0, 0, 0));
+        assert_eq!(metadata(19, "in", 4, 7, 4), "t1:19:4:7 in");
+        assert_eq!(read("t1:19:4:7 in"), (19, 4, 7, 4));
+        assert_eq!(read(&metadata(19, "in", 4, 7, 3)), (19, 4, 7, 3));
     }
 
     #[test]
@@ -989,7 +1072,14 @@ mod tests {
         assert_eq!(c.sources["a"], 120);
         assert_eq!(c.sources["b"], 60);
         assert_eq!(c.sources["c"], 0);
-        for wrong in ["t1:1:0:-1 a", "t1:4:3 a", "t2:1:2:3 a", "t1:0:1:1 b"] {
+        for wrong in [
+            "t1:1:0:-1 a",
+            "t1:4:3 a",
+            "t1:4:3:3:4 a",
+            "t1:4:3:3:3:3 a",
+            "t2:1:2:3 a",
+            "t1:0:1:1 b",
+        ] {
             assert!(last_checkpoint("a", &offsets(&[("a", wrong)])).is_err());
         }
     }

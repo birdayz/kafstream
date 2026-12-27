@@ -134,6 +134,20 @@ For rules of the specification that are not built yet:
 | `TaskTime.lean`: `quiet_offer`, `quiet_chain` | After the last record, a lower bound from outside can pass through any number of layers |
 | `Join.lean`: `complete` | A join of streams loses no pair by forgetting old records (J-10) |
 
+For windows (`Windows.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `closed_once` | A window has one result at most, with exactly the records that came in time (W-7) |
+| `table_is_complete` | The table has every record that was not too late, also after the window is deleted (W-5, W-9) |
+| `not_deleted_early` | The state of a window stays as long as it accepts records |
+| `rounds_do_not_matter` | It makes no difference in how many steps windows are closed and deleted, and what comes in between (W-10) |
+| `results_are_never_late` | Steps behind `closed` never see a time after that of a result that is still to come (W-15) |
+| `together`, `any_order` | Which records are in a session does not depend on their order (W-3) |
+| `bounds_are_enough` | The first and the last time of a session tell which records belong to it |
+| `in_one_result` | Each record that came in time is in the result of one session (W-16) |
+| `any_split` | An aggregation that can be split gives the same result, however it was split (A-29) |
+
 For a topology (`Network.lean`):
 
 | Theorem | Meaning |

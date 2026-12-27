@@ -422,7 +422,7 @@ field of a struct is forgotten.
 
 ## Own aggregations
 
-**A-28** (planned) An aggregation that is used more than once, or has settings of its own, is a type:
+**A-28** (done) An aggregation that is used more than once, or has settings of its own, is a type:
 
 ```rust
 trait Aggregate<In> {
@@ -430,33 +430,40 @@ trait Aggregate<In> {
     type State: Value + Default;
     /// What comes out.
     type Out;
-    fn add(&self, state: &mut Self::State, input: In);
+    fn add(&self, state: &mut Self::State, input: In) -> Result<()>;
     /// Joins the state with that of later records.
-    fn merge(&self, state: &mut Self::State, later: Self::State);
+    fn merge(&self, state: &mut Self::State, later: Self::State) -> Result<()>;
     fn result(&self, state: &Self::State) -> Self::Out;
 }
 ```
 
 `aggregate_with(store, aggregation)` uses it. State and result are different types, so an average keeps sum and
 count, and sends a number. `Out` can be anything, and has to be a `Value` only if it goes to a topic. All types
-are the user's, with whatever bytes their `Value` writes.
+are the user's, with whatever bytes their `Value` writes. An error is one of the record (A-20). If it is the
+first record of a key, the key gets no state. Otherwise the state stays as `add` left it.
+Checked by `aggregates.rs::the_result_can_be_something_else_than_the_state`.
 
 *Why closures stay:* they are enough most of the time, and work for logic that cannot be merged. `merge` is what
 the engine needs for sessions (W-3), for changes without the old value (S-19) and for A-32. *Why the state does
 not implement the trait itself:* then `TopK { k: 10 }` had no place for its settings, and two aggregations could
 not share a state.
 
-**A-29** (planned) How the records are split must not matter: adding all of them gives the same state as adding
+**A-29** (done) How the records are split must not matter: adding all of them gives the same state as adding
 some, adding the others to an empty state, and merging both. `testing::check_aggregate(aggregation, inputs)`
 tries all splits, and shows the shortest one that gives something else. If the order of records from different
-partitions must not matter either, `check_any_order` tries that as well.
+partitions must not matter either, `check_any_order` tries that of any two and any three of them. Both compare
+the encoded state, so use numbers that are not rounded. Proven by `Windows.lean::any_split`.
+Checked by `aggregates.rs::a_wrong_merge_is_shown_with_the_shortest_example`,
+`aggregates.rs::an_order_that_matters_is_shown`.
 
 *Why it needs a test:* the compiler cannot see it, and a wrong `merge` gives numbers that are slightly wrong,
 only sometimes. Averaging two averages is the usual mistake.
 
-**A-30** (planned) `count()`, `sum(f)`, `avg(f)`, `min(f)`, `max(f)` and `largest(n, f)` are ready-made. They
-use the same trait and nothing else, so the types of users can do all that these can. A sum that overflows is an
+**A-30** (done) `count()`, `sum(f)`, `avg(f)`, `min(f)`, `max(f)` and `largest(n, f)` are ready-made. They use
+the same trait and nothing else, so the types of users can do all that these can. A sum that overflows is an
 error of the record (A-20).
+Checked by `aggregates.rs::the_ready_made_ones_can_be_split_and_have_no_order`,
+`aggregates.rs::a_sum_that_is_too_large_is_an_error_of_the_record`.
 
 **A-31** (planned) `to(..).every(duration)` sends the newest value of each changed key at most that often, while
 the state is still saved with every checkpoint. Which keys have not been sent yet is part of the checkpoint.

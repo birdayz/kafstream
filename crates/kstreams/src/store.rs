@@ -68,6 +68,8 @@ pub struct Cache<V> {
 pub struct KeyRange {
     pub from: Bytes,
     pub to: Option<Bytes>,
+    /// So many entries are enough for now.
+    pub limit: Option<usize>,
 }
 
 /// What somebody wanted to read but was not in memory.
@@ -197,28 +199,94 @@ impl<V: Value> Cache<V> {
         Err(not_loaded())
     }
 
+    /// The place of a key, for changing its value, or an error if it has to be loaded first.
+    pub(crate) fn slot(&mut self, key: &[u8]) -> Result<Slot> {
+        if let Some(i) = self.position(key) {
+            self.entries[i as usize].used = true;
+            return Ok(Slot(i));
+        }
+        self.read(key)?;
+        let wanted = self.wanted.len();
+        let slot = self.want(key);
+        self.wanted.truncate(wanted);
+        Ok(slot)
+    }
+
+    /// Whether it has changed since the last checkpoint.
+    pub(crate) fn is_dirty(&self, slot: Slot) -> bool {
+        self.entries[slot.0 as usize].dirty
+    }
+
     /// The same for all entries in a range, in the order of their keys.
     pub(crate) fn read_range(&self, range: KeyRange) -> Result<impl Iterator<Item = (&[u8], &V)>> {
         if !self.complete && !self.is_known(&range.from, Some(&range.to)) {
             self.missing.borrow_mut().ranges.push(range);
             return Err(not_loaded());
         }
+        Ok(self.entries_of(&range.from, range.to.as_deref()))
+    }
+
+    /// What is in memory of a range.
+    fn entries_of<'a>(
+        &'a self,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
         let order = self.order.get_or_init(|| {
             let used = self.entries.iter().enumerate().filter(|(_, e)| !e.free);
             used.map(|(i, e)| (e.key.clone(), i as u32)).collect()
         });
-        let to = match &range.to {
-            Some(to) => Bound::Excluded(&to[..]),
-            None => Bound::Unbounded,
-        };
         // `BTreeMap::range` panics if the end is before the start.
-        let empty = range.to.as_ref().is_some_and(|to| *to <= range.from);
-        let entries =
-            (!empty).then(|| order.range::<[u8], _>((Bound::Included(&range.from[..]), to)));
-        Ok(entries.into_iter().flatten().filter_map(|(k, i)| {
+        let empty = to.is_some_and(|to| to <= from);
+        let to = to.map_or(Bound::Unbounded, Bound::Excluded);
+        let entries = (!empty).then(|| order.range::<[u8], _>((Bound::Included(from), to)));
+        entries.into_iter().flatten().filter_map(|(k, i)| {
             let value = self.entries[*i as usize].value.as_ref()?;
             Some((&k[..], value))
-        }))
+        })
+    }
+
+    /// The keys of the first `n` entries in a range. Not more than those are loaded.
+    pub(crate) fn first_keys(&self, from: &[u8], to: &[u8], n: usize) -> Result<Vec<Bytes>> {
+        let mut end = Bytes::copy_from_slice(from);
+        let mut all = self.complete;
+        // Pieces that were loaded one after the other.
+        while !all && end < to {
+            let upto = Bound::Included(&end[..]);
+            let before = self
+                .known
+                .range::<[u8], _>((Bound::Unbounded, upto))
+                .next_back();
+            match before {
+                Some((_, None)) => all = true,
+                Some((_, Some(next))) if *next > end => end = next.clone(),
+                _ => break,
+            }
+        }
+        all |= end >= to;
+        let known = match all {
+            true => to,
+            false => &end[..],
+        };
+        let keys = self.entries_of(from, Some(known)).take(n);
+        let keys: Vec<_> = keys.map(|(k, _)| Bytes::copy_from_slice(k)).collect();
+        if all || keys.len() == n {
+            return Ok(keys);
+        }
+        self.missing.borrow_mut().ranges.push(KeyRange {
+            from: end,
+            to: Some(Bytes::copy_from_slice(to)),
+            limit: Some(n - keys.len()),
+        });
+        Err(not_loaded())
+    }
+
+    /// Changes everything that has changed since the last checkpoint once more.
+    pub(crate) fn changed_mut(&mut self, mut f: impl FnMut(&[u8], &mut Option<V>)) {
+        for i in &self.dirty {
+            let e = &mut self.entries[*i as usize];
+            f(&e.key, &mut e.value);
+        }
     }
 
     /// Whether a key, or everything from there up to `to`, is in memory if it exists.
@@ -313,7 +381,7 @@ impl<V: Value> Cache<V> {
     }
 }
 
-fn not_loaded() -> crate::Error {
+pub(crate) fn not_loaded() -> crate::Error {
     anyhow::anyhow!("not in memory yet: return this error, and the function is called again")
 }
 
@@ -592,6 +660,7 @@ mod tests {
                         let range = KeyRange {
                             from: key.clone().into(),
                             to: to.clone().map(Into::into),
+                            limit: None,
                         };
                         let Ok(got) = s.read_range(range) else { break };
                         let inside = |k: &Vec<u8>| *k >= key && to.as_ref().is_none_or(|t| k < t);

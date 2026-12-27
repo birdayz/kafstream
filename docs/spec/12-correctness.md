@@ -52,9 +52,9 @@ proof.
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | missing, needed for joins |
 | Aborted transactions | K-2 | Exactly the committed records are returned | **missing, the code exists** |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
-| Windows | W-5 to W-10 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time | missing |
+| Windows | W-3, W-5 to W-10, W-15 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time; it does not matter when the work is done; steps behind `closed()` never get a result too late; the order of records does not change sessions | done |
 | Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | done |
-| Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | missing |
+| Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | done, without A-32 |
 | Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
 | Sending less often | A-31 | The last value of each key is sent in the end | missing |
 | Top of a table | A-33 | The right entries, once all tasks have caught up | missing |
@@ -140,7 +140,10 @@ Not there yet: clocks that differ, and strange input.
 same input: one loop, no tasks, no crashes. Time, lateness and closing of windows are checked against the time
 that the tasks have committed. For ticks, keep the advances and input keys between snapshots in the simulation.
 Replay only those whose transaction the coordinator commits. A checkpoint’s final time alone cannot distinguish
-one jump from several. Compare the output, including keys, times and order, when all markers are visible.
+one jump from several. Compare the output, including keys, times and order, when all markers are visible. For
+windows, the application writes down the task time of each change and result, in one topic, so in order. Which
+records are late follows from that. Then every record has to be in its windows or in the dead letters, exactly
+once, and each result has to be what was in the window at its time.
 
 **V-16** (planned) Invariants are checked during the run, not only at the end: whatever a reader sees at any
 moment is a state that was committed.
@@ -156,13 +159,16 @@ This connects the proofs to the code.
 up that nobody has thought of, such as a session window behind a join with a cache of three entries.
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
-using the clock too late (T-3), asking for the end too early (T-4), or a checkpoint that does not wait for calls
-(A-52). The simulation has to find each of them.
+using the clock too late (T-3), asking for the end too early (T-4), a checkpoint that does not wait for calls
+(A-52), a late record that gets into the result of a window that was due before it (W-7), windows that are
+deleted before their last change was written (W-9), or steps behind `closed()` with the time of the task (W-15).
+The simulation has to find each of them.
 Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
 `sim.rs::taking_over_in_the_wrong_order_is_found`, `sim.rs::advancing_by_the_own_clock_is_found`,
 `sim.rs::asking_for_the_end_first_is_found`, `sim.rs::a_forgotten_idle_tick_is_found`,
-`sim.rs::a_checkpoint_with_open_calls_is_found`.
+`sim.rs::a_checkpoint_with_open_calls_is_found`, `sim.rs::a_late_record_in_a_result_is_found`,
+`sim.rs::deleting_a_window_too_early_is_found`, `sim.rs::forgetting_the_time_of_a_gate_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

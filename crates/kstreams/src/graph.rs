@@ -8,11 +8,14 @@ use bytes::BytesMut;
 use kafka_client::records::{HeadersRef, Record as RawRecord};
 
 use crate::calls::{Answered, Call, Calls, Origin, Work};
+use crate::gate::{Gate, Gates, time_behind};
 use crate::output::Output;
 use crate::sink::Binding;
-use crate::store::{Cache, Slot, StateStore};
+use crate::store::{Cache, Slot, StateStore, not_loaded};
 use crate::stream::Rest;
+use crate::tick::{Fired, Ticked};
 use crate::topology::TaskProcessor;
+use crate::world::Bug;
 use crate::{Key, Result, Value};
 
 /// A value on its way through the operators.
@@ -140,6 +143,15 @@ pub(crate) struct Cx<'c> {
     pub look_ahead: bool,
     extracted: &'c mut Option<i64>,
     calls: &'c mut Calls,
+    /// Where the key comes from, see `Flow`.
+    scope: usize,
+    partition: i32,
+    /// How many windows a tick closes at once.
+    pub round: usize,
+    gates: &'c Gates,
+    bug: Option<Bug>,
+    /// The time of what is being sent on, if it was held back. Others with a lower time have been sent before.
+    behind: Option<i64>,
     /// The record that everything here comes from, and its source. There is none for a tick.
     record: Option<(usize, &'c RawRecord<'c>)>,
 }
@@ -147,6 +159,29 @@ pub(crate) struct Cx<'c> {
 impl Cx<'_> {
     pub fn time(&self) -> i64 {
         self.output.slice.time
+    }
+
+    /// The time for a step behind these gates. It is lower than that of the task: whatever comes through a gate has
+    /// at least this time.
+    pub fn time_behind(&self, gates: &[Arc<Gate>]) -> i64 {
+        if self.has(Bug::IgnoreGates) {
+            return self.time();
+        }
+        let time = time_behind(self.time(), gates, self.gates);
+        self.behind.map_or(time, |b| time.min(b))
+    }
+
+    pub fn has(&self, bug: Bug) -> bool {
+        self.bug == Some(bug)
+    }
+
+    /// Sends something on that was held back.
+    pub fn sending<T>(&mut self, time: i64, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.behind;
+        self.behind = Some(before.map_or(time, |b| b.min(time)));
+        let result = f(self);
+        self.behind = before;
+        result
     }
 
     /// Goes on with this item when `work` is done. All of them are done before the next checkpoint.
@@ -161,7 +196,10 @@ impl Cx<'_> {
             timestamp: item.timestamp,
             headers: item.headers.into(),
             at: self.at,
+            // The place may be used for another key by then.
+            scope: (self.at >= FRAMES).then_some(self.scope),
             time: self.time(),
+            behind: self.behind,
             origin,
         };
         self.calls.add(self.parts.call_at[step], call, work);
@@ -185,17 +223,66 @@ impl Cx<'_> {
         let s = &mut self.stores[self.parts.store_at[store]];
         let any = &mut *s.store as &mut dyn Any;
         let store = any.downcast_mut().expect("the topology knows the type");
-        (store, s.slots[self.at])
+        let slot = match self.at.checked_sub(FRAMES) {
+            None => s.slots[self.at],
+            Some(frame) => s.frames[frame],
+        };
+        (store, slot)
     }
 
-    /// Slot zero is reserved for tick sends, which may change key between calls.
-    pub fn tick_key(&mut self, key: &[u8]) -> bool {
+    /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that
+    /// key. If it is not in memory, this is an error like for a `Map`, and everything is done again.
+    pub fn with_key<T>(
+        &mut self,
+        scope: usize,
+        key: Option<&[u8]>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut missing = false;
+        let mut frame = 0;
         for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
-            if part.kind == StoreKind::Keyed {
-                s.slots[0] = s.store.tick_slot(key);
-            }
+            let slot = match (part.kind, key) {
+                (StoreKind::Single, _) => s.store.tick_slot(&[]),
+                (StoreKind::Keyed, Some(key)) if part.scopes.contains(&scope) => {
+                    s.store.tick_slot(key)
+                }
+                _ => Slot::UNUSED,
+            };
+            missing |= s.store.is_missing();
+            frame = s.frames.len();
+            s.frames.push(slot);
         }
-        !self.stores.iter().any(|s| s.store.is_missing())
+        let before = (self.at, self.scope);
+        (self.at, self.scope) = (FRAMES + frame, scope);
+        let result = match missing {
+            true => Err(not_loaded()),
+            false => f(self),
+        };
+        (self.at, self.scope) = before;
+        self.stores
+            .iter_mut()
+            .for_each(|s| s.frames.truncate(frame));
+        result
+    }
+
+    /// Writes a value of a table before the next checkpoint does.
+    pub fn send_output<O>(&mut self, to: &Outputs<O>, key: &[u8], value: Option<&O>, at: i64) {
+        to.send(self.parts, self.output, key, value, at);
+    }
+
+    /// The record came too late. It counts, and goes to the dead letters if there are any.
+    pub fn late(&mut self) -> Result<()> {
+        self.output.late += 1;
+        if let (Policy::DeadLetters(_), Some((source, r))) = (&self.parts.on_error, self.record) {
+            let why = anyhow::anyhow!("late");
+            (self.parts).failed(self.partition, source, r, why, self.output)?;
+        }
+        Ok(())
+    }
+
+    /// It came after the result of its window was sent.
+    pub fn corrects(&mut self) {
+        self.output.corrections += 1;
     }
 
     pub fn kind(&self, store: usize) -> StoreKind {
@@ -211,7 +298,7 @@ impl Cx<'_> {
         *self.whole(store) = lent;
     }
 
-    fn whole<S: Value>(&mut self, store: usize) -> &mut Cache<S> {
+    pub fn whole<S: Value>(&mut self, store: usize) -> &mut Cache<S> {
         let any = &mut *self.stores[self.parts.store_at[store]].store as &mut dyn Any;
         any.downcast_mut().expect("the topology knows the type")
     }
@@ -279,12 +366,18 @@ pub(crate) struct Parts {
     pub external_at: Vec<usize>,
     pub external: Vec<Binding>,
     pub on_error: Policy,
+    /// Of the whole topology.
+    pub gates: usize,
+    /// Those before the topics that are written.
+    pub sent_behind: Vec<Arc<Gate>>,
 }
 
 pub(crate) struct SourcePart {
     pub topic: String,
     pub roots: Vec<Root>,
     pub times: Vec<ReadTime>,
+    /// The time is in the value.
+    pub extracts_time: bool,
     /// Stores that need the state of each key that comes from here.
     pub stores: Vec<usize>,
 }
@@ -303,11 +396,50 @@ pub(crate) enum StoreKind {
 #[derive(Clone)]
 pub(crate) struct StorePart {
     pub kind: StoreKind,
+    /// Where the keys come from, see `Flow`.
+    pub scopes: Vec<usize>,
     pub new: fn() -> Box<dyn StateStore>,
-    /// Writes all changes since the last checkpoint to these sinks.
-    pub flush: fn(&dyn StateStore, &mut Output, &StorePart, i64),
-    pub sinks: Vec<usize>,
-    pub external: Vec<usize>,
+    /// Writes all changes since the last checkpoint to the sinks of a table.
+    pub flush: Option<Flush>,
+}
+
+pub(crate) type Flush = Arc<dyn Fn(&Parts, &mut dyn StateStore, &mut Output, i64) + Send + Sync>;
+
+/// Writes a value of a table to a sink. `None` deletes the key.
+pub(crate) type Out<O> = Box<dyn Fn(&Parts, &mut Output, &[u8], Option<&O>, i64) + Send + Sync>;
+
+/// The sinks of a table, which are known when the topology is complete.
+pub(crate) struct Outputs<O> {
+    new: Mutex<Vec<Out<O>>>,
+    all: OnceLock<Vec<Out<O>>>,
+}
+
+impl<O> Outputs<O> {
+    pub fn new() -> Self {
+        Outputs {
+            new: Mutex::default(),
+            all: OnceLock::new(),
+        }
+    }
+
+    pub fn add(&self, out: Out<O>) {
+        self.new.lock().expect("no panics here").push(out);
+    }
+
+    pub fn complete(&self) {
+        let all = std::mem::take(&mut *self.new.lock().expect("no panics here"));
+        let _ = self.all.set(all);
+    }
+
+    pub fn is_used(&self) -> bool {
+        self.all.get().is_some_and(|all| !all.is_empty())
+    }
+
+    pub fn send(&self, parts: &Parts, out: &mut Output, key: &[u8], value: Option<&O>, at: i64) {
+        for sink in self.all.get().into_iter().flatten() {
+            sink(parts, out, key, value, at);
+        }
+    }
 }
 
 pub(crate) enum Policy {
@@ -317,26 +449,38 @@ pub(crate) enum Policy {
     DeadLetters(usize),
 }
 
-pub(crate) fn flush<A: Value>(store: &dyn StateStore, out: &mut Output, part: &StorePart, at: i64) {
-    let store: &Cache<A> = (store as &dyn Any)
-        .downcast_ref()
-        .expect("made for this type");
-    for &sink in &part.sinks {
-        for (key, value) in store.changed() {
-            out.send_value(sink, at, Some(key), value, HeadersRef::default());
+/// Writes what has changed in a table with one entry for each key. `show` makes the result from the state.
+pub(crate) fn flush<A: Value, O: 'static>(
+    outputs: Arc<Outputs<O>>,
+    show: impl Fn(&A, &mut dyn FnMut(&O)) + Send + Sync + 'static,
+) -> Flush {
+    Arc::new(move |parts, store, out, at| {
+        if !outputs.is_used() {
+            return;
         }
-    }
-    for &sink in &part.external {
+        let store: &Cache<A> = (store as &dyn Any)
+            .downcast_ref()
+            .expect("made for this type");
         for (key, value) in store.changed() {
-            out.send_external_value(sink, at, Some(key), value);
+            match value {
+                None => outputs.send(parts, out, key, None, at),
+                Some(value) => show(value, &mut |value| {
+                    outputs.send(parts, out, key, Some(value), at)
+                }),
+            }
         }
-    }
+    })
 }
+
+/// Places from here on are those of `with_key`.
+const FRAMES: usize = 1 << 40;
 
 struct StoreSlot {
     store: Box<dyn StateStore>,
     /// Where the key of each record of the chunk is.
     slots: Vec<Slot>,
+    /// The same for other keys, one inside of the other.
+    frames: Vec<Slot>,
 }
 
 /// A task of a sub-topology.
@@ -345,30 +489,37 @@ pub(crate) struct Graph {
     partition: i32,
     stores: Vec<StoreSlot>,
     at: usize,
-    /// The next one that is prefetched begins another. Not when `at` is 1, because there are chunks without records.
+    /// The next one that is prefetched begins another. Not when `at` is 0, because there are chunks without records.
     chunk_is_over: bool,
     timestamp: i64,
     extracted: Option<i64>,
     scratch: BytesMut,
     calls: Calls,
+    round: usize,
+    gates: Gates,
+    bug: Option<Bug>,
 }
 
 impl Graph {
     pub fn new(parts: Arc<Parts>, partition: i32) -> Self {
         let store = |s: &StorePart| StoreSlot {
             store: (s.new)(),
-            slots: vec![Slot::UNUSED],
+            slots: Vec::new(),
+            frames: Vec::new(),
         };
         Graph {
             stores: parts.stores.iter().map(store).collect(),
             calls: Calls::new(&parts.calls),
+            gates: Gates::new(parts.gates),
+            bug: None,
             parts,
             partition,
-            at: 1,
+            at: 0,
             chunk_is_over: false,
             timestamp: 0,
             extracted: None,
             scratch: BytesMut::new(),
+            round: 1000,
         }
     }
 }
@@ -383,6 +534,10 @@ impl Parts {
         e: crate::Error,
         output: &mut Output,
     ) -> Result<bool> {
+        // Whoever comes too late cannot be blamed for a result that was due before.
+        if e.is::<HeldBack>() {
+            return Err(e);
+        }
         let topic = &self.sources[source].topic;
         let at = format!("{topic}, partition {partition}, offset {}", r.offset);
         match self.on_error {
@@ -399,6 +554,16 @@ impl Parts {
             }
         }
         Ok(false)
+    }
+}
+
+/// Marks an error in a step after a gate.
+#[derive(Debug)]
+pub(crate) struct HeldBack(pub String);
+
+impl std::fmt::Display for HeldBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -429,6 +594,12 @@ impl Graph {
             scratch: &mut self.scratch,
             look_ahead,
             calls: &mut self.calls,
+            scope: 0,
+            partition: self.partition,
+            round: self.round,
+            gates: &self.gates,
+            bug: self.bug,
+            behind: None,
             record: Some((source, r)),
         };
         for root in &from.roots {
@@ -472,8 +643,8 @@ impl TaskProcessor for Graph {
     #[inline]
     fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
         if self.chunk_is_over {
-            (self.chunk_is_over, self.at) = (false, 1);
-            self.stores.iter_mut().for_each(|s| s.slots.truncate(1));
+            (self.chunk_is_over, self.at) = (false, 0);
+            self.stores.iter_mut().for_each(|s| s.slots.clear());
         }
         for &i in &self.parts.sources[source].stores {
             let s = &mut self.stores[i];
@@ -494,8 +665,11 @@ impl TaskProcessor for Graph {
     }
 
     fn may_miss(&self) -> bool {
-        let map = |s: &StorePart| matches!(s.kind, StoreKind::Map { .. });
-        self.parts.stores.iter().any(map)
+        // Other keys than that of the record are not known before.
+        let may_miss = |s: &StorePart| {
+            matches!(s.kind, StoreKind::Map { .. }) || s.scopes.iter().any(|scope| *scope != 0)
+        };
+        self.parts.stores.iter().any(may_miss)
     }
 
     fn try_process(
@@ -535,6 +709,16 @@ impl TaskProcessor for Graph {
     }
 
     fn advance_record(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
+        let from = &self.parts.sources[source];
+        // Most records do not cause a tick, and then their time is known soon enough when they are processed.
+        if !from.extracts_time {
+            let before = output.slice.time;
+            let mut slice = output.slice;
+            slice.record(record.timestamp);
+            if slice.time == before || self.due(0, before, slice.time).is_none() {
+                return;
+            }
+        }
         // Decode before running any user step; errors still go through the ordinary source policy.
         if let Some(raw) = record.value {
             self.extracted = self.parts.sources[source]
@@ -548,21 +732,30 @@ impl TaskProcessor for Graph {
     }
 
     fn due(&self, start: usize, before: i64, now: i64) -> Option<usize> {
-        (start..self.parts.ticks.len()).find(|&i| {
-            let d = self.parts.ticks[i].every;
-            before / d < now / d
-        })
+        (start..self.parts.ticks.len())
+            .find(|&i| (self.parts.ticks[i].due)(&self.gates, before, now))
     }
 
-    fn try_tick(&mut self, i: usize, partitions: i32, output: &mut Output) -> Result<Option<bool>> {
+    fn sent_time(&self, now: i64) -> i64 {
+        match self.bug {
+            Some(Bug::IgnoreGates) => now,
+            _ => time_behind(now, &self.parts.sent_behind, &self.gates),
+        }
+    }
+
+    fn set_round(&mut self, windows: usize, bug: Option<Bug>) {
+        (self.round, self.bug) = (windows, bug);
+    }
+
+    fn try_tick(
+        &mut self,
+        i: usize,
+        partitions: i32,
+        output: &mut Output,
+    ) -> Result<Option<Ticked>> {
         let tick = &self.parts.ticks[i];
         let now = output.slice.time;
-        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
-            s.store.begin();
-            if part.kind == StoreKind::Single {
-                s.slots[0] = s.store.tick_slot(&[]);
-            }
-        }
+        self.stores.iter_mut().for_each(|s| s.store.begin());
         output.hold();
         let before = self.calls.mark();
         let mut cx = Cx {
@@ -574,14 +767,18 @@ impl TaskProcessor for Graph {
             look_ahead: false,
             extracted: &mut None,
             calls: &mut self.calls,
+            scope: tick.scope,
+            partition: self.partition,
+            round: self.round,
+            gates: &self.gates,
+            bug: self.bug,
+            behind: None,
             record: None,
         };
-        // A missing single value is not None. Do not even enter user code until it is loaded.
-        let result = if cx.stores.iter().any(|s| s.store.is_missing()) {
-            Ok(false)
-        } else {
-            (tick.call)(&mut cx, self.partition, partitions)
-        };
+        // A missing single value is not None. So this does not even enter user code until it is loaded.
+        let result = cx.with_key(tick.scope, None, |cx| {
+            (tick.call)(cx, self.partition, partitions)
+        });
         if self.stores.iter().any(|s| s.store.is_missing()) {
             output.discard();
             self.calls.forget(&before);
@@ -590,18 +787,26 @@ impl TaskProcessor for Graph {
             }
             return Ok(None);
         }
-        let sent = result.with_context(|| {
+        let Fired { sent, again, open } = result.with_context(|| {
             format!(
                 "tick of {} at {now} ms, partition {} of {partitions} (no current key)",
                 tick.name, self.partition
             )
         })?;
+        if let Some(gate) = &tick.gate {
+            self.gates.ticked(gate, now, open);
+        }
         output.release();
         self.stores.iter_mut().for_each(|s| s.store.commit());
         if sent {
             self.timestamp = self.timestamp.max(now);
         }
-        Ok(Some(sent || self.stores.iter().any(|s| s.store.dirty())))
+        let changed = sent || self.stores.iter().any(|s| s.store.dirty());
+        Ok(Some(Ticked {
+            changed,
+            again,
+            counts: tick.gate.is_none(),
+        }))
     }
 
     fn calls(&mut self) -> Option<&mut Calls> {
@@ -620,14 +825,6 @@ impl TaskProcessor for Graph {
         let before = self.calls.mark();
         // As if there had been no waiting.
         let now = std::mem::replace(&mut output.slice.time, call.time);
-        let from_tick = call.origin.is_none();
-        if from_tick {
-            for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
-                if part.kind == StoreKind::Single {
-                    s.slots[0] = s.store.tick_slot(&[]);
-                }
-            }
-        }
         let mut cx = Cx {
             stores: &mut self.stores,
             parts: &self.parts,
@@ -637,25 +834,32 @@ impl TaskProcessor for Graph {
             look_ahead: false,
             extracted: &mut None,
             calls: &mut self.calls,
+            scope: 0,
+            partition: self.partition,
+            round: self.round,
+            gates: &self.gates,
+            bug: self.bug,
+            behind: call.behind,
             record: None,
         };
         let raw = call.origin.as_ref().map(Origin::record);
         cx.record = (call.origin.as_ref().zip(raw.as_ref())).map(|(o, r)| (o.source, r));
-        // The place for keys of ticks may have been used for others since.
-        let ready = !from_tick || cx.tick_key(call.key.as_deref().unwrap_or_default());
-        let done = match (ready, result) {
-            (false, _) => Ok(()),
-            (true, Ok(finish)) => {
+        let done = match result {
+            Ok(finish) => {
+                let key = call.key.as_deref();
                 let item = Item {
-                    key: call.key.as_deref(),
+                    key,
                     value: (),
                     raw: None,
                     timestamp: call.timestamp,
                     headers: call.headers.as_ref(),
                 };
-                finish(&mut cx, item, careful)
+                match call.scope {
+                    None => finish(&mut cx, item, careful),
+                    Some(scope) => cx.with_key(scope, key, |cx| finish(cx, item, careful)),
+                }
             }
-            (true, Err(e)) => Err(e.take().context("the error was handled already")?),
+            Err(e) => Err(e.take().context("the error was handled already")?),
         };
         output.slice.time = now;
         if self.stores.iter().any(|s| s.store.is_missing()) {
@@ -680,12 +884,14 @@ impl TaskProcessor for Graph {
     }
 
     fn rewind(&mut self) {
-        self.at = 1;
+        self.at = 0;
     }
 
     fn before_checkpoint(&mut self, output: &mut Output) -> Result<()> {
-        for (s, part) in self.stores.iter().zip(&self.parts.stores) {
-            (part.flush)(&*s.store, output, part, self.timestamp);
+        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
+            if let Some(flush) = &part.flush {
+                flush(&self.parts, &mut *s.store, output, self.timestamp);
+            }
         }
         Ok(())
     }

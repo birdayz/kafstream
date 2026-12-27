@@ -53,6 +53,10 @@ pub trait Key: Sized + Send + Sync + 'static {
 
     /// For tools that show keys.
     fn schema() -> KeySchema;
+
+    /// How many bytes at the end of what `write` has written say nothing about the partition.
+    #[doc(hidden)]
+    const TAIL: usize = 0;
 }
 
 /// What a key consists of, so that tools can show and parse it.
@@ -66,6 +70,8 @@ pub enum KeySchema {
     I32,
     I64,
     Struct(Vec<KeySchema>),
+    /// A key and a window, see [`Windowed`](crate::Windowed).
+    Windowed(Box<KeySchema>),
 }
 
 impl Key for String {
@@ -240,6 +246,10 @@ impl KeySchema {
                 let mut input = key;
                 self.show_part(&mut input)?
             }
+            KeySchema::Windowed(of) => {
+                let (key, bounds) = split_window(key)?;
+                show_window(&of.show(key)?, bounds)
+            }
         })
     }
 
@@ -255,7 +265,28 @@ impl KeySchema {
                 let parts: Result<Vec<_>> = parts.iter().map(|p| p.show_part(input)).collect();
                 parts?.join("/")
             }
+            KeySchema::Windowed(of) => {
+                let bounds = (i64::read_part(input)?, i64::read_part(input)?);
+                show_window(&of.show_part(input)?, bounds)
+            }
         })
+    }
+
+    /// Whether the keys of a store begin with a time.
+    pub(crate) fn by_time(&self) -> bool {
+        matches!(self, KeySchema::Struct(parts) if matches!(parts[..], [KeySchema::Windowed(_)]))
+    }
+
+    /// The key in a store, and the bytes that say in which partition it is.
+    pub fn find(&self, text: &str) -> Result<(BytesMut, BytesMut)> {
+        // Stores with windows sort by their start, and so do not have the key as it is in Kafka.
+        let key = self.parse(text)?;
+        if let KeySchema::Struct(parts) = self
+            && let [KeySchema::Windowed(of)] = &parts[..]
+        {
+            return Ok((key, of.parse(parse_window(text)?.0)?));
+        }
+        Ok((key.clone(), key))
     }
 
     /// The opposite of `show`.
@@ -268,10 +299,19 @@ impl KeySchema {
             KeySchema::U64 => text.parse::<u64>()?.write(&mut out),
             KeySchema::I32 => text.parse::<i32>()?.write(&mut out),
             KeySchema::I64 => text.parse::<i64>()?.write(&mut out),
+            KeySchema::Struct(parts) if matches!(parts[..], [KeySchema::Windowed(_)]) => {
+                parts[0].parse_part(&mut [text].into_iter(), &mut out)?;
+            }
             KeySchema::Struct(_) => {
                 let mut parts = text.split('/');
                 self.parse_part(&mut parts, &mut out)?;
                 ensure!(parts.next().is_none(), "the key has fewer parts than that");
+            }
+            KeySchema::Windowed(of) => {
+                let (key, (start, end)) = parse_window(text)?;
+                out.extend_from_slice(&of.parse(key)?);
+                out.put_i64(start);
+                out.put_i64(end);
             }
         }
         Ok(out)
@@ -295,10 +335,55 @@ impl KeySchema {
             KeySchema::U64 => text.parse::<u64>()?.write_part(out),
             KeySchema::I32 => text.parse::<i32>()?.write_part(out),
             KeySchema::I64 => text.parse::<i64>()?.write_part(out),
+            KeySchema::Windowed(of) => {
+                let (key, (start, end)) = parse_window(text)?;
+                start.write_part(out);
+                end.write_part(out);
+                let mut parts = match **of {
+                    KeySchema::Struct(_) => key.split('/').collect(),
+                    // It may have a slash in it.
+                    _ => vec![key],
+                }
+                .into_iter();
+                of.parse_part(&mut parts, out)?;
+                ensure!(parts.next().is_none(), "the key has fewer parts than that");
+            }
             KeySchema::Struct(_) => unreachable!("handled above"),
         }
         Ok(())
     }
+}
+
+/// The key and the bounds of the window behind it.
+pub(crate) fn split_window(bytes: &[u8]) -> Result<(&[u8], (i64, i64))> {
+    let (key, end) = bytes.split_last_chunk().context("no end of a window")?;
+    let (key, start) = key.split_last_chunk().context("no start of a window")?;
+    Ok((key, (i64::from_be_bytes(*start), i64::from_be_bytes(*end))))
+}
+
+/// Such as `alice@2026-01-01T00:00:00Z..2026-01-01T01:00:00Z`.
+fn show_window(key: &str, bounds: (i64, i64)) -> String {
+    format!("{key}@{}", show_bounds(bounds))
+}
+
+pub fn show_bounds((start, end): (i64, i64)) -> String {
+    let time = |ms: i64| match jiff::Timestamp::from_millisecond(ms) {
+        Ok(t) => t.to_string(),
+        Err(_) => ms.to_string(),
+    };
+    format!("{}..{}", time(start), time(end))
+}
+
+fn parse_window(text: &str) -> Result<(&str, (i64, i64))> {
+    let window = text
+        .rsplit_once('@')
+        .and_then(|(key, w)| Some((key, w.split_once("..")?)));
+    let (key, (start, end)) = window.context("a key with a window looks like `key@start..end`")?;
+    let time = |text: &str| match text.parse::<i64>() {
+        Ok(ms) => Ok(ms),
+        Err(_) => text.parse::<jiff::Timestamp>().map(|t| t.as_millisecond()),
+    };
+    Ok((key, (time(start)?, time(end)?)))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -380,5 +465,34 @@ mod tests {
         assert!(schema.parse("alice/-5").is_err());
         assert_eq!(i64::schema().parse("-5").unwrap(), bytes(&-5i64));
         assert_eq!(Customer::schema().show(b"a/b").unwrap(), "a/b");
+    }
+
+    #[test]
+    fn tools_find_windows() {
+        use crate::{Timestamp, Windowed};
+        let schema = Windowed::<(String, i32)>::schema();
+        let of = ("alice".to_string(), -5);
+        let time = Timestamp::from_millis;
+        let key = Windowed::<(String, i32)>::new(of.clone(), time(-1000), time(60_000));
+        let text = "alice/-5@1969-12-31T23:59:59Z..1970-01-01T00:01:00Z";
+        // As in Kafka, and in a store.
+        assert_eq!(schema.show(&bytes(&key)).unwrap(), text);
+        let store = KeySchema::Struct(vec![schema.clone()]);
+        assert!(store.by_time() && !schema.by_time());
+        let mut part = BytesMut::new();
+        key.write_part(&mut part);
+        assert_eq!(store.show(&part).unwrap(), text);
+        for text in [text, "alice/-5@-1000..60000"] {
+            assert_eq!(schema.parse(text).unwrap(), bytes(&key));
+            assert_eq!(
+                store.find(text).unwrap(),
+                (part.clone(), bytes(&of)[..].into())
+            );
+        }
+        let store = KeySchema::Struct(vec![Windowed::<String>::schema()]);
+        assert_eq!(&store.find("/a/b@0..60000").unwrap().1[..], b"/a/b");
+        let store = KeySchema::Struct(vec![schema]);
+        assert!(store.find("alice/-5").is_err());
+        assert!(store.find("alice/-5/7@0..60000").is_err());
     }
 }

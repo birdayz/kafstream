@@ -11,7 +11,9 @@ use futures::{StreamExt, TryStreamExt};
 use kafka_client::Client;
 use kafka_client::client::LATEST;
 use kstreams::layout::{AppInfo, Layout, SubInfo, open_store};
-use kstreams::runtime::{StoreInfo, partition_for};
+use kstreams::runtime::{
+    COUNTERS, NOTES, StoreInfo, list_of, partition_for, sessions_of, show_bounds,
+};
 use kstreams::state::Reader;
 use kstreams::{KeySchema, ValueSchema};
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
@@ -97,9 +99,9 @@ async fn main() -> Result<()> {
             key,
         } => {
             let s = Store::open(store, &app, &name).await?;
-            let bytes = (s.info.key.parse(&key))
+            let (bytes, of) = (s.info.key.find(&key))
                 .with_context(|| format!("{key:?} is not a key of {name}: {:?}", s.info.key))?;
-            let partition = partition_for(&bytes, s.sub.partitions as usize) as i32;
+            let partition = partition_for(&of, s.sub.partitions as usize) as i32;
             let db = s.reader(partition).await?;
             let (id, _) =
                 (db.store(&name)).context("the task has not started with this store yet")?;
@@ -166,7 +168,13 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
             sub.sources.join(", "),
             sub.sinks.join(", ")
         );
-        for s in &sub.stores {
+        // Next to a store with windows is one that says which of them are closed, and more.
+        let notes = |s: &StoreInfo| {
+            let of = s.name.strip_suffix(NOTES);
+            of.filter(|of| sub.stores.iter().any(|s| s.name == *of))
+                .map(str::to_string)
+        };
+        for s in sub.stores.iter().filter(|s| notes(s).is_none()) {
             println!("  store {}: {}", s.name, s.value);
         }
         let lags = match &brokers {
@@ -174,15 +182,24 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
             None => None,
         };
         let mut table = new_table(&["PARTITION", "CHECKPOINT", "LAG"]);
-        let epochs: Vec<Option<u64>> = futures::stream::iter(0..sub.partitions)
+        let readers: Vec<Option<Reader>> = futures::stream::iter(0..sub.partitions)
             .map(|p| {
                 let (store, path) = (store.clone(), Layout::new(app).task_db(&sub.name, p));
-                async move { Some(Reader::open(&path, store).await.ok()?.epoch()) }
+                async move { Reader::open(&path, store).await.ok() }
             })
             .buffered(16)
             .collect()
             .await;
-        for (p, epoch) in epochs.into_iter().enumerate() {
+        for (of, name) in (sub.stores.iter()).filter_map(|s| Some((notes(s)?, &s.name))) {
+            let [late, corrections] = counters(&readers, name).await?;
+            if late + corrections > 0 {
+                println!(
+                    "  {of}: {late} records came too late for any window, {corrections} after the result was sent"
+                );
+            }
+        }
+        let epochs = readers.iter().map(|r| r.as_ref().map(Reader::epoch));
+        for (p, epoch) in epochs.enumerate() {
             let or_dash = |x: Option<String>| x.unwrap_or("-".into());
             table.add_row([
                 p.to_string(),
@@ -199,6 +216,21 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
         println!("{table}");
     }
     Ok(())
+}
+
+/// Of a store with windows, for all partitions together.
+async fn counters(tasks: &[Option<Reader>], notes: &str) -> Result<[u64; 2]> {
+    let mut sums = [0; 2];
+    for task in tasks.iter().flatten() {
+        let Some((id, _)) = task.store(notes) else {
+            continue;
+        };
+        for (sum, counter) in sums.iter_mut().zip(COUNTERS) {
+            let n = task.get(id, counter).await?;
+            *sum += n.map_or(Ok(0), |n| n[..].try_into().map(u64::from_be_bytes))?;
+        }
+    }
+    Ok(sums)
 }
 
 /// Records per partition that are not covered by a checkpoint yet.
@@ -227,7 +259,7 @@ struct Store {
     layout: Layout,
     sub: SubInfo,
     info: StoreInfo,
-    /// If the values are protobuf messages.
+    /// If the values are protobuf messages, or have some in them.
     message: Option<MessageDescriptor>,
 }
 
@@ -246,7 +278,11 @@ impl Store {
             bail!("no store {name:?} in {app}, there is: {}", names.join(", "));
         };
         let info = sub.stores[index].clone();
-        let message = match &info.value {
+        let mut schema = &info.value;
+        while let ValueSchema::List(of) | ValueSchema::Sessions(of) = schema {
+            schema = of;
+        }
+        let message = match schema {
             ValueSchema::Proto(name) => {
                 let message = DescriptorPool::decode(&*descriptors)?.get_message_by_name(name);
                 Some(message.with_context(|| {
@@ -271,22 +307,50 @@ impl Store {
     }
 
     fn decode(&self, value: &[u8]) -> Result<Map<String, Value>> {
-        let one = |v: Value| Map::from_iter([("value".to_string(), v)]);
-        let Some(message) = &self.message else {
-            return Ok(match plain(&self.info.value, value)? {
-                Value::Object(fields) => fields,
-                other => one(other),
-            });
+        self.fields(&self.info.value, value)
+    }
+
+    fn fields(&self, schema: &ValueSchema, value: &[u8]) -> Result<Map<String, Value>> {
+        Ok(match self.value(schema, value)? {
+            Value::Object(fields) => fields,
+            other => Map::from_iter([("value".to_string(), other)]),
+        })
+    }
+
+    fn value(&self, schema: &ValueSchema, value: &[u8]) -> Result<Value> {
+        let message = match schema {
+            ValueSchema::List(of) => {
+                let all = list_of(value)?.into_iter().map(|v| self.value(of, v));
+                return all.collect();
+            }
+            ValueSchema::Sessions(of) => {
+                let all = self.sessions(of, value)?.into_iter();
+                return Ok(all.map(|(_, fields)| Value::Object(fields)).collect());
+            }
+            ValueSchema::Proto(_) => self.message.as_ref().context("no message")?,
+            _ => return plain(schema, value),
         };
         let message = DynamicMessage::decode(message.clone(), value)?;
         let options = SerializeOptions::new()
             .skip_default_fields(false)
             .stringify_64_bit_integers(false)
             .use_proto_field_name(true);
-        match message.serialize_with_options(serde_json::value::Serializer, &options)? {
-            Value::Object(fields) => Ok(fields),
-            other => Ok(one(other)),
-        }
+        Ok(message.serialize_with_options(serde_json::value::Serializer, &options)?)
+    }
+
+    /// Each with its bounds as text, which are also fields.
+    fn sessions(
+        &self,
+        of: &ValueSchema,
+        value: &[u8],
+    ) -> Result<Vec<(String, Map<String, Value>)>> {
+        let read = |(start, end, state): (i64, i64, &[u8])| {
+            let window = show_bounds((start, end));
+            let mut fields = Map::from_iter([("window".to_string(), window.clone().into())]);
+            fields.extend(self.fields(of, state)?);
+            Ok((window, fields))
+        };
+        sessions_of(value)?.into_iter().map(read).collect()
     }
 
     async fn scan(
@@ -339,11 +403,16 @@ impl Store {
         let mut scan = db.scan(id, prefix.as_bytes()).await?;
         let mut rows: Vec<Row> = Vec::new();
         while let Some((key, value)) = scan.next().await? {
-            rows.push((
-                partition,
-                key_text(&self.info.key, &key),
-                self.decode(&value)?,
-            ));
+            let text = key_text(&self.info.key, &key);
+            match &self.info.value {
+                ValueSchema::Sessions(of) => {
+                    for (window, mut fields) in self.sessions(of, &value)? {
+                        fields.remove("window");
+                        rows.push((partition, format!("{text}@{window}"), fields));
+                    }
+                }
+                _ => rows.push((partition, text, self.decode(&value)?)),
+            }
             match top {
                 None if limit > 0 && rows.len() >= limit => break,
                 Some(field) if limit > 0 && rows.len() >= 2 * limit.max(1000) => {
@@ -376,6 +445,20 @@ fn plain(schema: &ValueSchema, value: &[u8]) -> Result<Value> {
             "f64" => number!(f64),
             _ => (value != [0]).into(),
         },
+        ValueSchema::Numbers(all) => {
+            let mut rest = value;
+            let mut fields = Map::new();
+            for (name, t) in all {
+                let len = if t.ends_with("32") { 4 } else { 8 };
+                let (number, after) = rest.split_at_checked(len).context("too short")?;
+                fields.insert(
+                    name.clone(),
+                    plain(&ValueSchema::Number(t.clone()), number)?,
+                );
+                rest = after;
+            }
+            fields.into()
+        }
         _ => hex(value).into(),
     })
 }

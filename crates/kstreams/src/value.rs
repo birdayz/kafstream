@@ -53,6 +53,12 @@ pub enum ValueSchema {
     Bytes,
     /// Name of the Rust type. Big-endian, and one byte for `bool`.
     Number(String),
+    /// Several numbers, each with its name and the name of its Rust type.
+    Numbers(Vec<(String, String)>),
+    /// Values one after the other, each with its length.
+    List(Box<ValueSchema>),
+    /// The sessions of a key, see [`Session`](crate::Session).
+    Sessions(Box<ValueSchema>),
     /// Anything else, with a name.
     Other(String),
 }
@@ -60,9 +66,10 @@ pub enum ValueSchema {
 impl ValueSchema {
     /// Whether state of one can be read as the other. Names of types may change.
     pub(crate) fn same_format(&self, other: &ValueSchema) -> bool {
-        use ValueSchema::{Json, Proto};
+        use ValueSchema::{Json, List, Proto, Sessions};
         match (self, other) {
             (Proto(_), Proto(_)) | (Json(_), Json(_)) => true,
+            (List(a), List(b)) | (Sessions(a), Sessions(b)) => a.same_format(b),
             _ => self == other,
         }
     }
@@ -76,6 +83,12 @@ impl std::fmt::Display for ValueSchema {
             ValueSchema::Text => f.write_str("text"),
             ValueSchema::Bytes => f.write_str("bytes"),
             ValueSchema::Number(name) | ValueSchema::Other(name) => f.write_str(name),
+            ValueSchema::Numbers(all) => {
+                let all: Vec<_> = all.iter().map(|(name, t)| format!("{name}: {t}")).collect();
+                f.write_str(&all.join(", "))
+            }
+            ValueSchema::List(of) => write!(f, "list of {of}"),
+            ValueSchema::Sessions(of) => write!(f, "sessions with {of}"),
         }
     }
 }

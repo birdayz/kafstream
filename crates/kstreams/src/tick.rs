@@ -7,6 +7,7 @@ use anyhow::{Context, ensure};
 use bytes::BytesMut;
 use kafka_client::records::HeadersRef;
 
+use crate::gate::{Gate, Gates};
 use crate::graph::{Consumer, Cx, Item};
 use crate::output::partition_for;
 use crate::processor::Access;
@@ -36,7 +37,8 @@ fn check<K: Key>(key: &K, partition: i32, partitions: i32) -> Result<BytesMut> {
     );
     let mut bytes = BytesMut::new();
     key.write(&mut bytes);
-    let actual = partition_for(&bytes, partitions as usize) as i32;
+    let of = bytes.len() - K::TAIL;
+    let actual = partition_for(&bytes[..of], partitions as usize) as i32;
     ensure!(
         actual == partition,
         "key {bytes:?} belongs to partition {actual}, expected {partition} of {partitions}"
@@ -44,13 +46,37 @@ fn check<K: Key>(key: &K, partition: i32, partitions: i32) -> Result<BytesMut> {
     Ok(bytes)
 }
 
-type Call = dyn Fn(&mut Cx<'_>, i32, i32) -> Result<bool> + Send + Sync;
+type Call = dyn Fn(&mut Cx<'_>, i32, i32) -> Result<Fired> + Send + Sync;
+
+type Due = dyn Fn(&Gates, i64, i64) -> bool + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Tick {
-    pub every: i64,
+    /// Whether there is something to do when the time of the task goes from the first to the second one.
+    pub due: Arc<Due>,
+    /// If it sends what was held back.
+    pub gate: Option<Arc<Gate>>,
     pub name: String,
+    /// Where the keys of its sends come from, see `Flow`.
+    pub scope: usize,
     pub call: Arc<Call>,
+}
+
+/// What a tick says about itself.
+pub(crate) struct Fired {
+    pub sent: bool,
+    /// There is more to do.
+    pub again: bool,
+    /// The lowest time of what is still held back although its time has come.
+    pub open: Option<i64>,
+}
+
+pub struct Ticked {
+    /// Its effects need a checkpoint.
+    pub changed: bool,
+    pub again: bool,
+    /// It is `on_tick` of a processor.
+    pub counts: bool,
 }
 
 pub(crate) struct Schedule {
@@ -80,7 +106,13 @@ impl Schedule {
         })
     }
 
-    pub fn bind<P: Processor>(self, p: Arc<P>, stores: Vec<usize>, next: Consumer<P::Out>) -> Tick {
+    pub fn bind<P: Processor>(
+        self,
+        p: Arc<P>,
+        stores: Vec<usize>,
+        scope: usize,
+        next: Consumer<P::Out>,
+    ) -> Tick {
         let call = move |cx: &mut Cx<'_>, partition, partitions| {
             let time = Timestamp::from_millis(cx.time());
             let mut state = P::State::take_partition(&mut Access::new(cx, &stores, &[]));
@@ -88,21 +120,15 @@ impl Schedule {
             let mut send = |key, value| {
                 if sent.is_ok() {
                     sent = check(&key, partition, partitions).and_then(|bytes| {
-                        if !cx.tick_key(&bytes) {
-                            // Missing state: no downstream code may see a fictitious empty slot.
-                            return Ok(false);
-                        }
-                        next(
-                            cx,
-                            Item {
-                                key: Some(&bytes),
-                                value,
-                                raw: None,
-                                timestamp: time.as_millis(),
-                                headers: HeadersRef::default(),
-                            },
-                        )
-                        .with_context(|| format!("sending key {bytes:?}"))?;
+                        let item = Item {
+                            key: Some(&bytes),
+                            value,
+                            raw: None,
+                            timestamp: time.as_millis(),
+                            headers: HeadersRef::default(),
+                        };
+                        cx.with_key(scope, Some(&bytes), |cx| next(cx, item))
+                            .with_context(|| format!("sending key {bytes:?}"))?;
                         Ok(true)
                     });
                 }
@@ -115,11 +141,19 @@ impl Schedule {
                 },
             );
             P::State::return_partition(state, &mut Access::new(cx, &stores, &[]));
-            result.and(sent)
+            let sent = result.and(sent)?;
+            Ok(Fired {
+                sent,
+                again: false,
+                open: None,
+            })
         };
+        let every = self.every;
         Tick {
-            every: self.every,
+            due: Arc::new(move |_, before, now| before / every < now / every),
+            gate: None,
             name: self.name,
+            scope,
             call: Arc::new(call),
         }
     }

@@ -14,7 +14,7 @@ use iceberg::table::Table;
 use iceberg::{TableIdent, TableUpdate};
 use kstreams::testing::TestTask;
 use kstreams::{
-    ExactlyOnceSink, Json, Key, Row, SinkRecord, SinkWriter, TaskId, Timestamp, Written,
+    ExactlyOnceSink, Json, Key, Row, SinkRecord, SinkWriter, TaskId, Timestamp, Windowed, Written,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -503,5 +503,33 @@ assert q(f'SELECT key, cents, last.name, last.color, tags, vip FROM lake.{sys.ar
     ];
     let status = std::process::Command::new("uv").args(run).status()?;
     assert!(status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_window_is_part_of_the_key() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let sink = lake(&c).table::<Windowed<String>, i64>(NAME).key("page");
+    let task = task();
+    let mut w = open(&sink, &task, 0).await?;
+    let key = |page: &str, minute: i64| {
+        let time = |minute| Timestamp::from_millis(minute * 60_000);
+        Windowed::new(page, time(minute), time(minute + 1))
+    };
+    let first = [
+        row(key("/", 0), Some(1)),
+        row(key("/", 1), Some(2)),
+        row(key("/a", 0), Some(3)),
+    ];
+    assert_eq!(w.write(0, 1, &first).await?, Written::Applied);
+    let next = [row(key("/", 1), Some(5)), row(key("/a", 0), None)];
+    assert_eq!(w.write(1, 2, &next).await?, Written::Applied);
+    let times = [
+        "1970-01-01T00:00:00Z",
+        "1970-01-01T00:01:00Z",
+        "1970-01-01T00:02:00Z",
+    ];
+    let row = |page: &str, i: usize, n: i64| format!("{page}|{}|{}|{n}", times[i], times[i + 1]);
+    assert_eq!(read_files(&c).await?, [row("/", 0, 1), row("/", 1, 5)]);
     Ok(())
 }

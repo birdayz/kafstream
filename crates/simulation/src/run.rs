@@ -22,13 +22,17 @@ use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::Storage;
 use crate::sink::{SimSink, Sinks};
+use crate::windows::Windows;
 use crate::{Cluster, Host, Sim};
 pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 10] = [
+pub const BUGS: [Bug; 13] = [
+    Bug::CloseLate,
+    Bug::IgnoreGates,
+    Bug::DeleteEarly,
     Bug::ForgetIdleTick,
     Bug::OpenCalls,
     Bug::EndFirst,
@@ -142,13 +146,22 @@ pub(crate) fn time_went_back(old: &str, new: &str) -> bool {
         meta.split_once(' ')
             .unwrap()
             .0
-            .rsplit(':')
-            .next()
+            .split(':')
+            .nth(3)
             .unwrap()
             .parse::<i64>()
             .unwrap()
     };
-    committed_time(new) < committed_time(old) || source(new) < source(old)
+    committed_time(new) < committed_time(old)
+        || source(new) < source(old)
+        || sent_time(new) < sent_time(old)
+}
+
+/// What readers of the output may use.
+pub(crate) fn sent_time(meta: &str) -> i64 {
+    let numbers = meta.split_once(' ').unwrap().0;
+    let sent = numbers.split(':').nth(4);
+    sent.map_or_else(|| committed_time(meta), |t| t.parse().unwrap())
 }
 
 pub(crate) fn committed_time(meta: &str) -> i64 {
@@ -176,6 +189,8 @@ struct Runner {
     slow: Duration,
     /// Output that is sent before the next checkpoint.
     batch_bytes: usize,
+    /// How many windows are closed at once.
+    round: usize,
     /// For new slots.
     slots: AtomicUsize,
 }
@@ -217,7 +232,7 @@ impl Runner {
                             cluster
                                 .progress("app", INPUTS[0], w)
                                 .0
-                                .map_or(0, |(_, meta)| committed_time(&meta))
+                                .map_or(0, |(_, meta)| sent_time(&meta))
                         })
                         .min()
                         .unwrap()
@@ -230,7 +245,8 @@ impl Runner {
             .with_end_of_time(self.end_of_time.clone())
             .with_bug(self.bug)
             .with_slow(self.slow)
-            .with_batch_bytes(self.batch_bytes);
+            .with_batch_bytes(self.batch_bytes)
+            .with_round(self.round);
         let world = if self.shape.period.is_some() {
             let cluster = self.cluster.clone();
             world.with_checkpoint_observer(Arc::new(move |producer, partition, source, times| {
@@ -499,6 +515,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     for topic in &INPUTS[..shape.inputs] {
         cluster.create_topic(topic, partitions);
     }
+    let round = sim.dice().usize(1..6);
     let runner = Runner {
         sim: sim.clone(),
         cluster: cluster.clone(),
@@ -513,6 +530,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         bug: options.bug,
         slow,
         batch_bytes: sim.dice().usize(1..2000),
+        round,
         slots: AtomicUsize::new(instances),
     };
 
@@ -575,10 +593,12 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         }
     }
     let calm = Instant::now();
-    let target = sim.now_ms();
+    // Until the windows are closed.
+    let target = sim.now_ms() + shape.windows.as_ref().map_or(0, Windows::settled_after);
     // With ticks there is always something to do, and maybe never a moment without a transaction.
     let idle = runner.config.idle_after.unwrap_or_default().as_millis() as i64;
-    runner.end_of_time.store(target + idle, Relaxed);
+    let behind = shape.windows.as_ref().map_or(0, Windows::behind);
+    runner.end_of_time.store(target + idle + behind, Relaxed);
     loop {
         let left = runner.unprocessed(target)?;
         if left.is_empty() {
@@ -593,13 +613,27 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     if let Some(period) = shape.period {
         crate::ticks::check(&cluster, period).with_context(|| about.clone())?;
     }
+    if let Some(windows) = &shape.windows {
+        // They are closed step by step.
+        while let Err(e) = windows.check(&cluster, shape.inputs, target) {
+            if calm.elapsed() > PATIENCE {
+                return Err(e.context(about));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
     // Nothing more may come.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let failures = sim.failures();
     ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
     let read = |topic: &str| {
         let parts = 0..cluster.partitions(topic);
-        let all: Result<Vec<_>> = parts.map(|p| cluster.read(topic, p)).collect();
+        let all: Result<Vec<_>> = parts
+            .map(|p| match topic {
+                "dead" => crate::windows::dead_but_not_late(&cluster, p),
+                _ => cluster.read(topic, p),
+            })
+            .collect();
         Ok(all?.concat())
     };
     shape.check(&input, read).with_context(|| about.clone())?;

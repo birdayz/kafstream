@@ -4,8 +4,8 @@ Stream processing for Rust, as a library on top of Kafka. Topologies, tasks and 
 like in Kafka Streams. State lives in SlateDB on object storage instead of changelog topics, and
 topologies can write to Iceberg.
 
-**Status:** prototype. It processes exactly once, also when instances get killed. Only aggregations work
-so far: no joins, no windows, no TLS or SASL. What it does and will do is in the
+**Status:** prototype. It processes exactly once, also when instances get killed. Aggregations and windows work:
+no joins yet, no TLS or SASL. What it does and will do is in the
 [specification](docs/spec/README.md), measurements are in [BENCHMARKS.md](BENCHMARKS.md). The checkpoint
 protocol and the topology are [proven correct](proofs/README.md) in Lean, as a model.
 
@@ -48,6 +48,20 @@ let mut app = TestDriver::new(topology());
 app.send(ORDERS, (), Order { customer: "alice".into(), cents: 500, paid: true });
 assert_eq!(app.received(TOTALS), [("alice".into(), Totals { orders: 1, cents: 500 })]);
 ```
+
+## Windows
+
+```rust,ignore
+views
+    .window(Tumbling::new(Duration::from_mins(1)))   // or Hopping, Session, Calendar::daily("Europe/Berlin")
+    .count("views")
+    .closed()                                        // one value per window, when it is over
+    .to(VIEWS_PER_MINUTE);
+```
+
+Without `closed()`, a topic or a table of a database always has the current values. Late records correct them for 7 days,
+which costs little because the state is in object storage. Time follows the records and does not stand still when there are
+none. `cargo run -p kstreams --example page_views` shows all kinds of windows, without Kafka.
 
 | Crate | What it is |
 |---|---|

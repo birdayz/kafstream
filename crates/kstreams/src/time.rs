@@ -120,30 +120,58 @@ impl Slice {
     }
 }
 
-pub(crate) fn metadata(epoch: u64, sub: &str, time: i64, source: i64) -> String {
-    format!("t1:{epoch}:{time}:{source} {sub}")
+/// `sent` is what tasks that read the output may use as its time. It is only written if it is lower.
+pub(crate) fn metadata(epoch: u64, sub: &str, time: i64, source: i64, sent: i64) -> String {
+    match sent < time {
+        true => format!("t1:{epoch}:{time}:{source}:{sent} {sub}"),
+        false => format!("t1:{epoch}:{time}:{source} {sub}"),
+    }
 }
 
-pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<(u64, i64, i64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Saved {
+    pub epoch: u64,
+    pub time: i64,
+    /// Of the source itself.
+    pub source: i64,
+    pub sent: i64,
+}
+
+pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<Saved> {
     let read = || {
         let (numbers, by) = metadata.split_once(' ')?;
         let Some(numbers) = numbers.strip_prefix("t1:") else {
-            return Some((numbers.parse().ok()?, 0, 0, by));
+            let saved = Saved {
+                epoch: numbers.parse().ok()?,
+                time: 0,
+                source: 0,
+                sent: 0,
+            };
+            return Some((saved, by));
         };
         let (epoch, rest) = numbers.split_once(':')?;
-        let (time, source) = rest.split_once(':')?;
-        let time: i64 = time.parse().ok()?;
-        let source: i64 = source.parse().ok()?;
-        (time >= 0 && source >= 0).then_some((epoch.parse().ok()?, time, source, by))
+        let times: Vec<i64> = (rest.split(':').map(str::parse).collect::<Result<_, _>>()).ok()?;
+        let (time, source, sent) = match times[..] {
+            [time, source] => (time, source, time),
+            [time, source, sent] => (time, source, sent),
+            _ => return None,
+        };
+        let saved = Saved {
+            epoch: epoch.parse().ok()?,
+            time,
+            source,
+            sent,
+        };
+        (time >= 0 && source >= 0 && (0..=time).contains(&sent)).then_some((saved, by))
     };
-    let (epoch, time, source, by) = read().with_context(|| {
+    let (saved, by) = read().with_context(|| {
         format!("{topic}, partition {p}: unknown checkpoint metadata {metadata:?}")
     })?;
     ensure!(
         by == sub,
         "{topic}, partition {p}, was processed by {by:?}, which has checkpoints of its own"
     );
-    Ok((epoch, time, source))
+    Ok(saved)
 }
 
 pub(crate) fn quiet(sent: i64, idle: Option<Duration>) -> i64 {
@@ -286,7 +314,7 @@ async fn writer_times<'a>(
             let mut time = 0;
             for topic in &sub.sources {
                 if let Some(c) = saved.get(&(topic.clone(), p)) {
-                    time = time.max(parse(&sub.name, topic, p, &c.metadata)?.1);
+                    time = time.max(parse(&sub.name, topic, p, &c.metadata)?.sent);
                 }
             }
             lowest = lowest.min(time);

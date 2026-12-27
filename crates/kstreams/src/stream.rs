@@ -9,12 +9,76 @@ use std::sync::Arc;
 use kafka_client::records::HeadersRef;
 
 use crate::calls::{Finish, repeat};
-use crate::graph::{Consumer, Cx, Item, Tee};
+use crate::gate::Gate;
+use crate::graph::{Consumer, Cx, Item, Out, Outputs, Tee, flush};
+use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
 use crate::topology::Topology;
 use crate::{ExactlyOnceSink, SinkRecord};
-use crate::{Key, Record, Result, Store, Timestamp, Topic, Value};
+use crate::{Key, Record, Result, Store, Timestamp, Topic, Value, Windowed};
+
+/// Where the records of a stream come from.
+///
+/// The state for a record is loaded before it is processed. For that, the key has to be that of the record in the topic.
+/// Some steps go on with another key, such as that of a window. The streams behind them have a **scope** of their own,
+/// and the stores in it are looked up in the middle of processing. Scope 0 has the keys from the topics.
+#[derive(Debug, Clone)]
+pub(crate) struct Flow {
+    pub sources: Vec<usize>,
+    pub scopes: Vec<usize>,
+    /// Steps that hold back what they send. The time here is behind that of the task.
+    pub gates: Vec<Arc<Gate>>,
+}
+
+impl Flow {
+    pub fn source(&self) -> usize {
+        self.sources[0]
+    }
+
+    pub fn from(source: usize) -> Self {
+        Flow {
+            sources: vec![source],
+            scopes: vec![0],
+            gates: Vec::new(),
+        }
+    }
+
+    /// The same records with other keys.
+    pub fn with_other_keys(&self, topology: &Topology) -> Self {
+        Flow {
+            sources: self.sources.clone(),
+            scopes: vec![topology.new_scope()],
+            gates: self.gates.clone(),
+        }
+    }
+
+    /// What this step sends when its time has come.
+    pub fn behind(mut self, gate: &Arc<Gate>) -> Self {
+        self.gates = vec![gate.clone()];
+        self
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        let union = |a: &[usize], b: &[usize]| {
+            let mut all = [a, b].concat();
+            all.sort();
+            all.dedup();
+            all
+        };
+        let mut gates = self.gates.clone();
+        for gate in &other.gates {
+            if !gates.iter().any(|g| Arc::ptr_eq(g, gate)) {
+                gates.push(gate.clone());
+            }
+        }
+        Flow {
+            sources: union(&self.sources, &other.sources),
+            scopes: union(&self.scopes, &other.scopes),
+            gates,
+        }
+    }
+}
 
 /// Records with keys of type `K` and values of type `V`, like an [`Iterator`] over the values that never
 /// ends.
@@ -40,8 +104,7 @@ use crate::{Key, Record, Result, Store, Timestamp, Topic, Value};
 #[must_use = "streams do nothing until they end in a topic (`to`), a table (`aggregate`) or `for_each`"]
 pub struct Stream<'t, K, V> {
     topology: &'t Topology,
-    /// Sources that the records come from.
-    roots: Vec<usize>,
+    pub(crate) flow: Flow,
     upstream: RefCell<Upstream<'t, V>>,
     pub(crate) direct: bool,
     end: Option<End<'t>>,
@@ -115,7 +178,7 @@ impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
         *upstream = Upstream::Many(tee.clone());
         Stream {
             topology: self.topology,
-            roots: self.roots.clone(),
+            flow: self.flow.clone(),
             upstream: RefCell::new(Upstream::Many(tee)),
             direct: false,
             end: Some(End::new(self.topology, Location::caller(), None)),
@@ -128,22 +191,22 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     #[track_caller]
     pub(crate) fn new(
         topology: &'t Topology,
-        roots: Vec<usize>,
+        flow: Flow,
         attach: impl FnOnce(Consumer<V>) + 't,
     ) -> Self {
         let end = End::new(topology, Location::caller(), None);
-        Self::with_end(topology, roots, Some(end), attach)
+        Self::with_end(topology, flow, Some(end), attach)
     }
 
     pub(crate) fn with_end(
         topology: &'t Topology,
-        roots: Vec<usize>,
+        flow: Flow,
         end: Option<End<'t>>,
         attach: impl FnOnce(Consumer<V>) + 't,
     ) -> Self {
         Stream {
             topology,
-            roots,
+            flow,
             upstream: RefCell::new(Upstream::One(Box::new(attach))),
             direct: false,
             end,
@@ -151,8 +214,12 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         }
     }
 
-    pub(crate) fn parts(&self) -> (&'t Topology, Vec<usize>) {
-        (self.topology, self.roots.clone())
+    pub(crate) fn problem(&self, problem: String) {
+        self.topology.problem(problem);
+    }
+
+    pub(crate) fn parts(&self) -> (&'t Topology, Flow) {
+        (self.topology, self.flow.clone())
     }
 
     fn ends_here(&mut self) {
@@ -175,9 +242,9 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         mut self,
         step: impl FnOnce(Consumer<W>) -> Consumer<V> + 't,
     ) -> Stream<'t, K, W> {
-        let (topology, roots) = self.parts();
+        let (topology, flow) = self.parts();
         let end = self.end.take();
-        Stream::with_end(topology, roots, end, move |next| self.attach(step(next)))
+        Stream::with_end(topology, flow, end, move |next| self.attach(step(next)))
     }
 
     /// Ends the stream here, on purpose. Without it, a stream that goes nowhere is an error when the application
@@ -195,7 +262,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     {
         let at = Location::caller();
         let topology = self.topology;
-        let source = self.roots[0];
+        let source = self.flow.source();
         if !self.direct || !matches!(*self.upstream.borrow(), Upstream::One(_)) {
             self.topology.problem(format!(
                 "timestamp_by at {at} must come directly after stream"
@@ -285,7 +352,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             self.topology
                 .problem(format!("map_async at {at} needs at least one open call"));
         }
-        let (topology, source) = (self.topology, self.roots[0]);
+        let (topology, source) = (self.topology, self.flow.source());
         self.then(move |next| {
             let step = topology.calls(source, max);
             let shared = Arc::new((with, f));
@@ -376,11 +443,9 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         let topology = self.topology;
         other.ends_here();
         let end = self.end.take();
-        topology.same_task(self.roots[0], other.roots[0]);
-        let mut roots = [&self.roots[..], &other.roots].concat();
-        roots.sort();
-        roots.dedup();
-        Stream::with_end(topology, roots, end, move |next| {
+        topology.same_task(self.flow.source(), other.flow.source());
+        let flow = self.flow.merge(&other.flow);
+        Stream::with_end(topology, flow, end, move |next| {
             self.attach(next.clone());
             other.attach(next);
         })
@@ -429,7 +494,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         V: Value,
     {
         let topology = self.topology;
-        let (sink, source) = topology.repartition(name, self.roots[0], Location::caller());
+        let (sink, source) = topology.repartition::<K2>(name, &self.flow, Location::caller());
         self.attach(Arc::new(move |cx, item| {
             cx.send_to(sink, &key(&item.value), item);
             Ok(())
@@ -442,7 +507,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     where
         V: Value,
     {
-        let sink = self.topology.sink(topic.name(), self.roots[0]);
+        let sink = self.topology.sink::<K>(topic.name(), &self.flow);
         self.attach(Arc::new(move |cx, item| {
             cx.send(sink, item);
             Ok(())
@@ -466,7 +531,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     {
         let sink =
             self.topology
-                .external_sink(self.roots[0], name, false, sink, Location::caller());
+                .external_sink(self.flow.source(), name, false, sink, Location::caller());
         self.attach(Arc::new(move |cx, item| {
             cx.send_external(sink, item);
             Ok(())
@@ -561,32 +626,96 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         at: &'static Location<'static>,
         update: impl Fn(&mut Option<A>, V) + Send + Sync + 'static,
     ) -> Table<'t, K, A> {
+        let add = move |state: &mut Option<A>, value| {
+            update(state, value);
+            Ok(())
+        };
+        self.fold(store, at, add, |a, f| f(a), |a, tee| tee.copy(a))
+    }
+
+    /// `show` and `own` make the result from the state: one to look at, or one to keep.
+    fn fold<A: Value, O: 'static>(
+        self,
+        store: Store<K, A>,
+        at: &'static Location<'static>,
+        add: impl Fn(&mut Option<A>, V) -> Result<()> + Send + Sync + 'static,
+        show: impl Fn(&A, &mut dyn FnMut(&O)) + Send + Sync + 'static,
+        own: impl Fn(&A, &Tee<O>) -> O + Send + Sync + 'static,
+    ) -> Table<'t, K, O> {
         let topology = self.topology;
-        let store = topology.store(store, &self.roots, at);
-        let changes: Arc<Tee<A>> = topology.tee_without_clone();
-        let (roots, all) = (self.roots.clone(), changes.clone());
+        let store = topology.store(store, &self.flow, at);
+        let changes: Arc<Tee<O>> = topology.tee_without_clone();
+        let outputs = topology.outputs();
+        topology.flush(store, flush(outputs.clone(), show));
+        let (flow, all) = (self.flow.clone(), changes.clone());
         self.attach(Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
             let (store, slot) = cx.store::<A>(store);
             let state = store.get_mut(slot);
-            update(state, value);
+            add(state, value)?;
             match state {
                 Some(state) if all.is_used() => {
-                    let state = all.copy(state);
+                    let result = own(state, &all);
                     // The headers belong to one record, and the state to many.
-                    all.push(cx, rest.without_headers().with(state))
+                    all.push(cx, rest.without_headers().with(result))
                 }
                 _ => Ok(()),
             }
         }));
         Table {
             topology,
-            roots,
-            store,
+            flow,
+            outputs,
             changes,
             key: PhantomData,
         }
+    }
+
+    /// Uses an [`Aggregate`](crate::Aggregate), such as those in [`kstreams::aggregate`](crate::aggregate).
+    #[track_caller]
+    pub fn aggregate_with<G: crate::Aggregate<V>>(
+        self,
+        store: impl Into<Store<K, G::State>>,
+        aggregate: G,
+    ) -> Table<'t, K, G::Out> {
+        let g = Arc::new(aggregate);
+        let (show, own) = (g.clone(), g.clone());
+        self.fold(
+            store.into(),
+            Location::caller(),
+            move |state, value| add_or_begin(state, |state| g.add(state, value)),
+            move |state, f| f(&show.result(state)),
+            move |state, _| own.result(state),
+        )
+    }
+
+    /// Divides the records of each key into windows, by their time.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use kstreams::{Topic, Topology, Tumbling, Windowed};
+    ///
+    /// const VIEWS: Topic<String, String> = Topic::new("views");
+    /// const PER_MINUTE: Topic<Windowed<String>, u64> = Topic::new("views-per-minute");
+    ///
+    /// let t = Topology::new("app");
+    /// t.stream(VIEWS)
+    ///     .window(Tumbling::new(Duration::from_mins(1)))
+    ///     .count("views")
+    ///     .closed()
+    ///     .to(PER_MINUTE);
+    /// ```
+    ///
+    /// The window can be [`Tumbling`](crate::Tumbling), [`Hopping`](crate::Hopping),
+    /// [`Calendar`](crate::Calendar) or [`Session`](crate::Session).
+    #[track_caller]
+    pub fn window<W: crate::Window>(self, window: W) -> crate::WindowedStream<'t, K, V, W::Merges>
+    where
+        V: Clone,
+        W::Merges: 'static,
+    {
+        crate::WindowedStream::new(self, window, Location::caller())
     }
 
     /// For everything else: a function with one value of state per key, which can send any number of
@@ -622,7 +751,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     ) -> Stream<'t, K, W> {
         let store = self
             .topology
-            .store(store.into(), &self.roots, Location::caller());
+            .store(store.into(), &self.flow, Location::caller());
         self.then(move |next| {
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
@@ -686,8 +815,9 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     where
         P: Processor<Key = K, In = V>,
     {
-        let stores = Declare::stores::<K, P::State>(self.topology, &self.roots, name, at);
-        let (topology, source) = (self.topology, self.roots[0]);
+        let stores = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
+        let (topology, source) = (self.topology, self.flow.source());
+        let scope = self.flow.scopes[0];
         let schedule = crate::tick::Schedule::new(topology, &processor, name, at);
         let processor = Arc::new(processor);
         self.then(move |next| {
@@ -695,7 +825,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 topology.tick(
                     schedule.order,
                     source,
-                    schedule.bind(processor.clone(), stores.clone(), next.clone()),
+                    schedule.bind(processor.clone(), stores.clone(), scope, next.clone()),
                 );
             }
             Arc::new(move |cx, item| {
@@ -735,6 +865,46 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         V: Split,
     {
         V::split(Splitter::new(self, Location::caller()))
+    }
+}
+
+impl<'t, K: Key, V: 'static> Stream<'t, Windowed<K>, V> {
+    /// Goes on with the key alone. No records are moved, because all windows of a key are in the task of the key.
+    ///
+    /// The time of the records stays. That of a [closed](crate::WindowTable::closed) window is the last moment of it,
+    /// so it falls into the right one of larger windows:
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology, Tumbling, Windowed, aggregate::{max, sum}};
+    /// # use std::time::Duration;
+    /// # const BYTES: Topic<String, u64> = Topic::new("bytes");
+    /// # const PEAKS: Topic<Windowed<String>, u64> = Topic::new("peaks");
+    /// # let t = Topology::new("app");
+    /// // The busiest second of each hour.
+    /// t.stream(BYTES)
+    ///     .window(Tumbling::new(Duration::from_secs(1)))
+    ///     .aggregate_with("per-second", sum(|bytes: &u64| *bytes))
+    ///     .closed()
+    ///     .without_window()
+    ///     .window(Tumbling::new(Duration::from_hours(1)))
+    ///     .aggregate_with("peaks", max(|bytes: &u64| *bytes))
+    ///     .closed_after(Duration::ZERO)
+    ///     .to(PEAKS);
+    /// ```
+    pub fn without_window(mut self) -> Stream<'t, K, V> {
+        let topology = self.topology;
+        let flow = self.flow.with_other_keys(topology);
+        let (scope, end) = (flow.scopes[0], self.end.take());
+        Stream::with_end(topology, flow, end, move |next: Consumer<V>| {
+            self.attach(Arc::new(move |cx, item| {
+                let (key, _) = split_window(item.key.unwrap_or_default())?;
+                let item = Item {
+                    key: Some(key),
+                    ..item
+                };
+                cx.with_key(scope, Some(key), |cx| next(cx, item))
+            }))
+        })
     }
 }
 
@@ -803,29 +973,35 @@ impl<W> Context<'_, W> {
 /// The state is kept even if nothing is done with the table, and tools can read it.
 pub struct Table<'t, K, A> {
     topology: &'t Topology,
-    roots: Vec<usize>,
-    store: usize,
+    flow: Flow,
+    outputs: Arc<Outputs<A>>,
     changes: Arc<Tee<A>>,
     key: PhantomData<fn() -> K>,
 }
 
-impl<'t, K: Key, A: Value> Table<'t, K, A> {
+impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     /// Writes the current value of each key that changed to a topic, once per checkpoint.
     ///
     /// This saves a lot of records if keys change often. If every single change matters, use
     /// `changes().to(..)`.
-    pub fn to(&self, topic: Topic<K, A>) {
-        let sink = self.topology.sink(topic.name(), self.roots[0]);
-        self.topology.send_on_checkpoint(self.store, sink);
+    pub fn to(&self, topic: Topic<K, A>)
+    where
+        A: Value,
+    {
+        let sink = self.topology.sink::<K>(topic.name(), &self.flow);
+        self.outputs.add(to_topic(sink));
     }
 
     /// Writes only the newest change of each key in each batch, after Kafka commits.
     #[track_caller]
-    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>) {
-        let sink = self
-            .topology
-            .external_sink(self.roots[0], name, true, sink, Location::caller());
-        self.topology.send_external_on_checkpoint(self.store, sink);
+    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>)
+    where
+        A: Value,
+    {
+        let sink =
+            self.topology
+                .external_sink(self.flow.source(), name, true, sink, Location::caller());
+        self.outputs.add(to_external(sink));
     }
 
     /// The new value of a key after each change.
@@ -836,10 +1012,40 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
     {
         let changes = self.changes.clone();
         changes.clone_with(A::clone);
-        Stream::new(self.topology, self.roots.clone(), move |next| {
+        Stream::new(self.topology, self.flow.clone(), move |next| {
             changes.add(next)
         })
     }
+}
+
+/// A key does not get any state if its first record is an error.
+pub(crate) fn add_or_begin<A: Default>(
+    state: &mut Option<A>,
+    add: impl FnOnce(&mut A) -> Result<()>,
+) -> Result<()> {
+    match state {
+        Some(state) => add(state),
+        None => {
+            let mut new = A::default();
+            add(&mut new)?;
+            *state = Some(new);
+            Ok(())
+        }
+    }
+}
+
+/// Writes the values of a table to a topic.
+pub(crate) fn to_topic<A: Value>(sink: usize) -> Out<A> {
+    Box::new(move |parts, out, key, value, at| {
+        let sink = parts.sink_at[sink];
+        out.send_value(sink, at, Some(key), value, HeadersRef::default());
+    })
+}
+
+pub(crate) fn to_external<A: Value>(sink: usize) -> Out<A> {
+    Box::new(move |parts, out, key, value, at| {
+        out.send_external_value(parts.external_at[sink], at, Some(key), value);
+    })
 }
 
 /// An item without its value.

@@ -70,8 +70,12 @@ pub(crate) struct Call {
     pub headers: Headers,
     /// Where the state of its key is.
     pub at: usize,
+    /// It had another key than that of the record.
+    pub scope: Option<usize>,
     /// The time of the task when it began.
     pub time: i64,
+    /// See `Cx::behind`.
+    pub behind: Option<i64>,
     /// `None` if it comes from a tick.
     pub origin: Option<Origin>,
 }
@@ -209,7 +213,9 @@ mod tests {
             timestamp: 0,
             headers: Headers::default(),
             at: 1,
+            scope: None,
             time: 0,
+            behind: None,
             origin: Some(Origin::new(0, &record, false)),
         }
     }

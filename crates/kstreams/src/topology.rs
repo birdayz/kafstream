@@ -8,14 +8,16 @@ use anyhow::bail;
 use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
+use crate::gate::Gate;
 use crate::graph::{
-    self, Consumer, Graph, Parts, Policy, Root, SourcePart, StoreKind, StorePart, Tee,
+    self, Consumer, Flush, Graph, Outputs, Parts, Policy, Root, SourcePart, StoreKind, StorePart,
+    Tee,
 };
 use crate::output::Output;
 use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
-use crate::stream::Stream;
-use crate::tick::Tick;
+use crate::stream::{Flow, Stream};
+use crate::tick::{Tick, Ticked};
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SinkRecord, Store, Topic, Value, ValueSchema,
 };
@@ -65,6 +67,9 @@ struct Build {
     /// What has to be done when all operators are known.
     complete: Vec<Box<dyn FnOnce() + Send>>,
     problems: Vec<String>,
+    /// Number of scopes other than 0, see `Flow`.
+    scopes: usize,
+    gates: usize,
 }
 
 struct SourceDef {
@@ -90,6 +95,8 @@ struct StoreDef {
 struct SinkDef {
     topic: String,
     source: usize,
+    gates: Vec<Arc<Gate>>,
+    tail: usize,
 }
 
 impl Topology {
@@ -162,7 +169,7 @@ impl Topology {
 
     #[track_caller]
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
-        Stream::new(self, vec![source], move |next: Consumer<V>| {
+        Stream::new(self, Flow::from(source), move |next: Consumer<V>| {
             let s = &mut self.build.borrow_mut().sources[source];
             if s.timestamp_by.is_none() {
                 s.times
@@ -177,14 +184,14 @@ impl Topology {
     }
 
     /// The sink and the source of a topic between two sub-topologies.
-    pub(crate) fn repartition(
+    pub(crate) fn repartition<K: Key>(
         &self,
         name: &str,
-        from: usize,
+        from: &Flow,
         at: &'static Location<'static>,
     ) -> (usize, usize) {
         let topic = format!("{}-{name}-repartition", self.app_id);
-        let sink = self.sink(&topic, from);
+        let sink = self.sink::<K>(&topic, from);
         let mut b = self.build.borrow_mut();
         if let Some(SourceDef {
             at: Some(other), ..
@@ -197,11 +204,18 @@ impl Topology {
         (sink, b.source(name, topic, Some(at)))
     }
 
-    pub(crate) fn sink(&self, topic: &str, source: usize) -> usize {
+    pub(crate) fn sink<K: Key>(&self, topic: &str, flow: &Flow) -> usize {
         let mut b = self.build.borrow_mut();
+        let same = |s: &&SinkDef| s.topic == topic && s.tail != K::TAIL;
+        if b.sinks.iter().any(|s| same(&s)) {
+            b.problems
+                .push(format!("topic {topic:?} is written with different keys"));
+        }
         b.sinks.push(SinkDef {
             topic: topic.to_string(),
-            source,
+            source: flow.source(),
+            gates: flow.gates.clone(),
+            tail: K::TAIL,
         });
         b.sinks.len() - 1
     }
@@ -209,18 +223,18 @@ impl Topology {
     pub(crate) fn store<K: Key, V: Value>(
         &self,
         store: Store<K, V>,
-        sources: &[usize],
+        flow: &Flow,
         at: &'static Location<'static>,
     ) -> usize {
         let info = StoreInfo::new(store.name(), K::schema(), V::schema());
-        self.add_store::<V>(info, StoreKind::Keyed, sources, at)
+        self.add_store::<V>(info, StoreKind::Keyed, flow, at)
     }
 
     pub(crate) fn add_store<V: Value>(
         &self,
         info: StoreInfo,
         kind: StoreKind,
-        sources: &[usize],
+        flow: &Flow,
         at: &'static Location<'static>,
     ) -> usize {
         let mut b = self.build.borrow_mut();
@@ -233,13 +247,12 @@ impl Topology {
         }
         b.stores.push(StoreDef {
             info,
-            sources: sources.to_vec(),
+            sources: flow.sources.clone(),
             part: StorePart {
                 kind,
+                scopes: flow.scopes.clone(),
                 new: || Box::new(Cache::<V>::new()),
-                flush: graph::flush::<V>,
-                sinks: Vec::new(),
-                external: Vec::new(),
+                flush: None,
             },
             at,
         });
@@ -250,8 +263,30 @@ impl Topology {
         self.build.borrow_mut().problems.push(problem);
     }
 
-    pub(crate) fn send_on_checkpoint(&self, store: usize, sink: usize) {
-        self.build.borrow_mut().stores[store].part.sinks.push(sink);
+    pub(crate) fn new_scope(&self) -> usize {
+        let mut b = self.build.borrow_mut();
+        b.scopes += 1;
+        b.scopes
+    }
+
+    pub(crate) fn new_gate(&self) -> usize {
+        let mut b = self.build.borrow_mut();
+        b.gates += 1;
+        b.gates - 1
+    }
+
+    /// The sinks of a table. They can be added until the topology is complete.
+    pub(crate) fn outputs<O: 'static>(&self) -> Arc<Outputs<O>> {
+        let outputs = Arc::new(Outputs::new());
+        let later = outputs.clone();
+        let complete = &mut self.build.borrow_mut().complete;
+        complete.push(Box::new(move || later.complete()));
+        outputs
+    }
+
+    /// What a store writes at each checkpoint.
+    pub(crate) fn flush(&self, store: usize, flush: Flush) {
+        self.build.borrow_mut().stores[store].part.flush = Some(flush);
     }
 
     pub(crate) fn external_sink<K: Key, V: Value>(
@@ -276,13 +311,6 @@ impl Topology {
         b.external
             .push((source, Binding::new(name, table, sink), at));
         b.external.len() - 1
-    }
-
-    pub(crate) fn send_external_on_checkpoint(&self, store: usize, sink: usize) {
-        self.build.borrow_mut().stores[store]
-            .part
-            .external
-            .push(sink);
     }
 
     /// Both sources have to be in the same task.
@@ -381,9 +409,11 @@ impl Build {
             .filter(|s| member(self, self.stores[*s].sources[0]))
             .collect();
         let mut sinks: Vec<String> = Vec::new();
-        let mut sink_index = |topic: &str| {
+        let mut tails = Vec::new();
+        let mut sink_index = |topic: &str, tail: usize| {
             sinks.iter().position(|t| t == topic).unwrap_or_else(|| {
                 sinks.push(topic.to_string());
+                tails.push(tail);
                 sinks.len() - 1
             })
         };
@@ -391,14 +421,18 @@ impl Build {
         const OTHER: usize = usize::MAX;
         let sink_at: Vec<_> = (self.sinks.iter())
             .map(|s| match member(self, s.source) {
-                true => sink_index(&s.topic),
+                true => sink_index(&s.topic, s.tail),
                 false => OTHER,
             })
             .collect();
+        let mut gates: Vec<Arc<Gate>> = Vec::new();
+        for s in self.sinks.iter().filter(|s| member(self, s.source)) {
+            gates.extend(s.gates.iter().cloned());
+        }
         let on_error = match &self.on_error {
             OnError::Retry => Policy::Fail,
             OnError::Skip => Policy::Skip,
-            OnError::DeadLetters(topic) => Policy::DeadLetters(sink_index(topic)),
+            OnError::DeadLetters(topic) => Policy::DeadLetters(sink_index(topic, 0)),
         };
         let mut store_at = vec![OTHER; self.stores.len()];
         for (local, global) in stores.iter().enumerate() {
@@ -434,28 +468,27 @@ impl Build {
                 .iter()
                 .map(|&s| SourcePart {
                     topic: self.sources[s].topic.clone(),
+                    extracts_time: self.sources[s].timestamp_by.is_some(),
                     roots: std::mem::take(&mut self.sources[s].roots),
                     times: std::mem::take(&mut self.sources[s].times),
                     stores: (stores.iter())
                         .filter(|i| self.stores[**i].sources.contains(&s))
+                        .filter(|i| self.stores[**i].part.scopes.contains(&0))
                         .map(|i| store_at[*i])
                         .collect(),
                 })
                 .collect(),
             stores: stores
                 .iter()
-                .map(|&s| {
-                    let mut part = self.stores[s].part.clone();
-                    part.sinks.iter_mut().for_each(|s| *s = sink_at[*s]);
-                    part.external.iter_mut().for_each(|s| *s = external_at[*s]);
-                    part
-                })
+                .map(|&s| self.stores[s].part.clone())
                 .collect(),
             store_at,
             sink_at,
             external,
             external_at,
             on_error,
+            gates: self.gates,
+            sent_behind: gates,
         };
         let parts = Arc::new(parts);
         SubTopology {
@@ -464,6 +497,7 @@ impl Build {
                 .expect("at least the first one"),
             sources: parts.sources.iter().map(|s| s.topic.clone()).collect(),
             sinks,
+            tails,
             stores: stores
                 .iter()
                 .map(|&s| self.stores[s].info.clone())
@@ -556,19 +590,29 @@ pub trait TaskProcessor: Send {
     #[doc(hidden)]
     fn advance_record(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &mut Output) {}
 
+    /// Whether everything that is sent from here on has at least this time, except for late records.
+    #[doc(hidden)]
+    fn sent_time(&self, now: i64) -> i64 {
+        now
+    }
+
     #[doc(hidden)]
     fn due(&self, _start: usize, _before: i64, _now: i64) -> Option<usize> {
         None
     }
 
-    /// None means missing state. Otherwise, whether a normal checkpoint is needed.
+    /// How many windows a tick closes at once.
+    #[doc(hidden)]
+    fn set_round(&mut self, _windows: usize, _bug: Option<crate::runtime::Bug>) {}
+
+    /// `None` means missing state.
     #[doc(hidden)]
     fn try_tick(
         &mut self,
         _i: usize,
         _partitions: i32,
         _output: &mut Output,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<Ticked>> {
         unreachable!()
     }
 
@@ -613,6 +657,8 @@ pub struct SubTopology {
     pub sources: Vec<String>,
     /// Topics to write to. They are created if they do not exist.
     pub sinks: Vec<String>,
+    /// See `Key::TAIL`, for each of them.
+    pub tails: Vec<usize>,
     pub stores: Vec<StoreInfo>,
     pub processor: NewProcessor,
 }
@@ -626,6 +672,7 @@ mod tests {
         SubTopology {
             name: name.into(),
             sources: names(sources),
+            tails: vec![0; sinks.len()],
             sinks: names(sinks),
             stores: Vec::new(),
             processor: Arc::new(|_| unreachable!("only testing the topology")),
