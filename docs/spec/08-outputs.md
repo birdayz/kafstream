@@ -32,8 +32,8 @@ Checked by `main.rs::iceberg_does_not_depend_on_the_output_topic`.
 
 ```rust
 let lake = Iceberg::new("http://catalog:8181/catalog", "warehouse");
-totals.to_sink("totals", lake.table("shop.totals", DESCRIPTORS)?);              // one row per key
-totals.changes().to_sink("history", lake.stream("shop.history", DESCRIPTORS)?); // one row per change
+totals.to_sink("totals", lake.table("shop.totals").key("customer"));              // one row per key
+totals.changes().to_sink("history", lake.stream("shop.history").key("customer")); // one row per change
 ```
 
 **O-3** (done) Each row of a checkpoint is in the table once, and the rows of a task are in their order. How far
@@ -41,12 +41,12 @@ each task is, is a property of the table and set in the same commit as the data.
 it has. Proven by `SharedSink.lean::exactly_once`.
 Checked by `tests.rs::exactly_once_in_both_modes`.
 
-**O-6** (done) Besides the fields of the value, a row has `_key`, `_timestamp`, the partition of the task as
-`_task`, the last checkpoint of the write that brought the row as `_checkpoint`, and `_row`, its number in that
-write. These last three together are unique within a sink and sort the rows of a task. A history also has
-`_tombstone` for a deletion. When the sink is made, it rejects any field of the value with one of these six
-names or an Iceberg metadata name starting with `_`. `pos` and `file_path` are reserved in delete files only,
-not here.
+**O-6** (done) The columns of a row are those of the key, then those of the value (O-14), and ours:
+`_timestamp`, the partition of the task as `_task`, the last checkpoint of the write that brought the row as
+`_checkpoint`, and `_row`, its number in that write. These last three together are unique within a sink and sort
+the rows of a task. A history also has `_tombstone` for a deletion. At start-up, the sink rejects any other
+column with one of these five names or an Iceberg metadata name starting with `_`. `pos` and `file_path` are
+reserved in delete files only, not here.
 
 One write may cover several checkpoints. So the row may come from an earlier checkpoint. A retry may group the
 checkpoints differently: use the attempt ID (O-11), not these columns, to recognise a write. Merging files
@@ -87,7 +87,7 @@ is skipped. Other outputs go on until too much is waiting.
 request to the catalog or storage can time out, not the whole job. A commit goes on even if the task stops
 waiting, and a retry of the group with the same rows uses the same data files. The next call of `position`
 continues a rebuild, then checks that the table is still at the same position and base. At most two tasks of a
-sink rebuild at once. They read only the four columns of the index.
+sink rebuild at once. They read only the columns of the key and the three of O-6.
 
 A task need not keep a whole Parquet file in memory or send it all at the end. A row group has a target of 15
 MiB. Even with the last part that object storage may still have buffered, one call should send at most about 32
@@ -97,8 +97,47 @@ Checked by `files.rs::large_files_upload_as_they_grow`, `tests.rs::a_late_commit
 
 *How:* iceberg-rust 0.11 can read deletion vectors but not commit them. So we write the manifests with the
 library, and send the commit to the REST catalog ourselves. Files of attempts that did not work stay in the
-storage, until the catalog or another program removes orphans. Not supported: partitioned tables, nested and
-repeated fields, OAuth for the catalog, and equality deletes by other writers.
+storage, until the catalog or another program removes orphans. Not supported: partitioned tables, OAuth for the
+catalog, and equality deletes by other writers.
+
+### Columns
+
+**O-14** (done) Columns come from the key and the value, as for any sink (O-34). Iceberg accepts `bool`,
+numbers, text, bytes, UUIDs, dates and times, and also **structs with the derive, `Option` and `Vec`**, which
+become structs and lists of Iceberg. It has no unsigned numbers: a `u32` fits into a `long`, and a `u64` does
+not compile. JSON is written as text.
+
+- `.key(..)` and `.value(..)` name the column of a key or value that is not a struct.
+- `.row(|value| ..)` makes the row from the value.
+- `.protobuf(descriptors)` reads the columns from a protobuf message by its descriptor. This has the names of
+  enum values, but no nested or repeated fields. The derive can be used for generated types too.
+
+All parts of the key are columns, and together they are the identifier of the table. The index (O-11) knows a
+row by what is in these columns, so it can be built from the table. They can be anything simple, except for
+`f32` and `f64`.
+Checked by `columns.rs::values_have_their_own_types_also_in_lists`,
+`columns.rs::columns_that_cannot_work_are_refused`, `protobuf.rs::decodes_all_types_defaults_and_deletions`, the
+compile-fail example in `lib.rs` and `columns.rs::duckdb_reads_nested_and_new_columns`.
+
+**O-38** (done) **A new field adds a column to the table.** The committer does it before anything is written,
+also for fields in structs, and only if nobody else has changed the columns meanwhile. Nothing is ever renamed,
+removed or given another type. If a type does not fit, or the table requires a column that we do not have, the
+sink stops with the reason and writes nothing.
+
+- Columns of the value are optional, so that they can come and go. During an update, both versions of the
+  program write to the table: the old one leaves the new column empty. So does one that is rolled back.
+- What was made for the old columns is not committed any more. It is written again, like after any missed
+  comparison.
+- A field with another name is a new column, and the old one stays.
+- Merging files (O-12) finds columns by their ID and not by their name. So it keeps the values of columns that
+  we do not know, also if somebody has renamed them.
+
+The simulation runs both versions at random.
+Checked by `columns.rs::new_fields_are_added_to_the_table`, `columns.rs::merging_finds_columns_by_their_id`,
+`conformance.rs::memory_catalog` and `iceberg.rs::tables_are_correct_after_any_faults`.
+
+*Why here and not in Postgres (O-35):* in Iceberg, a new column only changes the metadata. It takes no lock and
+rewrites nothing.
 
 ### One row per key
 
@@ -155,11 +194,6 @@ time, but one can be some seconds ahead of the other.
 
 **O-10** (planned) Each snapshot has the property `kstreams.time`: all input up to this time is in the table,
 except late records. So a query can know that the day is complete.
-
-**O-14** (planned) Columns come from the value as for any sink (O-34): Iceberg accepts the types that it can
-store, so a struct with `#[derive(Json, Row)]` works. The parts of the key are columns too. Nested and repeated
-fields become Iceberg structs and lists. A new field adds a column, others are never changed or removed.
-Protobuf messages work with their descriptors as before.
 
 **O-19** (planned) Snapshots that are no longer needed are removed in the same commit that adds a new one, by
 age and number. Snapshots with a tag or a branch stay.

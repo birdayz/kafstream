@@ -2,6 +2,9 @@
 
 use anyhow::{Context, Result};
 use arrow_array::{Array, RecordBatch};
+use arrow_schema::SchemaRef;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use iceberg::arrow::ArrowFileReader;
 use iceberg::io::{FileMetadata, FileRead};
 use iceberg::spec::{DataFile, DataFileFormat};
@@ -13,12 +16,13 @@ use iceberg::writer::file_writer::location_generator::{
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
-use parquet::arrow::async_reader::ParquetRecordBatchStream;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::{ParquetRecordBatchStreamBuilder, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use std::sync::Arc;
 
+use crate::schema::{conform, needed};
 use crate::{REQUEST_TIMEOUT, request, unique};
 
 /// Rows that are encoded at once.
@@ -126,27 +130,29 @@ impl FileRead for Ranges {
     }
 }
 
-/// All rows, also the deleted ones.
+/// All rows, also the deleted ones, with the columns that are wanted.
 pub(crate) async fn read(
     table: &Table,
     path: &str,
     size: u64,
-    columns: Option<&[&str]>,
-) -> Result<ParquetRecordBatchStream<ArrowFileReader>> {
+    wanted: &SchemaRef,
+) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let ranges = request(
         "opening a Parquet file timed out",
         table.file_io().new_input(path)?.reader(),
     )
     .await?;
     let file = ArrowFileReader::new(FileMetadata { size }, Box::new(Ranges(ranges)));
-    let builder = ParquetRecordBatchStreamBuilder::new(file)
+    // The Arrow schema that a writer may have added hides the IDs of the columns.
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    let builder = ParquetRecordBatchStreamBuilder::new_with_options(file, options)
         .await?
         .with_batch_size(BATCH_ROWS);
-    let projection = match columns {
-        None => ProjectionMask::all(),
-        Some(names) => ProjectionMask::columns(builder.parquet_schema(), names.iter().copied()),
-    };
-    Ok(builder.with_projection(projection).build()?)
+    let roots = needed(builder.schema().fields(), wanted.fields());
+    let projection = ProjectionMask::roots(builder.parquet_schema(), roots);
+    let wanted = wanted.clone();
+    let rows = builder.with_projection(projection).build()?;
+    Ok(rows.map(move |batch| conform(&batch?, &wanted)).boxed())
 }
 
 #[cfg(test)]

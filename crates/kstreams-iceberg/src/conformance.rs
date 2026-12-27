@@ -5,6 +5,7 @@ use iceberg::spec::{FormatVersion, NestedField, PrimitiveType, Schema, Type};
 use iceberg::{TableIdent, TableUpdate};
 
 use crate::commit::{Change, Snapshots, new_snapshot_id};
+use crate::committer::add_columns;
 use crate::{Catalog, MemoryCatalog};
 
 async fn suite(catalog: &dyn Catalog) -> Result<()> {
@@ -91,6 +92,25 @@ async fn suite(catalog: &dyn Catalog) -> Result<()> {
             .get("test.marker")
             .is_some_and(|p| p == marker)
     );
+
+    // Two instances add the same column (O-14).
+    let last = got.metadata().last_column_id();
+    let ours = got.metadata().current_schema().as_struct().fields();
+    let new = NestedField::optional(last + 1, "new", Type::Primitive(PrimitiveType::String));
+    let schema = Schema::builder()
+        .with_schema_id(got.metadata().current_schema_id() + 1)
+        .with_fields(ours.iter().cloned().chain([new.into()]))
+        .build()?;
+    for wanted in [true, false] {
+        let (requires, updates) = add_columns(&got, schema.clone());
+        let result = catalog.commit(&name, requires, updates).await;
+        ensure!(result.is_ok() == wanted, "adding a column: {result:?}");
+    }
+    let got = catalog.load(&name).await?;
+    let schema = got.metadata().current_schema();
+    ensure!(schema.field_id_by_name("new") == Some(last + 1));
+    ensure!(got.metadata().last_column_id() == last + 1);
+    ensure!(got.metadata().current_snapshot_id() == Some(winner));
     Ok(())
 }
 

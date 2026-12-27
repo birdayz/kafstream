@@ -3,12 +3,15 @@
 //! Proven in `proofs/KStreams/SharedSink.lean`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{BooleanArray, RecordBatch};
+use arrow_schema::SchemaRef;
 use futures::{StreamExt, TryStreamExt};
+use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{DataFile, PrimitiveLiteral};
 use iceberg::table::Table;
 use kstreams::SinkStorage;
@@ -19,7 +22,7 @@ use roaring::RoaringTreemap;
 use crate::commit::Snapshots;
 use crate::committer::{Data, Found, Handle};
 use crate::files::{close, column, read, write};
-use crate::rows::Rows;
+use crate::rows::Keys;
 
 /// Files below this size are merged when there are enough of them.
 const SMALL_FILE: u64 = 32 << 20;
@@ -129,6 +132,8 @@ pub(crate) struct Index {
     storage: SinkStorage,
     task: String,
     partition: i32,
+    /// The columns of the key.
+    keys: Arc<[String]>,
     #[cfg(feature = "simulation")]
     simulation: Option<std::sync::Arc<crate::simulation::Settings>>,
     /// What the memory fits to. `None` if nobody knows.
@@ -154,6 +159,7 @@ impl Index {
     pub fn new(
         storage: SinkStorage,
         id: &kstreams::TaskId,
+        keys: Arc<[String]>,
         capacity: usize,
         #[cfg(feature = "simulation")] simulation: Option<
             std::sync::Arc<crate::simulation::Settings>,
@@ -163,6 +169,7 @@ impl Index {
             storage,
             task: id.to_string(),
             partition: id.partition,
+            keys,
             #[cfg(feature = "simulation")]
             simulation,
             state: None,
@@ -375,7 +382,7 @@ impl Index {
         items: Vec<(Bytes, bool)>,
         added: Vec<DataFile>,
         table: &Table,
-        rows: &Rows,
+        schema: &SchemaRef,
         committer: &Handle,
     ) -> Result<Option<(Changes, Data)>> {
         let state = self.state.clone().context("no index yet")?;
@@ -439,12 +446,13 @@ impl Index {
                 }
                 if gone.len() != file.rows {
                     let mut row = 0;
-                    let mut batches = read(table, &file.path, file.bytes, None).await?;
+                    let mut batches = read(table, &file.path, file.bytes, schema).await?;
                     while let Some(batch) = batches.try_next().await? {
-                        let batch = live_rows(batch, &mut row, &gone, rows)?;
-                        let names = column(&batch, "_key")?.as_string::<i32>();
-                        let names = names.iter().flatten();
-                        keys.extend(names.map(|k| Bytes::copy_from_slice(k.as_bytes())));
+                        let batch = live_rows(batch, &mut row, &gone)?;
+                        let live = Keys::of(&batch, &self.keys)?;
+                        for i in 0..batch.num_rows() {
+                            keys.push(live.get(i)?);
+                        }
                         write(&mut writer, table, batch).await?;
                     }
                     ensure!(
@@ -527,6 +535,13 @@ impl Index {
     async fn read_table(&self, table: &Table) -> Result<Vec<Location>> {
         let schema = table.metadata().current_schema();
         let partition = schema.field_id_by_name("_task").context("no column")?;
+        let own = ["_task", "_checkpoint", "_row"];
+        let all = schema_to_arrow_schema(schema)?;
+        let wanted = all.fields().iter();
+        let wanted = wanted.filter(|f| own.contains(&&**f.name()) || self.keys.contains(f.name()));
+        let wanted = Arc::new(arrow_schema::Schema::new(
+            wanted.cloned().collect::<Vec<_>>(),
+        ));
         let mut snapshots = Snapshots::default();
         let content = snapshots.content(table).await?;
         // Checkpoint and row, and where it is.
@@ -542,11 +557,9 @@ impl Index {
             let mut file = File::new(f);
             file.deleted = deleted.len();
             let (mut row, mut own) = (0, 0);
-            let columns = ["_key", "_task", "_checkpoint", "_row"];
-            let mut batches =
-                read(table, f.file_path(), f.file_size_in_bytes(), Some(&columns)).await?;
+            let mut batches = read(table, f.file_path(), f.file_size_in_bytes(), &wanted).await?;
             while let Some(batch) = batches.try_next().await? {
-                let keys = column(&batch, "_key")?.as_string::<i32>();
+                let keys = Keys::of(&batch, &self.keys)?;
                 let partitions = column(&batch, "_task")?.as_primitive::<Int32Type>();
                 let checkpoints = column(&batch, "_checkpoint")?.as_primitive::<Int64Type>();
                 let rows = column(&batch, "_row")?.as_primitive::<Int64Type>();
@@ -562,7 +575,7 @@ impl Index {
                     }
                     own += 1;
                     let new = ((checkpoints.value(i), rows.value(i)), place);
-                    let key = Bytes::copy_from_slice(keys.value(i).as_bytes());
+                    let key = keys.get(i)?;
                     match newest.entry(key) {
                         std::collections::btree_map::Entry::Vacant(e) => {
                             e.insert(new);
@@ -639,24 +652,13 @@ fn choose_files_to_merge(files: &BTreeMap<u32, File>, small_limit: usize) -> Vec
 }
 
 /// The rows of a batch that still exist.
-fn live_rows(
-    batch: RecordBatch,
-    row: &mut u64,
-    deleted: &RoaringTreemap,
-    rows: &Rows,
-) -> Result<RecordBatch> {
+fn live_rows(batch: RecordBatch, row: &mut u64, deleted: &RoaringTreemap) -> Result<RecordBatch> {
     let n = batch.num_rows() as u64;
     let live: BooleanArray = (*row..*row + n)
         .map(|r| Some(!deleted.contains(r)))
         .collect();
     *row += n;
-    let batch = arrow_select::filter::filter_record_batch(&batch, &live)?;
-    // The reader does not have the field IDs, and may name the time zone differently.
-    let columns = batch.columns().iter().zip(rows.schema().fields());
-    let columns = columns
-        .map(|(c, f)| arrow_cast::cast(c, f.data_type()))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(RecordBatch::try_new(rows.schema().clone(), columns)?)
+    Ok(arrow_select::filter::filter_record_batch(&batch, &live)?)
 }
 
 /// Hands out the positions of rows that were written one after the other, maybe to several files: number of the file,

@@ -1,46 +1,28 @@
-//! Turns protobuf messages into Arrow columns, without a detour through message structs.
+//! What a task writes, as Arrow columns.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int32Builder, Int64Builder,
-    StringBuilder, TimestampMicrosecondBuilder,
+    BooleanBuilder, Int32Builder, Int64Builder, TimestampMicrosecondBuilder,
 };
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    Date32Type, Int32Type, Int64Type, Time64MicrosecondType, TimestampMicrosecondType,
+};
+use arrow_array::{Array, ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Fields, SchemaRef};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-use prost_reflect::{Cardinality, EnumDescriptor, Kind, MessageDescriptor};
+use kstreams::bytes::{BufMut, Bytes, BytesMut};
+use kstreams::row::{Shape, names};
+use kstreams::{Row, SinkRecord};
 
-enum Column {
-    Bool(BooleanBuilder),
-    I32(Int32Builder),
-    I64(Int64Builder),
-    F32(Float32Builder),
-    F64(Float64Builder),
-    String(StringBuilder),
-    Bytes(BinaryBuilder),
-    Enum(StringBuilder, EnumDescriptor),
-}
+use crate::cells::{Lake, micros};
+use crate::schema::Columns;
 
-struct Field {
-    name: String,
-    number: u32,
-    kind: Kind,
-    /// Tells "not set" from the default value.
-    presence: bool,
-    column: Column,
-}
-
-/// A field as it is on the wire.
-#[derive(Clone, Copy)]
-enum Raw<'a> {
-    Varint(u64),
-    Fixed64(u64),
-    Bytes(&'a [u8]),
-    Fixed32(u32),
-}
+/// Where a row comes from, and when.
+const OWN: [&str; 5] = ["_task", "_checkpoint", "_row", "_timestamp", "_tombstone"];
 
 /// Where a row comes from: the partition of the task, its checkpoint, and the number of the row in it.
 #[derive(Clone, Copy)]
@@ -50,414 +32,283 @@ pub(crate) struct Origin {
     pub row: u64,
 }
 
-pub(crate) struct Rows {
+pub(crate) struct Rows<K, V> {
     len: usize,
+    columns: Columns,
     schema: SchemaRef,
-    key: StringBuilder,
+    keys: Arc<[String]>,
+    values: Vec<String>,
     partition: Int32Builder,
     checkpoint: Int64Builder,
     row: Int64Builder,
     timestamp: TimestampMicrosecondBuilder,
     /// Only in tables with one row per change.
     deleted: Option<BooleanBuilder>,
-    fields: Vec<Field>,
+    key: Lake,
+    value: Lake,
+    write_key: fn(&K, &mut Lake) -> Result<()>,
+    describe_key: fn(&mut Lake),
+    shape: Arc<dyn Shape<V, Lake>>,
 }
 
-impl Rows {
-    pub(crate) fn new(message: &MessageDescriptor, upsert: bool) -> Result<Self> {
+impl<K: Row<Lake>, V: 'static> Rows<K, V> {
+    pub fn new(
+        key_name: Option<&str>,
+        value_name: Option<&str>,
+        shape: Arc<dyn Shape<V, Lake>>,
+        upsert: bool,
+    ) -> Result<Self> {
+        ensure!(
+            K::COMPLETE,
+            "all fields of the key have to be columns, otherwise two keys can share a row"
+        );
+        let (mut key, mut value) = (Lake::row(), Lake::row());
+        K::columns(&mut key);
+        shape.columns(&mut value);
+        let keys = names(key.columns().names(), key_name, "key")?;
+        let values = names(value.columns().names(), value_name, "value")?;
+
         let mut fields = Vec::new();
-        for f in message.fields() {
-            let name = f.name();
-            // Iceberg also reserves pos and file_path, but only in delete files.
+        for (name, field) in keys.iter().zip(&key.columns().fields) {
+            let t = field.iceberg_type()?;
+            let simple = matches!(&t, Type::Primitive(p)
+                if !matches!(p, PrimitiveType::Float | PrimitiveType::Double));
             ensure!(
-                !matches!(
-                    name,
-                    "_key" | "_task" | "_checkpoint" | "_row" | "_timestamp" | "_tombstone"
-                ) && !(name.starts_with('_')
-                    && iceberg::metadata_columns::get_metadata_field_id(name).is_ok()),
-                "{}: {name} is a reserved Iceberg column name",
-                f.full_name()
+                simple && !field.optional(),
+                "the column {name:?} is a {t}, which cannot be part of a key"
             );
-            let column = match f.kind() {
-                _ if f.cardinality() == Cardinality::Repeated => {
-                    bail!("{}: repeated fields are not supported yet", f.full_name())
-                }
-                Kind::Message(_) => {
-                    bail!("{}: nested messages are not supported yet", f.full_name())
-                }
-                Kind::Bool => Column::Bool(Default::default()),
-                Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Column::I32(Default::default()),
-                // Iceberg has no unsigned types.
-                Kind::Uint32 | Kind::Fixed32 => Column::I64(Default::default()),
-                Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 | Kind::Uint64 | Kind::Fixed64 => {
-                    Column::I64(Default::default())
-                }
-                Kind::Float => Column::F32(Default::default()),
-                Kind::Double => Column::F64(Default::default()),
-                Kind::String => Column::String(Default::default()),
-                Kind::Bytes => Column::Bytes(Default::default()),
-                Kind::Enum(e) => Column::Enum(Default::default(), e),
-            };
-            fields.push(Field {
-                name: f.name().to_string(),
-                number: f.number(),
-                kind: f.kind(),
-                presence: f.supports_presence(),
-                column,
-            });
+            fields.push(NestedField::required(0, name, t));
         }
-        let schema = iceberg_schema(&fields, upsert)?;
+        let own = OWN.iter().zip([
+            PrimitiveType::Int,
+            PrimitiveType::Long,
+            PrimitiveType::Long,
+            PrimitiveType::Timestamptz,
+            PrimitiveType::Boolean,
+        ]);
+        let own: Vec<_> = own.take(if upsert { 4 } else { 5 }).collect();
+        let fixed = own.iter().map(|(name, _)| name.to_string());
+        let fixed = keys.iter().cloned().chain(fixed).collect();
+        fields.extend(
+            own.into_iter()
+                .map(|(name, t)| NestedField::required(0, *name, Type::Primitive(t))),
+        );
+        for (name, field) in values.iter().zip(&value.columns().fields) {
+            // In a history, a deletion has no values.
+            let required = upsert && !field.optional();
+            let t = field.iceberg_type()?;
+            fields.push(NestedField::new(0, name, t, required));
+        }
+        for (i, name) in keys.iter().chain(&values).enumerate() {
+            // Iceberg also reserves pos and file_path, but only in delete files.
+            let reserved = OWN.contains(&&**name)
+                || name.starts_with('_')
+                    && iceberg::metadata_columns::get_metadata_field_id(name).is_ok();
+            ensure!(!reserved, "{name} is a reserved column name");
+            ensure!(!name.is_empty(), "a column has no name");
+            ensure!(
+                keys.iter().chain(&values).take(i).all(|n| n != name),
+                "two columns are called {name:?}. If the value repeats the key, leave the field out with \
+                 `#[row(skip)]`, or give the key another name with `.key(..)`"
+            );
+        }
+        let columns = Columns {
+            fields: fields.into_iter().map(Arc::new).collect(),
+            fixed,
+            identifier: if upsert { keys.len() } else { 0 },
+        };
+        let schema = Arc::new(schema_to_arrow_schema(&columns.schema()?)?);
         Ok(Rows {
             len: 0,
-            schema: Arc::new(schema_to_arrow_schema(&schema)?),
-            key: Default::default(),
+            columns,
+            schema,
+            keys: keys.into(),
+            values,
             partition: Default::default(),
             checkpoint: Default::default(),
             row: Default::default(),
             timestamp: TimestampMicrosecondBuilder::new().with_timezone("+00:00"),
             deleted: (!upsert).then(Default::default),
-            fields,
+            key,
+            value,
+            write_key: K::write_columns,
+            describe_key: K::columns,
+            shape,
         })
     }
+}
 
-    pub(crate) fn iceberg_schema(&self) -> Result<Schema> {
-        iceberg_schema(&self.fields, self.deleted.is_none())
+impl<K, V: 'static> Rows<K, V> {
+    pub fn columns(&self) -> &Columns {
+        &self.columns
     }
 
-    /// Takes over the field IDs of the table, if it has the columns that we write.
-    pub(crate) fn use_table(&mut self, table: &Schema) -> Result<()> {
-        let columns = |s: &Schema| -> Vec<(String, Type)> {
-            let fields = s.as_struct().fields().iter();
-            fields
-                .map(|f| (f.name.clone(), (*f.field_type).clone()))
-                .collect()
-        };
-        let ours = columns(&self.iceberg_schema()?);
+    /// Takes over the columns of the table and their IDs. The committer has added ours before.
+    pub fn use_table(&mut self, table: &Schema) -> Result<()> {
         ensure!(
-            columns(table) == ours,
-            "the table does not have these columns: {ours:?}"
+            self.columns.missing(table, i32::MAX / 2)?.is_none(),
+            "the table does not have all columns yet"
         );
         self.schema = Arc::new(schema_to_arrow_schema(table)?);
         Ok(())
     }
 
-    pub(crate) fn schema(&self) -> &SchemaRef {
+    pub fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
-    pub(crate) fn len(&self) -> usize {
+    /// The names of the columns of the key.
+    pub fn keys(&self) -> &Arc<[String]> {
+        &self.keys
+    }
+
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn push(
-        &mut self,
-        from: Origin,
-        timestamp: i64,
-        key: &[u8],
-        value: Option<&[u8]>,
-    ) -> Result<()> {
-        // First what can fail, so that all columns stay equally long.
-        let key = str::from_utf8(key).context("the key is not text")?;
-        let mut raw = [None; 64];
-        let raw = raw
-            .get_mut(..self.fields.len())
-            .context("more than 64 fields")?;
-        if let Some(value) = value {
-            parse(&self.fields, value, raw)
-                .with_context(|| format!("malformed message of {key:?}"))?;
+    /// About how much memory they need.
+    pub fn bytes(&self) -> usize {
+        self.key.bytes() + self.value.bytes() + 28 * self.len
+    }
+
+    /// Without rows, also after an error in the middle of one.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.partition = Default::default();
+        self.checkpoint = Default::default();
+        self.row = Default::default();
+        self.timestamp = TimestampMicrosecondBuilder::new().with_timezone("+00:00");
+        if let Some(deleted) = &mut self.deleted {
+            *deleted = Default::default();
         }
-        self.key.append_value(key);
+        (self.key, self.value) = (Lake::row(), Lake::row());
+        (self.describe_key)(&mut self.key);
+        self.shape.columns(&mut self.value);
+    }
+
+    /// After an error, they have to be cleared.
+    pub fn push(&mut self, from: Origin, item: &SinkRecord<K, V>) -> Result<()> {
+        (self.write_key)(&item.key, &mut self.key)?;
+        self.key.end_row()?;
+        match &item.value {
+            Some(value) => {
+                self.shape.write(value, &mut self.value)?;
+                self.value.end_row()?;
+            }
+            None => self.value.push_null(),
+        }
         self.partition.append_value(from.partition);
         self.checkpoint.append_value(from.checkpoint as i64);
         self.row.append_value(from.row as i64);
-        self.timestamp.append_value(timestamp * 1000);
+        self.timestamp.append_value(micros(item.timestamp));
         if let Some(deleted) = &mut self.deleted {
-            deleted.append_value(value.is_none());
+            deleted.append_value(item.value.is_none());
         }
         self.len += 1;
-        for (f, raw) in self.fields.iter_mut().zip(raw) {
-            f.append(*raw, value.is_none());
-        }
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self) -> Result<RecordBatch> {
+    pub fn finish(&mut self) -> Result<RecordBatch> {
         self.len = 0;
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::new(self.key.finish()),
+        let mut own: Vec<ArrayRef> = vec![
             Arc::new(self.partition.finish()),
             Arc::new(self.checkpoint.finish()),
             Arc::new(self.row.finish()),
             Arc::new(self.timestamp.finish()),
         ];
-        columns.extend(
-            self.deleted
-                .iter_mut()
-                .map(|d| -> ArrayRef { Arc::new(d.finish()) }),
-        );
-        columns.extend(self.fields.iter_mut().map(|f| -> ArrayRef {
-            match &mut f.column {
-                Column::Bool(b) => Arc::new(b.finish()),
-                Column::I32(b) => Arc::new(b.finish()),
-                Column::I64(b) => Arc::new(b.finish()),
-                Column::F32(b) => Arc::new(b.finish()),
-                Column::F64(b) => Arc::new(b.finish()),
-                Column::String(b) | Column::Enum(b, _) => Arc::new(b.finish()),
-                // Iceberg's `binary` is Arrow's large variant.
-                Column::Bytes(b) => {
-                    let a = b.finish();
-                    Arc::new(arrow_array::LargeBinaryArray::from_iter(a.iter()))
-                }
-            }
-        }));
-        Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
-    }
-}
-
-/// The IDs are placeholders: the catalog assigns new ones when it creates the table.
-fn iceberg_schema(fields: &[Field], upsert: bool) -> Result<Schema> {
-    let required =
-        |id, name: &str, t| Arc::new(NestedField::required(id, name, Type::Primitive(t)));
-    let mut columns = vec![
-        required(1, "_key", PrimitiveType::String),
-        required(2, "_task", PrimitiveType::Int),
-        required(3, "_checkpoint", PrimitiveType::Long),
-        required(4, "_row", PrimitiveType::Long),
-        required(5, "_timestamp", PrimitiveType::Timestamptz),
-    ];
-    if !upsert {
-        columns.push(required(6, "_tombstone", PrimitiveType::Boolean));
-    }
-    for (id, f) in (7..).zip(fields) {
-        let t = match f.column {
-            Column::Bool(_) => PrimitiveType::Boolean,
-            Column::I32(_) => PrimitiveType::Int,
-            Column::I64(_) => PrimitiveType::Long,
-            Column::F32(_) => PrimitiveType::Float,
-            Column::F64(_) => PrimitiveType::Double,
-            Column::String(_) | Column::Enum(..) => PrimitiveType::String,
-            Column::Bytes(_) => PrimitiveType::Binary,
-        };
-        columns.push(Arc::new(NestedField::optional(
-            id,
-            &f.name,
-            Type::Primitive(t),
-        )));
-    }
-    let key = if upsert { vec![1] } else { Vec::new() };
-    Ok(Schema::builder()
-        .with_fields(columns)
-        .with_identifier_field_ids(key)
-        .build()?)
-}
-
-impl Field {
-    fn append(&mut self, raw: Option<Raw<'_>>, deleted: bool) {
-        let raw = match raw {
-            None if deleted || self.presence => None,
-            None => Some(match self.column {
-                Column::String(_) | Column::Bytes(_) => Raw::Bytes(&[]),
-                _ => Raw::Varint(0),
-            }),
-            raw => raw,
-        };
-        let int = |raw| match raw {
-            Raw::Varint(v) if matches!(self.kind, Kind::Sint32 | Kind::Sint64) => {
-                (v >> 1) as i64 ^ -((v & 1) as i64)
-            }
-            Raw::Varint(v) | Raw::Fixed64(v) => v as i64,
-            Raw::Fixed32(v) if matches!(self.kind, Kind::Sfixed32) => i64::from(v as i32),
-            Raw::Fixed32(v) => i64::from(v),
-            Raw::Bytes(_) => 0,
-        };
-        let bytes = |raw| match raw {
-            Raw::Bytes(b) => b,
-            _ => &[],
-        };
-        match &mut self.column {
-            Column::Bool(b) => b.append_option(raw.map(|r| int(r) != 0)),
-            Column::I32(b) => b.append_option(raw.map(|r| int(r) as i32)),
-            Column::I64(b) => b.append_option(raw.map(int)),
-            Column::F32(b) => b.append_option(raw.map(|r| match r {
-                Raw::Fixed32(v) => f32::from_bits(v),
-                _ => 0.0,
-            })),
-            Column::F64(b) => b.append_option(raw.map(|r| match r {
-                Raw::Fixed64(v) => f64::from_bits(v),
-                _ => 0.0,
-            })),
-            Column::String(b) => b.append_option(raw.map(|r| String::from_utf8_lossy(bytes(r)))),
-            Column::Bytes(b) => b.append_option(raw.map(bytes)),
-            Column::Enum(b, e) => match raw.map(|r| int(r) as i32) {
-                None => b.append_null(),
-                Some(n) => match e.get_value(n) {
-                    Some(v) => b.append_value(v.name()),
-                    None => b.append_value(n.to_string()),
-                },
-            },
+        if let Some(deleted) = &mut self.deleted {
+            own.push(Arc::new(deleted.finish()));
         }
-    }
-}
-
-/// Finds the known fields of a message. The last occurrence counts, as the specification says.
-fn parse<'a>(fields: &[Field], mut b: &'a [u8], out: &mut [Option<Raw<'a>>]) -> Option<()> {
-    let mut guess = 0;
-    while !b.is_empty() {
-        let tag = varint(&mut b)?;
-        let raw = match tag & 7 {
-            0 => Raw::Varint(varint(&mut b)?),
-            1 => Raw::Fixed64(u64::from_le_bytes(take(&mut b, 8)?.try_into().ok()?)),
-            2 => {
-                let len = varint(&mut b)?;
-                Raw::Bytes(take(&mut b, usize::try_from(len).ok()?)?)
-            }
-            5 => Raw::Fixed32(u32::from_le_bytes(take(&mut b, 4)?.try_into().ok()?)),
-            _ => return None,
-        };
-        // Fields are usually in order.
-        let number = (tag >> 3) as u32;
-        let next = fields[guess..]
+        // First those from the key and value, with nothing for the others, and then ours in their places.
+        let fields = self.schema.fields();
+        let is_own = |name: &str| OWN[..own.len()].iter().position(|n| *n == name);
+        let of_key: Fields = fields
             .iter()
-            .position(|f| f.number == number)
-            .map(|i| i + guess);
-        if let Some(i) = next.or_else(|| fields.iter().position(|f| f.number == number)) {
-            out[i] = Some(raw);
-            guess = i;
-        }
-    }
-    Some(())
-}
-
-fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-    let (head, tail) = b.split_at_checked(n)?;
-    *b = tail;
-    Some(head)
-}
-
-fn varint(b: &mut &[u8]) -> Option<u64> {
-    let mut v = 0;
-    for (i, &byte) in b.iter().enumerate().take(10) {
-        v |= u64::from(byte & 0x7f) << (7 * i);
-        if byte < 0x80 {
-            *b = &b[i + 1..];
-            return Some(v);
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int32Type, Int64Type};
-    use prost_reflect::prost_types::{
-        DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto,
-        FileDescriptorProto, FileDescriptorSet, field_descriptor_proto::Type as T,
-    };
-    use prost_reflect::{DescriptorPool, DynamicMessage, Value, prost::Message};
-
-    use super::*;
-
-    fn descriptor() -> MessageDescriptor {
-        let field = |name: &str, number, t: T, type_name: Option<&str>| FieldDescriptorProto {
-            name: Some(name.into()),
-            number: Some(number),
-            r#type: Some(t.into()),
-            type_name: type_name.map(Into::into),
-            ..Default::default()
-        };
-        let value = |name: &str, number| EnumValueDescriptorProto {
-            name: Some(name.into()),
-            number: Some(number),
-            options: None,
-        };
-        let file = FileDescriptorProto {
-            name: Some("t.proto".into()),
-            syntax: Some("proto3".into()),
-            enum_type: vec![EnumDescriptorProto {
-                name: Some("E".into()),
-                value: vec![value("NONE", 0), value("SOME", 3)],
-                ..Default::default()
-            }],
-            message_type: vec![DescriptorProto {
-                name: Some("M".into()),
-                field: vec![
-                    field("s", 1, T::String, None),
-                    field("i", 2, T::Int64, None),
-                    field("z", 3, T::Sint32, None),
-                    field("u", 4, T::Uint32, None),
-                    field("d", 5, T::Double, None),
-                    field("e", 6, T::Enum, Some(".E")),
-                    field("b", 7, T::Bytes, None),
-                    field("t", 20, T::Bool, None),
-                ],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: vec![file] });
-        pool.unwrap().get_message_by_name("M").unwrap()
+            .filter(|f| self.keys.contains(f.name()))
+            .cloned()
+            .collect();
+        let of_value: Fields = fields
+            .iter()
+            .filter(|f| is_own(f.name()).is_none() && !self.keys.contains(f.name()))
+            .cloned()
+            .collect();
+        let keys = self.key.columns().finish(&self.keys, &of_key)?;
+        let values = self.value.columns().finish(&self.values, &of_value)?;
+        let (mut keys, mut values) = (keys.into_iter(), values.into_iter());
+        let columns = fields.iter().map(|f| match is_own(f.name()) {
+            Some(i) => Some(own[i].clone()),
+            None if self.keys.contains(f.name()) => keys.next(),
+            None => values.next(),
+        });
+        let columns: Option<Vec<_>> = columns.collect();
+        Ok(RecordBatch::try_new(
+            self.schema.clone(),
+            columns.context("a column got lost")?,
+        )?)
     }
 
-    #[test]
-    fn decodes_all_types_defaults_and_deletions() {
-        let d = descriptor();
-        let mut m = DynamicMessage::new(d.clone());
-        m.set_field_by_name("s", Value::String("hä".into()));
-        m.set_field_by_name("i", Value::I64(-5));
-        m.set_field_by_name("z", Value::I32(-7));
-        m.set_field_by_name("u", Value::U32(u32::MAX));
-        m.set_field_by_name("d", Value::F64(1.5));
-        m.set_field_by_name("e", Value::EnumNumber(3));
-        m.set_field_by_name("b", Value::Bytes(vec![1, 2].into()));
-        m.set_field_by_name("t", Value::Bool(true));
-        let bytes = m.encode_to_vec();
-        let mut rows = Rows::new(&d, false).unwrap();
-        let from = |row| Origin {
-            partition: 9,
-            checkpoint: 5,
-            row,
-        };
-        for (row, value) in (0..).zip([Some(&bytes[..]), Some(&[][..]), None]) {
-            rows.push(from(row), 1, b"k", value).unwrap();
-            // What cannot be read leaves nothing behind.
-            assert!(rows.push(from(row), 1, b"k", Some(&bytes[..3])).is_err());
-            assert!(rows.push(from(row), 1, &[0xff], None).is_err());
+    /// The keys of all items, as the index has them.
+    pub fn encoded_keys(&self, items: &[SinkRecord<K, V>]) -> Result<Vec<Bytes>> {
+        let mut keys = Lake::row();
+        (self.describe_key)(&mut keys);
+        for item in items {
+            (self.write_key)(&item.key, &mut keys)?;
+            keys.end_row()?;
         }
-        let batch = rows.finish().unwrap();
-        assert_eq!((batch.num_rows(), batch.num_columns()), (3, 14));
-        let col = |name: &str| batch.column_by_name(name).unwrap();
-        let strings = |n: &str| {
-            col(n)
-                .as_string::<i32>()
-                .iter()
-                .map(|s| s.map(String::from))
-                .collect()
-        };
-        let s: Vec<Option<String>> = strings("s");
-        assert_eq!(s, [Some("hä".into()), Some(String::new()), None]);
-        let e: Vec<Option<String>> = strings("e");
-        assert_eq!(e, [Some("SOME".into()), Some("NONE".into()), None]);
-        let longs = |n: &str| {
-            col(n)
-                .as_primitive::<Int64Type>()
-                .iter()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(longs("i"), [Some(-5), Some(0), None]);
-        assert_eq!(longs("u"), [Some(i64::from(u32::MAX)), Some(0), None]);
-        assert_eq!(longs("_row"), [Some(0), Some(1), Some(2)]);
-        assert_eq!(longs("_checkpoint"), [Some(5); 3]);
-        let z: Vec<_> = col("z").as_primitive::<Int32Type>().iter().collect();
-        assert_eq!(z, [Some(-7), Some(0), None]);
-        assert_eq!(col("b").as_binary::<i64>().value(0), [1, 2]);
-        assert_eq!(
-            col("_tombstone")
-                .as_boolean()
-                .iter()
-                .map(|b| b.unwrap())
-                .collect::<Vec<_>>(),
-            [false, false, true]
-        );
+        let fields: Option<Fields> = self
+            .keys
+            .iter()
+            .map(|k| self.schema.fields().find(k).map(|(_, f)| f.clone()))
+            .collect();
+        let fields = fields.context("the table has no key")?;
+        let keys = Keys(keys.columns().finish(&self.keys, &fields)?);
+        (0..items.len()).map(|i| keys.get(i)).collect()
+    }
+}
+
+/// The columns of the key. The index identifies a row by what is in them, so it can be built from the table.
+pub(crate) struct Keys(Vec<ArrayRef>);
+
+impl Keys {
+    pub fn of(batch: &RecordBatch, names: &[String]) -> Result<Self> {
+        let columns = names
+            .iter()
+            .map(|n| crate::files::column(batch, n).cloned());
+        Ok(Keys(columns.collect::<Result<_>>()?))
+    }
+
+    /// A single text as it is, and otherwise each part with its length. This is saved, so it must not change.
+    pub fn get(&self, row: usize) -> Result<Bytes> {
+        if let [column] = &self.0[..]
+            && let Some(text) = column.as_string_opt::<i32>()
+        {
+            return Ok(Bytes::copy_from_slice(text.value(row).as_bytes()));
+        }
+        let mut out = BytesMut::new();
+        for column in &self.0 {
+            let start = out.len();
+            out.put_u32(0);
+            match column.data_type() {
+                DataType::Boolean => out.put_u8(column.as_boolean().value(row).into()),
+                DataType::Int32 => out.put_i32(column.as_primitive::<Int32Type>().value(row)),
+                DataType::Int64 => out.put_i64(column.as_primitive::<Int64Type>().value(row)),
+                DataType::Utf8 => out.put_slice(column.as_string::<i32>().value(row).as_bytes()),
+                DataType::LargeBinary => out.put_slice(column.as_binary::<i64>().value(row)),
+                DataType::FixedSizeBinary(_) => {
+                    out.put_slice(column.as_fixed_size_binary().value(row));
+                }
+                DataType::Date32 => out.put_i32(column.as_primitive::<Date32Type>().value(row)),
+                DataType::Time64(_) => {
+                    out.put_i64(column.as_primitive::<Time64MicrosecondType>().value(row));
+                }
+                DataType::Timestamp(..) => {
+                    out.put_i64(column.as_primitive::<TimestampMicrosecondType>().value(row));
+                }
+                t => bail!("a {t} cannot be part of a key"),
+            }
+            let len = u32::try_from(out.len() - start - 4)?;
+            out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+        }
+        Ok(out.freeze())
     }
 }

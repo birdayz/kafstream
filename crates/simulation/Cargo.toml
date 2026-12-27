@@ -17,7 +17,6 @@ anyhow = "1"
 arrow-array = "58.4"
 iceberg = "0.11"
 kstreams-iceberg = { path = "../kstreams-iceberg", features = ["simulation"] }
-prost-reflect = "0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 typetag = "0.2"

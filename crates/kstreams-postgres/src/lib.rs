@@ -58,7 +58,7 @@ use tokio_postgres::NoTls;
 pub use columns::Pg;
 /// Like that of `tokio_postgres`, with a cache for statements.
 pub use deadpool_postgres::Transaction;
-pub use table::{AsItIs, Destination, Mapped, Shape};
+pub use table::Destination;
 /// The version that this crate uses. Its features add types, such as `with-uuid-1`.
 pub use tokio_postgres;
 

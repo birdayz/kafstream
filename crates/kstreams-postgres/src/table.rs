@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail, ensure};
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use kstreams::row::{self, AsItIs, Mapped, Shape};
 use kstreams::{Key, Result, Row, SinkRecord, Value};
 use tokio_postgres::types::{Kind, ToSql, Type};
 
@@ -17,40 +18,6 @@ use crate::{Postgres, PostgresSink, Transaction, Write, create_progress, newest,
 const EVENT_TIME: &str = "event_time";
 /// Where a row of a stream comes from, and the order.
 const ORIGIN: [&str; 3] = ["writer", "checkpoint", "ordinal"];
-
-/// How a value becomes a row.
-pub trait Shape<V>: Send + Sync + 'static {
-    #[doc(hidden)]
-    fn columns(to: &mut Pg);
-    #[doc(hidden)]
-    fn write(&self, value: &V, to: &mut Pg) -> Result<()>;
-}
-
-/// The value is the row.
-pub struct AsItIs;
-
-impl<V: Row<Pg>> Shape<V> for AsItIs {
-    fn columns(to: &mut Pg) {
-        V::columns(to);
-    }
-
-    fn write(&self, value: &V, to: &mut Pg) -> Result<()> {
-        value.write_columns(to)
-    }
-}
-
-/// A function makes the row.
-pub struct Mapped<F, R>(F, PhantomData<fn() -> R>);
-
-impl<V, R: Row<Pg> + 'static, F: Fn(&V) -> R + Send + Sync + 'static> Shape<V> for Mapped<F, R> {
-    fn columns(to: &mut Pg) {
-        R::columns(to);
-    }
-
-    fn write(&self, value: &V, to: &mut Pg) -> Result<()> {
-        (self.0)(value).write_columns(to)
-    }
-}
 
 /// A destination that is not open yet. `await` it.
 #[must_use = "await it to open it"]
@@ -93,7 +60,7 @@ impl<K, V> Destination<K, V> {
             key: self.key,
             value: self.value,
             types: self.types,
-            shape: Mapped(make, PhantomData),
+            shape: Mapped::new(make),
             of: PhantomData,
         }
     }
@@ -124,7 +91,7 @@ impl<K, V, S> IntoFuture for Destination<K, V, S>
 where
     K: Key + Row<Pg>,
     V: Value,
-    S: Shape<V>,
+    S: Shape<V, Pg>,
 {
     type Output = Result<PostgresSink<K, V>>;
     type IntoFuture = BoxFuture<'static, Self::Output>;
@@ -141,7 +108,7 @@ impl<K, V, S> Destination<K, V, S>
 where
     K: Key + Row<Pg>,
     V: Value,
-    S: Shape<V>,
+    S: Shape<V, Pg>,
 {
     async fn open(self) -> Result<PostgresSink<K, V>> {
         let relation = relation(&self.name)?;
@@ -151,7 +118,7 @@ where
         );
         let (mut key, mut value) = (Pg::default(), Pg::default());
         K::columns(&mut key);
-        S::columns(&mut value);
+        self.shape.columns(&mut value);
         let mut columns = names(&key, self.key.as_deref(), "key")?;
         let keys = columns.len();
         columns.extend(names(&value, self.value.as_deref(), "value")?);
@@ -312,18 +279,7 @@ where
 }
 
 fn names(row: &Pg, single: Option<&str>, default: &str) -> Result<Vec<String>> {
-    if let [column] = &row.columns[..]
-        && column.name.is_none()
-    {
-        return Ok(vec![single.unwrap_or(default).to_string()]);
-    }
-    ensure!(
-        single.is_none(),
-        "the {default} is a struct, and its fields are the names of the columns"
-    );
-    let name = |c: &crate::columns::Column| c.name.map(str::to_string);
-    let names: Option<_> = row.columns.iter().map(name).collect();
-    names.with_context(|| format!("a column of the {default} has no name"))
+    row::names(row.columns.iter().map(|c| c.name), single, default)
 }
 
 /// The first one that fits a Rust type is used when a table is created. `u32` and `i8` would be `oid` and

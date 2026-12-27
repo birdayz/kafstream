@@ -11,11 +11,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use iceberg::TableIdent;
-use kstreams::{ExactlyOnceSink, SinkRecord, SinkTask, SinkWriter, TaskId, Written};
+use kstreams::row::Mapped;
+use kstreams::{ExactlyOnceSink, Row, SinkRecord, SinkTask, SinkWriter, TaskId, Written};
 use kstreams_iceberg::simulation::{Bug, Event, Settings, external_snapshot};
 use kstreams_iceberg::{Catalog, Iceberg, IcebergSink, IcebergWriter};
-use prost_reflect::DescriptorPool;
-use prost_reflect::prost_types::Timestamp as Value;
 
 use crate::{Cluster, Host, Sim};
 use catalog::Server;
@@ -23,6 +22,42 @@ use oracle::Oracle;
 
 pub(crate) const ENDPOINTS: i32 = catalog::FILES + 1;
 const NAMESPACE: &str = "output";
+
+#[derive(Row)]
+pub(crate) struct Old {
+    count: i64,
+}
+
+impl Old {
+    fn of(n: &u64) -> Self {
+        let count = i64::try_from(*n).expect("simulated values fit in i64");
+        Old { count }
+    }
+}
+
+/// The row of another version of the program.
+#[derive(Row)]
+pub(crate) struct New {
+    count: i64,
+    twice: Option<i64>,
+}
+
+impl New {
+    fn of(n: &u64) -> Self {
+        let Old { count } = Old::of(n);
+        New {
+            count,
+            twice: Some(2 * count),
+        }
+    }
+}
+
+type Shaped<R> = IcebergSink<String, u64, Mapped<fn(&u64) -> R, R>>;
+
+enum Sink {
+    Old(Shaped<Old>),
+    New(Shaped<New>),
+}
 
 type Lost = (BTreeMap<String, u64>, BTreeMap<(String, TaskId), u64>);
 
@@ -87,15 +122,19 @@ impl Lake {
                     }
                 }),
             });
-        let schema = DescriptorPool::global().encode_to_vec();
         let sink = if table {
-            iceberg.table(&ident, &schema)
+            iceberg.table(&ident)
         } else {
-            iceberg.stream(&ident, &schema)
+            iceberg.stream(&ident)
+        };
+        // The next version may have one more column, and the one after that may go back.
+        let sink = match self.sim.dice().bool() {
+            true => Sink::New(sink.row(New::of as fn(&u64) -> New)),
+            false => Sink::Old(sink.row(Old::of as fn(&u64) -> Old)),
         };
         Target {
             lake: self.clone(),
-            sink: sink.expect("fixed protobuf schema"),
+            sink,
             upsert: table,
         }
     }
@@ -150,13 +189,13 @@ impl Lake {
 
 pub(crate) struct Target {
     lake: Arc<Lake>,
-    sink: IcebergSink<String, Value>,
+    sink: Sink,
     upsert: bool,
 }
 
 pub(crate) struct Writer {
     lake: Arc<Lake>,
-    writer: IcebergWriter<String, Value>,
+    writer: IcebergWriter<String, u64>,
     task: SinkTask,
     upsert: bool,
 }
@@ -166,7 +205,10 @@ impl ExactlyOnceSink for Target {
     type Writer = Writer;
 
     async fn open(&self, task: SinkTask) -> Result<Writer> {
-        let writer = self.sink.open(task.clone()).await?;
+        let writer = match &self.sink {
+            Sink::Old(sink) => sink.open(task.clone()).await?,
+            Sink::New(sink) => sink.open(task.clone()).await?,
+        };
         Ok(Writer {
             lake: self.lake.clone(),
             writer,
@@ -176,7 +218,10 @@ impl ExactlyOnceSink for Target {
     }
 
     fn timeout(&self) -> Duration {
-        self.sink.timeout()
+        match &self.sink {
+            Sink::Old(sink) => sink.timeout(),
+            Sink::New(sink) => sink.timeout(),
+        }
     }
 }
 
@@ -216,17 +261,6 @@ impl SinkWriter for Writer {
     }
 
     async fn write(&mut self, from: u64, to: u64, items: &[Self::Item]) -> Result<Written> {
-        let items: Vec<_> = items
-            .iter()
-            .map(|r| SinkRecord {
-                key: r.key.clone(),
-                timestamp: r.timestamp,
-                value: r.value.map(|n| Value {
-                    seconds: n.try_into().expect("simulated values fit in i64"),
-                    nanos: 0,
-                }),
-            })
-            .collect();
-        self.writer.write(from, to, &items).await
+        self.writer.write(from, to, items).await
     }
 }

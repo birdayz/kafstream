@@ -1,22 +1,42 @@
 //! Writes streams and tables to Iceberg, exactly once.
 //!
 //! ```no_run
-//! use kstreams::{Topic, Topology};
+//! use kstreams::{Json, Row, Topic, Topology};
 //! use kstreams_iceberg::Iceberg;
-//! # use prost::Message;
-//! # #[derive(Clone, PartialEq, Message)]
-//! # struct Order {}
-//! # impl prost::Name for Order { const NAME: &'static str = "Order"; const PACKAGE: &'static str = "shop"; }
-//! # const DESCRIPTORS: &[u8] = &[];
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Json, Row, Serialize, Deserialize)]
+//! struct Item {
+//!     name: String,
+//!     quantity: i32,
+//! }
+//!
+//! #[derive(Json, Row, Serialize, Deserialize)]
+//! struct Order {
+//!     cents: i64,
+//!     items: Vec<Item>,
+//! }
+//!
 //! const ORDERS: Topic<String, Order> = Topic::new("orders");
 //!
-//! # fn main() -> kstreams::Result<()> {
 //! let lake = Iceberg::new("http://localhost:8181/catalog", "warehouse");
 //! let t = Topology::new("shop");
-//! // Each order is a row.
-//! t.stream(ORDERS).to_sink("orders", lake.stream("shop.orders", DESCRIPTORS)?);
-//! # Ok(())
-//! # }
+//! // Each order is a row, with the columns `customer`, `cents` and `items`, which is a list of structs.
+//! t.stream(ORDERS).to_sink("orders", lake.stream("shop.orders").key("customer"));
+//! ```
+//!
+//! Iceberg has no unsigned numbers. So this does not compile, and `#[row(as = "i64")]` would help:
+//!
+//! ```compile_fail,E0277
+//! # use kstreams::{Json, Row, Topic, Topology};
+//! #[derive(Json, Row, serde::Serialize, serde::Deserialize)]
+//! struct Order {
+//!     cents: u64,
+//! }
+//!
+//! # let lake = kstreams_iceberg::Iceberg::new("", "");
+//! # let t = Topology::new("shop");
+//! t.stream(Topic::<String, Order>::new("orders")).to_sink("orders", lake.stream("shop.orders"));
 //! ```
 //!
 //! There are two kinds of tables:
@@ -32,6 +52,9 @@
 #![warn(clippy::disallowed_methods, clippy::iter_over_hash_type)]
 
 mod catalog;
+mod cells;
+#[cfg(test)]
+mod columns;
 mod commit;
 mod committer;
 #[cfg(test)]
@@ -40,7 +63,9 @@ mod deletes;
 mod files;
 mod index;
 mod memory;
+mod protobuf;
 mod rows;
+mod schema;
 #[cfg(feature = "simulation")]
 pub mod simulation;
 #[cfg(test)]
@@ -55,14 +80,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use iceberg::TableIdent;
 use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE};
-use kstreams::{ExactlyOnceSink, Key, KeySchema, SinkRecord, SinkTask, Value};
-use prost_reflect::{DescriptorPool, MessageDescriptor};
+use kstreams::row::{AsItIs, Mapped, Shape};
+use kstreams::{ExactlyOnceSink, Key, Row, SinkRecord, SinkTask, Value};
 use uuid::Uuid;
 
 pub use crate::catalog::Catalog;
 use crate::catalog::Rest;
+pub use crate::cells::Lake;
 use crate::committer::{Handle, Target, property};
 pub use crate::memory::MemoryCatalog;
+pub use crate::protobuf::Protobuf;
 use crate::rows::Rows;
 pub use crate::writer::IcebergWriter;
 
@@ -133,79 +160,134 @@ impl Iceberg {
 
     /// A table with one row per key, for a [`Table`](kstreams::Table).
     ///
-    /// `name` is `namespace.table`. Both are created if they do not exist. `file_descriptor_set` is what `protoc` or
-    /// `protox` produce for the message type `V`.
-    pub fn table<K: Key, V: Value + prost::Name>(
-        &self,
-        name: &str,
-        file_descriptor_set: &[u8],
-    ) -> Result<IcebergSink<K, V>> {
-        self.sink(name, file_descriptor_set, true)
+    /// `name` is `namespace.table`. Both are created if they do not exist. If a table does not have all columns, they
+    /// are added. Nothing else about it is changed.
+    pub fn table<K: Key, V: Value>(&self, name: &str) -> IcebergSink<K, V> {
+        self.sink(name, true)
     }
 
     /// A table with one row per record, for a [`Stream`](kstreams::Stream). See [`table`](Self::table).
-    pub fn stream<K: Key, V: Value + prost::Name>(
-        &self,
-        name: &str,
-        file_descriptor_set: &[u8],
-    ) -> Result<IcebergSink<K, V>> {
-        self.sink(name, file_descriptor_set, false)
+    pub fn stream<K: Key, V: Value>(&self, name: &str) -> IcebergSink<K, V> {
+        self.sink(name, false)
     }
 
-    fn sink<K: Key, V: Value + prost::Name>(
-        &self,
-        name: &str,
-        file_descriptor_set: &[u8],
-        upsert: bool,
-    ) -> Result<IcebergSink<K, V>> {
-        let message = DescriptorPool::decode(file_descriptor_set)?
-            .get_message_by_name(&V::full_name())
-            .with_context(|| format!("no descriptor for {}", V::full_name()))?;
-        ensure!(
-            K::schema() == KeySchema::Text,
-            "{name}: only keys that are text are supported yet, and not {:?}",
-            K::schema()
-        );
+    fn sink<K: Key, V: Value>(&self, name: &str, upsert: bool) -> IcebergSink<K, V> {
         let catalog = match &self.catalog {
             Some(catalog) => catalog.clone(),
             None => Arc::new(Rest::new(self.properties.clone())),
         };
-        let target = Target {
+        IcebergSink {
+            lake: self.clone(),
             catalog,
-            table: TableIdent::from_strs(name.split('.'))?,
-            // Fails now rather than in the running task if a type is not supported.
-            schema: Rows::new(&message, upsert)?.iceberg_schema()?,
+            name: name.into(),
             upsert,
-            freshness: self.freshness,
-            #[cfg(feature = "simulation")]
-            simulation: self.simulation.clone(),
-        };
-        Ok(IcebergSink {
-            target,
-            message,
-            cached_keys: self.cached_keys,
+            key: None,
+            value: None,
+            shape: Arc::new(AsItIs),
             committer: Mutex::default(),
             types: PhantomData,
-        })
+        }
     }
 }
 
 /// A table, made by [`Iceberg::table`] or [`Iceberg::stream`].
-pub struct IcebergSink<K, V> {
-    target: Target,
-    message: MessageDescriptor,
-    cached_keys: usize,
+///
+/// Each field of the key and of the value is a column. For that, both have to be a [`Row`], or `S` says how to make
+/// one.
+pub struct IcebergSink<K, V, S = AsItIs> {
+    lake: Iceberg,
+    catalog: Arc<dyn Catalog>,
+    name: String,
+    upsert: bool,
+    key: Option<String>,
+    value: Option<String>,
+    shape: Arc<S>,
     /// Shared by the writers of all tasks.
     committer: Mutex<Weak<Handle>>,
     types: PhantomData<fn() -> (K, V)>,
 }
 
-impl<K: Key, V: Value + prost::Name> ExactlyOnceSink for IcebergSink<K, V> {
+impl<K, V> IcebergSink<K, V> {
+    /// Makes the row from the value, for a table that looks different, or a value that is not a [`Row`]. The columns
+    /// of the key are not part of it.
+    pub fn row<R, F>(self, make: F) -> IcebergSink<K, V, Mapped<F, R>>
+    where
+        R: Row<Lake> + 'static,
+        F: Fn(&V) -> R + Send + Sync + 'static,
+    {
+        self.shaped(Mapped::new(make))
+    }
+
+    /// Takes the columns from the descriptor of a protobuf message. `file_descriptor_set` is what `protoc` or `protox`
+    /// produce. The names of enum values are text, and unsigned numbers become `long`. For nested and repeated fields,
+    /// derive [`Row`] for the generated types instead.
+    pub fn protobuf(self, file_descriptor_set: &[u8]) -> Result<IcebergSink<K, V, Protobuf>>
+    where
+        V: prost::Name,
+    {
+        let shape = Protobuf::new::<V>(file_descriptor_set)?;
+        Ok(self.shaped(shape))
+    }
+
+    fn shaped<S>(self, shape: S) -> IcebergSink<K, V, S> {
+        IcebergSink {
+            lake: self.lake,
+            catalog: self.catalog,
+            name: self.name,
+            upsert: self.upsert,
+            key: self.key,
+            value: self.value,
+            shape: Arc::new(shape),
+            committer: self.committer,
+            types: PhantomData,
+        }
+    }
+}
+
+impl<K, V, S> IcebergSink<K, V, S> {
+    /// The column of a key such as a `String`, `key` by default. A struct has the names of its fields.
+    pub fn key(mut self, column: &str) -> Self {
+        self.key = Some(column.into());
+        self
+    }
+
+    /// The column of a value such as a `String`, `value` by default. A struct has the names of its fields.
+    pub fn value(mut self, column: &str) -> Self {
+        self.value = Some(column.into());
+        self
+    }
+}
+
+impl<K, V, S> IcebergSink<K, V, S>
+where
+    K: Key + Row<Lake>,
+    V: Value,
+    S: Shape<V, Lake>,
+{
+    /// Fails if the columns cannot work.
+    fn rows(&self) -> Result<Rows<K, V>> {
+        let (key, value) = (self.key.as_deref(), self.value.as_deref());
+        Rows::new(key, value, self.shape.clone(), self.upsert).with_context(|| self.name.clone())
+    }
+
+    fn table(&self) -> Result<TableIdent> {
+        let table = TableIdent::from_strs(self.name.split('.'));
+        table.with_context(|| format!("{:?} is not `namespace.table`", self.name))
+    }
+}
+
+impl<K, V, S> ExactlyOnceSink for IcebergSink<K, V, S>
+where
+    K: Key + Row<Lake>,
+    V: Value,
+    S: Shape<V, Lake>,
+{
     type Item = SinkRecord<K, V>;
     type Writer = IcebergWriter<K, V>;
 
     async fn open(&self, task: SinkTask) -> Result<Self::Writer> {
         let property = property(&task.application, &task.sink);
+        let (rows, table) = (self.rows()?, self.table()?);
         let committer = {
             let mut current = self.committer.lock().expect("nothing panics");
             match current.upgrade().filter(|c| !c.is_gone()) {
@@ -218,22 +300,32 @@ impl<K: Key, V: Value + prost::Name> ExactlyOnceSink for IcebergSink<K, V> {
                     committer
                 }
                 None => {
-                    let new = Arc::new(Handle::start(self.target.clone(), property));
+                    let target = Target {
+                        catalog: self.catalog.clone(),
+                        table,
+                        columns: rows.columns().clone(),
+                        upsert: self.upsert,
+                        freshness: self.lake.freshness,
+                        #[cfg(feature = "simulation")]
+                        simulation: self.lake.simulation.clone(),
+                    };
+                    let new = Arc::new(Handle::start(target, property));
                     *current = Arc::downgrade(&new);
                     new
                 }
             }
         };
-        let rows = Rows::new(&self.message, self.target.upsert)?;
-        let cached = self.target.upsert.then_some(self.cached_keys);
+        let cached = self.upsert.then_some(self.lake.cached_keys);
         Ok(IcebergWriter::new(committer, task, rows, cached))
     }
 
     fn validate_binding(&self, _: &str, _: &str, table: bool) -> Result<()> {
         ensure!(
-            table == self.target.upsert,
+            table == self.upsert,
             "use `Iceberg::table` for a table, and `Iceberg::stream` for a stream"
         );
+        self.rows()?;
+        self.table()?;
         Ok(())
     }
 
@@ -242,7 +334,7 @@ impl<K: Key, V: Value + prost::Name> ExactlyOnceSink for IcebergSink<K, V> {
     }
 
     fn timeout(&self) -> Duration {
-        self.target.freshness + Duration::from_secs(60)
+        self.lake.freshness + Duration::from_secs(60)
     }
 }
 

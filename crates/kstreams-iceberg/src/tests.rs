@@ -19,10 +19,10 @@ use tokio::sync::Notify;
 
 use crate::commit::{Change, Snapshots, new_snapshot_id};
 use crate::committer::property;
-use crate::{Catalog, Iceberg, IcebergSink, IcebergWriter, MemoryCatalog, files};
+use crate::{Catalog, Iceberg, IcebergSink, IcebergWriter, MemoryCatalog, Protobuf, files};
 
 type Item = SinkRecord<String, Value>;
-type Sink = IcebergSink<String, Value>;
+type Sink = IcebergSink<String, Value, Protobuf>;
 type Writer = IcebergWriter<String, Value>;
 const NAME: &str = "shop.orders";
 
@@ -32,9 +32,10 @@ fn sink(catalog: Arc<dyn Catalog>, upsert: bool) -> Sink {
         .freshness(Duration::ZERO);
     let descriptors = DescriptorPool::global().encode_to_vec();
     match upsert {
-        true => lake.table(NAME, &descriptors),
-        false => lake.stream(NAME, &descriptors),
+        true => lake.table(NAME),
+        false => lake.stream(NAME),
     }
+    .protobuf(&descriptors)
     .unwrap()
 }
 
@@ -95,7 +96,7 @@ async fn scan(c: &MemoryCatalog) -> Result<Vec<((i32, i64, i64), Item)>> {
                 .as_primitive::<TimestampMicrosecondType>()
                 .value(i);
             let item = Item {
-                key: col("_key").as_string::<i32>().value(i).to_string(),
+                key: col("key").as_string::<i32>().value(i).to_string(),
                 value: (!deleted).then(|| Value {
                     seconds: long("seconds"),
                     nanos: int("nanos"),
@@ -149,7 +150,6 @@ async fn reserved_column_names() -> Result<()> {
     let c = Arc::new(MemoryCatalog::default());
     let lake = Iceberg::with_catalog(c.clone()).freshness(Duration::ZERO);
     for name in [
-        "_key",
         "_task",
         "_checkpoint",
         "_row",
@@ -167,18 +167,17 @@ async fn reserved_column_names() -> Result<()> {
         "_last_updated_sequence_number",
     ] {
         let bytes = descriptors(name);
-        for result in [
-            lake.table::<String, Value>(NAME, &bytes),
-            lake.stream(NAME, &bytes),
-        ] {
-            let error = result.err().expect("reserved column").to_string();
+        for (upsert, sink) in [(true, lake.table(NAME)), (false, lake.stream(NAME))] {
+            let sink: Sink = sink.protobuf(&bytes)?;
+            let result = sink.validate_binding("app", "orders", upsert);
+            let error = format!("{:#}", result.expect_err("reserved column"));
             assert!(
                 error.contains(name) && error.contains("reserved"),
                 "{error}"
             );
         }
     }
-    let sink = lake.table(NAME, &descriptors("pos"))?;
+    let sink = lake.table(NAME).protobuf(&descriptors("pos"))?;
     let mut w = open(&sink, &task(0), 0).await?;
     assert_eq!(w.write(0, 1, &[row("a", 7)]).await?, Written::Applied);
     let mut batches = project(&table(&c).await?).await?;
@@ -769,7 +768,8 @@ async fn a_cancelled_write_cannot_block_the_committer() -> Result<()> {
 async fn writes_when_due_or_urgent_and_only_with_data() -> Result<()> {
     let c = Arc::new(MemoryCatalog::default());
     let lake = Iceberg::with_catalog(c.clone());
-    let sink: Sink = lake.stream(NAME, &DescriptorPool::global().encode_to_vec())?;
+    let descriptors = DescriptorPool::global().encode_to_vec();
+    let sink: Sink = lake.stream(NAME).protobuf(&descriptors)?;
     let mut a = open(&sink, &task(0), 0).await?;
     let mut b = open(&sink, &task(1), 0).await?;
     a.ready().await;

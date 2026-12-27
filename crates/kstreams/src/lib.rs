@@ -89,7 +89,7 @@ mod processor;
 mod protocol;
 mod record;
 mod registry;
-mod row;
+pub mod row;
 mod sink;
 mod split;
 pub mod state;
@@ -107,7 +107,7 @@ pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Row, Split, Stores};
 pub use processor::{Map, Processor, Stores};
 pub use record::{Headers, Record, Timestamp};
-pub use row::{Accepts, AcceptsJson, Row};
+pub use row::Row;
 pub use sink::{ExactlyOnceSink, SinkRecord, SinkTask, SinkWriter, Written};
 pub use split::Split;
 pub use state::SinkStorage;
@@ -130,8 +130,6 @@ pub mod runtime {
     pub use kafka_client::records::Record as RawRecord;
 }
 
-#[doc(hidden)]
-pub use row::convert as __row;
 #[doc(hidden)]
 pub use value::json as __json;
 

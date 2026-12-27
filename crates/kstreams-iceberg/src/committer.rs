@@ -12,6 +12,7 @@ use arrow_array::RecordBatch;
 use iceberg::TableIdent;
 use iceberg::spec::{DataFile, FormatVersion, Schema};
 use iceberg::table::Table;
+use iceberg::{TableRequirement, TableUpdate};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -21,6 +22,7 @@ use crate::catalog::Catalog;
 use crate::commit::{Change, Content, Snapshots, new_snapshot_id};
 use crate::files::{close, write};
 use crate::request;
+use crate::schema::Columns;
 
 const PREFIX: &str = "kstreams.";
 const MAX_TRIES: u32 = 6;
@@ -30,7 +32,7 @@ const MAX_TRIES: u32 = 6;
 pub(crate) struct Target {
     pub catalog: Arc<dyn Catalog>,
     pub table: TableIdent,
-    pub schema: Schema,
+    pub columns: Columns,
     pub upsert: bool,
     pub freshness: Duration,
     #[cfg(feature = "simulation")]
@@ -187,6 +189,7 @@ impl Handle {
             target,
             property: property.clone(),
             exists: false,
+            fits: None,
             loaded: None,
             table,
             gate,
@@ -279,6 +282,8 @@ struct Committer {
     target: Target,
     property: String,
     exists: bool,
+    /// The last version of the columns that has all of ours.
+    fits: Option<Shape>,
     /// When the table was asked for.
     loaded: Option<Instant>,
     table: watch::Sender<Option<Table>>,
@@ -388,7 +393,7 @@ impl Committer {
         let Target {
             catalog,
             table: name,
-            schema,
+            columns,
             upsert,
             ..
         } = &self.target;
@@ -399,13 +404,34 @@ impl Committer {
             };
             request(
                 "creating the table timed out",
-                catalog.create(name, schema.clone(), version),
+                catalog.create(name, columns.schema()?, version),
             )
             .await?;
             self.exists = true;
         }
-        let now = Instant::now();
-        let table = request("loading the table timed out", catalog.load(name)).await?;
+        let mut tries = 0;
+        let (now, table) = loop {
+            let now = Instant::now();
+            let table = request("loading the table timed out", catalog.load(name)).await?;
+            if self.fits == Some(shape(&table)) {
+                break (now, table);
+            }
+            let metadata = table.metadata();
+            let missing = columns.missing(metadata.current_schema(), metadata.last_column_id());
+            let Some(schema) = missing.with_context(|| name.to_string())? else {
+                self.fits = Some(shape(&table));
+                break (now, table);
+            };
+            tracing::info!("{name}: adding new columns");
+            let (requirements, updates) = add_columns(&table, schema);
+            let commit = catalog.commit(name, requirements, updates);
+            if let Err(e) = request("adding columns timed out", commit).await {
+                tries += 1;
+                // Another instance may have added them.
+                ensure!(tries < MAX_TRIES, "{name}: cannot add columns: {e:#}");
+                tokio::time::sleep(Duration::from_millis(50 << tries)).await;
+            }
+        };
         let metadata = table.metadata();
         ensure!(
             metadata.default_partition_spec().is_unpartitioned(),
@@ -655,6 +681,32 @@ impl Committer {
         }
         Ok(())
     }
+}
+
+/// Only if nobody else has changed the columns.
+pub(crate) fn add_columns(
+    table: &Table,
+    schema: Schema,
+) -> (Vec<TableRequirement>, Vec<TableUpdate>) {
+    let metadata = table.metadata();
+    (
+        vec![
+            TableRequirement::UuidMatch {
+                uuid: metadata.uuid(),
+            },
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: metadata.current_schema_id(),
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: metadata.last_column_id(),
+            },
+        ],
+        vec![
+            TableUpdate::AddSchema { schema },
+            // The one that was added last.
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ],
+    )
 }
 
 pub(crate) fn property(application: &str, sink: &str) -> String {

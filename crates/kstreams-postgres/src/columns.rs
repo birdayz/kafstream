@@ -4,7 +4,8 @@ use std::error::Error;
 
 use anyhow::{Context, anyhow, ensure};
 use kstreams::bytes::{BufMut, BytesMut};
-use kstreams::{Accepts, AcceptsJson, Result, Timestamp};
+use kstreams::row::{Accepts, AcceptsJson};
+use kstreams::{Result, Timestamp};
 use serde::Serialize;
 use tokio_postgres::types::{IsNull, Kind, ToSql, Type, to_sql_checked};
 

@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures::TryStreamExt;
+use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 use iceberg::{TableRequirement, TableUpdate};
 
 use crate::commit::{Change, Snapshots, new_snapshot_id};
 use crate::files;
+use crate::schema::conform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bug {
@@ -52,7 +54,10 @@ pub async fn external_snapshot(
             .to_arrow()
             .await?;
         let mut writer = None;
+        let wanted = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
         while let Some(batch) = batches.try_next().await? {
+            // The scan has the columns of the last snapshot, and the table may have got new ones since.
+            let batch = conform(&batch, &wanted)?;
             files::write(&mut writer, table, batch).await?;
         }
         change.added = files::close(writer).await?;

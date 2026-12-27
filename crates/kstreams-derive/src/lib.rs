@@ -279,18 +279,18 @@ fn derive_row(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             None => quote!(::core::option::Option::None),
         };
         if attributes.json {
-            bounds.push(quote!(__D: ::kstreams::AcceptsJson));
-            columns.push(quote!(::kstreams::AcceptsJson::json_column(to, #column);));
-            writes.push(quote!(::kstreams::AcceptsJson::put_json(to, &self.#member)?;));
+            bounds.push(quote!(__D: ::kstreams::row::AcceptsJson));
+            columns.push(quote!(::kstreams::row::AcceptsJson::json_column(to, #column);));
+            writes.push(quote!(::kstreams::row::AcceptsJson::put_json(to, &self.#member)?;));
             continue;
         }
         let stored = attributes.convert.as_ref().unwrap_or(ty);
-        let accepts = quote_spanned!(stored.span()=> ::kstreams::Accepts<#stored>);
+        let accepts = quote_spanned!(stored.span()=> ::kstreams::row::Accepts<#stored>);
         bounds.push(quote!(__D: #accepts));
         columns.push(quote!(<__D as #accepts>::column(to, #column);));
         writes.push(if attributes.convert.is_some() {
             quote! {
-                let value = ::kstreams::__row::convert::<#ty, #stored>(&self.#member, #label)?;
+                let value = ::kstreams::row::convert::<#ty, #stored>(&self.#member, #label)?;
                 <__D as #accepts>::put(to, &value)?;
             }
         } else {
@@ -303,10 +303,69 @@ fn derive_row(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let (_, ty_generics, _) = input.generics.split_for_impl();
     let mut generics = input.generics.clone();
     generics.params.push(parse_quote!(__D));
+    let mut field_generics = generics.clone();
     let clause = generics.make_where_clause();
     for bound in bounds {
         clause.predicates.push(parse_quote!(#bound));
     }
+    // In a list or in another struct. A struct like `CustomerId(String)` is like its field there too.
+    let transparent = matches!(fields, Fields::Unnamed(_))
+        .then(|| fields.iter().next())
+        .flatten();
+    let field = match transparent {
+        Some(inner) => {
+            let attributes = RowAttributes::parse(&inner.attrs)?;
+            let ty = &inner.ty;
+            let stored = attributes.convert.as_ref().unwrap_or(ty);
+            // JSON has no type of its own in lists.
+            (!attributes.json && attributes.name.is_none()).then(|| {
+                let clause = field_generics.make_where_clause();
+                clause
+                    .predicates
+                    .push(parse_quote!(#stored: ::kstreams::row::Field<__D>));
+                let (generics, _, clause) = field_generics.split_for_impl();
+                let write = match attributes.convert.is_some() {
+                    true => quote! {
+                        let value = ::kstreams::row::convert::<#ty, #stored>(&self.0, "")?;
+                        ::kstreams::row::Field::write_field(&value, to)
+                    },
+                    false => quote!(::kstreams::row::Field::write_field(&self.0, to)),
+                };
+                quote! {
+                    #[automatically_derived]
+                    impl #generics ::kstreams::row::Field<__D> for #name #ty_generics #clause {
+                        fn describe(to: &mut __D) {
+                            <#stored as ::kstreams::row::Field<__D>>::describe(to)
+                        }
+                        fn write_field(&self, to: &mut __D) -> ::kstreams::Result<()> {
+                            #write
+                        }
+                    }
+                }
+            })
+        }
+        None => {
+            let clause = field_generics.make_where_clause();
+            clause
+                .predicates
+                .push(parse_quote!(__D: ::kstreams::row::AcceptsRow));
+            clause
+                .predicates
+                .push(parse_quote!(Self: ::kstreams::Row<__D>));
+            let (generics, _, clause) = field_generics.split_for_impl();
+            Some(quote! {
+                #[automatically_derived]
+                impl #generics ::kstreams::row::Field<__D> for #name #ty_generics #clause {
+                    fn describe(to: &mut __D) {
+                        ::kstreams::row::AcceptsRow::describe_row::<Self>(to)
+                    }
+                    fn write_field(&self, to: &mut __D) -> ::kstreams::Result<()> {
+                        ::kstreams::row::AcceptsRow::write_row(to, self)
+                    }
+                }
+            })
+        }
+    };
     let (generics, _, clause) = generics.split_for_impl();
     Ok(quote! {
         #[automatically_derived]
@@ -320,6 +379,7 @@ fn derive_row(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 Ok(())
             }
         }
+        #field
     })
 }
 

@@ -1,12 +1,11 @@
 //! Writes what one task sends to a table.
 
-use std::marker::PhantomData;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use arrow_array::RecordBatch;
 use futures::future::BoxFuture;
-use kstreams::bytes::BytesMut;
 use kstreams::{Key, SinkRecord, SinkTask, SinkWriter, Value, Written};
 
 use crate::committer::{Data, Found, Handle, Outcome, Request, Shape, Ticket, shape};
@@ -23,7 +22,7 @@ pub struct IcebergWriter<K, V> {
     /// Sub-topology and partition.
     name: String,
     partition: i32,
-    rows: Rows,
+    rows: Rows<K, V>,
     /// If the table has one row per key.
     index: Option<Index>,
     /// A cancelled position call leaves the index here. Dropping the writer stops it.
@@ -33,36 +32,35 @@ pub struct IcebergWriter<K, V> {
     /// The committer waits for us.
     ticket: Option<Ticket>,
     in_time: bool,
-    types: PhantomData<fn() -> (K, V)>,
 }
 
 impl<K: Key, V: Value> IcebergWriter<K, V> {
     pub(crate) fn new(
         committer: Arc<Handle>,
         task: SinkTask,
-        rows: Rows,
+        rows: Rows<K, V>,
         cached_keys: Option<usize>,
     ) -> Self {
         IcebergWriter {
             committer: committer.clone(),
             name: task.id.to_string(),
             partition: task.id.partition,
-            rows,
             index: cached_keys.map(|n| {
                 Index::new(
                     task.storage,
                     &task.id,
+                    rows.keys().clone(),
                     n,
                     #[cfg(feature = "simulation")]
                     committer.simulation.clone(),
                 )
             }),
+            rows,
             following: None,
             ticket: None,
             checkpoint: None,
             shape: None,
             in_time: false,
-            types: PhantomData,
         }
     }
 
@@ -104,32 +102,24 @@ impl<K: Key, V: Value> IcebergWriter<K, V> {
         items: &[SinkRecord<K, V>],
     ) -> Result<Data> {
         // What an attempt that was dropped has left behind.
-        let _ = self.rows.finish()?;
-        let (mut key, mut value) = (BytesMut::new(), BytesMut::new());
+        self.rows.clear();
         let (mut writer, mut batches, mut size) = (None, Vec::new(), 0);
         let own_file = self.index.is_some();
-        let mut batch_bytes = 0;
         for (row, item) in (0..).zip(items) {
             if own_file && item.value.is_none() {
                 continue;
-            }
-            key.clear();
-            value.clear();
-            item.key.write(&mut key);
-            if let Some(v) = &item.value {
-                v.write(&mut value);
             }
             let from = Origin {
                 partition: self.partition,
                 checkpoint: to,
                 row,
             };
-            batch_bytes += key.len() + value.len();
-            let value = item.value.as_ref().map(|_| &value[..]);
             self.rows
-                .push(from, item.timestamp.as_millis(), &key, value)?;
-            if self.rows.len() >= BATCH_ROWS || batch_bytes >= BATCH_BYTES {
-                batch_bytes = 0;
+                .push(from, item)
+                .with_context(|| format!("item {row} up to checkpoint {to}"))?;
+            let rows = self.rows.len();
+            // Counting takes longer than most rows.
+            if rows >= BATCH_ROWS || rows.is_multiple_of(16) && self.rows.bytes() >= BATCH_BYTES {
                 batches.push(self.rows.finish()?);
                 size += batches.last().map_or(0, RecordBatch::get_array_memory_size);
             }
@@ -212,17 +202,20 @@ impl<K: Key, V: Value> SinkWriter for IcebergWriter<K, V> {
             .as_ref()
             .is_some_and(|s| s.bug == Some(crate::simulation::Bug::SaveAfterCommit));
         if let (Some(index), Data::Files { added, .. }) = (&mut self.index, &mut data) {
-            let mut key = BytesMut::new();
-            let keys = items.iter().map(|item| {
-                item.key.write(&mut key);
-                (key.split().freeze(), item.value.is_some())
-            });
+            let keys = self.rows.encoded_keys(items)?;
+            let mut seen = HashSet::new();
+            ensure!(
+                keys.iter().all(|k| seen.insert(k)),
+                "two keys are the same in the table"
+            );
+            let has_value = items.iter().map(|item| item.value.is_some());
+            let keys = keys.into_iter().zip(has_value);
             let Some((mut changes, all)) = index
                 .prepare(
                     keys.collect(),
                     std::mem::take(added),
                     &table,
-                    &self.rows,
+                    self.rows.schema(),
                     &self.committer,
                 )
                 .await?

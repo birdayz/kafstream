@@ -115,11 +115,11 @@ db.execute("ATTACH 'dev' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:18181
 table = sys.argv[1]
 count = lambda: db.sql(f'SELECT count(*) FROM lake.{table}').fetchall()[0][0]
 before = count()
-columns = '_key, _task, _checkpoint, _row, _timestamp, orders, amount_cents, largest_cents, last_order_ms, last_item'
-kept = db.sql(f"SELECT {columns} FROM lake.{table} WHERE _key >= 'c00000100' ORDER BY _key").fetchall()
-db.execute(f"DELETE FROM lake.{table} WHERE _key < 'c00000100'")
+columns = 'customer, _task, _checkpoint, _row, _timestamp, orders, amount_cents, largest_cents, last_order_ms, last_item'
+kept = db.sql(f"SELECT {columns} FROM lake.{table} WHERE customer >= 'c00000100' ORDER BY customer").fetchall()
+db.execute(f"DELETE FROM lake.{table} WHERE customer < 'c00000100'")
 assert before - count() == 100
-assert db.sql(f'SELECT {columns} FROM lake.{table} ORDER BY _key').fetchall() == kept
+assert db.sql(f'SELECT {columns} FROM lake.{table} ORDER BY customer').fetchall() == kept
 "#, &t.table()])
         .status().unwrap();
     assert!(status.success());

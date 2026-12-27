@@ -271,9 +271,9 @@ fn main() -> Result<()> {
                 if iceberg.upsert {
                     totals
                         .reduce("newest", |_, new| new)
-                        .to_sink("iceberg", lake.table(name, shop::DESCRIPTORS)?);
+                        .to_sink("iceberg", lake.table(name).key("customer"));
                 } else {
-                    totals.to_sink("iceberg", lake.stream(name, shop::DESCRIPTORS)?);
+                    totals.to_sink("iceberg", lake.stream(name).key("customer"));
                 }
                 let app = App::new(topology, Config::new(&cli.brokers, &state));
                 app.run_until(tokio::time::sleep(Duration::from_secs(seconds)))
@@ -426,11 +426,11 @@ async fn topology(args: &Run) -> Result<Topology> {
     if let Some(name) = &args.iceberg.iceberg {
         let lake = args.iceberg.lake();
         if args.iceberg.upsert {
-            customers.to_sink("iceberg", lake.table(name, shop::DESCRIPTORS)?);
+            customers.to_sink("iceberg", lake.table(name).key("customer"));
         } else {
             customers
                 .changes()
-                .to_sink("iceberg", lake.stream(name, shop::DESCRIPTORS)?);
+                .to_sink("iceberg", lake.stream(name).key("customer"));
         }
     }
     Ok(t)
@@ -718,7 +718,7 @@ async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
     let scan = table
         .scan()
         .select([
-            "_key",
+            "customer",
             "_task",
             "_checkpoint",
             "_row",
@@ -730,7 +730,7 @@ async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
     let mut sorted = Vec::new();
     while let Some(batch) = batches.try_next().await? {
         let column = |name| batch.column_by_name(name).expect("selected column");
-        let keys = column("_key").as_string::<i32>();
+        let keys = column("customer").as_string::<i32>();
         let partitions = column("_task").as_primitive::<Int32Type>();
         let number = |name| column(name).as_primitive::<Int64Type>();
         for i in 0..batch.num_rows() {

@@ -1,5 +1,11 @@
 //! Columns, for sinks that write tables.
+//!
+//! Applications only need the derive [`Row`](derive@crate::Row). Everything else is for those who write a sink.
 
+use std::fmt::Display;
+use std::marker::PhantomData;
+
+use anyhow::{Context, ensure};
 use bytes::Bytes;
 use serde::Serialize;
 
@@ -71,19 +77,93 @@ macro_rules! plain {
 
 plain!(bool, i32, i64, u32, u64, f32, f64, String, Vec<u8>, Bytes);
 
+/// A value inside of a column: in a list, or in a struct in it. Implemented by the derive for structs, and by a
+/// destination with nested types for everything else that it can store.
+#[diagnostic::on_unimplemented(message = "`{Self}` cannot be stored in a column by `{D}`")]
+pub trait Field<D> {
+    /// Tells the destination the type.
+    fn describe(to: &mut D);
+
+    fn write_field(&self, to: &mut D) -> Result<()>;
+}
+
+/// Implemented by a destination that can store structs in a column.
+pub trait AcceptsRow: Sized {
+    fn describe_row<R: Row<Self>>(&mut self);
+
+    fn write_row<R: Row<Self>>(&mut self, row: &R) -> Result<()>;
+}
+
+/// How the values of a stream become rows.
+pub trait Shape<V, D>: Send + Sync + 'static {
+    fn columns(&self, to: &mut D);
+
+    fn write(&self, value: &V, to: &mut D) -> Result<()>;
+}
+
+/// The value is the row.
+pub struct AsItIs;
+
+impl<V: Row<D>, D> Shape<V, D> for AsItIs {
+    fn columns(&self, to: &mut D) {
+        V::columns(to);
+    }
+
+    fn write(&self, value: &V, to: &mut D) -> Result<()> {
+        value.write_columns(to)
+    }
+}
+
+/// A function makes the row.
+pub struct Mapped<F, R>(F, PhantomData<fn() -> R>);
+
+impl<F, R> Mapped<F, R> {
+    pub fn new(make: F) -> Self {
+        Self(make, PhantomData)
+    }
+}
+
+impl<V, D, F, R> Shape<V, D> for Mapped<F, R>
+where
+    R: Row<D> + 'static,
+    F: Fn(&V) -> R + Send + Sync + 'static,
+{
+    fn columns(&self, to: &mut D) {
+        R::columns(to);
+    }
+
+    fn write(&self, value: &V, to: &mut D) -> Result<()> {
+        (self.0)(value).write_columns(to)
+    }
+}
+
+/// The names of the columns of a `key` or `value`. The one of a single value is `given` or `what`.
+pub fn names<'a>(
+    columns: impl IntoIterator<Item = Option<&'a str>>,
+    given: Option<&str>,
+    what: &str,
+) -> Result<Vec<String>> {
+    let columns: Vec<_> = columns.into_iter().collect();
+    if columns == [None] {
+        return Ok(vec![given.unwrap_or(what).to_string()]);
+    }
+    ensure!(
+        given.is_none(),
+        "the {what} is a struct, and its fields are the names of the columns"
+    );
+    let names: Option<_> = columns.iter().map(|c| c.map(str::to_string)).collect();
+    names.with_context(|| format!("a column of the {what} has no name"))
+}
+
 /// For the code that `#[derive(Row)]` generates.
 #[doc(hidden)]
-pub mod convert {
-    use std::fmt::Display;
-
-    pub fn convert<T, U>(value: &T, name: &str) -> crate::Result<U>
-    where
-        T: Clone,
-        U: TryFrom<T>,
-        U::Error: Display,
-    {
-        U::try_from(value.clone()).map_err(|e| anyhow::anyhow!("column {name:?}: {e}"))
-    }
+pub fn convert<T, U>(value: &T, name: &str) -> Result<U>
+where
+    T: Clone,
+    U: TryFrom<T>,
+    U::Error: Display,
+{
+    U::try_from(value.clone()).map_err(|e| anyhow::anyhow!("column {name:?}: {e}"))
 }
 
 #[cfg(test)]
@@ -113,6 +193,43 @@ mod tests {
         )*};
     }
     accepts!(i64, String, Option<String>);
+
+    /// Lists and structs are written like in JSON, but without names.
+    impl<T: Field<Text>> Accepts<Vec<T>> for Text {
+        fn column(&mut self, name: Option<&'static str>) {
+            self.names.push(name);
+            self.names.push(Some("["));
+            T::describe(self);
+            self.names.push(Some("]"));
+        }
+
+        fn put(&mut self, value: &Vec<T>) -> Result<()> {
+            self.cells.push("[".into());
+            value.iter().try_for_each(|v| v.write_field(self))?;
+            self.cells.push("]".into());
+            Ok(())
+        }
+    }
+
+    impl Field<Text> for i64 {
+        fn describe(to: &mut Text) {
+            to.names.push(None);
+        }
+
+        fn write_field(&self, to: &mut Text) -> Result<()> {
+            to.put(self)
+        }
+    }
+
+    impl AcceptsRow for Text {
+        fn describe_row<R: Row<Self>>(&mut self) {
+            R::columns(self);
+        }
+
+        fn write_row<R: Row<Self>>(&mut self, row: &R) -> Result<()> {
+            row.write_columns(self)
+        }
+    }
 
     impl AcceptsJson for Text {
         fn json_column(&mut self, name: Option<&'static str>) {
@@ -168,6 +285,37 @@ mod tests {
         total.orders = u64::MAX;
         let error = write(&total).unwrap_err().to_string();
         assert!(error.contains("\"orders\""), "{error}");
+    }
+
+    #[derive(Row)]
+    struct Cents(i64);
+
+    #[derive(Row)]
+    struct Item {
+        name: String,
+        prices: Vec<Cents>,
+    }
+
+    #[derive(Row)]
+    struct Order {
+        items: Vec<Item>,
+    }
+
+    #[test]
+    fn structs_can_be_in_lists() {
+        let item = |name: &str, prices: [i64; 2]| Item {
+            name: name.into(),
+            prices: prices.map(Cents).into(),
+        };
+        let items = vec![item("a", [1, 2]), item("b", [3, 4])];
+        let (names, cells) = write(&Order { items }).unwrap();
+        let some = |names: &[&'static str]| names.iter().map(|n| Some(*n)).collect::<Vec<_>>();
+        let mut expected = some(&["items", "[", "name", "prices", "["]);
+        expected.push(None);
+        expected.extend(some(&["]", "]"]));
+        assert_eq!(names, expected);
+        let expected = "[ \"a\" [ 1 2 ] \"b\" [ 3 4 ] ]";
+        assert_eq!(cells.join(" "), expected);
     }
 
     #[test]

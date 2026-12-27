@@ -34,11 +34,9 @@ of a task (T-1 to T-8) and ticks (T-14) are built on a branch, which still has t
 
 To do, in this order:
 
-1. **Iceberg takes more than protobuf.** Today it does not take values with `#[derive(Json)]` (O-14). The derive
-   for columns is there (O-34), and Postgres uses it (O-28).
-2. **User code and tokio.** Processing gets its own threads, with a warning for code that blocks them (P-8).
+1. **User code and tokio.** Processing gets its own threads, with a warning for code that blocks them (P-8).
    `map_async` calls other services (A-52).
-3. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
+2. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
    average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to A-30). Then joins (J-\*).
 
 After that: sinks that write at least once (O-24), one redo object per instance (C-8), and the number of

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
 use futures::TryStreamExt;
@@ -81,10 +82,10 @@ impl Oracle {
 
     fn record(&self, table: &Table) -> Result<()> {
         let name = table.identifier().name();
-        let id = table
-            .metadata()
-            .current_snapshot_id()
-            .context("missing published snapshot")?;
+        // A commit that only adds columns publishes no rows.
+        let Some(id) = table.metadata().current_snapshot_id() else {
+            return Ok(());
+        };
         let property = format!("kstreams.app.{name}");
         let props = table.metadata().properties();
         let progress: Progress = props
@@ -98,10 +99,10 @@ impl Oracle {
             .field_by_name("_tombstone")
             .is_none();
         let mut state = self.state.lock().unwrap();
-        let mut seen = state.tables.remove(name).unwrap_or_default();
-        if seen.snapshot == id {
+        if state.tables.get(name).is_some_and(|t| t.snapshot == id) {
             return Ok(());
         }
+        let mut seen = state.tables.remove(name).unwrap_or_default();
         let owned = id == progress.snapshot;
         if !owned {
             seen.external = id;
@@ -277,15 +278,21 @@ async fn read(table: &Table) -> Result<Vec<(Ordered, Record)>> {
                 .column_by_name(name)
                 .with_context(|| format!("no column {name}"))
         };
-        let keys = column("_key")?.as_string::<i32>();
+        let keys = column("key")?.as_string::<i32>();
         let parts = column("_task")?.as_primitive::<Int32Type>();
         let checkpoints = column("_checkpoint")?.as_primitive::<Int64Type>();
         let order = column("_row")?.as_primitive::<Int64Type>();
-        let values = column("seconds")?.as_primitive::<Int64Type>();
+        let values = column("count")?.as_primitive::<Int64Type>();
         let deleted = batch
             .column_by_name("_tombstone")
             .map(|column| column.as_boolean());
+        let twice = batch.column_by_name("twice");
+        let twice = twice.map(|column| column.as_primitive::<Int64Type>());
         for i in 0..batch.num_rows() {
+            // Only some versions of the program have this column.
+            if let Some(twice) = twice.filter(|t| t.is_valid(i)) {
+                ensure!(twice.value(i) == 2 * values.value(i), "wrong new column");
+            }
             let key = keys.value(i).to_string();
             let value = if deleted.is_some_and(|d| d.value(i)) {
                 None
