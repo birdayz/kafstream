@@ -90,7 +90,7 @@ proof.
 | V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
 | V-A7 | Exactly-once sink | A write changes rows and progress together only if the expected progress matches; a later position request sees a committed write. Checked for Postgres by `postgres.rs::append_upsert_and_progress_are_atomic`. |
 | V-A9 | Kafka | A fetch lists the aborted transactions that overlap with what it returns, with their first offset, and none that ended before. Checked by `conformance.rs::transactions`. |
-| V-A10 | Kafka | A partition takes only the next batch of a producer, recognizes its last 5, and keeps what it has acknowledged when the leader moves. Checked by `conformance.rs::batches_that_come_again_are_recognized`, but not with a leader that moves. |
+| V-A10 | Kafka | A partition takes only the next batch of a producer, recognizes its last 5, and keeps what it has acknowledged when the leader moves. Checked by `conformance.rs::batches_that_come_again_are_recognized`, and with leaders that move by `dev/rolling.sh`. |
 | V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction. Checked by `conformance.rs::pending_offsets_are_not_visible`. |
 
 ## Deterministic simulation

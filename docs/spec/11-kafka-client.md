@@ -97,6 +97,9 @@ Checked by `producer.rs::every_batch_is_there_once_and_in_order`,
 `early.rs::a_moving_cluster_takes_nothing_back`, `producer.rs::a_lost_answer_that_counts_as_written_is_found`,
 `producer.rs::more_batches_than_a_broker_recognizes_are_found` and `sim.rs::output_is_correct_after_any_faults`.
 
+Tried with three brokers of Apache Kafka 4.1.1 and `dev/rolling.sh`: six restarts of brokers within a minute, no
+restart of a task, 6,000,000 orders exactly once. Before this rule, two tasks restarted.
+
 *Why not a restart:* that was the rule before, and it is right as well. But every update of the brokers moves
 all leaders. With early results, readers would see it each time.
 
