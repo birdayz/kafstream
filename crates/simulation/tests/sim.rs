@@ -109,10 +109,13 @@ fn a_forgotten_idle_tick_is_found() {
         bug: Some(Bug::ForgetIdleTick),
         ..Default::default()
     };
+    // It shows in ticks, windows, joins and tables that are sent less often, so there is no single message.
     let (seed, e) = find_failure(0..500, &options).expect("must miss a tick");
-    let e = format!("{e:#}");
-    let missing = e.contains("wrong ticks") || e.contains("is not closed");
-    assert!(missing, "seed {seed}: {e}");
+    let fixed = run(seed, &Options::default());
+    assert!(
+        fixed.is_ok(),
+        "seed {seed} also fails without the bug: {e:#}"
+    );
 }
 
 #[test]
