@@ -56,6 +56,8 @@ impl OnError {
 struct Build {
     sources: Vec<SourceDef>,
     ticks: Vec<Option<(usize, Tick)>>,
+    /// Source and number of open calls of each `map_async`.
+    calls: Vec<(usize, usize)>,
     stores: Vec<StoreDef>,
     sinks: Vec<SinkDef>,
     external: Vec<(usize, Binding, &'static Location<'static>)>,
@@ -111,6 +113,12 @@ impl Topology {
         let mut stream = self.read(source);
         stream.direct = true;
         stream
+    }
+
+    pub(crate) fn calls(&self, source: usize, max: usize) -> usize {
+        let mut b = self.build.borrow_mut();
+        b.calls.push((source, max));
+        b.calls.len() - 1
     }
 
     pub(crate) fn tick_order(&self) -> usize {
@@ -404,7 +412,17 @@ impl Build {
                 external.push(sink.clone());
             }
         }
+        let mut call_at = vec![OTHER; self.calls.len()];
+        let mut calls = Vec::new();
+        for (global, (source, max)) in self.calls.iter().enumerate() {
+            if member(self, *source) {
+                call_at[global] = calls.len();
+                calls.push(*max);
+            }
+        }
         let parts = Parts {
+            calls,
+            call_at,
             ticks: self
                 .ticks
                 .iter()
@@ -511,6 +529,23 @@ pub trait TaskProcessor: Send {
         _look_ahead: bool,
     ) -> Result<bool> {
         self.process(source, record, output).map(|()| true)
+    }
+
+    /// Calls that have to be finished before the next checkpoint, if there can be any.
+    #[doc(hidden)]
+    fn calls(&mut self) -> Option<&mut crate::calls::Calls> {
+        None
+    }
+
+    /// Goes on with a result. Returns false if state was missing, like `try_process`.
+    #[doc(hidden)]
+    fn try_finish(
+        &mut self,
+        _answered: &mut crate::calls::Answered,
+        _output: &mut Output,
+        _careful: bool,
+    ) -> Result<bool> {
+        unreachable!()
     }
 
     #[doc(hidden)]

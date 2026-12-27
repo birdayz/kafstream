@@ -29,7 +29,8 @@ use crate::Result;
     message = "`{Self}` cannot be the value of a topic or store",
     label = "not a value",
     note = "for JSON, add `#[derive(kstreams::Json, serde::Serialize, serde::Deserialize)]`",
-    note = "for protobuf, generate the code with `prost_build::Config::enable_type_names`"
+    note = "for protobuf, generate the code with `prost_build::Config::enable_type_names`",
+    note = "if this comes from an async function, use `map_async` instead of `map`"
 )]
 pub trait Value: Sized + Send + Sync + 'static {
     fn write(&self, out: &mut BytesMut);

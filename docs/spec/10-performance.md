@@ -49,13 +49,18 @@ No test: only seen in benchmarks.
 *Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
 line behind all busy tasks.
 
-**P-8** (planned) Processing has threads of its own, `Config::threads`, by default one per CPU. So the runtime
-of the user stays free for the rest of the application, such as an HTTP server. If a function holds a thread for
-too long for a single record, a warning names the step and `map_async` (A-52). It cannot be stopped, because
-tokio only takes a thread back at an `await`.
+**P-8** (done) Processing has threads of its own, `Config::threads`, by default one per CPU. So the runtime of
+the user stays free for the rest of the application, such as an HTTP server. It cannot be held up by us, nor
+hold us up.
+
+Code that blocks a thread cannot be stopped, because tokio only takes a thread back at an `await`. So there is a
+warning, once for each task: if functions take 100 ms for each record of a slice, with the name of the topic,
+and if a sink works for a second without an `await`, with its name.
+Checked by `task.rs::only_slow_functions_block` and `sink.rs::a_sink_that_blocks_is_noticed`. No test looks at
+the threads themselves.
 
 *Why:* a task works for up to 100 ms at a time (A-51), and everything else on the same threads would wait for
-it.
+it. All sinks together have two threads, so one that blocks holds up others.
 
 **P-6** (done) All tasks of an instance together have at most 256 requests to object storage in flight
 (`storage_requests`).

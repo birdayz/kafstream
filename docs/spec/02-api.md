@@ -239,34 +239,52 @@ name says what it costs, and is easy to search for.
 
 ## Waiting for other services
 
-**A-52** (planned) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` and
+**A-52** (done) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` and
 all others take normal functions. `map_async` is the only operator that takes an async one:
 
 ```rust
 orders
-    .map_async(50, async move |o: Order| {      // up to 50 calls at once for each task
-        let risk = fraud.check(&o).await?;
-        Ok((o, risk))
+    // Up to 50 calls at once for each task. Each call gets a clone of the client.
+    .map_async(50, fraud, async |fraud, order: Order| {
+        let risk = fraud.check(&order).await?;
+        Ok((order, risk))
     })
     .process_with(FraudCheck)
 ```
 
-- The results go on in the order of the records.
-- A checkpoint covers a record only if its result has been processed. So a task finishes the open calls before a
-  checkpoint, and starts no new ones meanwhile.
-- A call has a time limit. One that fails is tried again, and then is an error of the record (A-20). If the
-  service is away, the task waits and does not read on without limit.
-- **After a crash, a call can happen again for the same record.** The result still counts once, but the answer
-  may be another one. So it is for questions. What changes something in another system belongs in a sink
-  ([08](08-outputs.md)).
+- The results go on in the order of the records, with their key, time and headers.
+- **Calls are part of their slice** (A-51). At its end, all of them are done and their results are processed. So
+  a checkpoint covers a record only with its result, and there is nothing to remember about calls. The same goes
+  for a tick: what came before it is finished first.
+- A slice has at least four times as many records as calls that can be open, or only as many if that would take
+  more than a second. At its end, some places are empty while the last calls are open.
+- A call that fails or does not answer is repeated for up to `Config::call_timeout`, 30 s, with a third of it
+  for each attempt. Then it is an error of the record (A-20). If the service is away, the task stops there and
+  begins again after the last checkpoint. An error that will not go away should be returned as a value, such as
+  `Ok(None)`: then it is not repeated, and the next step can decide.
+- **After an error or a crash, a call can happen again for the same record.** The result still counts once, but
+  the answer may be another one. So it is for questions. What changes something in another system belongs in a
+  sink ([08](08-outputs.md)).
+- A task that is asked to stop waits up to 5 s for open calls. After that, the next owner asks again.
 - A library that blocks needs nothing from us: `tokio::task::spawn_blocking` in the async function.
 - The compiler error for an async function in `map` names `map_async`.
+- In the `TestDriver`, the functions really run, and an error is not repeated.
+
+Checked by `calls.rs::results_are_in_order_and_not_too_many_calls_are_open`,
+`calls.rs::calls_are_repeated_until_time_is_up`, `calls.rs::results_go_on_with_their_key_and_state`,
+`calls.rs::a_call_that_fails_is_an_error_of_its_record`, `task.rs::slices_have_several_rounds_of_calls`,
+`sim.rs::output_is_correct_after_any_faults` and `sim.rs::a_checkpoint_with_open_calls_is_found`.
+
+*Why the client is an argument:* an async closure that captures it does not promise that its future can move
+between threads, and stable Rust has no way to ask for that. As an argument it works, and nobody has to write
+`let client = client.clone()`.
 
 *Why not async functions everywhere:* most steps only compute. `Iterator` and the streams of `futures` do it the
 same way: `map` takes a normal function, and what waits has another name. It would not help against code that
 blocks either, because that blocks a thread in an async function too.
 
-*Open:* how long a checkpoint may wait for slow calls, as its Kafka transaction can time out.
+*Why no calls across slices:* they would keep all places busy. But then a checkpoint would have to wait for
+them, or remember them. If the end of slices ever costs too much, that is the way to go.
 
 ## Many records at once
 

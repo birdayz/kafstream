@@ -34,10 +34,9 @@ of a task (T-1 to T-5, T-7 and T-8), and ticks (T-14). The order of several sour
 
 To do, in this order:
 
-1. **User code and tokio.** Processing gets its own threads, with a warning for code that blocks them (P-8).
-   `map_async` calls other services (A-52).
-2. **Windows and joins.** Both are missing. Windows are next, now that time and ticks are built: count, sum and
-   average, late corrections and `closed()` (W-\*), and own aggregations (A-28 to A-30). Then joins (J-\*).
+1. **Windows**, now that time and ticks are built: count, sum and average, late corrections and `closed()`
+   (W-\*), and own aggregations (A-28 to A-30).
+2. **Joins** (J-\*).
 
 After that: sinks that write at least once (O-24), one redo object per instance (C-8), and the number of
 partitions for the topic of a `key_by` (R-14).

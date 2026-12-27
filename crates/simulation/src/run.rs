@@ -26,10 +26,11 @@ use crate::{Cluster, Host, Sim};
 pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 
 /// All input has to be processed so long after the faults have ended.
-const PATIENCE: Duration = Duration::from_secs(600);
+const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 9] = [
+pub const BUGS: [Bug; 10] = [
     Bug::ForgetIdleTick,
+    Bug::OpenCalls,
     Bug::EndFirst,
     Bug::OwnClock,
     Bug::ProducerFirst,
@@ -259,7 +260,7 @@ impl Runner {
         let run = tokio::spawn(async move {
             while !*stopped.borrow() && !gone.load(Relaxed) {
                 let app = App::new(
-                    shape.topology_with_sinks(|name, table| {
+                    shape.topology_with_sinks(Some(&sim), |name, table| {
                         if let Some(lake) = &lake {
                             return Some(Destination::Iceberg(Box::new(lake.sink(
                                 for_sink.clone(),

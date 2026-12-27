@@ -176,6 +176,43 @@ impl Sub {
                 .expect("everything is in memory");
             start = i + 1;
         }
+        self.calls();
+    }
+
+    /// Runs the functions of `map_async`. Elsewhere, because a test may be async itself.
+    fn calls(&mut self) {
+        let Some(calls) = self.processor.calls() else {
+            return;
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let (processor, output) = (&mut self.processor, &mut self.output);
+        let run = async move {
+            loop {
+                let next = std::future::poll_fn(|cx| match processor.calls() {
+                    Some(calls) => calls.poll_next(cx),
+                    None => std::task::Poll::Ready(None),
+                });
+                let Some(mut answered) = next.await else {
+                    return;
+                };
+                let done = processor.try_finish(&mut answered, output, false);
+                let done = done.unwrap_or_else(|e| panic!("{e:#}"));
+                assert!(done, "everything is in memory");
+            }
+        };
+        let run = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for map_async");
+            runtime.block_on(run);
+        };
+        std::thread::scope(|s| {
+            let result = s.spawn(run).join();
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        });
     }
 }
 
@@ -394,6 +431,7 @@ impl TestDriver {
                     let done =
                         prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
                     done.unwrap_or_else(|e| panic!("{e:#}"));
+                    sub.calls();
                 }
                 sub.clock.finish(source, sub.output.slice);
                 sub.sources[source].1 = records.len();

@@ -70,6 +70,15 @@ fn state_that_is_missing_without_a_word_is_found() {
 }
 
 #[test]
+fn a_checkpoint_with_open_calls_is_found() {
+    let options = Options {
+        bug: Some(Bug::OpenCalls),
+        ..Default::default()
+    };
+    find_failure(0..200, &options).expect("must lose a result");
+}
+
+#[test]
 fn a_forgotten_idle_tick_is_found() {
     let options = Options {
         bug: Some(Bug::ForgetIdleTick),

@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use kafka_client::records::HeadersRef;
 
-use crate::graph::{Consumer, Item, Tee};
+use crate::calls::{Finish, repeat};
+use crate::graph::{Consumer, Cx, Item, Tee};
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
 use crate::topology::Topology;
@@ -228,6 +229,87 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// Changes the value. The key stays the same, so this never moves records.
     pub fn map<W: 'static>(self, f: impl Fn(V) -> W + Send + Sync + 'static) -> Stream<'t, K, W> {
         self.then(move |next| Arc::new(move |cx, item| next(cx, item.map(&f))))
+    }
+
+    /// Like [`map`](Self::map), with an async function: for everything that has to wait, such as asking another
+    /// service. For each task, up to `max` calls are open at once. The results go on in the order of the records.
+    ///
+    /// `with` is what the function needs, such as an HTTP client. Each call gets a clone.
+    ///
+    /// ```
+    /// # use kstreams::{Result, Topic, Topology, testing::TestDriver};
+    /// # const NAMES: Topic<String, String> = Topic::new("names");
+    /// # const GREETINGS: Topic<String, String> = Topic::new("greetings");
+    /// #[derive(Clone)]
+    /// struct Client;
+    ///
+    /// impl Client {
+    ///     async fn greet(&self, name: &str) -> Result<String> {
+    ///         // Ask somebody.
+    ///         # tokio::task::yield_now().await;
+    ///         Ok(format!("hello {name}"))
+    ///     }
+    /// }
+    ///
+    /// let t = Topology::new("app");
+    /// t.stream(NAMES)
+    ///     .map_async(50, Client, async |client, name| {
+    ///         let greeting = client.greet(&name).await?;
+    ///         Ok(greeting + "!")
+    ///     })
+    ///     .to(GREETINGS);
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(NAMES, "a", "ann");
+    /// # assert_eq!(app.received(GREETINGS)[0].1, "hello ann!");
+    /// ```
+    ///
+    /// A call that fails is repeated for up to [`Config::call_timeout`](crate::Config::call_timeout). Then it is an
+    /// error of the record, see [`OnError`](crate::OnError).
+    ///
+    /// **A call can happen more than once** for the same record: after an error, or after a crash. Its result still
+    /// counts once. So use it for questions. What changes something in another system belongs in a
+    /// [sink](Self::to_sink).
+    ///
+    /// The function must not block. For a library that does, use `tokio::task::spawn_blocking` in it.
+    #[track_caller]
+    pub fn map_async<C, W, F, Fut>(self, max: usize, with: C, f: F) -> Stream<'t, K, W>
+    where
+        V: Clone + Send,
+        W: Clone + Send + 'static,
+        C: Clone + Send + Sync + 'static,
+        F: Fn(C, V) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<W>> + Send + 'static,
+    {
+        if max == 0 {
+            let at = Location::caller();
+            self.topology
+                .problem(format!("map_async at {at} needs at least one open call"));
+        }
+        let (topology, source) = (self.topology, self.roots[0]);
+        self.then(move |next| {
+            let step = topology.calls(source, max);
+            let shared = Arc::new((with, f));
+            Arc::new(move |cx, item| {
+                let (value, rest) = item.split();
+                let (limits, shared, next) = (cx.call_limits(), shared.clone(), next.clone());
+                let work = Box::pin(async move {
+                    let call = move || (shared.1)(shared.0.clone(), value.clone());
+                    let result = repeat(limits, call).await?;
+                    let mut result = Some(result);
+                    let finish = move |cx: &mut Cx<'_>, item: Item<'_, ()>, again: bool| {
+                        let value = match again {
+                            true => result.clone(),
+                            false => result.take(),
+                        };
+                        let value = value.expect("only taken the last time");
+                        next(cx, item.map(|()| value))
+                    };
+                    Ok(Box::new(finish) as Finish)
+                });
+                cx.call(step, rest.with(()), work);
+                Ok(())
+            })
+        })
     }
 
     /// Changes the value, and drops the record if there is no new one.

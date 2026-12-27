@@ -7,6 +7,7 @@ use anyhow::Context as _;
 use bytes::BytesMut;
 use kafka_client::records::{HeadersRef, Record as RawRecord};
 
+use crate::calls::{Answered, Call, Calls, Origin, Work};
 use crate::output::Output;
 use crate::sink::Binding;
 use crate::store::{Cache, Slot, StateStore};
@@ -138,11 +139,37 @@ pub(crate) struct Cx<'c> {
     /// Only to find out which state is needed. So nothing may leave the task.
     pub look_ahead: bool,
     extracted: &'c mut Option<i64>,
+    calls: &'c mut Calls,
+    /// The record that everything here comes from, and its source. There is none for a tick.
+    record: Option<(usize, &'c RawRecord<'c>)>,
 }
 
 impl Cx<'_> {
     pub fn time(&self) -> i64 {
         self.output.slice.time
+    }
+
+    /// Goes on with this item when `work` is done. All of them are done before the next checkpoint.
+    pub fn call(&mut self, step: usize, item: Item<'_, ()>, work: Work) {
+        if self.look_ahead {
+            return;
+        }
+        let keep = matches!(self.parts.on_error, Policy::DeadLetters(_));
+        let origin = self.record.map(|(source, r)| Origin::new(source, r, keep));
+        let call = Call {
+            key: item.key.map(bytes::Bytes::copy_from_slice),
+            timestamp: item.timestamp,
+            headers: item.headers.into(),
+            at: self.at,
+            time: self.time(),
+            origin,
+        };
+        self.calls.add(self.parts.call_at[step], call, work);
+    }
+
+    /// How long calls may take.
+    pub fn call_limits(&self) -> crate::calls::Limits {
+        self.calls.limits
     }
 
     pub fn timestamp_by(&mut self, f: impl FnOnce() -> i64) -> i64 {
@@ -240,6 +267,9 @@ impl Cx<'_> {
 
 /// A sub-topology that is ready to run, the same for all tasks.
 pub(crate) struct Parts {
+    /// How many calls each `map_async` has open at most.
+    pub calls: Vec<usize>,
+    pub call_at: Vec<usize>,
     pub ticks: Vec<crate::tick::Tick>,
     pub sources: Vec<SourcePart>,
     pub stores: Vec<StorePart>,
@@ -320,6 +350,7 @@ pub(crate) struct Graph {
     timestamp: i64,
     extracted: Option<i64>,
     scratch: BytesMut,
+    calls: Calls,
 }
 
 impl Graph {
@@ -330,6 +361,7 @@ impl Graph {
         };
         Graph {
             stores: parts.stores.iter().map(store).collect(),
+            calls: Calls::new(&parts.calls),
             parts,
             partition,
             at: 1,
@@ -338,6 +370,35 @@ impl Graph {
             extracted: None,
             scratch: BytesMut::new(),
         }
+    }
+}
+
+impl Parts {
+    /// What to do with a record whose processing has failed. Returns whether it is done with.
+    fn failed(
+        &self,
+        partition: i32,
+        source: usize,
+        r: &RawRecord<'_>,
+        e: crate::Error,
+        output: &mut Output,
+    ) -> Result<bool> {
+        let topic = &self.sources[source].topic;
+        let at = format!("{topic}, partition {partition}, offset {}", r.offset);
+        match self.on_error {
+            Policy::Fail => return Err(e.context(at)),
+            Policy::Skip => tracing::warn!("skipped a record of {at}: {e:#}"),
+            Policy::DeadLetters(sink) => {
+                let mut headers: crate::Headers = r.headers.into();
+                headers.insert("kstreams.error", format!("{e:#}"));
+                headers.insert("kstreams.topic", topic);
+                headers.insert("kstreams.partition", partition.to_string());
+                headers.insert("kstreams.offset", r.offset.to_string());
+                output.send(sink, r.timestamp, r.key, r.value, headers.as_ref());
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -367,6 +428,8 @@ impl Graph {
             at: self.at,
             scratch: &mut self.scratch,
             look_ahead,
+            calls: &mut self.calls,
+            record: Some((source, r)),
         };
         for root in &from.roots {
             let result = root(&mut cx, r);
@@ -379,22 +442,10 @@ impl Graph {
             if look_ahead {
                 break;
             }
-            let p = self.partition;
-            let at = format!("{}, partition {p}, offset {}", from.topic, r.offset);
-            match self.parts.on_error {
-                Policy::Fail => return Err(e.context(at)),
-                Policy::Skip => tracing::warn!("skipped a record of {at}: {e:#}"),
-                Policy::DeadLetters(sink) => {
-                    let mut headers: crate::Headers = r.headers.into();
-                    headers.insert("kstreams.error", format!("{e:#}"));
-                    headers.insert("kstreams.topic", &from.topic);
-                    headers.insert("kstreams.partition", p.to_string());
-                    headers.insert("kstreams.offset", r.offset.to_string());
-                    cx.output
-                        .send(sink, r.timestamp, r.key, r.value, headers.as_ref());
-                    // Once is enough, even if other branches fail as well.
-                    break;
-                }
+            let (partition, output) = (self.partition, &mut *cx.output);
+            if self.parts.failed(partition, source, r, e, output)? {
+                // Once is enough, even if other branches fail as well.
+                break;
             }
         }
         Ok(Outcome::Done)
@@ -456,9 +507,11 @@ impl TaskProcessor for Graph {
     ) -> Result<bool> {
         self.stores.iter_mut().for_each(|s| s.store.begin());
         output.hold();
+        let before = self.calls.mark();
         let outcome = self.run(source, r, output, (true, look_ahead))?;
         if look_ahead || outcome == Outcome::Missing {
             output.discard();
+            self.calls.forget(&before);
             for s in &mut self.stores {
                 s.store.rollback()?;
             }
@@ -511,6 +564,7 @@ impl TaskProcessor for Graph {
             }
         }
         output.hold();
+        let before = self.calls.mark();
         let mut cx = Cx {
             stores: &mut self.stores,
             parts: &self.parts,
@@ -519,6 +573,8 @@ impl TaskProcessor for Graph {
             scratch: &mut self.scratch,
             look_ahead: false,
             extracted: &mut None,
+            calls: &mut self.calls,
+            record: None,
         };
         // A missing single value is not None. Do not even enter user code until it is loaded.
         let result = if cx.stores.iter().any(|s| s.store.is_missing()) {
@@ -528,6 +584,7 @@ impl TaskProcessor for Graph {
         };
         if self.stores.iter().any(|s| s.store.is_missing()) {
             output.discard();
+            self.calls.forget(&before);
             for s in &mut self.stores {
                 s.store.rollback()?;
             }
@@ -545,6 +602,81 @@ impl TaskProcessor for Graph {
             self.timestamp = self.timestamp.max(now);
         }
         Ok(Some(sent || self.stores.iter().any(|s| s.store.dirty())))
+    }
+
+    fn calls(&mut self) -> Option<&mut Calls> {
+        Some(&mut self.calls).filter(|c| c.has_steps())
+    }
+
+    fn try_finish(
+        &mut self,
+        answered: &mut Answered,
+        output: &mut Output,
+        careful: bool,
+    ) -> Result<bool> {
+        let Answered { call, result } = answered;
+        self.stores.iter_mut().for_each(|s| s.store.begin());
+        output.hold();
+        let before = self.calls.mark();
+        // As if there had been no waiting.
+        let now = std::mem::replace(&mut output.slice.time, call.time);
+        let from_tick = call.origin.is_none();
+        if from_tick {
+            for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
+                if part.kind == StoreKind::Single {
+                    s.slots[0] = s.store.tick_slot(&[]);
+                }
+            }
+        }
+        let mut cx = Cx {
+            stores: &mut self.stores,
+            parts: &self.parts,
+            output,
+            at: call.at,
+            scratch: &mut self.scratch,
+            look_ahead: false,
+            extracted: &mut None,
+            calls: &mut self.calls,
+            record: None,
+        };
+        let raw = call.origin.as_ref().map(Origin::record);
+        cx.record = (call.origin.as_ref().zip(raw.as_ref())).map(|(o, r)| (o.source, r));
+        // The place for keys of ticks may have been used for others since.
+        let ready = !from_tick || cx.tick_key(call.key.as_deref().unwrap_or_default());
+        let done = match (ready, result) {
+            (false, _) => Ok(()),
+            (true, Ok(finish)) => {
+                let item = Item {
+                    key: call.key.as_deref(),
+                    value: (),
+                    raw: None,
+                    timestamp: call.timestamp,
+                    headers: call.headers.as_ref(),
+                };
+                finish(&mut cx, item, careful)
+            }
+            (true, Err(e)) => Err(e.take().context("the error was handled already")?),
+        };
+        output.slice.time = now;
+        if self.stores.iter().any(|s| s.store.is_missing()) {
+            output.discard();
+            self.calls.forget(&before);
+            for s in &mut self.stores {
+                s.store.rollback()?;
+            }
+            return Ok(false);
+        }
+        if let Err(e) = done {
+            let (Some(origin), Some(raw)) = (&call.origin, &raw) else {
+                return Err(e.context("after a tick"));
+            };
+            let (parts, partition) = (self.parts.clone(), self.partition);
+            parts.failed(partition, origin.source, raw, e, output)?;
+        }
+        output.release();
+        self.stores.iter_mut().for_each(|s| s.store.commit());
+        self.timestamp = self.timestamp.max(call.timestamp);
+        Ok(true)
     }
 
     fn rewind(&mut self) {

@@ -67,6 +67,7 @@ proof.
 | Who works on a task | R-16, R-18 | Instances do not lock each other out forever; the one that the group has chosen gets the task | done |
 | Parking a key | B-1, B-2, B-4 | The records of a key stay in order; no key waits for another | done |
 | Sinks with a number | O-16, O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | done |
+| Output of predecessors | O-39 | An owner sends for each checkpoint what was committed with it, also if it was away while others took over | done |
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | missing |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
@@ -155,11 +156,13 @@ This connects the proofs to the code.
 up that nobody has thought of, such as a session window behind a join with a cache of three entries.
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
-using the clock too late (T-3) or asking for the end too early (T-4). The simulation has to find each of them.
+using the clock too late (T-3), asking for the end too early (T-4), or a checkpoint that does not wait for calls
+(A-52). The simulation has to find each of them.
 Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
 `sim.rs::taking_over_in_the_wrong_order_is_found`, `sim.rs::advancing_by_the_own_clock_is_found`,
-`sim.rs::asking_for_the_end_first_is_found`, `sim.rs::a_forgotten_idle_tick_is_found`.
+`sim.rs::asking_for_the_end_first_is_found`, `sim.rs::a_forgotten_idle_tick_is_found`,
+`sim.rs::a_checkpoint_with_open_calls_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

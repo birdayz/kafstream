@@ -425,6 +425,33 @@ fn batch_size(queue: &VecDeque<Pending>, limit: usize, checkpoints: usize) -> us
         .count()
 }
 
+/// A write encodes up to some ten megabytes, which is fine.
+const BLOCKS: Duration = Duration::from_secs(1);
+
+/// Runs what a sink does, and says so if it blocks the thread: all sinks share a few of them (P-8).
+async fn unblocked<T>(
+    warned: &mut bool,
+    id: &TaskId,
+    name: &str,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        let started = Instant::now();
+        let result = work.as_mut().poll(cx);
+        let took = started.elapsed();
+        if took >= BLOCKS && !*warned {
+            *warned = true;
+            tracing::warn!(
+                "{id}: sink {name:?} has blocked its thread for {took:?}. Other sinks cannot write meanwhile. Use \
+                 `tokio::task::spawn_blocking` for what cannot be awaited"
+            );
+        }
+        result
+    })
+    .await
+}
+
 async fn deliver(
     db: TaskDb,
     task: SinkTask,
@@ -455,6 +482,7 @@ async fn deliver(
     };
     let mut known = None;
     let mut checked = false;
+    let mut warned = false;
     loop {
         while let Ok(p) = incoming.try_recv() {
             queue.push_back(p);
@@ -517,7 +545,8 @@ async fn deliver(
         let batches = &queue.make_contiguous()[..n];
         let to = batches.last().expect("one checkpoint").epoch;
         let started = Instant::now();
-        match tokio::time::timeout(write_limit, writer.write(from, to, batches)).await {
+        let write = unblocked(&mut warned, &id, &name, writer.write(from, to, batches));
+        match tokio::time::timeout(write_limit, write).await {
             Ok(Ok(Written::Applied)) => {
                 known = Some(to);
                 let elapsed = started.elapsed();
@@ -552,6 +581,22 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "a sink that blocks")]
+    async fn a_sink_that_blocks_is_noticed() {
+        let id = TaskId {
+            sub: "in".into(),
+            partition: 0,
+        };
+        let mut warned = false;
+        let waits = tokio::time::sleep(BLOCKS + Duration::from_millis(10));
+        unblocked(&mut warned, &id, "a", waits).await;
+        assert!(!warned);
+        let blocks = async { std::thread::sleep(BLOCKS) };
+        unblocked(&mut warned, &id, "a", blocks).await;
+        assert!(warned);
+    }
 
     #[test]
     fn whole_checkpoints_and_latest_table_values() {

@@ -79,6 +79,7 @@ extern crate self as kstreams;
 
 mod app;
 mod assign;
+mod calls;
 mod graph;
 mod key;
 pub mod layout;

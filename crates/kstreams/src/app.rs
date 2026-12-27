@@ -79,6 +79,12 @@ pub struct Config {
     pub transaction_timeout: Duration,
     pub replication: i16,
     pub fetch: FetchConfig,
+    /// How long the functions of `map_async` are tried again before it is an error of the record. It should be
+    /// less than `transaction_timeout`.
+    pub call_timeout: Duration,
+    /// For the functions of the topology, by default one for each CPU. Tasks share them. There are a few more
+    /// for checkpoints, sinks and work in the background.
+    pub threads: usize,
 }
 
 impl Config {
@@ -99,6 +105,8 @@ impl Config {
             transaction_timeout: Duration::from_secs(60),
             replication: 1,
             fetch: FetchConfig::default(),
+            call_timeout: Duration::from_secs(30),
+            threads: std::thread::available_parallelism().map_or(4, usize::from),
         }
     }
 
@@ -223,7 +231,32 @@ impl App {
     }
 
     /// Runs until `stop` completes, then takes a last checkpoint.
+    ///
+    /// The work is done on threads of its own (see [`Config::threads`]). So the current runtime stays free for the
+    /// rest of the application, such as an HTTP server.
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
+        let threads = self.world.threads("kstreams-work", self.config.threads)?;
+        let (stopping, asked) = watch::channel(false);
+        let mut run = Aborted(threads.handle.spawn(self.run_here(asked)));
+        let mut stop = std::pin::pin!(stop);
+        let result = tokio::select! {
+            biased;
+            () = &mut stop => {
+                let _ = stopping.send(true);
+                (&mut run.0).await
+            }
+            r = &mut run.0 => r,
+        };
+        match result {
+            Ok(result) => result,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(e) => Err(e.into()),
+            },
+        }
+    }
+
+    async fn run_here(self, mut stop: watch::Receiver<bool>) -> Result<()> {
         let App {
             topology,
             config,
@@ -311,11 +344,10 @@ impl App {
         let mut group = tokio::spawn(join_group(shared.clone(), assignor, left));
 
         let mut times = std::pin::pin!(shared.times.run(&shared, &info));
-        let mut stop = std::pin::pin!(stop);
         let result = loop {
             tokio::select! {
                 biased;
-                () = &mut stop => break Ok(()),
+                () = task::stopped(&mut stop) => break Ok(()),
                 () = &mut times => unreachable!("polls until the application stops"),
                 r = &mut group => break r?.and_then(|()| bail!("left the group")),
                 Some(tasks) = assignments.recv() => {
@@ -330,6 +362,15 @@ impl App {
             let _ = group.await;
         }
         result
+    }
+}
+
+/// Ends with whoever waits for it.
+struct Aborted(JoinHandle<Result<()>>);
+
+impl Drop for Aborted {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

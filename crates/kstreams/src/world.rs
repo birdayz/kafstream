@@ -66,6 +66,8 @@ pub enum Bug {
     OwnClock,
     /// Time advances without input but no tick runs.
     ForgetIdleTick,
+    /// A checkpoint covers records whose calls are still open.
+    OpenCalls,
 }
 
 impl World {

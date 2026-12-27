@@ -1,12 +1,15 @@
 //! Random applications, and what they have to compute.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use fastrand::Rng;
 use kstreams::testing::TestDriver;
 use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology};
 
+use crate::Sim;
 use crate::iceberg;
 use crate::kafka::Seen;
 use crate::sink::SimSink;
@@ -22,6 +25,8 @@ enum Step {
     Map,
     FlatMap,
     TryMap,
+    /// Asks somebody who may take long, fail, or never answer.
+    Call,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,21 +134,42 @@ pub struct Shape {
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
-    let step = |random: &mut Rng| match random.u8(..4) {
+    let step = |random: &mut Rng| match random.u8(..5) {
         0 => Step::Filter,
         1 => Step::Map,
         2 => Step::FlatMap,
+        3 => Step::Call,
         _ => Step::TryMap,
     };
     (0..random.usize(..3)).map(|_| step(random)).collect()
 }
 
-fn apply<'t>(mut s: Stream<'t, String, u64>, steps: &[Step]) -> Stream<'t, String, u64> {
+/// The answer is always the same, but not when it comes. Without a simulation, right away.
+async fn ask(sim: Option<Arc<Sim>>, v: u64) -> Result<Option<u64>> {
+    if let Some(sim) = sim {
+        tokio::time::sleep(sim.delay(Duration::from_millis(60))).await;
+        ensure!(!sim.fault(0.1), "no answer for {v}");
+        if sim.fault(0.005) {
+            std::future::pending::<()>().await;
+        }
+    }
+    // It would not help to ask again.
+    Ok((!v.is_multiple_of(13)).then_some(v + 3))
+}
+
+fn apply<'t>(
+    mut s: Stream<'t, String, u64>,
+    steps: &[Step],
+    sim: Option<&Arc<Sim>>,
+) -> Stream<'t, String, u64> {
     for step in steps {
         s = match step {
             Step::Filter => s.filter(|v| v % 3 != 0),
             Step::Map => s.map(|v| v * 2 + 1),
             Step::FlatMap => s.flat_map(|v| [v, v + 1_000_000]),
+            Step::Call => s
+                .map_async(5, sim.cloned(), async |sim, v| ask(sim, v).await)
+                .try_map(|v| v.context("nobody knows")),
             Step::TryMap => s.try_map(|v| {
                 ensure!(v % 11 != 0, "{v} is not allowed");
                 Ok(v)
@@ -181,11 +207,12 @@ impl Shape {
     }
 
     pub fn topology(&self) -> Topology {
-        self.topology_with_sinks(|_, _| None)
+        self.topology_with_sinks(None, |_, _| None)
     }
 
     pub(crate) fn topology_with_sinks(
         &self,
+        sim: Option<&Arc<Sim>>,
         external: impl Fn(&str, bool) -> Option<Destination>,
     ) -> Topology {
         let t = Topology::new("app");
@@ -197,11 +224,11 @@ impl Shape {
         if let Some(period) = self.period {
             crate::ticks::branch(s.clone(), period);
         }
-        s = apply(s, &self.before);
+        s = apply(s, &self.before, sim);
         if self.moves {
             s = s.key_by("moved", |v| format!("m{}", v % 7));
         }
-        s = apply(s, &self.after);
+        s = apply(s, &self.after, sim);
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
             let (s, out, store) = (s.clone(), In::named(self.output(i)), STORES[i]);

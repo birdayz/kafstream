@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::app::{Shared, TaskId};
+use crate::calls::Limits;
 use crate::output::Output;
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
@@ -30,6 +32,10 @@ const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
 const SLICE: Duration = Duration::from_millis(100);
 const FIRST_SLICE: usize = 64;
+/// Several rounds of calls (A-52) should not take longer than that together.
+const CALL_ROUNDS: Duration = Duration::from_secs(1);
+/// How long open calls may hold up a task that is asked to stop.
+const CALLS_AFTER_STOP: Duration = Duration::from_secs(5);
 
 async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
     let options = DbOptions {
@@ -84,6 +90,9 @@ struct Task {
     rest: Option<(usize, Fetched)>,
     /// Records to process before the task looks at other things again.
     slice: usize,
+    /// About functions that block the thread. Once is enough.
+    warned: bool,
+    stop: watch::Receiver<bool>,
 }
 
 pub(crate) async fn run(
@@ -248,6 +257,8 @@ async fn run_with(
         buffers: Vec::new(),
         rest: None,
         slice: FIRST_SLICE,
+        warned: false,
+        stop: stop.clone(),
         cx,
         id,
     };
@@ -339,6 +350,7 @@ impl Task {
     /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
+        self.limit_calls();
         let wall = self.cx.world.clock.now().timestamp_millis();
         let end = self.clock.sources[source].end();
         // Waiting for the state says nothing about how much work a record is.
@@ -412,14 +424,30 @@ impl Task {
         } else {
             self.records::<false>(source, records, careful).await?
         };
+        if !self.cx.world.has(Bug::OpenCalls) {
+            waited += self.calls().await?;
+        }
         self.buffers = buffers;
+        if !self.warned && blocks(started.elapsed().saturating_sub(waited), count) {
+            self.warned = true;
+            tracing::warn!(
+                "{}: the functions took {:?} for each record of {:?}. Nothing else can use the thread meanwhile, so \
+                 they must not wait for anything",
+                self.id,
+                started.elapsed().saturating_sub(waited) / count as u32,
+                self.sources[source].topic
+            );
+        }
         self.clock.finish(source, self.output.slice);
         self.cx.world.work(count).await;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
         let before = self.clock.now;
         self.clock.reached(source, self.sources[source].position);
         waited += self.idle_advance(before).await?;
-        self.slice = next_slice(self.slice, count, started.elapsed().saturating_sub(waited));
+        self.slice = match self.processor.calls() {
+            None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
+            Some(c) => slice_with_calls(self.slice, count, started.elapsed(), c.parallel()),
+        };
         self.rest = next.map(|_| (source, fetched));
         // Transaction markers alone are no reason for a checkpoint. In a chain of sub-topologies they
         // would keep each other busy forever.
@@ -451,6 +479,15 @@ impl Task {
     async fn ticks(&mut self, before: i64) -> Result<Duration> {
         let mut start = 0;
         let mut waited = Duration::ZERO;
+        // What came before the tick has to be finished first.
+        if self
+            .processor
+            .due(0, before, self.output.slice.time)
+            .is_some()
+        {
+            waited += self.calls().await?;
+            self.limit_calls();
+        }
         while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
             let partitions = self.cx.partitions[&self.sources[0].topic];
             // A tick can introduce a non-prefetched key even when there are no maps.
@@ -469,7 +506,54 @@ impl Task {
             }
             start = i + 1;
         }
+        waited += self.calls().await?;
         Ok(waited)
+    }
+
+    /// Calls that begin from here on may take so long.
+    fn limit_calls(&mut self) {
+        let total = self.cx.config.call_timeout;
+        if let Some(calls) = self.processor.calls() {
+            calls.limits = Limits {
+                until: Instant::now() + total,
+                attempt: total / 3,
+            };
+        }
+    }
+
+    /// Waits for all open calls and goes on with their results (A-52). Returns how long that took.
+    async fn calls(&mut self) -> Result<Duration> {
+        if self.processor.calls().is_none_or(|c| c.is_empty()) {
+            return Ok(Duration::ZERO);
+        }
+        let started = Instant::now();
+        let careful = self.processor.may_miss() && !self.complete;
+        for s in self.processor.stores() {
+            s.set_complete(self.complete);
+        }
+        let mut stop = self.stop.clone();
+        let mut too_late = std::pin::pin!(async {
+            stopped(&mut stop).await;
+            tokio::time::sleep(CALLS_AFTER_STOP).await;
+        });
+        loop {
+            let answered = tokio::select! {
+                biased;
+                a = std::future::poll_fn(|cx| match self.processor.calls() {
+                    Some(calls) => calls.poll_next(cx),
+                    None => Poll::Ready(None),
+                }) => a,
+                // Whoever has the task next begins again after the last checkpoint.
+                () = &mut too_late => bail!("asked to stop, and calls of map_async are still open"),
+            };
+            let Some(mut answered) = answered else {
+                return Ok(started.elapsed());
+            };
+            let output = &mut self.output;
+            while !(self.processor).try_finish(&mut answered, output, careful)? {
+                load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+            }
+        }
     }
 
     /// Select once per slice. The usual loop does not check schedules or decode twice.
@@ -720,6 +804,25 @@ fn next_slice(slice: usize, count: usize, took: Duration) -> usize {
         .clamp(1, 1 << 20)
 }
 
+/// How many records to take if there are calls for them, `parallel` at once. At the end of a slice, some places are
+/// empty while the last calls are open. So there should be several rounds, unless that takes too long.
+fn slice_with_calls(slice: usize, count: usize, took: Duration, parallel: usize) -> usize {
+    if count == 0 {
+        return slice;
+    }
+    let round = took / count.div_ceil(parallel) as u32;
+    let least = match round * 4 <= CALL_ROUNDS {
+        true => parallel.saturating_mul(4),
+        false => parallel,
+    };
+    next_slice(slice, count, took).max(least)
+}
+
+/// Whether functions hold a thread for too long (P-8). Slices get shorter for slow ones, but not less than a record.
+fn blocks(took: Duration, records: usize) -> bool {
+    records > 0 && took / records as u32 >= SLICE
+}
+
 /// Loads the state that functions have asked for in vain.
 async fn load_missing(
     cx: &Shared,
@@ -812,7 +915,7 @@ async fn next(
     (index, fetched)
 }
 
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     // An error means that the sender is gone, which is a stop as well.
     let _ = stop.wait_for(|s| *s).await;
 }
@@ -889,6 +992,38 @@ mod tests {
         for wrong in ["t1:1:0:-1 a", "t1:4:3 a", "t2:1:2:3 a", "t1:0:1:1 b"] {
             assert!(last_checkpoint("a", &offsets(&[("a", wrong)])).is_err());
         }
+    }
+
+    #[test]
+    fn slices_have_several_rounds_of_calls() {
+        let ms = Duration::from_millis;
+        // The calls take 100 ms, and 50 are open at once.
+        let mut slice = FIRST_SLICE;
+        for _ in 0..5 {
+            slice = slice_with_calls(slice, slice, ms(100) * slice.div_ceil(50) as u32, 50);
+        }
+        assert_eq!(slice, 200);
+        // They take 2 s. One round is enough.
+        for _ in 0..5 {
+            slice = slice_with_calls(slice, slice, ms(2000) * slice.div_ceil(50) as u32, 50);
+        }
+        assert_eq!(slice, 50);
+        // They take 1 ms, so there can be many rounds.
+        for _ in 0..5 {
+            slice = slice_with_calls(slice, slice, ms(1) * slice.div_ceil(50) as u32, 50);
+        }
+        assert!((4000..6000).contains(&slice), "{slice}");
+        assert_eq!(slice_with_calls(64, 0, ms(0), 50), 64);
+    }
+
+    #[test]
+    fn only_slow_functions_block() {
+        let ms = Duration::from_millis;
+        // A slice with fast records takes as long as one slow record.
+        assert!(!blocks(ms(100), 1000));
+        assert!(!blocks(ms(300), 4));
+        assert!(blocks(ms(300), 1));
+        assert!(!blocks(ms(300), 0));
     }
 
     #[test]

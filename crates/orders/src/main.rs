@@ -256,7 +256,7 @@ fn main() -> Result<()> {
                 partitions,
                 rate,
             } => generate(&cli.brokers, orders, partitions, rate, cli.threads as u64).await,
-            Command::Run(args) => run(&cli.brokers, args).await,
+            Command::Run(args) => run(&cli.brokers, args, cli.threads).await,
             Command::Sink {
                 app,
                 topic,
@@ -484,12 +484,13 @@ fn usage() -> (f64, u64) {
     )
 }
 
-async fn run(brokers: &str, args: Run) -> Result<()> {
+async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     // Before anything else, because without a handler these signals end the process at once.
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut config = Config::new(brokers, &args.state);
     config.checkpoint_interval = Duration::from_millis(args.interval);
+    config.threads = threads;
     config.apply_every = args.apply_every;
     config.cached_entries = args.cached;
     config.preloaded_entries = args.preload;
