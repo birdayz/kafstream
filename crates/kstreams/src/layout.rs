@@ -281,7 +281,9 @@ mod tests {
     async fn state_keeps_its_number_of_partitions() {
         let objects = InMemory::new();
         let count = |name: &'static str| move |t: &Topology| drop(t.stream(A).count(name));
-        let stateless = |t: &Topology| t.stream(A).to(B);
+        let stateless = |t: &Topology| {
+            t.stream(A).to(B);
+        };
         start_with(&objects, 4, count("a")).await.unwrap();
         start_with(&objects, 4, count("a")).await.unwrap();
         for n in [2, 8] {

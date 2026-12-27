@@ -86,7 +86,9 @@ async fn started(cluster: &Cluster) {
 
 #[test]
 fn a_stream_is_sent_at_once() {
-    let build = |t: &Topology| t.stream(IN).map(|v| v * 2).to(OUT);
+    let build = |t: &Topology| {
+        t.stream(IN).map(|v| v * 2).to(OUT);
+    };
     run(
         build,
         |_| {},
@@ -135,7 +137,9 @@ fn a_table_is_sent_once_per_second() {
 /// Many tasks write to the same partitions. An open transaction would hold up all readers.
 #[test]
 fn output_waits_where_others_would_have_to() {
-    let build = |t: &Topology| t.stream(IN).to(OUT);
+    let build = |t: &Topology| {
+        t.stream(IN).to(OUT);
+    };
     let other = |c: &Cluster| c.create_topic("out", 3);
     run(build, other, async |c| {
         started(&c).await;
@@ -150,7 +154,9 @@ fn output_waits_where_others_would_have_to() {
 /// So nobody else writes to the partition of a task.
 #[test]
 fn records_without_a_key_stay_in_their_partition() {
-    let build = |t: &Topology| t.stream(IN).to(OUT);
+    let build = |t: &Topology| {
+        t.stream(IN).to(OUT);
+    };
     run(
         build,
         |_| {},
@@ -225,9 +231,38 @@ fn after_a_crash_the_saved_value_comes_back() {
         assert_eq!(all.last(), Some(&22));
         let sure = cluster.read("out", 0).unwrap();
         let sure: Vec<_> = sure.iter().map(|r| r.value.as_ref().unwrap()[7]).collect();
-        assert_eq!((sure[0], sure.last()), (10, Some(&22)));
-        assert!(!sure.contains(&34), "{sure:?}");
+        // They never notice the crash.
+        assert!(sure == [10, 15, 22] || sure == [10, 22], "{sure:?}");
         second.abort();
     });
     runtime.shutdown_background();
+}
+
+/// For readers that cannot deal with values that are taken back: nothing is sent before the checkpoint.
+#[test]
+fn confirmed_output_waits_for_the_checkpoint() {
+    let build = |t: &Topology| {
+        let numbers = t.stream(IN);
+        numbers.clone().to(OUT).confirmed();
+        let table = numbers.count("counts");
+        table.to(Topic::new("counts")).confirmed();
+        table.to(Topic::new("counts-early"));
+    };
+    run(
+        build,
+        |_| {},
+        async |c| {
+            started(&c).await;
+            send(&c, "k", 1);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let records = |topic: &str| {
+                let parts = 0..c.partitions(topic);
+                let all = parts.flat_map(|p| c.raw(topic, p).unwrap());
+                all.filter(|r| matches!(r, Raw::Record(..))).count()
+            };
+            assert_eq!(["out", "counts", "counts-early"].map(records), [1, 1, 2]);
+            tokio::time::sleep(CHECKPOINT).await;
+            assert_eq!(["out", "counts", "counts-early"].map(records), [2, 2, 2]);
+        },
+    );
 }

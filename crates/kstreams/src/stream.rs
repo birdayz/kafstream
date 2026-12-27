@@ -557,15 +557,19 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// - `read_committed` gets each result exactly once, when it is confirmed.
     /// - `read_uncommitted` gets it after some milliseconds, and perhaps again after a crash. This is the default of the
     ///   Java client, so set the other one where it matters.
-    pub fn to(self, topic: Topic<K, V>)
+    ///
+    /// If you cannot rely on the readers for that, use [`confirmed`](crate::ToTopic::confirmed).
+    pub fn to(self, topic: Topic<K, V>) -> crate::ToTopic<'t>
     where
         V: Value,
     {
-        let sink = self.topology.sink::<K>(topic.name(), &self.flow);
+        let topology = self.topology;
+        let sink = topology.sink::<K>(topic.name(), &self.flow);
         self.attach(Arc::new(move |cx, item| {
             cx.send(sink, item);
             Ok(())
         }));
+        crate::ToTopic::new(topology, sink)
     }
 
     /// Writes each record once to a named destination after its checkpoint commits.

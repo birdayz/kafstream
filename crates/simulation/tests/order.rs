@@ -55,7 +55,9 @@ fn start(
     let all = a.merge(b).merge(c).map(|v| v.n);
     match stateful {
         true => drop(all.reduce("sums", |a, b| a + b).to(OUT)),
-        false => all.to(OUT),
+        false => {
+            all.to(OUT);
+        }
     }
     run(t, sim, cluster, bug, for_seconds)
 }

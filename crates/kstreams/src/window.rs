@@ -765,6 +765,7 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
     }
 
     fn sending(&self, name: String, out: Out<O>, at: &'static Location<'static>) -> Sending<'t> {
+        let topic = out.sink;
         let i = self.outputs.add(out);
         let outputs = self.outputs.clone();
         let later = self.later.clone().map(|later| {
@@ -775,7 +776,7 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
             };
             Box::new(start) as Start
         });
-        Sending::new(self.topology, later, at)
+        Sending::new(self.topology, topic, later, at)
     }
 
     /// The new value of a window after each change.

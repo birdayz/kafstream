@@ -187,6 +187,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     fn sending(&self, name: String, out: Out<A>, at: &'static Location<'static>) -> Sending<'t> {
+        let topic = out.sink;
         let i = self.outputs.add(out);
         let (outputs, view, flow) = (self.outputs.clone(), self.view.clone(), self.flow.clone());
         let later = move |topology: &Topology, every| {
@@ -212,7 +213,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
                 })
             });
         };
-        Sending::new(self.topology, Some(Box::new(later)), at)
+        Sending::new(self.topology, topic, Some(Box::new(later)), at)
     }
 
     /// The new value of a key after each change. If a key is deleted, there is none.

@@ -104,6 +104,54 @@ committed offsets.
   lowest point, 8 seconds later, and had everything after 63 seconds. Each of the 1.2 billion orders counted exactly once.
 - When leaders moved to other brokers under load, the tasks concerned started again from their last checkpoint (K-10).
 
+## Early results
+
+Measured on 2026-12-27: how long until a result can be read by those who do not wait for the checkpoint (O-41), with output for
+every order. "Before" is the version that collected its output until the checkpoint, or until 900 KB for a partition.
+
+**Three brokers**, the same machines as under [More instances](#more-instances), 60 partitions, 200,000 orders per second for each
+instance, checkpoints every 10 seconds. One run each, 30 seconds. The clocks of the machines were less than 0.3 ms apart.
+
+| Instances | Orders/s | Before, p50 / p99 | Now, p50 / p99 | Committed, both, p50 | CPU of the brokers, before / now |
+|---|---|---|---|---|---|
+| 1 | 200,000 | 2,490 / 5,505 ms | 84 / 160 ms | 5.0 s | 28% / 29% |
+| 5 | 1,000,000 | 573 / 1,147 ms | 29 / 48 ms | 5.0 s | 37% / 48% |
+| 10 | 2,000,000 | 295 / 590 ms | 29 / 52 ms | 5.0 s | 43% / 61% |
+| 20 | 4,000,000 | 180 / 328 ms | 41 / 86 ms | 5.0 s | 54% / 74% |
+
+With more load, the version before was faster too, because its batches were full earlier. An instance alone has all 60 tasks, so each of
+them waits longer (O-43).
+
+**As fast as possible**, checkpoints every 10 seconds, millions of orders per second:
+
+| Instances | Once per second, before / now | Output for every order, before / now |
+|---|---|---|
+| 1 | 2.56 / 2.08 | |
+| 5 | – / 12.4 | 8.0 / 8.0 |
+| 10 | 25.6 / 24.7 | 16.1 / 16.0 |
+| 15 | – / 37.0 | |
+| 20 | 50.4 / 47.7 | 26.8 / 25.7 |
+
+Before, a table was written with each checkpoint, so every 10 seconds. Now it is written every second (O-44). That costs an instance
+alone 19%, and 20 of them 5%. With checkpoints of one second there is no difference: 4,585 instead of 4,571 instructions for each
+record.
+
+**What it costs depends on the number of requests.** 32 tasks in one instance, 50,000 orders per second, one broker, by the shortest
+time between two requests of a task:
+
+| | p50 | p99 | Cores of the broker |
+|---|---|---|---|
+| only with the checkpoint | 5,000 ms | 9,700 ms | 0.40 |
+| 100 ms | 51 ms | 100 ms | 0.52 |
+| 50 ms | 28 ms | 53 ms | 0.72 |
+| 20 ms | 13 ms | 26 ms | 1.00 |
+| 5 ms | 7 ms | 24 ms | 1.71 |
+
+So an instance sends 400 such requests per second at most, however many tasks it has.
+
+**Killing instances:** from 1 to 20 while it ran, and then 5 of them killed. Each of the 1.2 billion orders counted exactly once in the
+committed output. For a reader that knows nothing of transactions, the last value of each of the 1M customers was right as well (O-46).
+
 ## The price of exactly-once
 
 Measured on 2026-12-26 with a version that has no transactions: the producer is idempotent, and offsets are committed on

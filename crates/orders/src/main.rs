@@ -55,6 +55,9 @@ enum Command {
         /// Orders per second, 0 for as fast as possible.
         #[arg(long, default_value_t = 0)]
         rate: u64,
+        /// Milliseconds between two batches for a partition, if there is a rate. Each thread sends its own.
+        #[arg(long, default_value_t = 10)]
+        tick: u64,
     },
     /// Run the application.
     Run(Run),
@@ -87,6 +90,9 @@ enum Command {
         /// The output has every single change, not just one per checkpoint.
         #[arg(long)]
         every_change: bool,
+        /// Read it without waiting for checkpoints, and only look at the last value of each customer.
+        #[arg(long, conflicts_with = "every_change")]
+        early: bool,
     },
     /// Measure how long it takes until an order shows up in the committed output.
     Latency {
@@ -261,7 +267,17 @@ fn main() -> Result<()> {
                 orders,
                 partitions,
                 rate,
-            } => generate(&cli.brokers, orders, partitions, rate, cli.threads as u64).await,
+                tick,
+            } => {
+                generate(
+                    &cli.brokers,
+                    orders,
+                    partitions,
+                    (rate, tick),
+                    cli.threads as u64,
+                )
+                .await
+            }
             Command::Run(args) => run(&cli.brokers, args, cli.threads).await,
             Command::Sink {
                 app,
@@ -290,7 +306,8 @@ fn main() -> Result<()> {
                 orders,
                 output,
                 every_change,
-            } => check(&cli.brokers, orders, &output, every_change).await,
+                early,
+            } => check(&cli.brokers, orders, &output, every_change, early).await,
             Command::Latency {
                 output,
                 seconds,
@@ -341,7 +358,7 @@ async fn generate(
     brokers: &str,
     orders: Orders,
     partitions: i32,
-    rate: u64,
+    (rate, tick): (u64, u64),
     threads: u64,
 ) -> Result<()> {
     let client = Client::connect_with(brokers, "orders-gen", Security::from_env()?).await?;
@@ -358,7 +375,7 @@ async fn generate(
             let mut parts: Vec<BatchBuilder> = (0..partitions).map(|_| Default::default()).collect();
             let mut buf = Vec::new();
             // Small batches at a fixed rate, large ones otherwise.
-            let (batch_bytes, tick) = if rate > 0 { (usize::MAX, rate / 100) } else { (200 << 10, 0) };
+            let (batch_bytes, every) = if rate > 0 { (usize::MAX, rate * tick / 1000) } else { (200 << 10, 0) };
             for (n, i) in (w..orders.records).step_by(threads as usize).enumerate() {
                 let (customer, amount_cents) = order(orders.first + i, orders.customers);
                 let now = now_ms();
@@ -381,7 +398,7 @@ async fn generate(
                 if parts[p].size() >= batch_bytes {
                     producer.send([(&topic, p as i32, &mut parts[p])]).await?;
                 }
-                if tick > 0 && (n as u64 + 1).is_multiple_of((tick / threads).max(1)) {
+                if every > 0 && (n as u64 + 1).is_multiple_of((every / threads).max(1)) {
                     let all = parts.iter_mut().enumerate().map(|(p, b)| (&topic, p as i32, b));
                     producer.send(all).await?;
                     let due = Duration::from_secs_f64(i as f64 / rate as f64);
@@ -429,7 +446,9 @@ async fn topology(args: &Run) -> Result<Topology> {
         customers.changes().to_sink(&args.postgres_table, sink);
     }
     match args.emit {
-        EmitArg::Every => customers.changes().to(totals),
+        EmitArg::Every => {
+            customers.changes().to(totals);
+        }
         EmitArg::Checkpoint => drop(customers.to(totals)),
     }
     if let Some(name) = &args.iceberg.iceberg {
@@ -662,10 +681,17 @@ async fn caught_up(client: &Client, group: &str, topic: &str) -> Result<()> {
 async fn read_all(
     brokers: &str,
     topic: &str,
+    read_committed: bool,
     mut f: impl FnMut(&RawRecord<'_>) -> Result<()>,
 ) -> Result<()> {
     let client = Client::connect_with(brokers, "orders-read", Security::from_env()?).await?;
-    let fetcher = Fetcher::new(client.clone(), FetchConfig::default());
+    let fetcher = Fetcher::new(
+        client.clone(),
+        FetchConfig {
+            read_committed,
+            ..Default::default()
+        },
+    );
     let n = client
         .partition_count(topic)
         .await?
@@ -805,11 +831,17 @@ async fn check_table(orders: Orders, iceberg: Iceberg) -> Result<()> {
     Ok(())
 }
 
-async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) -> Result<()> {
+async fn check(
+    brokers: &str,
+    orders: Orders,
+    output: &str,
+    every_change: bool,
+    early: bool,
+) -> Result<()> {
     let want = expected(&orders);
     let mut got: HashMap<String, Totals> = HashMap::new();
     let mut rows = 0u64;
-    read_all(brokers, output, |r| {
+    read_all(brokers, output, !early, |r| {
         rows += 1;
         let key = str::from_utf8(r.key.unwrap_or_default())?.to_string();
         let t = Totals::decode(r.value.unwrap_or_default())?;
@@ -820,7 +852,8 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
                 "{key}: order {} follows {last}",
                 t.orders
             );
-        } else {
+        } else if !early {
+            // After a crash, some values are written again.
             ensure!(t.orders > last, "{key}: order {} follows {last}", t.orders);
         }
         got.insert(key, t);
@@ -843,6 +876,10 @@ async fn check(brokers: &str, orders: Orders, output: &str, every_change: bool) 
         got.len(),
         want.len()
     );
+    if early {
+        println!("the last value of each customer is right, also for readers that do not wait");
+        return Ok(());
+    }
     println!(
         "exactly once: {} orders, {} customers, {rows} output records",
         orders.records,

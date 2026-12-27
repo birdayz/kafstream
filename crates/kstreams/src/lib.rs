@@ -117,7 +117,7 @@ mod world;
 
 pub use aggregate::{Aggregate, Reversible};
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
-pub use every::Sending;
+pub use every::{Sending, ToTopic};
 pub use groups::Groups;
 pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Row, Split, Stores};

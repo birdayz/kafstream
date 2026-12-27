@@ -244,7 +244,7 @@ fn the_same_state_twice_needs_a_name() {
         match second {
             None => once.process_with(Difference).to(RESULT),
             Some(name) => once.process_as(name, Difference).to(RESULT),
-        }
+        };
         t
     };
     assert!(problem(twice(None)).contains("\"last.value\""));

@@ -3,8 +3,9 @@
 **The first step is built.** The [second one](#second-step-early-through-key_by) is planned.
 
 A task sends results **as soon as they exist**, while the transaction is still open, and the checkpoint confirms
-them. There is nothing to switch on. **The transaction is also the retraction:** if the task crashes, the broker
-writes an abort into the topic, and what came before it does not count.
+them. There is nothing to switch on, only [something to switch off](#why-early-is-the-default). **The
+transaction is also the retraction:** if the task crashes, the broker writes an abort into the topic, and what
+came before it does not count.
 
 Each reader chooses with its isolation level, from the same topic:
 
@@ -80,6 +81,8 @@ back it writes the saved value again, before it processes anything. If the table
 writes a deletion. So whoever has seen a total go from 10 to 15 and 22 gets the 10 back, and then 15 and 22 once
 more. After each commit, such a reader has exactly the committed value of each key.
 
+- It is written in a transaction of its own, which is aborted. So readers of committed records never notice that
+  there was a crash.
 - It costs one small request for each topic when a task starts. Only after a crash there is more to read, at
   most what was sent since the last checkpoint.
 - Of streams, a reader can see records twice, or some that never come again. There is no value that could be
@@ -113,13 +116,22 @@ Checked by `early.rs::output_waits_where_others_would_have_to`,
 *Why the reader decides, and not we:* whoever reads committed records gets everything exactly once. Whoever does
 not has chosen that.
 
+**O-53** (done) **For readers that cannot deal with it**, `to(topic).confirmed()` sends nothing before the
+checkpoint. A table can have several topics, some with it and some without. It is less than `read_committed`: if
+the task crashes between sending and committing, somebody can still see what does not count.
+Checked by `early.rs::confirmed_output_waits_for_the_checkpoint`.
+
+*Why there is a choice after all:* whoever writes the application often does not control its readers, and the
+Java client reads what is not committed if nobody tells it otherwise.
+
 **O-48** (planned) With `on_error: Retry` (A-20), a task that fails goes back to its checkpoint again and again,
 and sends the records before the error each time. Each try ends with an abort. The pause between two tries gets
 longer, up to 10 s.
 
-## Why there is no switch
+## Why early is the default
 
-The first draft had `to(topic).early()`. But there is nothing for the author of the application to decide:
+The first draft had `to(topic).early()`. But most of it is nothing that the author of the application could
+decide better:
 
 - *Whether results that are not confirmed are good enough* is up to the reader, and Kafka has a setting for it.
 - *Whether committed readers get anything later* does not depend on taste, but on who writes to a partition. The

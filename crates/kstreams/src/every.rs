@@ -16,9 +16,43 @@ use crate::{KeySchema, Result, Value};
 
 pub(crate) type Start = Box<dyn FnOnce(&Topology, i64)>;
 
+/// Records on their way to a topic. Nothing has to be done with it.
+pub struct ToTopic<'t> {
+    topology: &'t Topology,
+    sink: usize,
+}
+
+impl<'t> ToTopic<'t> {
+    pub(crate) fn new(topology: &'t Topology, sink: usize) -> Self {
+        ToTopic { topology, sink }
+    }
+
+    /// Sends nothing before the checkpoint that confirms it.
+    ///
+    /// For readers that cannot deal with results that are taken back after a crash, and that you cannot rely on to use
+    /// `read_committed`. They get everything later, on average by half of the
+    /// [`checkpoint_interval`](crate::Config::checkpoint_interval).
+    ///
+    /// This is not as safe as `read_committed`: if the application crashes in the short time between sending and
+    /// confirming, somebody can still see results that do not count.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology};
+    /// # const PAYMENTS: Topic<String, u64> = Topic::new("payments");
+    /// # const LARGE: Topic<String, u64> = Topic::new("large");
+    /// # let t = Topology::new("app");
+    /// t.stream(PAYMENTS).filter(|cents| *cents > 100_000).to(LARGE).confirmed();
+    /// ```
+    pub fn confirmed(self) {
+        self.topology.sink_waits(self.sink);
+    }
+}
+
 /// A table on its way to a topic or sink. Nothing has to be done with it.
 pub struct Sending<'t> {
     topology: &'t Topology,
+    /// If it is a topic.
+    sink: Option<usize>,
     /// `None` if this is not possible.
     later: Option<Start>,
     at: &'static Location<'static>,
@@ -27,11 +61,13 @@ pub struct Sending<'t> {
 impl<'t> Sending<'t> {
     pub(crate) fn new(
         topology: &'t Topology,
+        sink: Option<usize>,
         later: Option<Start>,
         at: &'static Location<'static>,
     ) -> Self {
         Sending {
             topology,
+            sink,
             later,
             at,
         }
@@ -59,10 +95,10 @@ impl<'t> Sending<'t> {
     /// # app.advance(Duration::from_secs(60));
     /// # assert_eq!(app.received(COUNTS), [("ann".into(), 2)]);
     /// ```
-    pub fn every(self, interval: Duration) {
+    pub fn every(mut self, interval: Duration) -> Self {
         let at = self.at;
         let problem = |p: String| self.topology.problem(format!("every, for {at}: {p}"));
-        match (millis(interval, "the interval"), self.later) {
+        match (millis(interval, "the interval"), self.later.take()) {
             (Err(e), _) => problem(format!("{e:#}")),
             (_, None) => problem(
                 "a session gets another key with each record, so it is always written with the checkpoint"
@@ -70,6 +106,24 @@ impl<'t> Sending<'t> {
             ),
             (Ok(ms), Some(later)) => later(self.topology, ms),
         }
+        self
+    }
+
+    /// Sends nothing to the topic before the checkpoint that confirms it, see [`ToTopic::confirmed`]. Sinks never get
+    /// anything before that.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology};
+    /// # const VISITS: Topic<String, String> = Topic::new("visits");
+    /// # const COUNTS: Topic<String, u64> = Topic::new("counts");
+    /// # let t = Topology::new("app");
+    /// t.stream(VISITS).count("visits").to(COUNTS).confirmed();
+    /// ```
+    pub fn confirmed(self) -> Self {
+        if let Some(sink) = self.sink {
+            self.topology.sink_waits(sink);
+        }
+        self
     }
 }
 

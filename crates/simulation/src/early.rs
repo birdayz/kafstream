@@ -70,9 +70,10 @@ fn check_partition(
     }
     let committed: BTreeMap<_, _> = committed.into_iter().map(|r| (r.key.clone(), r)).collect();
     for (key, r) in last {
-        let want = committed.get(&key).map(|r| &r.value);
+        // Deleted is the same as never there.
+        let want = committed.get(&key).and_then(|r| r.value.as_ref());
         ensure!(
-            want == Some(&r.value),
+            want == r.value.as_ref(),
             "{topic}/{p}: the last value of {key:?} is {:?} at {}, and {want:?} is committed",
             r.value,
             r.offset

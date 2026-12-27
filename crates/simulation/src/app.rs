@@ -163,7 +163,8 @@ async fn ask(sim: Option<Arc<Sim>>, v: u64) -> Result<Option<u64>> {
     if let Some(sim) = sim {
         tokio::time::sleep(sim.delay(Duration::from_millis(60))).await;
         ensure!(!sim.fault(0.1), "no answer for {v}");
-        if sim.fault(0.005) {
+        // Not often enough that all attempts for a record hang: then it is a dead letter, and nobody has made a mistake.
+        if sim.fault(0.001) {
             std::future::pending::<()>().await;
         }
     }
@@ -422,8 +423,6 @@ impl Shape {
             let want = reference.received(In::named(topic.clone()));
             let got = read(&topic)?
                 .into_iter()
-                // These tables never lose a key. It was only in a transaction that was aborted.
-                .filter(|r| !end.is_table() || r.value.is_some())
                 .map(entry)
                 .collect::<Result<Vec<_>>>()?;
             match end.is_table() {

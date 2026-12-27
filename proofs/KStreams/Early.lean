@@ -77,7 +77,7 @@ theorem markers_tell_everything {R : Type} (steps : List (Step R)) :
 /-! ## The last value of each key
 
 A reader that does not look at the markers takes the last record of each key. After a crash, the next owner **repairs** the
-topic: it writes the saved value of each key that has a record that was taken back. So such a reader is right after every
+topic: it writes the saved value of each key that has a record that was taken back, and aborts that too. So such a reader is right after every
 commit, whatever the task does with its input, and in whatever order. -/
 
 structure Table (K V : Type) where
@@ -99,7 +99,12 @@ inductive Next : Table K V → Table K V → Prop
   /-- Any key can get any value. -/
   | change (t : Table K V) (k : K) (v : V) :
       Next t { t with value := fun x => if x = k then v else t.value x, unsent := fun x => x = k ∨ t.unsent x }
-  /-- At any time, for a key that has changed or has to be repaired. -/
+  /-- What a new owner does first, in a transaction that it aborts. So readers of committed records do not see it. -/
+  | repair (t : Table K V) (k : K) : (∀ x, t.value x = t.saved x) →
+      Next t { t with
+        last := fun x => if x = k then t.saved k else t.last x
+        broken := fun x => x ≠ k ∧ t.broken x }
+  /-- At any time, for a key that has changed. -/
   | write (t : Table K V) (k : K) :
       Next t { t with
         last := fun x => if x = k then t.value k else t.last x
@@ -131,6 +136,11 @@ theorem good (nothing : V) (t : Table K V) (h : Reachable nothing t) :
       by_cases hx : x = k
       · subst hx; simp
       · simp only [ne_eq, hx, not_false_eq_true, true_and, false_or, ite_false] at hb ⊢
+        exact ih x hb
+    | repair k same =>
+      by_cases hx : x = k
+      · subst hx; simp [same]
+      · simp only [ne_eq, hx, not_false_eq_true, true_and, ite_false] at hb ⊢
         exact ih x hb
     | commit all => exact ⟨(ih x hb).1, fun _ => (ih x hb).1 (all x).1⟩
     | takeover =>

@@ -92,7 +92,9 @@ fn partitions_only_after_key_by() {
         let panic = std::panic::catch_unwind(start).err().expect("refused");
         *panic.downcast::<String>().unwrap()
     };
-    let wrong = error(&|t| t.stream(IN).partitions(3).to(OUT));
+    let wrong = error(&|t| {
+        t.stream(IN).partitions(3).to(OUT);
+    });
     assert!(wrong.contains("directly after `key_by`"), "{wrong}");
     let wrong = error(&|t| t.stream(IN).key_by("a", |v| *v).partitions(0).ignore());
     assert!(wrong.contains("0 partitions"), "{wrong}");

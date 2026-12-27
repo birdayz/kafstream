@@ -462,7 +462,15 @@ impl Task {
                     load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
                 }
             }
-            self.progressed = true;
+        }
+        // Readers of committed records have never seen anything wrong, and must not see this either.
+        let repairs = self.output.take_all();
+        if !repairs.is_empty() {
+            self.output.records = 0;
+            let producer = self.producer.as_mut().expect("no checkpoint is running");
+            repairs.send(producer).await?;
+            producer.flush().await?;
+            producer.abort().await?;
         }
         Ok(())
     }
