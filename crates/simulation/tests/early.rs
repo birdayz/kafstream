@@ -191,6 +191,18 @@ fn records_without_a_key_stay_in_their_partition() {
 /// 10 is confirmed, 15 and 22 are not. After the crash, a reader that knows nothing of transactions gets the 10 back.
 #[test]
 fn after_a_crash_the_saved_value_comes_back() {
+    crash(None);
+}
+
+/// The new owner has just taken over when it cannot reach any broker for a while. It must not take that for a topic without
+/// anything to repair.
+#[test]
+fn the_saved_value_also_comes_back_without_a_network() {
+    (0..60).for_each(|ms| crash(Some(Duration::from_millis(ms))));
+}
+
+/// `cut` is how long after the takeover.
+fn crash(cut: Option<Duration>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -236,7 +248,22 @@ fn after_a_crash_the_saved_value_comes_back() {
         assert_eq!(early(&cluster), [10, 15, 22]);
         host.set(Health::Killed);
         first.abort();
-        let (_host, second) = start("second");
+        let (host, second) = start("second");
+        if let Some(after) = cut {
+            let taken_back = || {
+                matches!(
+                    cluster.raw("out", 0).unwrap().last(),
+                    Some(Raw::Marker(false))
+                )
+            };
+            while !taken_back() {
+                tokio::time::sleep(Duration::from_micros(100)).await;
+            }
+            tokio::time::sleep(after).await;
+            (0..3).for_each(|broker| host.cut(broker));
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            host.mend();
+        }
         tokio::time::sleep(Duration::from_secs(20)).await;
         // First the saved value, and then both records are processed again.
         let all = early(&cluster);

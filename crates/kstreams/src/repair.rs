@@ -8,10 +8,12 @@ use kafka_client::Client;
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::fetcher::Fetcher;
 use kafka_client::records::Fate;
+use tokio::time::Instant;
 
 use crate::Result;
 
-/// If there is nothing at an offset, the broker does not say so.
+/// So long has the broker to answer that there is nothing at an offset. Right after a transaction, it may not know its end
+/// yet.
 const NOTHING_THERE: Duration = Duration::from_secs(5);
 
 /// The keys of all records after the last committed one. Nobody else writes to the partition, and nothing is open.
@@ -53,11 +55,17 @@ async fn read(
     let mut stream = fetcher.subscribe(topic, partition, from);
     let (mut found, mut buf) = (false, Vec::new());
     let mut next = from;
+    let mut empty: Option<Instant> = None;
     while next < end {
-        let Ok(fetched) = tokio::time::timeout(NOTHING_THERE, stream.recv()).await else {
-            break;
+        let Some(fetched) = stream.recv_or_nothing().await else {
+            // Only answers count. It once gave up while the broker was away, and nothing was repaired.
+            if empty.get_or_insert_with(Instant::now).elapsed() >= NOTHING_THERE {
+                break;
+            }
+            continue;
         };
         let fetched = fetched?;
+        empty = None;
         next = fetched.next_offset;
         for (batch, fate) in fetched.fates()? {
             match fate {

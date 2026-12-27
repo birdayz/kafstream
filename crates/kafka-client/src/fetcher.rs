@@ -133,6 +133,18 @@ impl PartitionStream {
         Some(item.unwrap_or(Err(Error::Closed)))
     }
 
+    /// Like `recv`, but `None` each time that the broker answers that there is nothing. While it cannot be reached, this
+    /// waits: that it says nothing does not mean that nothing is there.
+    pub async fn recv_or_nothing(&mut self) -> Option<Result<Fetched>> {
+        let item = tokio::select! {
+            biased;
+            item = self.rx.recv() => item,
+            Ok(()) = self.dry.changed() => return None,
+        };
+        self.wake.notify_one();
+        Some(item.unwrap_or(Err(Error::Closed)))
+    }
+
     /// Only what has arrived already.
     pub fn try_recv(&mut self) -> Option<Result<Fetched>> {
         let item = match self.rx.try_recv() {
