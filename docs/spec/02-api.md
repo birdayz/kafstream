@@ -237,6 +237,37 @@ gone, and after it is divided there are fewer than ten. The documentation says s
 one counter for all keys. The number of partitions can then never be changed without giving up this state. The
 name says what it costs, and is easy to search for.
 
+## Waiting for other services
+
+**A-52** (planned) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` and
+all others take normal functions. `map_async` is the only operator that takes an async one:
+
+```rust
+orders
+    .map_async(50, async move |o: Order| {      // up to 50 calls at once for each task
+        let risk = fraud.check(&o).await?;
+        Ok((o, risk))
+    })
+    .process_with(FraudCheck)
+```
+
+- The results go on in the order of the records.
+- A checkpoint covers a record only if its result has been processed. So a task finishes the open calls before a
+  checkpoint, and starts no new ones meanwhile.
+- A call has a time limit. One that fails is tried again, and then is an error of the record (A-20). If the
+  service is away, the task waits and does not read on without limit.
+- **After a crash, a call can happen again for the same record.** The result still counts once, but the answer
+  may be another one. So it is for questions. What changes something in another system belongs in a sink
+  ([08](08-outputs.md)).
+- A library that blocks needs nothing from us: `tokio::task::spawn_blocking` in the async function.
+- The compiler error for an async function in `map` names `map_async`.
+
+*Why not async functions everywhere:* most steps only compute. `Iterator` and the streams of `futures` do it the
+same way: `map` takes a normal function, and what waits has another name. It would not help against code that
+blocks either, because that blocks a thread in an async function too.
+
+*Open:* how long a checkpoint may wait for slow calls, as its Kafka transaction can time out.
+
 ## Many records at once
 
 The engine works in chunks already: it reads, decodes and loads state for many records together. These rules let
@@ -267,9 +298,8 @@ something else. The simulation cuts at random.
 **A-47** (shelved) If a batch fails, its records are processed one by one, so that `Skip` and `DeadLetters`
 (A-20) only take the one that is to blame.
 
-**A-48** (shelved) `lookup(max, async |batch| ..)` asks another service for many records at once, and adds the
-answers to them. The order stays. It may be asked again for the same records after a crash, so it is only for
-questions, and not for changes.
+**A-48** (shelved) `map_async` (A-52) for whole batches: `async |batch| ..` asks another service for many
+records at once, if it has such a request.
 
 **A-49** (shelved) A processor can ask another service in the middle of a function: `cx.lookup(&self.devices,
 &id)?`. It works like state that is not in memory (A-37), without `async`: if the answer is not there, the call

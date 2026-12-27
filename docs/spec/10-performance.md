@@ -49,6 +49,14 @@ No test: only seen in benchmarks.
 *Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
 line behind all busy tasks.
 
+**P-8** (planned) Processing has threads of its own, `Config::threads`, by default one per CPU. So the runtime
+of the user stays free for the rest of the application, such as an HTTP server. If a function holds a thread for
+too long for a single record, a warning names the step and `map_async` (A-52). It cannot be stopped, because
+tokio only takes a thread back at an `await`.
+
+*Why:* a task works for up to 100 ms at a time (A-51), and everything else on the same threads would wait for
+it.
+
 **P-6** (done) All tasks of an instance together have at most 256 requests to object storage in flight
 (`storage_requests`).
 No test: `iceberg.rs::upserts_survive_crashes` failed without this rule, with the usual limit of 1024 open
