@@ -44,10 +44,21 @@ request to a broker is under way, the next ones collect, and there is a short pa
 task, of 20 ms or whatever the measurements say. So with little load a result leaves after some milliseconds,
 and with a lot of load the batches get bigger.
 
-**O-44** (planned) A table still does not send every value. It sends the newest value of each key that has
-changed **every second**, or with each checkpoint if that is more often. `every(duration)` (A-31) takes another
-time. So how often a table sends no longer depends on how often its state is saved. With checkpoints of one
-second, there are as many records as today.
+**O-44** (planned) **How often a table sends** is either of these:
+
+| | What is sent |
+|---|---|
+| `table.changes().to(topic)` | every change, at once |
+| `table.to(topic)` | the newest value of each key that has changed, once per second by the clock, and the rest with the checkpoint |
+| `table.to(topic).every(duration)` | the same, but whenever the time of the task passes a multiple of the duration (A-31) |
+
+So it no longer depends on how often the state is saved. With checkpoints of one second, there are as many
+records as today.
+
+*Why no "with the checkpoint only":* that is a technical setting, about cost and crashes. Who changes it should
+not change what readers get. Who wants a value every 10 seconds says so with `every`. *Why the clock and not the
+time of the task for the default:* a task that has to catch up goes through hours within seconds, and would send
+a value for each second of them.
 
 **O-45** (planned) **Taking back.** An owner of a task that takes over ends the open transaction of the one
 before (C-6). The broker then writes an abort into each partition, before anything of the new owner. All records
