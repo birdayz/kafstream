@@ -20,6 +20,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | shelved, proven |
 | [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | shelved, proven |
 | [16 Shared redo objects](16-shared-redo.md) | One object per checkpoint for all tasks of an instance | shelved, a draft |
+| [17 Early results](17-early-results.md) | Output topics that do not wait for the checkpoint, at least once | planned |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities
@@ -35,7 +36,7 @@ of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), o
 joins (J-\*), sending less often (A-31), sinks that write at least once (O-24), and the number of partitions of
 a `key_by` (R-14).
 
-Nothing big is next. What is planned is in the documents.
+Next: early results ([17](17-early-results.md)), when its open questions are decided.
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),

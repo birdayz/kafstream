@@ -71,6 +71,39 @@ during a month at S3 Standard prices, extrapolated from about a minute.
 Each task writes one object per checkpoint. A [draft](docs/spec/16-shared-redo.md) has a way to get rid of that, and why we do
 not do it for now.
 
+## More instances
+
+Measured on 2026-12-27 on Hetzner Cloud with `dev/bench-scale.py`: three Redpanda 26.3.2 brokers (`ccx33`, 8 dedicated vCPUs,
+32 GB, local NVMe), one server for the state (`ccx33`, S3 in a single process), and one instance per server with 2 dedicated
+vCPUs (`ccx13`) and 2 processing threads. 60 partitions, 1.2 billion orders of about 85 bytes compressed, 1M customers,
+checkpoints every second, 3 replicas of every topic. The balancing of leaders was off, and Redpanda's `write.caching` on, which
+is its default there: a write is confirmed when a majority has it in memory.
+
+Millions of orders per second, the median of 13 to 35 seconds while all instances were busy. One run each.
+
+| Instances | Once per checkpoint | Output for every order | With `key_by` | With `key_by`, one replica |
+|---|---|---|---|---|
+| 1 | 1.5 | 1.3 | 0.6 | |
+| 2 | 3.6 | 2.7 | 1.5 | |
+| 5 | 12.0 | 7.6 | 4.4 | 4.5 |
+| 10 | 25.6 | 15.9 | 8.0 | 9.7 |
+| 15 | 37.0 | 21.6 | 8.1 | |
+| 20 | 47.2 | 22.8 | 8.4 | 18.9 |
+
+"One replica" is for what the application writes. The input still has three. The numbers with `key_by` are of the second step, by
+committed offsets.
+
+- **The application scales linearly from 5 to 20 instances** as long as the brokers keep up: 3.9 times as much with 4 times as
+  many. Below 5 it is better than linear, because an instance alone has all 60 tasks, and their checkpoints cost about the same
+  however much they process.
+- **What stops it is the disks of the brokers.** Each wrote about 770 MB/s with `key_by` and 10, 15 or 20 instances, as much as
+  when they only took in data. The CPUs of the instances were busy to 79%, 56% and 42%. With one replica, there is a third to
+  write, and 20 instances did 18.9M/s instead of 8.4M/s. Output for every order went from 22.8M/s to 30.6M/s.
+- The server for the state was idle (8% CPU, less than 100 MB/s).
+- **Growing while it runs:** from 1 to 20 instances within 31 seconds, and then 5 of them killed. The others did 15M/s at the
+  lowest point, 8 seconds later, and had everything after 63 seconds. Each of the 1.2 billion orders counted exactly once.
+- When leaders moved to other brokers under load, the tasks concerned started again from their last checkpoint (K-10).
+
 ## The price of exactly-once
 
 Measured on 2026-12-26 with a version that has no transactions: the producer is idempotent, and offsets are committed on
@@ -101,7 +134,7 @@ instead of 7.2 s with `key_by`. On Kafka there was no difference (8.7 and 9.0 s,
 
 Three brokers of each with replication 3, on the same machine, were too much for it. Without `key_by`, Kafka needed 3.2 instead
 of 2.8 cores at 250 ms. With `key_by` and transactions, both fell behind by seconds, and tasks on Redpanda had to start again.
-This has to be repeated on real machines.
+This has to be repeated on real machines. [More instances](#more-instances) has a part of it.
 
 ## Postgres append layout
 
