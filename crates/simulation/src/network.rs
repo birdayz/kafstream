@@ -2,12 +2,14 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use futures::future::BoxFuture;
 use kafka_client::network::{Network, ReadHalf, WriteHalf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf as Read, WriteHalf as Write};
+use tokio::sync::Notify;
 
 use crate::{Cluster, Host, Sim};
 
@@ -33,15 +35,17 @@ impl Network for Wire {
             let (far, far_wire) = tokio::io::duplex(BUFFER);
             let (near_out, near_in) = tokio::io::split(near_wire);
             let (far_out, far_in) = tokio::io::split(far_wire);
-            for (from, to) in [(near_out, far_in), (far_out, near_in)] {
+            // When the answers stop, the client connects again. What it has sent before can arrive after that.
+            let lost = Arc::new(Lost::default());
+            for (from, to, requests) in [(near_out, far_in, true), (far_out, near_in, false)] {
                 let (sim, host) = (self.sim.clone(), self.host.clone());
-                let cluster = self.cluster.clone();
+                let (cluster, lost) = (self.cluster.clone(), lost.clone());
                 tokio::spawn(async move {
                     tokio::select! {
                         biased;
                         () = host.killed() => {}
                         () = cluster.down(broker) => {}
-                        _ = carry(from, to, &sim, &host, broker) => {}
+                        _ = carry(from, to, &sim, &host, broker, &lost, requests) => {}
                     }
                 });
             }
@@ -52,6 +56,14 @@ impl Network for Wire {
     }
 }
 
+/// A connection that is lost for the client. What it has sent can still arrive.
+#[derive(Default)]
+struct Lost {
+    late: AtomicU64,
+    /// There are no more of them.
+    answers: Notify,
+}
+
 /// Moves bytes in one direction, in order.
 async fn carry(
     mut from: Read<DuplexStream>,
@@ -59,14 +71,37 @@ async fn carry(
     sim: &Sim,
     host: &Host,
     broker: i32,
+    lost: &Lost,
+    requests: bool,
 ) -> io::Result<()> {
     let mut buf = BytesMut::with_capacity(BUFFER);
-    while from.read_buf(&mut buf).await? > 0 {
+    loop {
+        let read = tokio::select! {
+            biased;
+            () = lost.answers.notified(), if !requests => break,
+            read = from.read_buf(&mut buf) => read?,
+        };
+        if read == 0 {
+            break;
+        }
         tokio::time::sleep(sim.delay(HOP)).await;
         host.pass_to(broker).await;
+        tokio::time::sleep(Duration::from_millis(lost.late.load(Relaxed))).await;
         if sim.fault(0.0005) {
             sim.log(format_args!("{}: connection to {broker} breaks", host.name));
-            break;
+            let (late, arrives) = {
+                let mut dice = sim.dice();
+                // Mostly short.
+                ((dice.f64().powi(3) * 2000.0) as u64, dice.bool())
+            };
+            lost.late.store(late, Relaxed);
+            if !requests || !arrives {
+                break;
+            }
+            // The client thinks that this request is lost, and it is only slow.
+            lost.answers.notify_one();
+            tokio::time::sleep(Duration::from_millis(late)).await;
+            sim.log(format_args!("{}: a lost request arrives", host.name));
         }
         to.write_all_buf(&mut buf).await?;
     }

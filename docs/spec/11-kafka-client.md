@@ -76,18 +76,57 @@ Checked by `security.rs::scram_messages_are_those_of_the_rfc`,
 OAUTHBEARER with a real broker and the end of a login, because the test brokers have no server for tokens.
 
 *Why not a second login on the same connection (KIP-368):* it would need a pause of all requests. The new
-connection can overtake a request of the producer on the old one. Then the broker refuses it, and the task goes
-back to its last checkpoint.
+connection can overtake a request of the producer on the old one. Then the broker refuses it, and it is sent
+again (K-8).
 
-**K-8** (planned) The producer retries after a lost connection. Today that costs a restart from the last
-checkpoint.
+**K-8** (done) **What is not acknowledged is sent again.** When a leader moves, a connection breaks, an answer
+does not come or replicas are missing, the producer sends the same batches again, to the leader of now. The
+transaction goes on, and no result is taken back (O-45). After 30 seconds it gives up, and the task goes back to
+its last checkpoint. So it does right away after any other error, such as another owner.
+
+- It is the **same batch with the same sequence number**. The broker recognizes it if it has it already.
+- If a batch of a partition fails, nothing new goes there. When all requests with its batches have ended, those
+  that are missing are sent again in their order.
+- At most **5 batches of a partition** are without an answer, because a broker recognizes only the last 5.
+- An abort or a commit waits until everything is acknowledged. So a copy that arrives later is recognized, and
+  does not get into the next transaction.
+
+Proven by `Resend.lean::in_order`, `Resend.lean::complete`, `Resend.lean::late_copies_do_nothing` and
+`Resend.lean::way_forward`.
+Checked by `producer.rs::every_batch_is_there_once_and_in_order`,
+`early.rs::a_moving_cluster_takes_nothing_back`, `producer.rs::a_lost_answer_that_counts_as_written_is_found`,
+`producer.rs::more_batches_than_a_broker_recognizes_are_found` and `sim.rs::output_is_correct_after_any_faults`.
+
+*Why not a restart:* that was the rule before, and it is right as well. But every update of the brokers moves
+all leaders. With early results, readers would see it each time.
+
+**K-16** (done) **An old request has no effect on the next transaction.** "Add these offsets" and "commit" are
+sent again as well if no answer comes, but they have no sequence number. So:
+
+- If a request to a coordinator got no answer, the producer takes a **new epoch** when the transaction has
+  ended. A copy that arrives later has the old one, and is refused.
+- A new owner first ends an **empty transaction** with its group. After that, no offsets of its predecessors are
+  pending, and none can come any more.
+
+Proven by `Resend.lean::accepted_is_right`.
+Checked by `conformance.rs::offsets_that_come_late_do_no_harm`,
+`producer.rs::going_on_with_the_same_epoch_is_found` and `producer.rs::every_batch_is_there_once_and_in_order`.
+
+*Why it is a rule:* Apache Kafka 4.1 takes offsets for a transaction that is over already. Redpanda refuses
+them. They stay pending, because nobody ends that transaction again, and the next owner waits forever for them
+to be decided. A late "commit" is worse: it ends the next transaction in the middle. The simulation has found
+the first one (seed 5001933). Kafka itself has solved both with a new epoch for each transaction
+([KIP-890](https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense)), but
+only from version 4.0 on, and for clients that use the new requests.
+
+*What it costs:* two requests when a task starts, and one after a transaction with a lost answer.
 
 **K-9** (done) No code from the parts of mimir-rs that come from Grafana Mimir, because those are AGPL. Code
 from franz-go is marked, and its license is included.
 Checked by `LICENSE-franz-go`.
 
 **K-10** (done) After any error of a partition, the client asks for its leader again. A leader that moves, or a
-broker that goes away, costs a task one restart.
+broker that goes away, costs a task no restart (K-8).
 Checked by `conformance.rs::a_moved_leader_is_found_again`.
 
 *Why it is a rule:* the producer once kept the old leader, and its task restarted forever. The simulator found

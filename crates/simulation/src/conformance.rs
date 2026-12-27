@@ -1,20 +1,25 @@
 //! What our client and our proofs expect from Kafka. The simulated one and real ones have to pass the same
 //! checks (V-13 in `docs/spec`).
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{FetchConfig, Fetcher, PartitionStream};
 use kafka_client::group::{self, Assignor, GroupConfig};
-use kafka_client::network::Network;
+use kafka_client::network::{Network, ReadHalf, WriteHalf};
 use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -51,6 +56,8 @@ impl Env {
 pub async fn all(env: Env) {
     transactions(&env).await;
     aborts_take_back_early_records(&env).await;
+    batches_that_come_again_are_recognized(&env).await;
+    offsets_that_come_late_do_no_harm(&env).await;
     pending_offsets_are_not_visible(&env).await;
     ends_include_open_transactions(&env).await;
     old_producers_cannot_do_anything(&env).await;
@@ -155,6 +162,107 @@ async fn all_of(stream: &mut PartitionStream, count: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Loses its connections while answers are on their way.
+struct Breaking {
+    inner: Arc<dyn Network>,
+    connections: AtomicUsize,
+}
+
+impl Network for Breaking {
+    fn connect<'a>(&'a self, addr: &'a str) -> BoxFuture<'a, io::Result<(ReadHalf, WriteHalf)>> {
+        Box::pin(async move {
+            let (read, w) = self.inner.connect(addr).await?;
+            let n = self.connections.fetch_add(1, Relaxed);
+            let left = 8 + n * 7 % 23;
+            Ok((Box::new(Answers { read, left }) as ReadHalf, w))
+        })
+    }
+}
+
+struct Answers {
+    read: ReadHalf,
+    left: usize,
+}
+
+impl AsyncRead for Answers {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.left == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let result = Pin::new(&mut self.read).poll_read(cx, buf);
+        self.left -= usize::from(result.is_ready());
+        result
+    }
+}
+
+/// Batches are stored, and the producer does not hear of it and sends them again (V-A10, K-8).
+async fn batches_that_come_again_are_recognized(env: &Env) {
+    let network = Arc::new(Breaking {
+        inner: env.network.clone(),
+        connections: AtomicUsize::new(0),
+    });
+    let flaky = Env {
+        network: network.clone(),
+        brokers: env.brokers.clone(),
+        run: env.run.clone(),
+    };
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("again").into();
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let (id, group) = (env.unique("producer"), env.unique("group"));
+    let mut p = producer(&flaky.client().await, &id, 60).await.unwrap();
+    let mut want = Vec::new();
+    for i in 0..300 {
+        let value = i.to_string();
+        send(&mut p, &topic, 0, &[&value]).await.unwrap();
+        want.push(value);
+        if i % 50 == 49 {
+            p.commit(&group, &[offset(&topic, i, "")]).await.unwrap();
+        }
+    }
+    assert!(network.connections.load(Relaxed) > 10);
+    // Some requests to the coordinators were lost as well (K-16).
+    assert!(p.identity().1 > 0);
+    for read_committed in [true, false] {
+        let mut stream = subscribe(&c, &topic, read_committed);
+        assert_eq!(read(&mut stream, want.len()).await, want);
+    }
+}
+
+/// The first request with offsets gets lost on its way, the second one works, and the transaction ends. Then the first
+/// one arrives. Its offsets would be pending with nobody to end that, and the group could not be read any more (V-A11).
+async fn offsets_that_come_late_do_no_harm(env: &Env) {
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("late").into();
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let (id, group) = (env.unique("producer"), env.unique("group"));
+    let mut p = producer(&c, &id, 60).await.unwrap();
+    for (i, commit) in [(1, true), (2, false)] {
+        send(&mut p, &topic, 0, &["a"]).await.unwrap();
+        let offsets = [offset(&topic, i, "")];
+        match commit {
+            true => p.commit(&group, &offsets).await.unwrap(),
+            false => {
+                p.stage_offsets(&group, &offsets).await.unwrap();
+                p.abort().await.unwrap();
+            }
+        }
+        // Kafka 4.1 takes them, and Redpanda does not.
+        let _ = p.send_offsets(&group, &offsets).await;
+        let mut next = producer(&c, &id, 60).await.unwrap();
+        next.clear_offsets(&group).await.unwrap();
+        let found = c.committed_offsets(&group, &[(&topic, 0)]).await.unwrap();
+        // From here on, nobody takes them.
+        assert!(p.send_offsets(&group, &offsets).await.is_err());
+        p = next;
+        assert_eq!(found[&(topic.to_string(), 0)].offset, 1);
+    }
 }
 
 async fn transactions(env: &Env) {

@@ -32,6 +32,12 @@ Requests to the wrong broker get the error that Kafka gives. What was acknowledg
 `acks=all`.
 Checked by `conformance.rs::a_moved_leader_is_found_again`.
 
+**D-14** (done) **What makes a producer send again:** leaders move, brokers restart one after the other, a
+connection breaks in the middle of requests or answers, and replicas are missing, before or after the leader has
+stored a batch. What was sent on a connection that is lost can still arrive up to two seconds later, after the
+same batch on a new connection.
+Checked by `producer.rs::every_batch_is_there_once_and_in_order`.
+
 **D-4** (done) **Transactions** have the steps of the real ones, because what happens between them matters:
 
 - `EndTxn` is answered when the decision is made. The markers reach each partition and the group later, one by
@@ -40,7 +46,8 @@ Checked by `conformance.rs::a_moved_leader_is_found_again`.
 - `InitProducerId` for an ID with an open transaction aborts that one first, and fences its producer with a new
   epoch.
 - A transaction that takes too long is aborted by the coordinator.
-- Partitions check the epoch and the sequence numbers of each batch.
+- The group takes offsets of a transaction that is over already, as Apache Kafka does (K-16).
+- Partitions check the epoch and the sequence numbers of each batch, and recognize the last 5 of each producer.
 
 Checked by `conformance.rs::simulated_kafka`.
 

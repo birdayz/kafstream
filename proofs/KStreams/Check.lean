@@ -22,6 +22,7 @@ import KStreams.Outbox
 import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
+import KStreams.Resend
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -251,5 +252,21 @@ namespace KStreams
 #guard_msgs in #print axioms Early.last_value_is_right
 /-- info: 'KStreams.Early.without_repair_it_stays_wrong' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Early.without_repair_it_stays_wrong
+/-- info: 'KStreams.Resend.in_order' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.in_order
+/-- info: 'KStreams.Resend.complete' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.complete
+/-- info: 'KStreams.Resend.late_copies_do_nothing' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.late_copies_do_nothing
+/-- info: 'KStreams.Resend.recognized' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.recognized
+/-- info: 'KStreams.Resend.way_forward' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.way_forward
+/-- info: 'KStreams.Resend.six_are_too_many' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.six_are_too_many
+/-- info: 'KStreams.Resend.Late.accepted_is_right' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.Late.accepted_is_right
+/-- info: 'KStreams.Resend.Late.same_epoch_is_wrong' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Resend.Late.same_epoch_is_wrong
 
 end KStreams

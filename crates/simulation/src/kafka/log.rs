@@ -1,6 +1,6 @@
 //! Partitions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use kafka_client::compression::KafkaCompression;
@@ -42,10 +42,14 @@ pub struct Stored {
 #[derive(Default)]
 struct ProducerState {
     epoch: i16,
-    /// Sequence number that the next batch has to have, and the last one that was stored.
+    /// Sequence number that the next batch has to have.
     next: Option<i32>,
-    last: Option<(i32, i64)>,
+    /// Sequence number and offset of the last ones that were stored.
+    last: VecDeque<(i32, i64)>,
 }
+
+/// So many batches of a producer does a broker recognize when they come again.
+const REMEMBERED: usize = 5;
 
 #[derive(Default)]
 pub struct Partition {
@@ -113,16 +117,17 @@ impl Partition {
                 ..Default::default()
             };
         }
-        if let Some((sequence, offset)) = p.last
-            && sequence == h.sequence
-        {
-            return Ok(offset);
+        if let Some((_, offset)) = p.last.iter().find(|(s, _)| *s == h.sequence) {
+            return Ok(*offset);
         }
         if h.sequence != p.next.unwrap_or(0) {
             return Err(E::OutOfOrderSequenceNumber);
         }
         p.next = Some((h.sequence + h.last_offset_delta + 1) & 0x7fff_ffff);
-        p.last = Some((h.sequence, self.end));
+        p.last.push_back((h.sequence, self.end));
+        if p.last.len() > REMEMBERED {
+            p.last.pop_front();
+        }
         if h.transactional {
             self.open.entry(h.producer_id).or_insert(self.end);
         }

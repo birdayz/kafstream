@@ -158,7 +158,9 @@ async fn claim(cx: &Shared, sub: &SubTopology, id: &TaskId) -> Result<Claimed> {
     let timeout = cx.config.transaction_timeout;
     let timeout = timeout.max(cx.config.checkpoint_interval * 3);
     let codec = KafkaCompression::Lz4;
-    let producer = Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
+    let mut producer =
+        Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
+    producer.clear_offsets(app).await?;
     let parts: Vec<_> = (sub.sources.iter())
         .map(|t| (t.as_str(), id.partition))
         .collect();
@@ -418,6 +420,9 @@ impl Task {
                     }
                     self.idle_advance(before).await?;
                 }
+                // If something has to be sent again, then now and not with the next batch.
+                result = step(&mut self.producer),
+                    if self.producer.as_ref().is_some_and(Producer::is_waiting) => result?,
                 chunk = next(&mut self.rest, &mut self.sources, merged), if room => match chunk? {
                     Some((source, fetched)) => self.process(source, fetched).await?,
                     None => self.process_merged().await?,
@@ -1222,6 +1227,13 @@ async fn load_missing(
         }
     }
     Ok(())
+}
+
+async fn step(producer: &mut Option<Producer>) -> Result<()> {
+    match producer {
+        Some(p) => Ok(p.step().await?),
+        None => Ok(()),
+    }
 }
 
 struct Offsets {

@@ -97,6 +97,19 @@ whether it has worked:
 | `way_forward` | One write is always enough to catch up |
 | `careless_writes_twice` | Without comparing the number, rows are written twice |
 
+A producer that sends batches again, while requests and answers get lost, arrive late or twice, and leaders move
+(`Resend.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `in_order` | No batch is in the partition twice, and none out of order |
+| `complete` | When everything is acknowledged, exactly that is there |
+| `late_copies_do_nothing` | A copy that arrives after that changes nothing, so none gets into the next transaction |
+| `recognized`, `way_forward` | With at most 5 batches on their way, the broker never refuses one that it has, and everything gets acknowledged |
+| `six_are_too_many` | With 6, it can refuse one forever |
+| `accepted_is_right` | With a new epoch after a lost request, what a coordinator accepts belongs to the open transaction |
+| `same_epoch_is_wrong` | With the same epoch, an old "commit" can end the next transaction |
+
 What an owner may use of the database, for its state or to send it, if others can take over at any time and it only
 gets to know later (`Outbox.lean`):
 
@@ -226,4 +239,5 @@ And all together for `filter`, `rekey`, `aggregate`, `to` with any number of par
 - That a task with several sources knows what is available. This is up to Kafka and to our client.
 - Several aggregations in a row, where the second one uses results of the first. For those, each task
   processes exactly once, but `drained_content` does not say what the final result is.
-- The Iceberg sink, although it uses the same protocol, the assignment of tasks, and the Kafka client.
+- The Iceberg sink, although it uses the same protocol, the assignment of tasks, and the Kafka client
+  except for how it sends batches again.

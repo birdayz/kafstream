@@ -597,7 +597,13 @@ impl Cluster {
                 let result = match state.partition(&of.0, of.1) {
                     None => Err(E::UnknownTopicOrPartition),
                     Some(log) if !log.is_led_by(broker) => Err(E::NotLeaderOrFollower),
+                    // The replicas are away, before or after the leader has stored the batch.
+                    Some(_) if self.sim.fault(0.002) => Err(E::NotEnoughReplicas),
                     Some(log) => allowed.and_then(|()| log.produce(data, &h)),
+                };
+                let result = match result {
+                    Ok(_) if self.sim.fault(0.002) => Err(E::NotEnoughReplicasAfterAppend),
+                    result => result,
                 };
                 if let Err(e) = result {
                     self.log(format_args!("refuses a batch for {of:?}: {e:?}"));
@@ -721,8 +727,10 @@ impl Cluster {
             Some(id) => {
                 let here = self.state().txn_broker(&id.0) == broker;
                 let timeout = Duration::from_millis(req.transaction_timeout_ms as u64);
+                let known =
+                    (req.producer_id.0 >= 0).then_some((req.producer_id.0, req.producer_epoch));
                 match here {
-                    true => self.init_producer(&id.0, timeout),
+                    true => self.init_producer(&id.0, known, timeout),
                     false => Err(E::NotCoordinator),
                 }
             }

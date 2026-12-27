@@ -21,6 +21,8 @@ pub enum Phase {
 pub struct Txn {
     pub producer_id: i64,
     pub epoch: i16,
+    /// The one before, if its producer has asked for a new one itself.
+    pub before: Option<i16>,
     pub phase: Phase,
     pub partitions: BTreeSet<(String, i32)>,
     pub groups: BTreeSet<String>,
@@ -101,7 +103,13 @@ impl State {
 }
 
 impl Cluster {
-    pub fn init_producer(self: &Arc<Self>, id: &str, timeout: Duration) -> Result<(i64, i16), E> {
+    /// `known` is what the producer has, if it wants to go on with a new epoch.
+    pub fn init_producer(
+        self: &Arc<Self>,
+        id: &str,
+        known: Option<(i64, i16)>,
+        timeout: Duration,
+    ) -> Result<(i64, i16), E> {
         let mut state = self.state();
         let next_id = state.next_producer_id;
         let Some(txn) = state.txns.get_mut(id) else {
@@ -109,6 +117,7 @@ impl Cluster {
             let txn = Txn {
                 producer_id: next_id,
                 epoch: 0,
+                before: None,
                 phase: Phase::Empty,
                 partitions: BTreeSet::new(),
                 groups: BTreeSet::new(),
@@ -118,10 +127,14 @@ impl Cluster {
             state.txns.insert(id.to_string(), txn);
             return Ok((next_id, 0));
         };
+        if known.is_some_and(|(id, _)| id != txn.producer_id) {
+            return Err(E::ProducerFenced);
+        }
         match txn.phase {
             Phase::Ending(_) => Err(E::ConcurrentTransactions),
             Phase::Ongoing => {
                 txn.epoch += 1;
+                txn.before = None;
                 txn.phase = Phase::Ending(false);
                 drop(state);
                 self.log(format_args!("txn {id}: aborted by a new producer"));
@@ -129,6 +142,15 @@ impl Cluster {
                 Err(E::ConcurrentTransactions)
             }
             Phase::Empty | Phase::Done(_) => {
+                let known = known.map(|(_, epoch)| epoch);
+                if known.is_some() && known == txn.before {
+                    // It has not got the answer.
+                    return Ok((txn.producer_id, txn.epoch));
+                }
+                if known.is_some_and(|epoch| epoch != txn.epoch) {
+                    return Err(E::ProducerFenced);
+                }
+                txn.before = known;
                 txn.epoch += 1;
                 txn.phase = Phase::Empty;
                 txn.timeout = timeout;
@@ -232,6 +254,7 @@ impl Cluster {
         for (id, txn) in &mut self.state().txns {
             if txn.phase == Phase::Ongoing && txn.since.elapsed() > txn.timeout {
                 txn.epoch += 1;
+                txn.before = None;
                 txn.phase = Phase::Ending(false);
                 expired.push(id.clone());
             }

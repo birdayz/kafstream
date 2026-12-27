@@ -74,7 +74,8 @@ proof.
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | shelved |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
-| Producer retries | K-8 | No record twice, none out of order | missing |
+| Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | done |
+| Late requests | K-16 | What a coordinator accepts belongs to the transaction that is open | done |
 | Encoding of keys | A-6 | Different keys have different encodings, in the same order | done |
 
 ### Assumptions
@@ -89,6 +90,7 @@ proof.
 | V-A6 | Iceberg catalog | A commit for a certain version of a table happens completely or not at all, and only for that version |
 | V-A7 | Exactly-once sink | A write changes rows and progress together only if the expected progress matches; a later position request sees a committed write. Checked for Postgres by `postgres.rs::append_upsert_and_progress_are_atomic`. |
 | V-A9 | Kafka | A fetch lists the aborted transactions that overlap with what it returns, with their first offset, and none that ended before. Checked by `conformance.rs::transactions`. |
+| V-A10 | Kafka | A partition takes only the next batch of a producer, recognizes its last 5, and keeps what it has acknowledged when the leader moves. Checked by `conformance.rs::batches_that_come_again_are_recognized`, but not with a leader that moves. |
 | V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction. Checked by `conformance.rs::pending_offsets_are_not_visible`. |
 
 ## Deterministic simulation

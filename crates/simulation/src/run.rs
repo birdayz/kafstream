@@ -400,7 +400,19 @@ impl Runner {
                 // The old one may still be there.
                 instances[i] = self.start(slot);
             }
-            8 => self.cluster.move_leaders(),
+            8 if seconds < 0.5 => self.cluster.move_leaders(),
+            8 => {
+                self.sim.log(format_args!("the brokers restart one by one"));
+                let cluster = self.cluster.clone();
+                tokio::spawn(async move {
+                    for broker in 0..BROKERS {
+                        cluster.stop_broker(broker);
+                        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                        cluster.start_brokers();
+                        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                    }
+                });
+            }
             9 => {
                 self.cluster.stop_broker(broker);
                 let cluster = self.cluster.clone();

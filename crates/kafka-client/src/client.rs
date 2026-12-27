@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kafka_protocol::error::ResponseError;
@@ -284,6 +285,21 @@ impl Client {
         max_version: i16,
         code: impl Fn(&R::Response) -> i16,
     ) -> Result<R::Response> {
+        let lost = AtomicBool::new(false);
+        self.coordinator_request_once((kind, key), context, req, max_version, code, &lost)
+            .await
+    }
+
+    /// The same for requests that must not have an effect later. Says in `lost` whether a copy may still be on its way.
+    pub async fn coordinator_request_once<R: Request>(
+        &self,
+        (kind, key): (Coordinator, &str),
+        context: &'static str,
+        req: &R,
+        max_version: i16,
+        code: impl Fn(&R::Response) -> i16,
+        lost: &AtomicBool,
+    ) -> Result<R::Response> {
         retry(|| async {
             let result = async {
                 let broker = self.coordinator(kind, key).await?;
@@ -293,6 +309,9 @@ impl Client {
                 Ok(resp)
             }
             .await;
+            if let Err(Error::Io(_) | Error::Closed | Error::Timeout(_)) = &result {
+                lost.store(true, Ordering::Relaxed);
+            }
             if let Err(
                 Error::Io(_)
                 | Error::Closed

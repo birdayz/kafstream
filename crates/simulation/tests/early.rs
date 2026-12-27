@@ -21,14 +21,27 @@ fn run<F: Future<Output = ()>>(
     prepare: impl Fn(&Cluster),
     test: impl FnOnce(Arc<Cluster>) -> F,
 ) {
+    run_with(1, true, build, prepare, test);
+}
+
+fn run_with<F: Future<Output = ()>>(
+    seed: u64,
+    calm: bool,
+    build: impl Fn(&Topology),
+    prepare: impl Fn(&Cluster),
+    test: impl FnOnce(Arc<Cluster>) -> F,
+) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
+        .rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_be_bytes()))
         .build()
         .unwrap();
     runtime.block_on(async {
-        let sim = Sim::new(1);
-        sim.calm();
+        let sim = Sim::new(seed);
+        if calm {
+            sim.calm();
+        }
         let cluster = Cluster::start(sim.clone());
         cluster.create_topic("in", 2);
         prepare(&cluster);
@@ -44,7 +57,7 @@ fn run<F: Future<Output = ()>>(
             ..Config::new(Cluster::address(), "unused")
         };
         let app = App::new(t, config)
-            .world(World::simulated(Arc::new(wire), sim.clock(), 1))
+            .world(World::simulated(Arc::new(wire), sim.clock(), seed))
             .object_store(Arc::new(InMemory::new()));
         app.run_until(test(cluster)).await.unwrap();
     });
@@ -265,4 +278,53 @@ fn confirmed_output_waits_for_the_checkpoint() {
             assert_eq!(["out", "counts", "counts-early"].map(records), [2, 2, 2]);
         },
     );
+}
+
+/// Brokers restart one after the other, leaders move, connections break and answers get lost. For the readers, nothing
+/// of that happens: no result is taken back (K-8).
+#[test]
+fn a_moving_cluster_takes_nothing_back() {
+    for seed in 1..=100 {
+        let build = |t: &Topology| {
+            t.stream(IN).map(|v| v * 2).to(OUT);
+        };
+        run_with(
+            seed,
+            false,
+            build,
+            |_| {},
+            async |c| {
+                started(&c).await;
+                for i in 1..=100 {
+                    match i % 10 {
+                        3 => c.stop_broker(i as i32 / 10 % 3),
+                        6 => c.start_brokers(),
+                        8 => c.move_leaders(),
+                        _ => {}
+                    }
+                    send(&c, "k", i);
+                    send(&c, "other", i);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                tokio::time::sleep(2 * CHECKPOINT).await;
+                for p in 0..2 {
+                    let mut open = 0;
+                    for raw in c.raw("out", p).unwrap() {
+                        match raw {
+                            Raw::Record(..) => open += 1,
+                            Raw::Marker(true) => open = 0,
+                            // A late copy of an old request can start a transaction, which is empty.
+                            Raw::Marker(false) => assert_eq!(open, 0, "seed {seed}: taken back"),
+                        }
+                    }
+                }
+                let mut want: Vec<_> = (1..=100).flat_map(|i| [2 * i, 2 * i]).collect();
+                want.insert(0, 0);
+                let mut got = early(&c);
+                got.sort_unstable();
+                assert_eq!(got, want, "seed {seed}");
+                assert_eq!(committed(&c), want.len(), "seed {seed}");
+            },
+        );
+    }
 }
