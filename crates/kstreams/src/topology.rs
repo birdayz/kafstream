@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::every::Later;
 use crate::gate::Gate;
 use crate::graph::{
-    self, Consumer, Flush, Graph, Outputs, Parts, Policy, Root, SourcePart, StoreKind, StorePart,
-    Tee,
+    self, Consumer, Flush, Graph, Outputs, Parts, Policy, Repair, Root, SourcePart, StoreKind,
+    StorePart, Tee,
 };
-use crate::output::Output;
+use crate::output::{Output, When};
 use crate::sink::Binding;
 use crate::store::{Cache, StateStore};
 use crate::stream::{Flow, Stream};
@@ -60,6 +60,8 @@ impl OnError {
 struct Build {
     sources: Vec<SourceDef>,
     ticks: Vec<Option<(usize, Tick)>>,
+    /// What writes the value of a key again, for the topics of tables: the sink, and the scope of the key.
+    repairs: Vec<(usize, usize, Repair)>,
     /// Source and number of open calls of each `map_async`.
     calls: Vec<(usize, usize)>,
     stores: Vec<StoreDef>,
@@ -114,6 +116,10 @@ struct SinkDef {
     gates: Vec<Arc<Gate>>,
     tail: usize,
     partitions: Option<i32>,
+    /// It moves records to other tasks.
+    moves: bool,
+    /// It is only written with the checkpoint for another reason.
+    waits: bool,
 }
 
 impl Topology {
@@ -259,6 +265,7 @@ impl Topology {
         let topic = format!("{}-{name}-repartition", self.app_id);
         let sink = self.sink::<K>(&topic, from);
         let mut b = self.build.borrow_mut();
+        b.sinks[sink].moves = true;
         if let Some(SourceDef {
             at: Some(other), ..
         }) = b.sources.iter().find(|s| s.topic == topic)
@@ -283,8 +290,19 @@ impl Topology {
             gates: flow.gates.clone(),
             tail: K::TAIL,
             partitions: None,
+            moves: false,
+            waits: false,
         });
         b.sinks.len() - 1
+    }
+
+    /// `repair` writes the value that a key has now. If several steps write to a topic, nobody knows whose it is.
+    pub(crate) fn repair(&self, sink: usize, scope: usize, repair: Repair) {
+        self.build.borrow_mut().repairs.push((sink, scope, repair));
+    }
+
+    pub(crate) fn sink_waits(&self, sink: usize) {
+        self.build.borrow_mut().sinks[sink].waits = true;
     }
 
     pub(crate) fn sink_partitions(&self, sink: usize, partitions: i32) {
@@ -571,7 +589,16 @@ impl Build {
                 calls.push(*max);
             }
         }
+        let only_one = |sink: usize| {
+            let topic = &self.sinks[sink].topic;
+            self.sinks.iter().filter(|s| s.topic == *topic).count() == 1
+        };
+        let repairs = (self.repairs.iter())
+            .filter(|(sink, ..)| member(self, self.sinks[*sink].source) && only_one(*sink))
+            .map(|(sink, scope, repair)| (sink_at[*sink], *scope, repair.clone()))
+            .collect();
         let parts = Parts {
+            repairs,
             calls,
             call_at,
             ticks: self
@@ -609,11 +636,26 @@ impl Build {
             sent_behind: gates,
         };
         let parts = Arc::new(parts);
+        // Whether nobody else writes to the partition of a task, if there are as many as of the sources.
+        let dead_letters = match &self.on_error {
+            OnError::DeadLetters(topic) => Some(topic),
+            _ => None,
+        };
+        let is_own = |topic: &String| {
+            let mut all = self.sinks.iter().filter(|s| s.topic == *topic);
+            dead_letters != Some(topic) && all.all(|s| !s.moves && member(self, s.source))
+        };
+        let is_early = |topic: &String| {
+            let mut all = self.sinks.iter().filter(|s| s.topic == *topic);
+            all.all(|s| !s.waits)
+        };
         let of = |topic: &String| {
             let mut all = self.sinks.iter().filter(|s| s.topic == *topic);
             all.find_map(|s| s.partitions)
         };
         SubTopology {
+            own_sinks: sinks.iter().map(is_own).collect(),
+            early_sinks: sinks.iter().map(is_early).collect(),
             sink_partitions: sinks.iter().map(of).collect(),
             // Not the first one in the code, so that moving code around does not change the name.
             name: (sources.iter().map(|s| self.sources[*s].name.clone()).min())
@@ -736,6 +778,18 @@ pub trait TaskProcessor: Send {
         None
     }
 
+    /// The sinks with values that can be written again, see `try_repair`.
+    #[doc(hidden)]
+    fn repairs(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Writes the value again that a key of a table has now. Returns false if state is missing, like `try_process`.
+    #[doc(hidden)]
+    fn try_repair(&mut self, _sink: usize, _key: &[u8], _output: &mut Output) -> Result<bool> {
+        unreachable!()
+    }
+
     /// How many windows a tick closes at once.
     #[doc(hidden)]
     fn set_round(&mut self, _windows: usize, _bug: Option<crate::runtime::Bug>) {}
@@ -754,10 +808,19 @@ pub trait TaskProcessor: Send {
     /// Back to the first record of the chunk, after looking ahead.
     fn rewind(&mut self) {}
 
-    /// Called before each checkpoint. Output from here belongs to that checkpoint.
-    fn before_checkpoint(&mut self, _output: &mut Output) -> Result<()> {
-        Ok(())
+    /// Tables are also written between two checkpoints.
+    #[doc(hidden)]
+    fn track_tables(&mut self) {}
+
+    /// Whether there is something for `send_tables(When::Early)`.
+    #[doc(hidden)]
+    fn has_unsent_tables(&self, _output: &Output) -> bool {
+        false
     }
+
+    /// Writes what has changed in tables. Before each checkpoint this is called for both kinds of outputs.
+    #[doc(hidden)]
+    fn send_tables(&mut self, _output: &mut Output, _when: When) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +865,11 @@ pub struct SubTopology {
     pub tails: Vec<usize>,
     /// How many partitions they get if they are created, if not as many as the sources.
     pub sink_partitions: Vec<Option<i32>>,
+    /// Those to which no other part of the application writes, and that do not move records to other tasks. If they have as
+    /// many partitions as the sources, each task has one of its own.
+    pub own_sinks: Vec<bool>,
+    /// Those of them that are written before the checkpoint.
+    pub early_sinks: Vec<bool>,
     pub stores: Vec<StoreInfo>,
     pub processor: NewProcessor,
 }
@@ -820,6 +888,8 @@ mod tests {
             source_tails: vec![0; sources.len()],
             tails: vec![0; sinks.len()],
             sink_partitions: vec![None; sinks.len()],
+            own_sinks: vec![true; sinks.len()],
+            early_sinks: vec![true; sinks.len()],
             sinks: names(sinks),
             stores: Vec::new(),
             processor: Arc::new(|_| unreachable!("only testing the topology")),

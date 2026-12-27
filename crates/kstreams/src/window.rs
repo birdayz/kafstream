@@ -19,6 +19,7 @@ use crate::every::{Later, Sending, Start};
 use crate::gate::{Gate, time_behind};
 use crate::graph::{Consumer, Cx, HeldBack, Item, Out, Outputs, StoreKind, Tee};
 use crate::key::split_window;
+use crate::output::When;
 use crate::processor::end_of;
 use crate::row::Accepts;
 use crate::store::Cache;
@@ -593,6 +594,7 @@ impl<'t, K: Key, V: Clone + 'static, M: 'static> WindowedStream<'t, K, V, M> {
             keep,
             after,
             later: None,
+            find: None,
             chosen: Mutex::default(),
             at: self.at,
             key: PhantomData,
@@ -627,11 +629,15 @@ impl<'t, K: Key, V: Clone + 'static, M: 'static> WindowedStream<'t, K, V, M> {
         let order = topology.tick_order();
         let (consumer, tick) = match kind {
             Kind::Aligned(windows) => {
-                let (consumer, tick, later) = run.aligned(topology, &flow, windows, at);
-                table.later = Some(later);
+                let (consumer, tick, later, find) = run.aligned(topology, &flow, windows, at);
+                (table.later, table.find) = (Some(later), Some(find));
                 (consumer, tick)
             }
-            Kind::Session(gap) => run.sessions(topology, &flow, gap, at),
+            Kind::Session(gap) => {
+                let (consumer, tick, find) = run.sessions(topology, &flow, gap, at);
+                table.find = Some(find);
+                (consumer, tick)
+            }
         };
         topology.tick(order, flow.source(), tick);
         self.stream.attach(consumer);
@@ -683,6 +689,8 @@ impl<'t, K: Key, V: Clone + 'static> WindowedStream<'t, K, V, Session> {
 }
 
 /// Writes to an output once in so many milliseconds. The name is that of the output.
+/// Writes the current value of a window to a sink. The key is that of the topic.
+type Find<O> = Arc<dyn Fn(&mut Cx<'_>, &[u8], &Out<O>) -> Result<()> + Send + Sync>;
 type SendLater<O> = Arc<dyn Fn(&Topology, i64, Out<O>, &str, &'static Location<'static>)>;
 
 /// One value for each key and window.
@@ -702,6 +710,7 @@ pub struct WindowTable<'t, K, O> {
     after: Arc<AtomicI64>,
     /// How to write something less often than with each checkpoint. Not for sessions.
     later: Option<SendLater<O>>,
+    find: Option<Find<O>>,
     /// By whom `after` was set.
     chosen: Mutex<Option<(i64, &'static Location<'static>)>>,
     at: &'static Location<'static>,
@@ -709,7 +718,8 @@ pub struct WindowTable<'t, K, O> {
 }
 
 impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
-    /// Writes the current value of each window that changed to a topic, once per checkpoint. Windows that are deleted
+    /// Writes the current value of each window that changed to a topic, once per second or once per checkpoint, whichever
+    /// is more often. Sessions are only written with the checkpoint. Windows that are deleted
     /// from the state stay there.
     ///
     /// A session that grows is another window than before. The one before is deleted from the topic.
@@ -719,6 +729,16 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
         O: Value,
     {
         let sink = self.topology.sink::<Windowed<K>>(topic.name(), &self.flow);
+        if self.later.is_none() {
+            // It gets another key with each record, so there would be a lot to delete again (O-47).
+            self.topology.sink_waits(sink);
+        }
+        if let Some(find) = self.find.clone() {
+            let out = to_topic(sink);
+            let repair = move |cx: &mut Cx<'_>, key: &[u8]| find(cx, key, &out);
+            let scope = self.flow.scopes[0];
+            self.topology.repair(sink, scope, Arc::new(repair));
+        }
         let name = format!("{}.topic", topic.name());
         self.sending(name, to_topic(sink), Location::caller())
     }
@@ -992,7 +1012,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         flow: &Flow,
         windows: Arc<dyn Aligned>,
         at: &'static Location<'static>,
-    ) -> (Consumer<V>, Tick, SendLater<O>) {
+    ) -> (Consumer<V>, Tick, SendLater<O>, Find<O>) {
         let schema = KeySchema::Struct(vec![Windowed::<K>::schema()]);
         let info = StoreInfo::new(&*self.name, schema, A::schema());
         self.store = topology.add_store::<A>(info, SHARED, flow, at);
@@ -1000,19 +1020,19 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         let of = run.clone();
         topology.flush(
             run.store,
-            Arc::new(move |parts, store, out, at| {
-                if !of.outputs.is_used() {
+            Arc::new(move |parts, store, out, when, at| {
+                let Some(outputs) = of.outputs.of(parts, out, when) else {
                     return;
-                }
+                };
                 let store = (store as &mut dyn std::any::Any).downcast_mut::<Cache<A>>();
-                for (key, value) in store.expect("made for this type").changed() {
+                for (key, value) in store.expect("made for this type").changed(when) {
                     // Deleting it from the state does not take back the result.
                     let Some(value) = value else { continue };
                     let key = Windowed::<K>::read_part(&mut &key[..]).expect("written by us");
                     let mut bytes = BytesMut::new();
                     key.write(&mut bytes);
                     (of.steps.show)(value, &mut |v| {
-                        of.outputs.send(parts, out, &bytes, Some(v), at)
+                        outputs.send(parts, out, &bytes, Some(v), at)
                     });
                 }
             }),
@@ -1037,6 +1057,8 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             call: Arc::new(move |cx, _, _| tick.close_windows(cx, &*closes)),
         };
         let flow = flow.clone();
+        let finder = run.clone();
+        let find: Find<O> = Arc::new(move |cx, key, out| finder.find(cx, key, out));
         let later = Arc::new(move |topology: &Topology, every, out, name: &str, at| {
             let to = run.later.add(topology, name, &flow, out, at);
             let (run, out) = (run.clone(), to.out.clone());
@@ -1046,7 +1068,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 run.send_later(cx, entry, &out)
             });
         });
-        (consumer, tick, later)
+        (consumer, tick, later, find)
     }
 
     fn add_to_windows(
@@ -1105,6 +1127,42 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             true => self.corrects(cx),
             false => Ok(()),
         }
+    }
+
+    /// The same for a key of the topic. A window that is not there was never committed: it is only deleted when nothing can
+    /// change it any more (W-9).
+    fn find(&self, cx: &mut Cx<'_>, key: &[u8], out: &Out<O>) -> Result<()> {
+        let mut entry = BytesMut::new();
+        Windowed::<K>::read(key)?.write_part(&mut entry);
+        cx.whole::<A>(self.store).read(&entry)?;
+        let now = cx.time();
+        cx.send_found(out, key, now, |cx, send| {
+            match cx.find::<A>(self.store, &entry) {
+                Some(state) => (self.steps.show)(state, &mut |value| send(Some(value))),
+                None => send(None),
+            }
+        });
+        Ok(())
+    }
+
+    /// The same for a key of the topic.
+    fn find_session(&self, cx: &mut Cx<'_>, topic_key: &[u8], out: &Out<O>) -> Result<()> {
+        let (key, mut window) = topic_key
+            .split_at_checked(topic_key.len().saturating_sub(16))
+            .context("no session")?;
+        let window = get_window(&mut window)?;
+        cx.with_key(0, Some(key), |cx| {
+            let now = cx.time();
+            cx.send_found(out, topic_key, now, |cx, send| {
+                let all = cx.peek::<Sessions<A>>(self.store);
+                let shown = |s: &&One<A>| s.shown == Some(window);
+                match all.and_then(|all| all.list.iter().find(shown)) {
+                    Some(s) => (self.steps.show)(&s.state, &mut |value| send(Some(value))),
+                    None => send(None),
+                }
+            });
+            Ok(())
+        })
     }
 
     /// Writes the current value of a window. If it is deleted, that has happened before.
@@ -1384,17 +1442,21 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         flow: &Flow,
         gap: i64,
         at: &'static Location<'static>,
-    ) -> (Consumer<V>, Tick) {
+    ) -> (Consumer<V>, Tick, Find<O>) {
         let info = StoreInfo::new(&*self.name, K::schema(), Sessions::<A>::schema());
         self.store = topology.add_store::<Sessions<A>>(info, StoreKind::Keyed, flow, at);
         let run = Arc::new(self);
         let of = run.clone();
         topology.flush(
             run.store,
-            Arc::new(move |parts, store, out, at| {
+            Arc::new(move |parts, store, out, when, at| {
+                // None of them is written early.
+                if when == When::Early {
+                    return;
+                }
                 let store = (store as &mut dyn std::any::Any).downcast_mut::<Cache<Sessions<A>>>();
                 let store = store.expect("made for this type");
-                store.changed_mut(|key, all| {
+                store.changed_mut(when, |key, all| {
                     if let Some(all) = all {
                         of.show(key, all, &mut |key, value| {
                             of.outputs.send(parts, out, key, value, at)
@@ -1419,7 +1481,8 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             scope: 0,
             call: Arc::new(move |cx, _, _| tick.check_sessions(cx, gap)),
         };
-        (consumer, tick)
+        let find: Find<O> = Arc::new(move |cx, key, out| run.find_session(cx, key, out));
+        (consumer, tick, find)
     }
 
     /// Writes what has changed to the outputs. What is deleted comes first.

@@ -551,6 +551,12 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Writes the records to a topic. If it does not exist yet, it is created when the application starts.
+    ///
+    /// They are sent at once, and the next checkpoint confirms them. **Each reader decides** with its `isolation.level`:
+    ///
+    /// - `read_committed` gets each result exactly once, when it is confirmed.
+    /// - `read_uncommitted` gets it after some milliseconds, and perhaps again after a crash. This is the default of the
+    ///   Java client, so set the other one where it matters.
     pub fn to(self, topic: Topic<K, V>)
     where
         V: Value,

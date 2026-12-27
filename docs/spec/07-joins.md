@@ -60,8 +60,9 @@ Checked by `joins.rs::a_joined_table_is_the_function_of_both_sides`,
 **J-8** (done) If a side changes, so does the result. If a key is no longer in the result, a record without a
 value is sent, but not for a key that was not in it at the last checkpoint. The result has no state of its own,
 since both sides have theirs. What changed since the last checkpoint is kept in memory, and lost with it in a
-crash: then the same records are processed again. The result also hears of a change if a step behind `changes()`
-fails for it and the error is skipped, since the side has changed anyway.
+crash: then the same records are processed again. A deletion of what was not there can also follow a crash
+(O-46). The result also hears of a change if a step behind `changes()` fails for it and the error is skipped,
+since the side has changed anyway.
 
 Proven by `TableJoin.lean::shows_both_sides`.
 Checked by `joins.rs::a_joined_table_is_the_function_of_both_sides`,

@@ -58,6 +58,17 @@ pub struct Fetched {
 }
 
 impl Fetched {
+    /// Everything, with the markers that end transactions, see [`Batch::marker`].
+    pub fn with_markers(&self) -> Result<Vec<Batch>> {
+        records::batches(self.records.clone())
+    }
+
+    /// Everything, with what has become of it. If it was not fetched with `read_committed`, all data counts as committed.
+    pub fn fates(&self) -> Result<Vec<(Batch, records::Fate)>> {
+        let aborted = self.aborted.as_deref().unwrap_or_default();
+        records::fates(records::batches(self.records.clone())?, aborted)
+    }
+
     pub fn batches(&self) -> Result<Vec<Batch>> {
         let batches = records::batches(self.records.clone())?;
         match &self.aborted {

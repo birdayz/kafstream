@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::Context as _;
 use bytes::BytesMut;
 use kafka_client::records::{HeadersRef, Record as RawRecord};
+use smallvec::SmallVec;
 
 use crate::calls::{Answered, Call, Calls, Origin, Work};
 use crate::gate::{Gate, Gates, time_behind};
-use crate::output::Output;
+use crate::output::{Output, When};
 use crate::sink::Binding;
 use crate::store::{Cache, Slot, StateStore, not_loaded};
 use crate::stream::Rest;
@@ -341,7 +342,9 @@ impl Cx<'_> {
         let parts = self.parts;
         // It only reads, and does not need the output.
         let mut output = std::mem::take(self.output);
-        find(self, &mut |value| to(parts, &mut output, key, value, at));
+        find(self, &mut |value| {
+            (to.write)(parts, &mut output, key, value, at)
+        });
         *self.output = output;
     }
 
@@ -448,6 +451,8 @@ pub(crate) struct Parts {
     pub calls: Vec<usize>,
     pub call_at: Vec<usize>,
     pub ticks: Vec<crate::tick::Tick>,
+    /// The sink, the scope of the key, and what to do.
+    pub repairs: Vec<(usize, usize, Repair)>,
     pub sources: Vec<SourcePart>,
     pub stores: Vec<StorePart>,
     /// From the number of a store or sink in the topology to the one in this part of it.
@@ -491,14 +496,35 @@ pub(crate) struct StorePart {
     /// Where the keys come from, see `Flow`.
     pub scopes: Vec<usize>,
     pub new: fn() -> Box<dyn StateStore>,
-    /// Writes all changes since the last checkpoint to the sinks of a table.
+    /// Writes what has changed to the sinks of a table: to those that are written early what has changed since the last
+    /// time, and to the others what has changed since the last checkpoint.
     pub flush: Option<Flush>,
 }
 
-pub(crate) type Flush = Arc<dyn Fn(&Parts, &mut dyn StateStore, &mut Output, i64) + Send + Sync>;
+pub(crate) type Flush =
+    Arc<dyn Fn(&Parts, &mut dyn StateStore, &mut Output, When, i64) + Send + Sync>;
 
-/// Writes a value of a table to a sink. `None` deletes the key.
-pub(crate) type Out<O> = Box<dyn Fn(&Parts, &mut Output, &[u8], Option<&O>, i64) + Send + Sync>;
+/// Writes the value that a key of a table has now to its topic.
+pub(crate) type Repair = Arc<dyn Fn(&mut Cx<'_>, &[u8]) -> Result<()> + Send + Sync>;
+
+/// A sink of a table.
+pub(crate) struct Out<O> {
+    /// If it is a topic.
+    pub sink: Option<usize>,
+    pub write: Box<Write<O>>,
+}
+
+/// Writes a value. `None` deletes the key.
+type Write<O> = dyn Fn(&Parts, &mut Output, &[u8], Option<&O>, i64) + Send + Sync;
+
+impl<O> Out<O> {
+    fn when(&self, parts: &Parts, out: &Output) -> When {
+        match self.sink {
+            Some(sink) if out.is_early(parts.sink_at[sink]) => When::Early,
+            _ => When::Late,
+        }
+    }
+}
 
 /// The sinks of a table, which are known when the topology is complete.
 pub(crate) struct Outputs<O> {
@@ -535,9 +561,31 @@ impl<O> Outputs<O> {
         self.all.get().is_some_and(|all| !all.is_empty())
     }
 
+    fn all(&self) -> &[Out<O>] {
+        self.all.get().map_or(&[], |all| all)
+    }
+
     pub fn send(&self, parts: &Parts, out: &mut Output, key: &[u8], value: Option<&O>, at: i64) {
-        for sink in self.all.get().into_iter().flatten() {
-            sink(parts, out, key, value, at);
+        for sink in self.all() {
+            (sink.write)(parts, out, key, value, at);
+        }
+    }
+
+    /// Those of one kind, or `None` if there are none.
+    pub fn of(&self, parts: &Parts, out: &Output, when: When) -> Option<Sinks<'_, O>> {
+        let is = |o: &&Out<O>| o.when(parts, out) == when;
+        let some: SmallVec<_> = self.all().iter().filter(is).collect();
+        (!some.is_empty()).then_some(Sinks(some))
+    }
+}
+
+/// Some of the sinks of a table.
+pub(crate) struct Sinks<'a, O>(SmallVec<[&'a Out<O>; 4]>);
+
+impl<O> Sinks<'_, O> {
+    pub fn send(&self, parts: &Parts, out: &mut Output, key: &[u8], value: Option<&O>, at: i64) {
+        for sink in &self.0 {
+            (sink.write)(parts, out, key, value, at);
         }
     }
 }
@@ -554,14 +602,14 @@ pub(crate) fn flush<A: Value, O: 'static>(
     outputs: Arc<Outputs<O>>,
     show: impl Fn(&A, &mut dyn FnMut(&O)) + Send + Sync + 'static,
 ) -> Flush {
-    Arc::new(move |parts, store, out, at| {
-        if !outputs.is_used() {
+    Arc::new(move |parts, store, out, when, at| {
+        let Some(outputs) = outputs.of(parts, out, when) else {
             return;
-        }
+        };
         let store: &Cache<A> = (store as &dyn Any)
             .downcast_ref()
             .expect("made for this type");
-        for (key, value) in store.changed() {
+        for (key, value) in store.changed(when) {
             match value {
                 None => outputs.send(parts, out, key, None, at),
                 Some(value) => show(value, &mut |value| {
@@ -952,6 +1000,46 @@ impl TaskProcessor for Graph {
         }))
     }
 
+    fn repairs(&self) -> Vec<usize> {
+        self.parts.repairs.iter().map(|(sink, ..)| *sink).collect()
+    }
+
+    fn try_repair(&mut self, sink: usize, key: &[u8], output: &mut Output) -> Result<bool> {
+        let of = |(s, ..): &&(usize, usize, Repair)| *s == sink;
+        let (_, scope, repair) = self.parts.repairs.iter().find(of).expect("one of them");
+        self.stores.iter_mut().for_each(|s| s.store.begin());
+        output.hold();
+        let mut cx = Cx {
+            stores: &mut self.stores,
+            parts: &self.parts,
+            output,
+            at: 0,
+            scratch: &mut self.scratch,
+            look_ahead: false,
+            extracted: &mut None,
+            calls: &mut self.calls,
+            scope: *scope,
+            partition: self.partition,
+            round: self.round,
+            gates: &self.gates,
+            bug: self.bug,
+            behind: None,
+            record: None,
+        };
+        let result = cx.with_key(*scope, None, |cx| repair(cx, key));
+        if self.stores.iter().any(|s| s.store.is_missing()) {
+            output.discard();
+            for s in &mut self.stores {
+                s.store.rollback()?;
+            }
+            return Ok(false);
+        }
+        result?;
+        output.release();
+        self.stores.iter_mut().for_each(|s| s.store.commit());
+        Ok(true)
+    }
+
     fn calls(&mut self) -> Option<&mut Calls> {
         Some(&mut self.calls).filter(|c| c.has_steps())
     }
@@ -1030,14 +1118,28 @@ impl TaskProcessor for Graph {
         self.at = 0;
     }
 
-    fn before_checkpoint(&mut self, output: &mut Output) -> Result<()> {
+    fn track_tables(&mut self) {
         for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
-            if let Some(flush) = &part.flush {
-                flush(&self.parts, &mut *s.store, output, self.timestamp);
+            if part.flush.is_some() {
+                s.store.track();
             }
         }
-        output.send_newest();
-        Ok(())
+    }
+
+    fn has_unsent_tables(&self, output: &Output) -> bool {
+        self.stores.iter().any(|s| s.store.unsent()) || output.has_newest()
+    }
+
+    fn send_tables(&mut self, output: &mut Output, when: When) {
+        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
+            if let Some(flush) = &part.flush {
+                flush(&self.parts, &mut *s.store, output, when, self.timestamp);
+            }
+            if when == When::Early {
+                s.store.sent();
+            }
+        }
+        output.send_newest(when);
     }
 }
 

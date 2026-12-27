@@ -89,6 +89,16 @@ fn forgetting_partners_too_early_is_found() {
 }
 
 #[test]
+fn values_that_were_taken_back_and_stay_are_found() {
+    is_found(Bug::ForgetRepair, 200);
+}
+
+#[test]
+fn a_table_that_forgets_what_it_has_not_sent_is_found() {
+    is_found(Bug::ForgetUnsent, 200);
+}
+
+#[test]
 fn an_old_value_that_stays_in_its_group_is_found() {
     is_found(Bug::KeepOld, 200);
 }

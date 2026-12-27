@@ -350,6 +350,11 @@ impl Shape {
             .map(|(i, end)| (self.output(i), end.is_table()))
     }
 
+    pub(crate) fn is_table(&self, topic: &str) -> bool {
+        let mut ends = self.ends.iter().enumerate();
+        ends.any(|(i, end)| self.output(i) == topic && end.is_table())
+    }
+
     fn output(&self, i: usize) -> String {
         format!("out-{i}")
     }
@@ -417,6 +422,8 @@ impl Shape {
             let want = reference.received(In::named(topic.clone()));
             let got = read(&topic)?
                 .into_iter()
+                // These tables never lose a key. It was only in a transaction that was aborted.
+                .filter(|r| !end.is_table() || r.value.is_some())
                 .map(entry)
                 .collect::<Result<Vec<_>>>()?;
             match end.is_table() {

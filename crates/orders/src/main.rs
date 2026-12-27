@@ -18,7 +18,7 @@ use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Security};
 use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
-use kstreams::runtime::{RawRecord, partition_for};
+use kstreams::runtime::{RawRecord, World, partition_for};
 use kstreams::{App, Config, Topic, Topology};
 use prost::Message;
 
@@ -103,6 +103,9 @@ enum Command {
         iceberg: Iceberg,
         #[arg(long, default_value_t = 20)]
         seconds: u64,
+        /// Until it can be read by those who do not wait for the checkpoint.
+        #[arg(long)]
+        early: bool,
     },
     /// Delete a topic.
     Drop { topics: Vec<String> },
@@ -206,6 +209,9 @@ struct Run {
     /// Print progress every second.
     #[arg(long)]
     progress: bool,
+    /// How many requests with early results are sent per second, to measure what they cost.
+    #[arg(long)]
+    early_requests: Option<u32>,
 }
 
 /// Only the crash test asks the application to abort at an Iceberg event.
@@ -288,6 +294,7 @@ fn main() -> Result<()> {
             Command::Latency {
                 output,
                 seconds,
+                early,
                 postgres,
                 postgres_table,
                 app,
@@ -295,7 +302,7 @@ fn main() -> Result<()> {
             } => match postgres {
                 Some(url) => postgres_latency::measure(&url, &app, &postgres_table, seconds).await,
                 None if iceberg.iceberg.is_some() => iceberg_latency(&app, iceberg, seconds).await,
-                None => latency(&cli.brokers, &output, seconds).await,
+                None => latency(&cli.brokers, &output, seconds, early).await,
             },
             Command::Drop { topics } => {
                 let client =
@@ -505,7 +512,13 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
         read: Duration::from_millis(args.read_latency),
     };
     let (store, requests) = Metered::new(open_store(&args.state)?, latency);
-    let app = App::new(topology(&args).await?, config).object_store(Arc::new(store));
+    let mut world = World::real();
+    if let Some(n) = args.early_requests {
+        world.early_requests = n;
+    }
+    let app = App::new(topology(&args).await?, config)
+        .object_store(Arc::new(store))
+        .world(world);
     let stats = app.stats();
     let started = Instant::now();
 
@@ -992,10 +1005,11 @@ fn checkpoints(table: &::iceberg::table::Table, app: &str) -> Result<HashMap<i32
     Ok(found)
 }
 
-async fn latency(brokers: &str, topic: &str, seconds: u64) -> Result<()> {
+async fn latency(brokers: &str, topic: &str, seconds: u64, early: bool) -> Result<()> {
     let client = Client::connect_with(brokers, "orders-latency", Security::from_env()?).await?;
     let config = FetchConfig {
         max_wait: Duration::from_millis(20),
+        read_committed: !early,
         ..Default::default()
     };
     let fetcher = Fetcher::new(client.clone(), config);
@@ -1006,7 +1020,7 @@ async fn latency(brokers: &str, topic: &str, seconds: u64) -> Result<()> {
     let histogram = Arc::new(kstreams::Histogram::default());
     let mut readers = tokio::task::JoinSet::new();
     for p in 0..n {
-        let end = client.list_offset(topic, p, LATEST, true).await?;
+        let end = client.list_offset(topic, p, LATEST, !early).await?;
         let mut stream = fetcher.subscribe(topic, p, end);
         let histogram = histogram.clone();
         readers.spawn(async move {
@@ -1031,7 +1045,8 @@ async fn latency(brokers: &str, topic: &str, seconds: u64) -> Result<()> {
     }
     let q = |q| histogram.quantile(q);
     println!(
-        "input to committed output: p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        "input to {} output: p50 {:.0} ms, p99 {:.0} ms, max {:.0} ms",
+        if early { "early" } else { "committed" },
         q(0.5),
         q(0.99),
         q(1.0)

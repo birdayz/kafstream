@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -161,6 +161,8 @@ pub(crate) struct Shared {
     pub stats: Arc<Stats>,
     pub membership: Arc<Membership>,
     pub times: Poller,
+    /// How many tasks are running.
+    pub running: AtomicU32,
 }
 
 const MAX_REBALANCE: Duration = Duration::from_secs(10);
@@ -335,6 +337,7 @@ impl App {
             world,
             membership: Arc::default(),
             times: Poller::new(&info),
+            running: AtomicU32::new(0),
         });
         let mut running = Running {
             shared: shared.clone(),

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use kafka_client::records::HeadersRef;
 
 use crate::every::Sending;
-use crate::graph::{Consumer, Cx, Out, Outputs, Tee, both, flush};
+use crate::graph::{Consumer, Cx, Out, Outputs, Parts, Tee, both, flush};
+use crate::output::Output;
 use crate::stream::{Flow, Rest, Stream};
 use crate::topology::Topology;
 use crate::{ExactlyOnceSink, Key, Result, SinkRecord, Topic, Value};
@@ -139,11 +140,14 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
 }
 
 impl<'t, K: Key, A: 'static> Table<'t, K, A> {
-    /// Writes the current value of each key that changed to a topic, once per checkpoint. If a key is deleted, it
-    /// writes a record without a value.
+    /// Writes the current value of each key that changed to a topic, once per second or once per checkpoint, whichever is
+    /// more often. If a key is deleted, it writes a record without a value.
     ///
     /// This saves a lot of records if keys change often. If every single change matters, use
     /// `changes().to(..)`.
+    ///
+    /// Who reads the topic with `read_uncommitted` sees values before the checkpoint confirms them, see
+    /// [`Stream::to`]. If they do not count because of a crash, the confirmed ones are written again.
     ///
     /// It can also be less often than that, see [`Sending::every`].
     #[track_caller]
@@ -152,6 +156,15 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
         A: Value,
     {
         let sink = self.topology.sink::<K>(topic.name(), &self.flow);
+        let (look, scope, out) = (self.view.look.clone(), self.flow.scopes[0], to_topic(sink));
+        let repair = move |cx: &mut Cx<'_>, key: &[u8]| {
+            cx.with_key(scope, Some(key), |cx| {
+                let now = cx.time();
+                cx.send_found(&out, key, now, |cx, send| look(cx, send));
+                Ok(())
+            })
+        };
+        self.topology.repair(sink, scope, Arc::new(repair));
         let name = format!("{}.topic", topic.name());
         self.sending(name, to_topic(sink), Location::caller())
     }
@@ -435,14 +448,22 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
 
 /// Writes the values of a table to a topic.
 pub(crate) fn to_topic<A: Value>(sink: usize) -> Out<A> {
-    Box::new(move |parts, out, key, value, at| {
+    let write = move |parts: &Parts, out: &mut Output, key: &[u8], value: Option<&A>, at| {
         let sink = parts.sink_at[sink];
         out.send_value(sink, at, Some(key), value, HeadersRef::default());
-    })
+    };
+    Out {
+        sink: Some(sink),
+        write: Box::new(write),
+    }
 }
 
 pub(crate) fn to_external<A: Value>(sink: usize) -> Out<A> {
-    Box::new(move |parts, out, key, value, at| {
+    let write = move |parts: &Parts, out: &mut Output, key: &[u8], value: Option<&A>, at| {
         out.send_external_value(parts.external_at[sink], at, Some(key), value);
-    })
+    };
+    Out {
+        sink: None,
+        write: Box::new(write),
+    }
 }

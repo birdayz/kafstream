@@ -1,11 +1,10 @@
 # 17 Early results
 
-**Planned:** no code yet.
+**The first step is built.** The [second one](#second-step-early-through-key_by) is planned.
 
-Today a task collects its output and sends it with the checkpoint. So nobody can see a result before that. From
-then on it sends results **as soon as they exist**, while the transaction is still open, and the checkpoint
-confirms them. There is nothing to switch on. **The transaction is also the retraction:** if the task crashes,
-the broker writes an abort into the topic, and what came before it does not count.
+A task sends results **as soon as they exist**, while the transaction is still open, and the checkpoint confirms
+them. There is nothing to switch on. **The transaction is also the retraction:** if the task crashes, the broker
+writes an abort into the topic, and what came before it does not count.
 
 Each reader chooses with its isolation level, from the same topic:
 
@@ -32,24 +31,29 @@ This chapter is about the second kind only. A correction can be sent early and t
 
 ## Rules
 
-**O-41** (planned) `to(topic)` sends at once. The records are part of the same transaction as everything else.
-Only the time at which they are sent is another one.
+**O-41** (done) `to(topic)` sends at once. The records are part of the same transaction as everything else. Only
+the time at which they are sent is another one.
+Checked by `early.rs::a_stream_is_sent_at_once`.
 
-**O-42** (planned) **Nothing changes for the application.** There is no second producer and no new kind of
-commit. So C-1 to C-7 and their proofs hold as they are. In this first step, all tasks still read committed
-records only.
+**O-42** (done) **Nothing changes for the application.** There is no second producer and no new kind of commit.
+So C-1 to C-7 and their proofs hold as they are. All tasks still read committed records only.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**O-43** (planned) Records are sent after each slice (A-51), when its records are completely done. While a
-request to a broker is under way, the next ones collect, and there is a short pause between two requests of a
-task, of 20 ms or whatever the measurements say. So with little load a result leaves after some milliseconds,
-and with a lot of load the batches get bigger.
+**O-43** (done) Records are sent after each slice (A-51), when its records are completely done. All tasks of an
+instance together send 400 such requests per second at most, so with 8 tasks each one waits 20 ms after a
+request, and with 32 tasks 80 ms. After a quiet time the first result does not wait. While two requests of a
+task are under way, the next results collect.
+Checked by `early.rs::a_stream_is_sent_at_once`.
 
-**O-44** (planned) **How often a table sends** is either of these:
+*Why a limit for the instance:* what early results cost depends on the number of requests and hardly on the data
+([BENCHMARKS.md](../../BENCHMARKS.md#early-results)). Like this, few tasks are fast, and many are not expensive.
+
+**O-44** (done) **How often a table sends** is either of these:
 
 | | What is sent |
 |---|---|
 | `table.changes().to(topic)` | every change, at once |
-| `table.to(topic)` | the newest value of each key that has changed, once per second by the clock, and the rest with the checkpoint |
+| `table.to(topic)` | the newest value of each key that has changed, at once after a quiet time, then once per second by the clock, and the rest with the checkpoint |
 | `table.to(topic).every(duration)` | the same, but whenever the time of the task passes a multiple of the duration (A-31) |
 
 So it no longer depends on how often the state is saved. With checkpoints of one second, there are as many
@@ -60,32 +64,54 @@ not change what readers get. Who wants a value every 10 seconds says so with `ev
 time of the task for the default:* a task that has to catch up goes through hours within seconds, and would send
 a value for each second of them.
 
-**O-45** (planned) **Taking back.** An owner of a task that takes over ends the open transaction of the one
-before (C-6). The broker then writes an abort into each partition, before anything of the new owner. All records
-of that producer ID since its last marker do not count. A commit in the same place says that they do. The epoch
-in the marker can be another one than in the records, so only the producer ID counts.
+Checked by `early.rs::a_table_is_sent_once_per_second`,
+`sim.rs::a_table_that_forgets_what_it_has_not_sent_is_found`.
 
-**O-46** (planned) An ordinary client with `read_uncommitted` does not show these markers. Its user sees, only
-after a crash, an error or a move of a task:
+**O-45** (done) **Taking back.** An owner of a task that takes over ends the open transaction of the one before
+(C-6). The broker then writes an abort into each partition, before anything of the new owner. All records of
+that producer ID since its last marker do not count. A commit in the same place says that they do. The epoch in
+the marker can be another one than in the records, so only the producer ID counts. Proven by
+`Early.lean::markers_tell_everything`.
+Checked by `conformance.rs::aborts_take_back_early_records`, `sim.rs::output_is_correct_after_any_faults`.
 
-- the same result twice, or a total that goes from 3 to 5, back to 4, and to 5 again.
-- With several input topics, the numbers in between can be different ones the second time.
+**O-46** (done) **Repair.** An ordinary client with `read_uncommitted` does not show these markers. So for the
+topics of tables, the new owner looks at the end of its partition. For each key with a record that was taken
+back it writes the saved value again, before it processes anything. If the table does not have the key, it
+writes a deletion. So whoever has seen a total go from 10 to 15 and 22 gets the 10 back, and then 15 and 22 once
+more. After each commit, such a reader has exactly the committed value of each key.
 
-In the end, the last value of each key is right, because the same input is processed again, and an old owner
-cannot write any more. The exception is a new version of the application that does not write that key at all.
+- It costs one small request for each topic when a task starts. Only after a crash there is more to read, at
+  most what was sent since the last checkpoint.
+- Of streams, a reader can see records twice, or some that never come again. There is no value that could be
+  written again.
+- If several steps write to the same topic, nobody knows whose key it is, and it is not repaired.
 
-**O-47** (planned) **Where somebody else would have to wait, output waits for the checkpoint as today.** An open
-transaction holds up all `read_committed` readers of a partition, also for the records of others (B-9). Behind
-the operators only `key_by` changes a key. So if a topic has as many partitions as the task's input, each task
-writes to one partition that is its own, and nobody has to wait. These wait, because many tasks write to the
-same partitions:
+Proven by `Early.lean::last_value_is_right`. `Early.lean::without_repair_it_stays_wrong` shows why it is needed.
+Checked by `early.rs::after_a_crash_the_saved_value_comes_back`,
+`sim.rs::values_that_were_taken_back_and_stay_are_found`, `sim.rs::output_is_correct_after_any_faults`.
+
+*Why processing the input again is not enough:* the second try does not have to write the same keys. A session
+has other bounds, or a joined table has the key only for a moment. The value of the first try would stay in the
+topic for good. The simulation has found this. It was also possible before there were early results, if a task
+crashed right before its commit.
+
+**O-47** (done) **Where somebody else would have to wait, output waits for the checkpoint.** An open transaction
+holds up all `read_committed` readers of a partition, also for the records of others (B-9). Behind the operators
+only `key_by` changes a key. So if a topic has as many partitions as the task's input, each task writes to one
+partition that is its own, and nobody has to wait. Records without a key go there too. These wait, because many
+tasks write to the same partitions:
 
 - the topics of `key_by` and `group_by`, until the [second step](#second-step-early-through-key_by),
 - topics with another number of partitions than the input,
-- topics that several parts of the application write to, and dead letters,
-- records without a key.
+- topics that several parts of the application write to, and dead letters.
 
-The application finds this out itself, and says at the start which topics wait.
+The tables of sessions wait too: a session gets another key with each record, so there would be a lot to delete
+again. The results of `closed()` do not wait. The application finds all this out itself.
+Checked by `early.rs::output_waits_where_others_would_have_to`,
+`early.rs::records_without_a_key_stay_in_their_partition`, `sim.rs::output_is_correct_after_any_faults`.
+
+*Why the reader decides, and not we:* whoever reads committed records gets everything exactly once. Whoever does
+not has chosen that.
 
 **O-48** (planned) With `on_error: Retry` (A-20), a task that fails goes back to its checkpoint again and again,
 and sends the records before the error each time. Each try ends with an abort. The pause between two tries gets
@@ -104,9 +130,9 @@ Who needs each result once has to read with `read_committed`. That is so today: 
 open transactions from others, and we have always sent them shortly before the commit. The Java client does not
 do it by default, so our documentation has to say it where `to` is explained.
 
-*What it costs:* more and smaller requests to the brokers. This has to be measured before it becomes the
-default. While a checkpoint is being committed, the next transaction cannot begin, so results of that moment
-wait until it is done.
+*What it costs:* more and smaller requests to the brokers, if there is little load. With a lot of load the
+batches are full anyway. While a checkpoint is being committed, the next transaction cannot begin, so results of
+that moment wait until it is done.
 
 ## Does Kafka really do this?
 
@@ -120,22 +146,12 @@ Tried on 2026-12-27 with Redpanda 26.3.2 and Apache Kafka 4.4.0, one broker each
 | It writes to a partition that is not part of the transaction yet | `InvalidProducerEpoch` | `ProducerFenced` |
 | A `read_committed` reader sees any of it | no | no |
 
-This becomes a conformance test before anything is built (V-5).
+`conformance.rs::aborts_take_back_early_records` checks it with both (V-5).
 
 *It is what transactions were made for.*
 [KIP-98](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging)
 says that Kafka Streams "requires speculative execution, where output messages can be read by downstream
 processors even before they are committed", and that this motivates `read_uncommitted`.
-
-## Before it is built
-
-- **Proof** (V-1): a reader that looks at the markers has exactly the committed records and those of the open
-  transaction, whichever owners are still running. One that does not has the right last value of each key in the
-  end.
-- **Simulation:** both kinds of readers with random faults. A planted bug that ignores the aborts has to be
-  found.
-- **Measurement:** the time until a result can be read, and what the smaller batches cost the broker. The goal
-  without `key_by` is less than 100 ms at the median, whatever the interval.
 
 ## Second step: early through `key_by`
 

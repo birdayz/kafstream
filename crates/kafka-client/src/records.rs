@@ -71,6 +71,13 @@ impl Batch {
         })
     }
 
+    /// If this ends a transaction of its producer: whether it commits it.
+    pub fn marker(&self) -> Result<Option<bool>> {
+        self.is_control()
+            .then(|| self.is_commit_marker())
+            .transpose()
+    }
+
     /// For a control batch: true if it commits, false if it aborts.
     fn is_commit_marker(&self) -> Result<bool> {
         let mut buf = Vec::new();
@@ -143,9 +150,17 @@ pub fn batches(mut data: Bytes) -> Result<Vec<Batch>> {
     Ok(out)
 }
 
-/// Removes control batches and the batches of aborted transactions. `aborted` is the list of (producer
-/// ID, first offset) from the fetch response.
-pub fn committed(batches: Vec<Batch>, aborted: &[(i64, i64)]) -> Result<Vec<Batch>> {
+/// What has become of a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    Committed,
+    Aborted,
+    /// It is no data, but ends a transaction. Whether it commits it.
+    End(bool),
+}
+
+/// `aborted` is the list of (producer ID, first offset) from the fetch response.
+pub fn fates(batches: Vec<Batch>, aborted: &[(i64, i64)]) -> Result<Vec<(Batch, Fate)>> {
     let mut pending = aborted.to_vec();
     pending.sort_by_key(|(_, first)| std::cmp::Reverse(*first));
     let mut active = Vec::new();
@@ -157,15 +172,26 @@ pub fn committed(batches: Vec<Batch>, aborted: &[(i64, i64)]) -> Result<Vec<Batc
         {
             active.extend(pending.pop().map(|(id, _)| id));
         }
-        if b.is_control() {
-            if !b.is_commit_marker()? {
+        let fate = if let Some(commits) = b.marker()? {
+            if !commits {
                 active.retain(|id| *id != b.producer_id);
             }
-        } else if !(b.is_transactional() && active.contains(&b.producer_id)) {
-            out.push(b);
-        }
+            Fate::End(commits)
+        } else if b.is_transactional() && active.contains(&b.producer_id) {
+            Fate::Aborted
+        } else {
+            Fate::Committed
+        };
+        out.push((b, fate));
     }
     Ok(out)
+}
+
+/// Removes control batches and the batches of aborted transactions.
+pub fn committed(batches: Vec<Batch>, aborted: &[(i64, i64)]) -> Result<Vec<Batch>> {
+    let all = fates(batches, aborted)?.into_iter();
+    let committed = all.filter(|(_, fate)| *fate == Fate::Committed);
+    Ok(committed.map(|(b, _)| b).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

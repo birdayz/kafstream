@@ -173,6 +173,10 @@ For windows (`Windows.lean`):
 | `bounds_are_enough` | The first and the last time of a session tell which records belong to it |
 | `in_one_result` | Each record that came in time is in the result of one session (W-16) |
 | `Dedupe.lean`: `forgetting_changes_nothing`, `far_apart` | Which records pass does not depend on when IDs are forgotten, and two with the same ID are at least `keep` apart (A-34) |
+| `Early.lean`: `markers_tell_everything` | A reader that looks at the markers knows what is committed and what the newest owner has written since, whoever else still tries to write (O-45) |
+| `Early.lean`: `last_value_is_right` | A reader that does not has exactly the committed value of each key after every commit, because a new owner repairs what was taken back (O-46) |
+| `Early.lean`: `without_repair_it_stays_wrong` | Without the repair, a value that never counted can stay in the topic |
+| `Early.lean`: `without_fencing_it_stays_wrong` | Without a transaction, an old owner can write last |
 | `Groups.lean`: `group_is_its_members` | A group has the values that its keys have now, each once, and nothing is taken back that is not there (W-14) |
 | `Groups.lean`: `skipping_is_wrong` | If an error in a group is skipped, the group stays wrong |
 | `Later.lean`: `nothing_stays_outdated` | With `every(..)`, the newest value is written each time that it is due, and once at most (A-31) |

@@ -13,6 +13,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::Result;
 use crate::output::BATCH_BYTES;
+use crate::task::EARLY_REQUESTS;
 
 #[cfg(feature = "simulation")]
 type Observer = Arc<dyn Fn(&str, i32, i64, i64) + Send + Sync>;
@@ -41,6 +42,10 @@ pub struct World {
     /// See `Output`.
     pub(crate) batch_bytes: usize,
     pub(crate) sink_backlog_bytes: usize,
+    /// How often tables are written between two checkpoints.
+    pub table_interval: Duration,
+    /// How many requests with early results an instance sends per second at most.
+    pub early_requests: u32,
     /// How many windows are closed at once.
     pub(crate) round: usize,
 }
@@ -78,6 +83,10 @@ pub enum Bug {
     ForgetPairs,
     /// A task with several sources reads whatever comes first.
     AnySource,
+    /// After a crash, records that were taken back stay in the topics of tables.
+    ForgetRepair,
+    /// What a table has not sent early is not sent with the checkpoint either.
+    ForgetUnsent,
     /// The old value of a key stays in its group.
     KeepOld,
     /// A window is deleted before its last change was written to the topic of the table.
@@ -100,6 +109,8 @@ impl World {
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
             sink_backlog_bytes: 32 << 20,
+            table_interval: Duration::from_secs(1),
+            early_requests: EARLY_REQUESTS,
             round: 1000,
         }
     }
@@ -120,6 +131,8 @@ impl World {
             slow: Duration::ZERO,
             batch_bytes: BATCH_BYTES,
             sink_backlog_bytes: 32 << 20,
+            table_interval: Duration::from_secs(1),
+            early_requests: EARLY_REQUESTS,
             round: 1000,
         }
     }
@@ -163,6 +176,13 @@ impl World {
     #[cfg(feature = "simulation")]
     pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
         self.batch_bytes = bytes;
+        self
+    }
+
+    /// Writes tables more often than once per second.
+    #[cfg(feature = "simulation")]
+    pub fn with_table_interval(mut self, interval: Duration) -> Self {
+        self.table_interval = interval;
         self
     }
 

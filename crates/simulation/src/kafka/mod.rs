@@ -111,6 +111,22 @@ pub struct Seen {
     pub value: Option<Vec<u8>>,
 }
 
+/// What is in a partition.
+pub enum Raw {
+    /// The producer, and what it has written.
+    Record(i64, Seen),
+    /// The end of a transaction, and whether it was committed.
+    Marker(bool),
+}
+
+fn seen(r: kafka_client::records::Record<'_>) -> Seen {
+    Seen {
+        offset: r.offset,
+        key: r.key.map(<[u8]>::to_vec),
+        value: r.value.map(<[u8]>::to_vec),
+    }
+}
+
 impl Cluster {
     pub fn start(sim: Arc<Sim>) -> Arc<Self> {
         let state = State {
@@ -266,13 +282,37 @@ impl Cluster {
         self.touch();
     }
 
+    /// Everything in a partition, for those who do not wait for a commit.
+    pub fn raw(&self, topic: &str, partition: i32) -> Result<Vec<Raw>> {
+        let mut state = self.state();
+        let p = state
+            .partition(topic, partition)
+            .context("no such partition")?;
+        let mut data = BytesMut::new();
+        p.batches
+            .iter()
+            .for_each(|b| data.extend_from_slice(&b.data));
+        drop(state);
+        let (mut all, mut buf) = (Vec::new(), Vec::new());
+        for b in batches(data.freeze())? {
+            if let Some(commits) = b.marker()? {
+                all.push(Raw::Marker(commits));
+                continue;
+            }
+            for r in b.records(&mut buf)? {
+                all.push(Raw::Record(b.producer_id, seen(r?)));
+            }
+        }
+        Ok(all)
+    }
+
+    pub fn topics(&self) -> Vec<String> {
+        self.state().topics.keys().cloned().collect()
+    }
+
     /// Everything in a partition that is committed.
     pub fn read(&self, topic: &str, partition: i32) -> Result<Vec<Seen>> {
-        self.records(topic, partition, |r| Seen {
-            offset: r.offset,
-            key: r.key.map(<[u8]>::to_vec),
-            value: r.value.map(<[u8]>::to_vec),
-        })
+        self.records(topic, partition, seen)
     }
 
     pub(crate) fn records<T>(

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use kafka_protocol::messages::add_partitions_to_txn_request::AddPartitionsToTxnTopic;
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
@@ -217,6 +217,14 @@ impl Producer {
             }));
         }
         Ok(())
+    }
+
+    /// How many requests are still on their way. Does not wait.
+    pub fn in_flight(&mut self) -> Result<usize> {
+        while let Some(Some(done)) = self.inflight.next().now_or_never() {
+            done?;
+        }
+        Ok(self.inflight.len())
     }
 
     /// Waits until all sent batches are acknowledged.

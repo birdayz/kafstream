@@ -29,7 +29,9 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 15] = [
+pub const BUGS: [Bug; 17] = [
+    Bug::ForgetRepair,
+    Bug::ForgetUnsent,
     Bug::KeepOld,
     Bug::ForgetPairs,
     Bug::CloseLate,
@@ -191,6 +193,8 @@ struct Runner {
     slow: Duration,
     /// Output that is sent before the next checkpoint.
     batch_bytes: usize,
+    /// How often tables are written.
+    table_interval: Duration,
     /// How many windows are closed at once.
     round: usize,
     /// For new slots.
@@ -248,7 +252,8 @@ impl Runner {
             .with_bug(self.bug)
             .with_slow(self.slow)
             .with_batch_bytes(self.batch_bytes)
-            .with_round(self.round);
+            .with_round(self.round)
+            .with_table_interval(self.table_interval);
         let world = if self.shape.period.is_some() {
             let cluster = self.cluster.clone();
             world.with_checkpoint_observer(Arc::new(move |producer, partition, source, times| {
@@ -533,6 +538,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         }
     }
     let round = sim.dice().usize(1..6);
+    let table_interval = Duration::from_millis(sim.dice().u64(5..1000));
     let runner = Runner {
         sim: sim.clone(),
         cluster: cluster.clone(),
@@ -548,6 +554,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         slow,
         batch_bytes: sim.dice().usize(1..2000),
         round,
+        table_interval,
         slots: AtomicUsize::new(instances),
     };
 
@@ -707,6 +714,8 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     let failures = sim.failures();
     ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
+    let is_table = |topic: &str| shape.is_table(topic);
+    crate::early::check(&cluster, INPUTS[0], is_table).with_context(|| about.clone())?;
     if let Err(e) = runner.times.check(&cluster, &shape) {
         bail!("{e:#}; {about}");
     }

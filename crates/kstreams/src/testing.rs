@@ -16,7 +16,7 @@ use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 
 use crate::key::split_window;
-use crate::output::Output;
+use crate::output::{Output, When};
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
@@ -697,8 +697,8 @@ impl TestDriver {
                     let t = written.entry(sink.as_str()).or_insert(time);
                     *t = (*t).min(time);
                 }
-                let done = sub.processor.before_checkpoint(&mut sub.output);
-                done.unwrap_or_else(|e| panic!("{e:#}"));
+                sub.processor.send_tables(&mut sub.output, When::Early);
+                sub.processor.send_tables(&mut sub.output, When::Late);
                 for (i, data) in sub.output.take_outbox() {
                     let sink = &sub.processor.external_sinks()[i];
                     sub.delivered

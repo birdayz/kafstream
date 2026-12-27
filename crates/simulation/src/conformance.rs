@@ -50,6 +50,7 @@ impl Env {
 
 pub async fn all(env: Env) {
     transactions(&env).await;
+    aborts_take_back_early_records(&env).await;
     pending_offsets_are_not_visible(&env).await;
     ends_include_open_transactions(&env).await;
     old_producers_cannot_do_anything(&env).await;
@@ -105,6 +106,55 @@ async fn read(stream: &mut PartitionStream, count: usize) -> Vec<String> {
             }
         }
     }
+}
+
+/// What readers rely on that do not wait for a commit (O-45): they get records of an open transaction, and an abort takes them
+/// back before a new owner writes. An old one cannot write any more, also where it has not written before.
+async fn aborts_take_back_early_records(env: &Env) {
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("early").into();
+    let id = env.unique("producer");
+    c.create_topic(&topic, 2, 1, &[]).await.unwrap();
+    let own = env.client().await;
+    let mut early = subscribe(&own, &topic, false);
+    let mut old = producer(&c, &id, 60).await.unwrap();
+    send(&mut old, &topic, 0, &["a"]).await.unwrap();
+    old.flush().await.unwrap();
+    assert_eq!(all_of(&mut early, 1).await, ["a"]);
+
+    let mut new = producer(&c, &id, 60).await.unwrap();
+    assert_eq!(all_of(&mut early, 1).await, ["abort"]);
+    for partition in [0, 1] {
+        let sent = send(&mut old, &topic, partition, &["old"]).await;
+        assert!(sent.is_err() || old.flush().await.is_err());
+    }
+    send(&mut new, &topic, 0, &["b"]).await.unwrap();
+    new.commit(&env.unique("group"), &[]).await.unwrap();
+    let sent = send(&mut old, &topic, 0, &["old"]).await;
+    assert!(sent.is_err() || old.flush().await.is_err());
+    assert_eq!(all_of(&mut early, 2).await, ["b", "commit"]);
+    let mut committed = subscribe(&c, &topic, true);
+    assert_eq!(read(&mut committed, 1).await, ["b"]);
+}
+
+/// Like `read`, with the markers.
+async fn all_of(stream: &mut PartitionStream, count: usize) -> Vec<String> {
+    let (mut out, mut buf) = (Vec::new(), Vec::new());
+    while out.len() < count {
+        let f = tokio::time::timeout(Duration::from_secs(30), stream.recv()).await;
+        for b in f.expect("there is more").unwrap().with_markers().unwrap() {
+            match b.marker().unwrap() {
+                Some(commits) => out.push(if commits { "commit" } else { "abort" }.into()),
+                None => {
+                    for r in b.records(&mut buf).unwrap() {
+                        let value = r.unwrap().value.unwrap().to_vec();
+                        out.push(String::from_utf8(value).unwrap());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn transactions(env: &Env) {

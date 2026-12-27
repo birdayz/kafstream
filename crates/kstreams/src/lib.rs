@@ -97,6 +97,7 @@ mod processor;
 mod protocol;
 mod record;
 mod registry;
+mod repair;
 pub mod row;
 mod sink;
 mod split;

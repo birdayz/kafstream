@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod conformance;
+mod early;
 pub mod host;
 mod iceberg;
 mod joins;
@@ -15,5 +16,5 @@ mod ticks;
 mod windows;
 
 pub use host::Host;
-pub use kafka::Cluster;
+pub use kafka::{Cluster, Raw};
 pub use sim::Sim;

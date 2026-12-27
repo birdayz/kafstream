@@ -1,0 +1,233 @@
+//! Results can be read before the checkpoint that confirms them (O-41 to O-47 in `docs/spec`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kstreams::runtime::{World, partition_for};
+use kstreams::{App, Config, Topic, Topology};
+use simulation::host::Health;
+use simulation::network::Wire;
+use simulation::{Cluster, Host, Raw, Sim};
+use slatedb::object_store::memory::InMemory;
+
+const IN: Topic<String, u64> = Topic::new("in");
+const OUT: Topic<String, u64> = Topic::new("out");
+
+const CHECKPOINT: Duration = Duration::from_secs(10);
+
+/// Runs an application, and `test` meanwhile.
+fn run<F: Future<Output = ()>>(
+    build: impl Fn(&Topology),
+    prepare: impl Fn(&Cluster),
+    test: impl FnOnce(Arc<Cluster>) -> F,
+) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 2);
+        prepare(&cluster);
+        let t = Topology::new("app");
+        build(&t);
+        let wire = Wire {
+            sim: sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: cluster.clone(),
+        };
+        let config = Config {
+            checkpoint_interval: CHECKPOINT,
+            ..Config::new(Cluster::address(), "unused")
+        };
+        let app = App::new(t, config)
+            .world(World::simulated(Arc::new(wire), sim.clock(), 1))
+            .object_store(Arc::new(InMemory::new()));
+        app.run_until(test(cluster)).await.unwrap();
+    });
+    runtime.shutdown_background();
+}
+
+fn send(cluster: &Cluster, key: &str, value: u64) {
+    let p = partition_for(key.as_bytes(), 2) as i32;
+    let key = Some(key.as_bytes());
+    cluster.append("in", p, 0, key, Some(&value.to_be_bytes()));
+}
+
+/// All values in the topic, also those that are not committed.
+fn early(cluster: &Cluster) -> Vec<u64> {
+    let mut all = Vec::new();
+    for p in 0..cluster.partitions("out") {
+        for raw in cluster.raw("out", p).unwrap() {
+            if let Raw::Record(_, r) = raw {
+                all.push(u64::from_be_bytes(r.value.unwrap()[..].try_into().unwrap()));
+            }
+        }
+    }
+    all
+}
+
+fn committed(cluster: &Cluster) -> usize {
+    let parts = 0..cluster.partitions("out");
+    parts.map(|p| cluster.read("out", p).unwrap().len()).sum()
+}
+
+/// The tasks have started, and none of them has just taken a checkpoint.
+async fn started(cluster: &Cluster) {
+    send(cluster, "k", 0);
+    while committed(cluster) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+#[test]
+fn a_stream_is_sent_at_once() {
+    let build = |t: &Topology| t.stream(IN).map(|v| v * 2).to(OUT);
+    run(
+        build,
+        |_| {},
+        async |c| {
+            started(&c).await;
+            for i in 1..=5 {
+                send(&c, "k", i);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(early(&c).last(), Some(&(2 * i)));
+            }
+            assert_eq!(committed(&c), 1);
+            tokio::time::sleep(CHECKPOINT).await;
+            assert_eq!(committed(&c), 6);
+        },
+    );
+}
+
+/// The first change at once, and then the newest value once per second.
+#[test]
+fn a_table_is_sent_once_per_second() {
+    let build = |t: &Topology| drop(t.stream(IN).count("counts").to(OUT));
+    run(
+        build,
+        |_| {},
+        async |c| {
+            started(&c).await;
+            send(&c, "k", 0);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(early(&c), [1, 2]);
+            for _ in 0..30 {
+                send(&c, "k", 0);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let seen = early(&c);
+            assert_eq!(seen.last(), Some(&32));
+            assert!((5..=7).contains(&seen.len()), "{seen:?}");
+            tokio::time::sleep(CHECKPOINT).await;
+            // The checkpoint has nothing to add.
+            assert_eq!(early(&c), seen);
+            assert_eq!(committed(&c), seen.len());
+        },
+    );
+}
+
+/// Many tasks write to the same partitions. An open transaction would hold up all readers.
+#[test]
+fn output_waits_where_others_would_have_to() {
+    let build = |t: &Topology| t.stream(IN).to(OUT);
+    let other = |c: &Cluster| c.create_topic("out", 3);
+    run(build, other, async |c| {
+        started(&c).await;
+        send(&c, "k", 1);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(early(&c), [0]);
+        tokio::time::sleep(CHECKPOINT).await;
+        assert_eq!(early(&c), [0, 1]);
+    });
+}
+
+/// So nobody else writes to the partition of a task.
+#[test]
+fn records_without_a_key_stay_in_their_partition() {
+    let build = |t: &Topology| t.stream(IN).to(OUT);
+    run(
+        build,
+        |_| {},
+        async |c| {
+            started(&c).await;
+            for i in 0..10u64 {
+                c.append("in", 1, 0, None, Some(&i.to_be_bytes()));
+            }
+            tokio::time::sleep(CHECKPOINT * 2).await;
+            let without = |p| {
+                let all = c.read("out", p).unwrap().into_iter();
+                all.filter(|r| r.key.is_none()).count()
+            };
+            assert_eq!((without(0), without(1)), (0, 10));
+        },
+    );
+}
+
+/// 10 is confirmed, 15 and 22 are not. After the crash, a reader that knows nothing of transactions gets the 10 back.
+#[test]
+fn after_a_crash_the_saved_value_comes_back() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 1);
+        let store = Arc::new(InMemory::new());
+        let start = |name: &str| {
+            let t = Topology::new("app");
+            t.stream(IN)
+                .aggregate("totals", |sum: &mut u64, v| *sum += v)
+                .to(OUT);
+            let host = Arc::new(Host::new(name.into()));
+            let wire = Wire {
+                sim: sim.clone(),
+                host: host.clone(),
+                cluster: cluster.clone(),
+            };
+            let config = Config {
+                checkpoint_interval: CHECKPOINT,
+                session_timeout: Duration::from_secs(6),
+                ..Config::new(Cluster::address(), "unused")
+            };
+            let app = App::new(t, config)
+                .world(World::simulated(Arc::new(wire), sim.clock(), 1))
+                .object_store(store.clone());
+            (host, tokio::spawn(app.run_until(std::future::pending())))
+        };
+        let (host, first) = start("first");
+        cluster.append("in", 0, 0, Some(b"ann"), Some(&10u64.to_be_bytes()));
+        while committed(&cluster) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for v in [5u64, 7] {
+            cluster.append("in", 0, 0, Some(b"ann"), Some(&v.to_be_bytes()));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        assert_eq!(early(&cluster), [10, 15, 22]);
+        host.set(Health::Killed);
+        first.abort();
+        let (_host, second) = start("second");
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        // First the saved value, and then both records are processed again.
+        let all = early(&cluster);
+        assert_eq!(all[..4], [10, 15, 22, 10]);
+        assert_eq!(all.last(), Some(&22));
+        let sure = cluster.read("out", 0).unwrap();
+        let sure: Vec<_> = sure.iter().map(|r| r.value.as_ref().unwrap()[7]).collect();
+        assert_eq!((sure[0], sure.last()), (10, Some(&22)));
+        assert!(!sure.contains(&34), "{sure:?}");
+        second.abort();
+    });
+    runtime.shutdown_background();
+}

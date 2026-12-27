@@ -19,7 +19,8 @@ use tokio::time::Instant;
 
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
-use crate::output::{Output, partition_for};
+use crate::output::{Output, When, partition_for};
+use crate::repair;
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
 use crate::tick::Ticked;
@@ -67,6 +68,7 @@ struct Source {
 }
 
 struct Task {
+    early: Early,
     cx: Arc<Shared>,
     id: TaskId,
     db: TaskDb,
@@ -152,7 +154,9 @@ type Claimed = (Producer, BTreeMap<(String, i32), CommittedOffset>);
 async fn claim(cx: &Shared, sub: &SubTopology, id: &TaskId) -> Result<Claimed> {
     let app = &cx.app_id;
     let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
+    // It is open from the first result after a checkpoint until the next one.
     let timeout = cx.config.transaction_timeout;
+    let timeout = timeout.max(cx.config.checkpoint_interval * 3);
     let codec = KafkaCompression::Lz4;
     let producer = Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
     let parts: Vec<_> = (sub.sources.iter())
@@ -207,6 +211,17 @@ async fn run_with(
     }
     let mut processor = (sub.processor)(id.partition);
     processor.set_round(cx.world.round, cx.world.bug);
+    // Each task has a partition of its own in these topics (O-47).
+    let partitions = cx.partitions[&sub.sources[0]];
+    let early: Vec<_> = (sub.sinks.iter().zip(&sub.own_sinks))
+        .zip(&sub.early_sinks)
+        .map(|((topic, own), early)| *own && *early && cx.partitions[topic] == partitions)
+        .collect();
+    // Otherwise the checkpoint is soon enough.
+    let often = early.contains(&true) && cx.config.checkpoint_interval > cx.world.table_interval;
+    if often {
+        processor.track_tables();
+    }
     let store_ids = stores.ids;
     let mut complete = true;
     let infos = store_ids.iter().zip(&sub.stores);
@@ -269,8 +284,13 @@ async fn run_with(
         committed_time: saved_time.time,
         sent_time: saved_time.sent,
         last_commit: Instant::now(),
+        early: Early {
+            next: Instant::now(),
+            tables: often.then(Instant::now),
+        },
         output: Output::new(sinks)
             .with_tails(&sub.tails)
+            .with_early(id.partition, early.into_iter())
             .with_batch_bytes(cx.world.batch_bytes)
             .with_outbox(external_count),
         writer,
@@ -301,6 +321,9 @@ async fn run_with(
         cx,
         id,
     };
+    let shared = task.cx.clone();
+    let _running = Running::new(&shared);
+    task.repair(&sub.own_sinks).await?;
     let result = match task.run(&mut stop).await {
         Ok(()) => task.finish().await,
         Err(e) => Err(e),
@@ -312,6 +335,35 @@ async fn run_with(
         writer.stop().await;
     }
     result
+}
+
+/// When a task may send results again before the next checkpoint.
+struct Early {
+    next: Instant,
+    /// The newest values of tables, if that is more often than the checkpoints.
+    tables: Option<Instant>,
+}
+
+/// What early results cost depends on the number of requests and hardly on the data. So all tasks of an instance together
+/// send so many per second at most (O-43).
+pub(crate) const EARLY_REQUESTS: u32 = 400;
+/// A slow broker gets bigger batches, and not more requests at the same time.
+const EARLY_IN_FLIGHT: usize = 2;
+
+/// Counts the tasks that are running.
+struct Running<'a>(&'a Shared);
+
+impl<'a> Running<'a> {
+    fn new(cx: &'a Shared) -> Self {
+        cx.running.fetch_add(1, Relaxed);
+        Running(cx)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Task {
@@ -370,15 +422,78 @@ impl Task {
                     Some((source, fetched)) => self.process(source, fetched).await?,
                     None => self.process_merged().await?,
                 },
+                // What was too early before.
+                () = tokio::time::sleep_until(self.early.next), if self.producer.is_some() && self.output.has_early() => {}
+                () = tokio::time::sleep_until(self.early.tables.unwrap_or(self.early.next)),
+                    if self.early.tables.is_some()
+                        && self.producer.is_some()
+                        && self.processor.has_unsent_tables(&self.output) => {}
                 // There are no records right now.
                 () = tokio::task::yield_now(), if room && !self.unfinished.is_empty() => {
                     self.finish_ticks().await?;
                 }
             }
-            if let Some(producer) = &mut self.producer {
-                self.output.take_full().send(producer).await?;
-            }
+            self.send_early().await?;
         }
+    }
+
+    /// Writes the saved value of each key again whose last record was taken back (O-46).
+    async fn repair(&mut self, own: &[bool]) -> Result<()> {
+        if self.cx.world.has(Bug::ForgetRepair) {
+            return Ok(());
+        }
+        let partitions = self.cx.partitions[&self.sources[0].topic];
+        for sink in self.processor.repairs() {
+            let topic = self.output.topic(sink).clone();
+            if !own[sink] || self.cx.partitions[&*topic] != partitions {
+                continue;
+            }
+            let (client, fetcher) = (&self.cx.client, &self.cx.fetcher);
+            let keys = repair::taken_back(client, fetcher, &topic, self.id.partition).await?;
+            if keys.is_empty() {
+                continue;
+            }
+            tracing::info!("{}: repairs {} keys of {topic}", self.id, keys.len());
+            for s in self.processor.stores() {
+                s.set_complete(self.complete);
+            }
+            for key in &keys {
+                while !self.processor.try_repair(sink, key, &mut self.output)? {
+                    load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                }
+            }
+            self.progressed = true;
+        }
+        Ok(())
+    }
+
+    /// Sends results before the checkpoint that confirms them (O-41).
+    async fn send_early(&mut self) -> Result<()> {
+        let Some(producer) = &mut self.producer else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if self.early.tables.is_some_and(|at| at <= now)
+            && self.processor.has_unsent_tables(&self.output)
+        {
+            self.processor.send_tables(&mut self.output, When::Early);
+            self.early.tables = Some(now + self.cx.world.table_interval);
+        }
+        let mut early = false;
+        if self.early.next <= now && self.output.has_early() {
+            // If the broker is slow, the batches get bigger.
+            early = producer.in_flight()? < EARLY_IN_FLIGHT;
+            let tasks = self.cx.running.load(Relaxed).max(1);
+            self.early.next = now + Duration::from_secs(1) * tasks / self.cx.world.early_requests;
+        }
+        let batches = match early {
+            true => self.output.take_early(),
+            false => self.output.take_full(),
+        };
+        if !batches.is_empty() {
+            batches.send(producer).await?;
+        }
+        Ok(())
     }
 
     /// Commits what has been processed.
@@ -918,7 +1033,10 @@ impl Task {
     /// `last` also brings the actual keys of the database up to date.
     fn start_checkpoint(&mut self, last: bool) -> Result<()> {
         let started = Instant::now();
-        self.processor.before_checkpoint(&mut self.output)?;
+        if !self.cx.world.has(Bug::ForgetUnsent) {
+            self.processor.send_tables(&mut self.output, When::Early);
+        }
+        self.processor.send_tables(&mut self.output, When::Late);
         self.epoch += 1;
         let epoch = self.epoch;
         let mut changes = Changes::default();

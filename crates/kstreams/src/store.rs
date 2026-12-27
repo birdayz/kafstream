@@ -10,6 +10,7 @@ use bytes::{Bytes, BytesMut};
 use hashbrown::HashTable;
 use smallvec::SmallVec;
 
+use crate::output::When;
 use crate::state::Changes;
 use crate::{Result, Value};
 
@@ -31,6 +32,8 @@ struct Entry<V> {
     epoch: u64,
     /// Changed since the last checkpoint, and listed in `dirty`.
     dirty: bool,
+    /// Changed since the table was last written, and listed in `unsent` if somebody wants to know. Implies `dirty`.
+    unsent: bool,
     /// Changed since the changes were last applied, and listed in `unapplied`.
     unapplied: bool,
     /// Used since the eviction last came by.
@@ -49,6 +52,9 @@ pub struct Cache<V> {
     free: Vec<u32>,
     wanted: Vec<u32>,
     dirty: Vec<u32>,
+    unsent: Vec<u32>,
+    /// The table is also written between two checkpoints.
+    track: bool,
     unapplied: Vec<u32>,
     /// Entries to keep in memory.
     capacity: usize,
@@ -93,6 +99,7 @@ enum Step {
     Changed {
         entry: u32,
         was_dirty: bool,
+        was_unsent: bool,
         old: Option<Range<usize>>,
     },
 }
@@ -112,6 +119,8 @@ impl<V: Value> Cache<V> {
             free: Vec::new(),
             wanted: Vec::new(),
             dirty: Vec::new(),
+            unsent: Vec::new(),
+            track: false,
             unapplied: Vec::new(),
             capacity: usize::MAX,
             hand: 0,
@@ -137,6 +146,7 @@ impl<V: Value> Cache<V> {
             value: None,
             epoch: 0,
             dirty: false,
+            unsent: false,
             unapplied: false,
             used: true,
             free: false,
@@ -286,10 +296,22 @@ impl<V: Value> Cache<V> {
     }
 
     /// Changes everything that has changed since the last checkpoint once more.
-    pub(crate) fn changed_mut(&mut self, mut f: impl FnMut(&[u8], &mut Option<V>)) {
-        for i in &self.dirty {
+    pub(crate) fn changed_mut(&mut self, when: When, mut f: impl FnMut(&[u8], &mut Option<V>)) {
+        let list = match when {
+            When::Early if self.track => &self.unsent,
+            When::Early | When::Late => &self.dirty,
+        };
+        for i in list {
             let e = &mut self.entries[*i as usize];
             f(&e.key, &mut e.value);
+        }
+    }
+
+    fn list(&self, when: When) -> &[u32] {
+        match when {
+            When::Early if self.track => &self.unsent,
+            // Nothing was written since the last checkpoint.
+            When::Early | When::Late => &self.dirty,
         }
     }
 
@@ -319,6 +341,7 @@ impl<V: Value> Cache<V> {
         self.undo.steps.push(Step::Changed {
             entry: slot.0,
             was_dirty: e.dirty,
+            was_unsent: e.unsent,
             old,
         });
     }
@@ -370,15 +393,21 @@ impl<V: Value> Cache<V> {
 
     fn mark(&mut self, slot: Slot) {
         let e = &mut self.entries[slot.0 as usize];
-        if !e.dirty {
-            e.dirty = true;
-            self.dirty.push(slot.0);
+        if !e.unsent {
+            e.unsent = true;
+            if self.track {
+                self.unsent.push(slot.0);
+            }
+            if !e.dirty {
+                e.dirty = true;
+                self.dirty.push(slot.0);
+            }
         }
     }
 
-    /// Everything that changed since the last checkpoint.
-    pub fn changed(&self) -> impl Iterator<Item = (&[u8], Option<&V>)> {
-        self.dirty.iter().map(|i| {
+    /// Everything that changed since the last checkpoint, or since the table was last written.
+    pub(crate) fn changed(&self, when: When) -> impl Iterator<Item = (&[u8], Option<&V>)> {
+        self.list(when).iter().map(|i| {
             let e = &self.entries[*i as usize];
             (&*e.key, e.value.as_ref())
         })
@@ -397,6 +426,13 @@ pub trait StateStore: Any + Send {
     fn tick_slot(&mut self, key: &[u8]) -> Slot;
     #[doc(hidden)]
     fn dirty(&self) -> bool;
+    /// From here on, remember what has changed since `sent`.
+    #[doc(hidden)]
+    fn track(&mut self);
+    #[doc(hidden)]
+    fn unsent(&self) -> bool;
+    #[doc(hidden)]
+    fn sent(&mut self);
     fn set_capacity(&mut self, entries: usize);
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
@@ -478,13 +514,27 @@ impl<V: Value> StateStore for Cache<V> {
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes) {
         for i in self.dirty.drain(..) {
             let e = &mut self.entries[i as usize];
-            e.dirty = false;
+            (e.dirty, e.unsent) = (false, false);
             e.epoch = epoch;
             if !e.unapplied {
                 e.unapplied = true;
                 self.unapplied.push(i);
             }
             changes.push(store, &e.key, e.value.as_ref());
+        }
+    }
+
+    fn track(&mut self) {
+        self.track = true;
+    }
+
+    fn unsent(&self) -> bool {
+        !self.unsent.is_empty()
+    }
+
+    fn sent(&mut self) {
+        for i in self.unsent.drain(..) {
+            self.entries[i as usize].unsent = false;
         }
     }
 
@@ -545,10 +595,18 @@ impl<V: Value> StateStore for Cache<V> {
                 Step::Changed {
                     entry,
                     was_dirty,
+                    was_unsent,
                     old,
                 } => {
                     let e = &mut self.entries[entry as usize];
                     e.value = old.map(|at| V::read(&self.undo.buf[at])).transpose()?;
+                    if e.unsent && !was_unsent {
+                        e.unsent = false;
+                        if self.track {
+                            let last = self.unsent.pop();
+                            debug_assert_eq!(last, Some(entry));
+                        }
+                    }
                     if e.dirty && !was_dirty {
                         e.dirty = false;
                         let last = self.dirty.pop();
@@ -737,7 +795,10 @@ mod tests {
         assert_eq!((s.get(a), s.get(b)), (Some(&7), None));
         *s.get_mut(a) = Some(8);
         *s.get_mut(a) = Some(9);
-        assert_eq!(s.changed().collect::<Vec<_>>(), [(&b"a"[..], Some(&9))]);
+        assert_eq!(
+            s.changed(When::Late).collect::<Vec<_>>(),
+            [(&b"a"[..], Some(&9))]
+        );
         assert_eq!((changed(&mut s, 1), changed(&mut s, 2)), (1, 0));
         *s.get_mut(a) = Some(10);
         *s.get_mut(b) = Some(1);

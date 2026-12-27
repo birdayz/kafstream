@@ -9,6 +9,7 @@ import KStreams.Merge
 import KStreams.Later
 import KStreams.Dedupe
 import KStreams.Groups
+import KStreams.Early
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted
@@ -242,5 +243,13 @@ namespace KStreams
 #guard_msgs in #print axioms Groups.group_is_its_members
 /-- info: 'KStreams.Groups.skipping_is_wrong' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Groups.skipping_is_wrong
+/-- info: 'KStreams.Early.markers_tell_everything' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Early.markers_tell_everything
+/-- info: 'KStreams.Early.without_fencing_it_stays_wrong' does not depend on any axioms -/
+#guard_msgs in #print axioms Early.without_fencing_it_stays_wrong
+/-- info: 'KStreams.Early.last_value_is_right' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Early.last_value_is_right
+/-- info: 'KStreams.Early.without_repair_it_stays_wrong' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Early.without_repair_it_stays_wrong
 
 end KStreams

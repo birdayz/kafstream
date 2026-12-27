@@ -220,7 +220,8 @@ impl Joins {
             for (key, value) in read::<String, Both>(cluster, topic.name(), p)? {
                 match value {
                     Some(value) => drop(table.insert(key, value)),
-                    None => ensure!(table.remove(&key).is_some(), "{key} was not there"),
+                    // Perhaps it was in a transaction that was aborted, and is deleted for those who have seen that.
+                    None => drop(table.remove(&key)),
                 }
             }
             ensure!(table == want, "{topic:?} is {table:?}, not {want:?}");

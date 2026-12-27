@@ -68,7 +68,7 @@ proof.
 | Parking a key | B-1, B-2, B-4 | The records of a key stay in order; no key waits for another | done |
 | Sinks with a number | O-16, O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | done |
 | Sinks that only take items | O-24 | Every item arrives, and its ID and version are the same each time; a system that uses one of them has the right rows | done |
-| Early results | O-41 to O-46 | With the markers, a reader has exactly what is committed and what is still open; without them, the last value of each key is right in the end | missing |
+| Early results | O-41 to O-46 | With the markers, a reader has exactly what is committed and what is still open; without them, the last value of each key of a table is right after every commit | done |
 | Early through `key_by` | O-49 to O-52 | No checkpoint has input that is aborted later; nobody goes back further than to its own last checkpoint; no dead ends | missing |
 | Output of predecessors | O-39 | An owner sends for each checkpoint what was committed with it, also if it was away while others took over | done |
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | shelved |
