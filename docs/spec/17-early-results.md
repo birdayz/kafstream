@@ -27,7 +27,7 @@ costs about $100 instead of $470 a month for 32 tasks ([BENCHMARKS.md](../../BEN
 part of the same transaction as everything else. Only the time at which they are sent is another one.
 
 **O-42** (planned) **Nothing changes for the application.** There is no second producer and no new kind of
-commit. So C-1 to C-7 and their proofs hold as they are, and all steps of our applications still read committed
+commit. So C-1 to C-7 and their proofs hold as they are. In this first step, all tasks still read committed
 records only.
 
 **O-43** (planned) Early records are sent after each slice (A-51), when its records are completely done. While a
@@ -97,25 +97,44 @@ processors even before they are committed", and that this motivates `read_uncomm
 - **Measurement:** the time until a result can be read, and what the smaller batches cost the broker. The goal
   without `key_by` is less than 100 ms at the median, whatever the interval.
 
-## With `key_by`
+## Second step: early through `key_by`
 
-The first step still waits for its checkpoint, because the next one only reads what is committed. Only the last
-step is early. So with one `key_by` and 10 seconds, results take about 5 seconds instead of 10. If they have to
-be fast, keep the interval short.
+With the rules above, only the last step is early. The first one still waits for its checkpoint, because the
+next one only reads what is committed. So with one `key_by` and 10 seconds, results take about 5 seconds instead
+of 10. This part takes that away, and comes after the first one is built.
 
-**O-49** (shelved) **Early through all steps.** The next step could read what is not committed too. It would
-process it at once, wait with its own checkpoint until all of that input is committed, and go back to its last
-checkpoint if some of it is aborted. Results would be early after any number of steps, and still exactly-once
-for others.
+**O-49** (planned) **All steps before an early topic are early too.** A task reads records of a `key_by` that
+are not committed yet, processes them at once, and sends its own early results. So a result needs milliseconds
+through any number of steps.
 
-*Why not now:*
+**O-50** (planned) **A checkpoint only has input that is committed.** A task closes a checkpoint, goes on with
+the next one, and commits the first as soon as all input in it is committed. If some of it is aborted, the task
+goes back to its last checkpoint. So:
 
-- It ties tasks together that are independent today. With `key_by`, each task writes to all tasks of the next
-  step. So a crash of one takes back the work of all of them, and that of the steps behind.
-- Going back would have to be cheap. Today a task opens its database again, which takes from 0.2 s to some
-  seconds.
-- What is committed would not come much sooner. Before a task can commit, all tasks that wrote its input have
-  to. That is the same wait as today (B-9).
+- Readers of committed results still get everything exactly once.
+- No checkpoint is ever undone. However many steps there are, each task loses at most what it did since its own
+  last one.
+
+**O-51** (planned) **Early only while it is calm.** After an abort, the tasks behind it read only what is
+committed, as today, until there was none for a minute. Otherwise a single record that fails again and again
+(A-20) would throw back all tasks of the next step each time. Today only its own partition waits.
+
+**O-52** (planned) Going back happens in memory: the changes since the last checkpoint are forgotten, and the
+task reads its input again from there. The database stays open. Opening it again takes from 0.2 s to some
+seconds.
+
+*Does it tie tasks together?* Behind a `key_by`, they are already: each task writes to all tasks of the next
+step, and if one of them dies, its open transaction holds up all of them until somebody takes over (B-9). With
+this, they also have to do the work since their last checkpoint again. That is the price, and it is limited by
+the interval.
+
+*What it does not change:* committed results do not come much sooner. Before a task can commit, all tasks that
+wrote its input have to, which is the same wait as today. What would help there is that all tasks take their
+checkpoints at the same time, with or without this.
+
+**Before it is built:** a proof that a checkpoint never has input that is aborted later, that nobody goes back
+further than to its own last checkpoint, and that there are no dead ends if several steps go back at once. In
+the simulation, aborts at every moment and in every step.
 
 ## Why not something else
 
@@ -132,9 +151,11 @@ checkpoint. And the one who crashed cannot send it anyway.
 
 ## Open questions
 
-1. **Do we need a reader that shows the markers?** Ordinary Kafka clients hide them. A small one in this
+1. **Who decides about the second step?** Either every `early()` includes the steps before it, or it is a
+   setting of the application for those who accept that tasks do work again after an error of another one.
+2. **Do we need a reader that shows the markers?** Ordinary Kafka clients hide them. A small one in this
    repository could give `Early(record)`, `Confirmed` and `TakenBack`. Without it, only the simple use is
    possible, and that covers dashboards.
-2. **Postgres:** a table with one row per key could be written early as well. It has no transaction that stays
+3. **Postgres:** a table with one row per key could be written early as well. It has no transaction that stays
    open for so long, but it could refuse older versions. That needs a general way for a sink to say that it
    replaces values.
