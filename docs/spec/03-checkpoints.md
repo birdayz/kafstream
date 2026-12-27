@@ -45,6 +45,21 @@ Checked by `protocol.rs::exactly_once_in_every_interleaving`, `state.rs::a_new_o
 owner, and the group membership does not have to be exact.
 Checked by `Task.lean::way_forward`.
 
+**C-13** (done) **A new owner works only if the database is still its own.** After it has read the offsets, it
+writes something to the database and waits until that is durable. Only then does it process anything. If the
+write works, nobody else has opened the database in between, so what it has found there is what was committed.
+Proven by `Outbox.lean::sends_what_is_committed`.
+Checked by `protocol.rs::exactly_once_in_every_interleaving`, `state.rs::an_owner_that_was_away_does_not_start`.
+
+*Why C-6 is not enough:* an owner A opens the database and then takes long to reach Kafka. Meanwhile B takes
+over, commits checkpoint 3 and is locked out by A at Kafka. A reads "checkpoint 3", but under that number it
+only knows an attempt that has failed. It cannot commit, so the committed output is right. But until its first
+checkpoint fails it would work with wrong state: call services, send early results ([17](17-early-results.md)),
+or let a function panic. The simulation has found this. `Outbox.lean::unchecked_sends_what_has_failed` is the
+same as a proof.
+
+*What C-13 costs:* one write when a task starts.
+
 *Why this order:* with the database last, an owner that hangs in between can wake up, lock out its successor and
 drop committed state. `Task.lean::other_order_loses_state` is the proof,
 `protocol.rs::taking_the_producer_first_loses_state` shows it with the real database.

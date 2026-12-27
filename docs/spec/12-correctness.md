@@ -70,7 +70,7 @@ proof.
 | Sinks that only take items | O-24 | Every item arrives, and its ID and version are the same each time; a system that uses one of them has the right rows | done |
 | Early results | O-41 to O-46 | With the markers, a reader has exactly what is committed and what is still open; without them, the last value of each key of a table is right after every commit | done |
 | Early through `key_by` | O-49 to O-52 | No checkpoint has input that is aborted later; nobody goes back further than to its own last checkpoint; no dead ends | missing |
-| Output of predecessors | O-39 | An owner sends for each checkpoint what was committed with it, also if it was away while others took over | done |
+| Owners that were away | C-13, O-39 | An owner that works has for each checkpoint what was committed with it, also if it was away while others took over | done |
 | One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | shelved |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |

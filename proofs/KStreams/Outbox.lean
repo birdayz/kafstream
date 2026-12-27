@@ -1,8 +1,9 @@
 /-!
-Which output an owner may send to another system (O-39 in `docs/spec`).
+What an owner may use of the database (C-13 and O-39 in `docs/spec`).
 
-Each checkpoint has output for other systems. It is saved in the database of the task before Kafka commits the
-checkpoint. Whoever has the task next sends what is still waiting, from the database as it was when it was opened.
+Each checkpoint has state changes, and output for other systems. Both are saved in the database of the task before
+Kafka commits the checkpoint. Whoever has the task next applies the changes and sends what is still waiting, from the
+database as it was when it was opened. Here both are one value for each checkpoint.
 
 An owner can open the database, and then take long until it reaches Kafka. Meanwhile, others can take over and commit.
 Then Kafka tells it a number that does not belong to what it has seen in the database.

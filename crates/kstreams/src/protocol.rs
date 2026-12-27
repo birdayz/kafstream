@@ -161,10 +161,8 @@ impl World {
                     }
                 }
                 (owner.position, owner.epoch) = (offset, epoch);
-                // Whoever can still write to the database has the right state. The others may not, because
-                // they do not see what the last one has written, but they cannot commit anything.
-                if self.database_first && owner.writer == self.writer {
-                    let offset = self.kafka.offset;
+                // Also one that is locked out by now: it still calls services and sends early results (C-13).
+                if self.database_first {
                     let want = expected(offset);
                     if owner.state != want {
                         let got = &owner.state;

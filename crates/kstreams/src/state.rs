@@ -225,7 +225,8 @@ impl TaskDb {
         })
     }
 
-    /// Brings the database to the checkpoint that Kafka has committed, 0 for none.
+    /// Brings the database to the checkpoint that Kafka has committed, 0 for none. Fails if somebody else has
+    /// opened it since: then `committed` is not about what is in here (C-13).
     pub async fn recover(&self, committed: u64) -> Result<Recovered> {
         let applied = number(self.db.get(APPLIED).await?)?;
         let mut result = Recovered {
@@ -250,22 +251,19 @@ impl TaskDb {
             );
         }
         result.dropped = uncommitted.len() as u64;
-        if result.applied + result.dropped > 0 {
-            batch.put(APPLIED, committed.to_be_bytes());
-            batch.put(COMMITTED, committed.to_be_bytes());
-            for key in records
-                .values()
-                .chain(uncommitted.values())
-                .flat_map(|r| &r.keys)
-            {
-                batch.delete(key);
-            }
-            self.db.write(batch).await?;
+        batch.put(APPLIED, committed.to_be_bytes());
+        batch.put(COMMITTED, committed.to_be_bytes());
+        for key in (records.values().chain(uncommitted.values())).flat_map(|r| &r.keys) {
+            batch.delete(key);
         }
+        // Also if there is nothing to change: only this write shows that the database is still our own.
+        self.db.write(batch).await?;
+        self.db.flush().await?;
         Ok(result)
     }
 
-    /// Keeps the outbox records of committed checkpoints, independent of applying ordinary state.
+    /// Keeps the outbox records of committed checkpoints, independent of applying ordinary state. After
+    /// `recover`, which makes sure that they are what was committed (O-39).
     pub(crate) async fn recover_output(
         &self,
         committed: u64,
@@ -306,13 +304,6 @@ impl TaskDb {
         }
         if !drop.is_empty() {
             self.db.write(drop).await?;
-        }
-        // Others may have had the database since it was opened, and then `committed` is not about what is in here. If
-        // this write works, there was nobody (O-39).
-        if !by_sink.is_empty() {
-            self.publish(committed)
-                .await
-                .context("another owner may have the output of the last checkpoint")?;
         }
         Ok(by_sink)
     }
@@ -844,7 +835,7 @@ mod tests {
 
     /// Like `Outbox.lean::unchecked_sends_what_has_failed`.
     #[tokio::test]
-    async fn an_owner_that_was_away_does_not_send_what_has_failed() {
+    async fn an_owner_that_was_away_does_not_start() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let empty = FrozenChanges::default();
         let output = |b: u8| [(Arc::from("destination"), Bytes::from(vec![b]))];
@@ -863,11 +854,7 @@ mod tests {
             .await
             .unwrap();
         // Now Kafka says that checkpoint 1 is committed. The second one has only seen the first attempt.
-        let found = async {
-            second.recover(1).await?;
-            second.recover_output(1).await
-        };
-        assert!(found.await.is_err());
+        assert!(second.recover(1).await.is_err());
         let fourth = open(&store).await;
         fourth.recover(1).await.unwrap();
         let found = fourth.recover_output(1).await.unwrap();

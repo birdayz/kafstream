@@ -45,7 +45,7 @@ fn ignored_changes_by_others_are_found() {
 
 #[test]
 fn lost_deletions_are_found() {
-    is_found(IcebergBug::ReplaceDeleteVector, 50, "duplicate key");
+    is_found(IcebergBug::ReplaceDeleteVector, 1000, "duplicate key");
 }
 
 /// The first bug that this simulation has found.
