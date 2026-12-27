@@ -8,6 +8,7 @@ use anyhow::bail;
 use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
+use crate::every::Later;
 use crate::gate::Gate;
 use crate::graph::{
     self, Consumer, Flush, Graph, Outputs, Parts, Policy, Root, SourcePart, StoreKind, StorePart,
@@ -363,6 +364,15 @@ impl Topology {
     /// The sinks of a table. They can be added until the topology is complete.
     pub(crate) fn outputs<O: 'static>(&self) -> Arc<Outputs<O>> {
         let outputs = Arc::new(Outputs::new());
+        let later = outputs.clone();
+        let complete = &mut self.build.borrow_mut().complete;
+        complete.push(Box::new(move || later.complete()));
+        outputs
+    }
+
+    /// The same for those that are written later.
+    pub(crate) fn later<O: 'static>(&self) -> Arc<Later<O>> {
+        let outputs = Arc::new(Later::new());
         let later = outputs.clone();
         let complete = &mut self.build.borrow_mut().complete;
         complete.push(Box::new(move || later.complete()));

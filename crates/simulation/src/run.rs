@@ -649,7 +649,13 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             .collect();
         Ok(all?.concat())
     };
-    shape.check(&input, read).with_context(|| about.clone())?;
+    while let Err(e) = shape.check(&input, read) {
+        // Only tables can still get something.
+        if calm.elapsed() > PATIENCE {
+            return Err(e.context(about));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     loop {
         if let Some(lake) = &runner.lake {
             lake.check().await?;

@@ -259,6 +259,13 @@ impl Cx<'_> {
         })
     }
 
+    /// The same for any key, as far as it is in memory.
+    pub fn find<S: Value>(&self, store: usize, key: &[u8]) -> Option<&S> {
+        let s = &self.stores[self.parts.store_at[store]];
+        let store: Option<&Cache<S>> = (&*s.store as &dyn Any).downcast_ref();
+        store.expect("the topology knows the type").find(key)
+    }
+
     /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that
     /// key. If it is not in memory, this is an error like for a `Map`, and everything is done again.
     pub fn with_key<T>(
@@ -297,6 +304,21 @@ impl Cx<'_> {
     /// Writes a value of a table before the next checkpoint does.
     pub fn send_output<O>(&mut self, to: &Outputs<O>, key: &[u8], value: Option<&O>, at: i64) {
         to.send(self.parts, self.output, key, value, at);
+    }
+
+    /// Writes to one of the sinks of a table. `find` gives it the value.
+    pub fn send_found<O>(
+        &mut self,
+        to: &Out<O>,
+        key: &[u8],
+        at: i64,
+        find: impl FnOnce(&Self, &mut dyn FnMut(Option<&O>)),
+    ) {
+        let parts = self.parts;
+        // It only reads, and does not need the output.
+        let mut output = std::mem::take(self.output);
+        find(self, &mut |value| to(parts, &mut output, key, value, at));
+        *self.output = output;
     }
 
     /// For a table without a store, where the next checkpoint could not find out what has changed. `was` tells whether
@@ -456,7 +478,7 @@ pub(crate) type Out<O> = Box<dyn Fn(&Parts, &mut Output, &[u8], Option<&O>, i64)
 
 /// The sinks of a table, which are known when the topology is complete.
 pub(crate) struct Outputs<O> {
-    new: Mutex<Vec<Out<O>>>,
+    new: Mutex<Vec<Option<Out<O>>>>,
     all: OnceLock<Vec<Out<O>>>,
 }
 
@@ -468,13 +490,21 @@ impl<O> Outputs<O> {
         }
     }
 
-    pub fn add(&self, out: Out<O>) {
-        self.new.lock().expect("no panics here").push(out);
+    /// Returns its number.
+    pub fn add(&self, out: Out<O>) -> usize {
+        let mut new = self.new.lock().expect("no panics here");
+        new.push(Some(out));
+        new.len() - 1
+    }
+
+    /// Takes one out again, that somebody else will write to.
+    pub fn take(&self, i: usize) -> Option<Out<O>> {
+        self.new.lock().expect("no panics here")[i].take()
     }
 
     pub fn complete(&self) {
         let all = std::mem::take(&mut *self.new.lock().expect("no panics here"));
-        let _ = self.all.set(all);
+        let _ = self.all.set(all.into_iter().flatten().collect());
     }
 
     pub fn is_used(&self) -> bool {
@@ -886,7 +916,7 @@ impl TaskProcessor for Graph {
         Ok(Some(Ticked {
             changed,
             again,
-            counts: tick.gate.is_none(),
+            counts: tick.counts,
         }))
     }
 

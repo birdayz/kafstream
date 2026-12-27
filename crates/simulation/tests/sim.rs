@@ -128,7 +128,7 @@ fn time_bug(bug: Bug) {
     let (seed, e) = find_failure(0..500, &options).expect("time must skip an unread record");
     assert!(
         e.to_string().contains("made a record late")
-            && (bug != Bug::EndFirst || e.to_string().starts_with("app-moved-repartition/")),
+            && (bug != Bug::EndFirst || e.to_string().contains("-repartition/")),
         "seed {seed}: {e:#}"
     );
 }

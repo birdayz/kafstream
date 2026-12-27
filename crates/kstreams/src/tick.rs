@@ -54,6 +54,8 @@ type Due = dyn Fn(&Gates, i64, i64) -> bool + Send + Sync;
 pub(crate) struct Tick {
     /// Whether there is something to do when the time of the task goes from the first to the second one.
     pub due: Arc<Due>,
+    /// It is `on_tick` of a processor.
+    pub counts: bool,
     /// If it sends what was held back.
     pub gate: Option<Arc<Gate>>,
     pub name: String,
@@ -151,6 +153,7 @@ impl Schedule {
         let every = self.every;
         Tick {
             due: Arc::new(move |_, before, now| before / every < now / every),
+            counts: true,
             gate: None,
             name: self.name,
             scope,

@@ -163,7 +163,7 @@ one entry.
 whole files during compaction. The price is that all windows of one key are not next to each other, which only
 matters to readers.
 
-Next to a store `x` is a store `x.windows` of the partition. It has the definition of the windows, the place up
+Next to a store `x` is a store `x.notes` of the partition. It has the definition of the windows, the place up
 to which windows are closed, those behind it that were closed because of a late record, the two counts of W-6
 and W-7, and for sessions, when to look at which key again. If the definition is another one than before, the
 task does not start and says so: old state would be mixed with new windows. A new name for the store starts with

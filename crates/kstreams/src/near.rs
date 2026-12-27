@@ -368,6 +368,7 @@ where
                 let now = time_behind(now, &due.gate.before, gates);
                 due.gate.looked(before) < due.gate.looked(now)
             }),
+            counts: false,
             gate: Some(self.gate.clone()),
             name: format!("the join {}", self.name),
             scope: self.scope,

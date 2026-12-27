@@ -465,9 +465,18 @@ error of the record (A-20).
 Checked by `aggregates.rs::the_ready_made_ones_can_be_split_and_have_no_order`,
 `aggregates.rs::a_sum_that_is_too_large_is_an_error_of_the_record`.
 
-**A-31** (planned) `to(..).every(duration)` sends the newest value of each changed key at most that often, while
-the state is still saved with every checkpoint. Which keys have not been sent yet is part of the checkpoint.
+**A-31** (done) `to(..).every(duration)` and `to_sink(..).every(duration)` send the newest value of each changed
+key at most that often, while the state is still saved with every checkpoint. All that has changed is sent
+whenever the time of the task passes a multiple of the duration (T-14), 1000 keys at a time (W-10). Which keys
+have not been sent yet is part of the checkpoint, in the store `<name>.topic.notes` or `<name>.sink.notes`.
 Otherwise a key that does not change again after a crash would stay outdated for good.
+
+It also works for joined tables (J-7) and for windows, whose last value is sent before they are deleted (W-9).
+It does not for sessions: each record changes their key, and the application does not start. Unlike J-8, a key
+that comes and goes between two times may be deleted although it was never sent. Proven by
+`Later.lean::nothing_stays_outdated`.
+Checked by `every.rs::the_newest_values_are_sent_at_most_that_often`, `every.rs::windows_send_their_last_value`,
+`every.rs::not_for_sessions`, `sim.rs::output_is_correct_after_any_faults`.
 
 **A-32** (planned) If the key changes before an aggregation that can be merged, each task first adds up what it
 has for a key, and sends that once per checkpoint. It stops doing so while it saves little, because most keys

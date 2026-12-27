@@ -37,6 +37,8 @@ pub(crate) struct Windows {
     kind: Kind,
     keep: i64,
     after: i64,
+    /// How often the table is written, if not with each checkpoint.
+    every: Option<i64>,
     large: Option<Large>,
 }
 
@@ -96,7 +98,9 @@ impl Windows {
             _ => Kind::Session(random.i64(50..1500)),
         };
         let keep = random.i64(1..8000);
+        let every = matches!(kind, Kind::Aligned(..)) && random.bool();
         Windows {
+            every: every.then(|| random.i64(1..5000)),
             kind,
             keep,
             after: random.i64(0..=keep.min(3000)),
@@ -129,7 +133,10 @@ impl Windows {
     }
 
     fn table(&self, table: WindowTable<'_, String, Items>) {
-        table.to(TABLE);
+        let to = table.to(TABLE);
+        if let Some(every) = self.every {
+            to.every(ms(every));
+        }
         let closed = table.closed_after(ms(self.after));
         let event = |s: Stream<'_, Win, Items>, closed: bool, name: &'static str| {
             // This store has the keys of windows, and they are not known before.
@@ -190,7 +197,7 @@ impl Windows {
             Kind::Session(gap) => gap,
         };
         let large = self.large.as_ref().map_or(0, |l| l.size + l.after);
-        size + large + self.behind()
+        (size + large + self.behind()).max(self.every.unwrap_or(0))
     }
 
     /// All windows with a time.

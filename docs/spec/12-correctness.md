@@ -56,7 +56,7 @@ proof.
 | Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | done |
 | Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | done, without A-32 |
 | Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
-| Sending less often | A-31 | The last value of each key is sent in the end | missing |
+| Sending less often | A-31 | The newest value of each key is sent whenever it is due, and at most once | done |
 | Top of a table | A-33 | The right entries, once all tasks have caught up | missing |
 | Dropping repeated records | A-34 | The first one stays, others within the time go | missing |
 | Alarms | T-8 to T-11 | Each rings once and in order | shelved |

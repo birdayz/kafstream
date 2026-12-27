@@ -6,6 +6,7 @@ import KStreams.Join
 import KStreams.TableJoin
 import KStreams.Windows
 import KStreams.Merge
+import KStreams.Later
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Loading
@@ -208,5 +209,7 @@ namespace KStreams
 #guard_msgs in #print axioms Join.alone_once
 /-- info: 'KStreams.TableJoin.shows_both_sides' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms TableJoin.shows_both_sides
+/-- info: 'KStreams.Later.nothing_stays_outdated' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Later.nothing_stays_outdated
 
 end KStreams

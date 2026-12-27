@@ -81,6 +81,7 @@ pub mod aggregate;
 mod app;
 mod assign;
 mod calls;
+mod every;
 mod gate;
 mod graph;
 mod key;
@@ -112,6 +113,7 @@ mod world;
 
 pub use aggregate::Aggregate;
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
+pub use every::Sending;
 pub use key::{Key, KeySchema};
 pub use kstreams_derive::{Json, Key, Row, Split, Stores};
 pub use near::Near;

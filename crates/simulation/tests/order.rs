@@ -54,7 +54,7 @@ fn start(
     let [a, b, c] = SOURCES.map(|topic| t.stream(topic));
     let all = a.merge(b).merge(c).map(|v| v.n);
     match stateful {
-        true => all.reduce("sums", |a, b| a + b).to(OUT),
+        true => drop(all.reduce("sums", |a, b| a + b).to(OUT)),
         false => all.to(OUT),
     }
     run(t, sim, cluster, bug, for_seconds)

@@ -421,7 +421,7 @@ async fn topology(args: &Run) -> Result<Topology> {
     }
     match args.emit {
         EmitArg::Every => customers.changes().to(totals),
-        EmitArg::Checkpoint => customers.to(totals),
+        EmitArg::Checkpoint => drop(customers.to(totals)),
     }
     if let Some(name) = &args.iceberg.iceberg {
         let lake = args.iceberg.lake();

@@ -133,6 +133,8 @@ pub struct Shape {
     partitions: Option<u32>,
     after: Vec<Step>,
     ends: Vec<End>,
+    /// How often tables are written, if not with each checkpoint.
+    every: Option<u64>,
     external: u8,
     pub(crate) period: Option<i64>,
     pub(crate) windows: Option<Windows>,
@@ -208,6 +210,7 @@ impl Shape {
             partitions: random.bool().then(|| random.u32(1..6)),
             after: steps(random),
             ends: (0..random.usize(1..=3)).map(|_| end(random)).collect(),
+            every: random.bool().then(|| random.u64(1..5000)),
             external: random.u8(..8),
             period: random.bool().then(|| random.i64(200..4000)),
             windows: random.bool().then(|| Windows::random(random)),
@@ -261,16 +264,21 @@ impl Shape {
                 }
                 s.to(out);
             };
+            let every = |to: kstreams::Sending<'_>| {
+                if let Some(ms) = self.every {
+                    to.every(Duration::from_millis(ms));
+                }
+            };
             let table = |t: kstreams::Table<'_, String, u64>| {
                 if self.sends_external(i)
                     && let Some(sink) = external(out.name(), true)
                 {
-                    match sink {
+                    every(match sink {
                         Destination::Sim(sink) => t.to_sink(out.name(), sink),
                         Destination::Iceberg(sink) => t.to_sink(out.name(), *sink),
-                    }
+                    });
                 }
-                t.to(out);
+                every(t.to(out));
             };
             match end {
                 End::Stream => stream(s),
@@ -327,7 +335,10 @@ impl Shape {
     /// How much time has to pass after the last record until nothing more can come.
     pub(crate) fn settled_after(&self) -> i64 {
         let windows = self.windows.as_ref().map_or(0, Windows::settled_after);
-        windows.max(self.joins.as_ref().map_or(0, Joins::behind))
+        let every = self.every.unwrap_or(0) as i64;
+        windows
+            .max(self.joins.as_ref().map_or(0, Joins::behind))
+            .max(every)
     }
 
     /// How far the time of others is behind that of the first tasks.
@@ -356,6 +367,8 @@ impl Shape {
         let shape = Shape {
             windows: None,
             joins: None,
+            // In the end, it makes no difference.
+            every: None,
             ..self.clone()
         };
         let mut reference = TestDriver::new(shape.topology());

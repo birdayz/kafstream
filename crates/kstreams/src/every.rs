@@ -1,0 +1,206 @@
+//! Tables that are written less often than with each checkpoint (A-31 in `docs/spec`).
+//!
+//! The keys that changed since they were written last are in a store. So they are part of the checkpoint, and none is
+//! forgotten in a crash.
+
+use std::panic::Location;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use crate::graph::{Cx, Out};
+use crate::stream::Flow;
+use crate::tick::{Fired, Tick};
+use crate::topology::{StoreInfo, Topology};
+use crate::window::{NOTES, SHARED, all_of, millis};
+use crate::{KeySchema, Result, Value};
+
+pub(crate) type Start = Box<dyn FnOnce(&Topology, i64)>;
+
+/// A table on its way to a topic or sink. Nothing has to be done with it.
+pub struct Sending<'t> {
+    topology: &'t Topology,
+    /// `None` if this is not possible.
+    later: Option<Start>,
+    at: &'static Location<'static>,
+}
+
+impl<'t> Sending<'t> {
+    pub(crate) fn new(
+        topology: &'t Topology,
+        later: Option<Start>,
+        at: &'static Location<'static>,
+    ) -> Self {
+        Sending {
+            topology,
+            later,
+            at,
+        }
+    }
+
+    /// Writes the newest value of each key at most this often, instead of once per checkpoint.
+    ///
+    /// The state is still saved with each checkpoint. This only saves records, for example if a dashboard needs new
+    /// values every ten seconds. The time is that of the task, as for windows.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology, testing::TestDriver};
+    /// # use std::time::Duration;
+    /// # const VISITS: Topic<String, String> = Topic::new("visits");
+    /// # const COUNTS: Topic<String, u64> = Topic::new("counts");
+    /// # let t = Topology::new("app");
+    /// t.stream(VISITS)
+    ///     .count("visits")
+    ///     .to(COUNTS)
+    ///     .every(Duration::from_secs(10));
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(VISITS, "ann", "/");
+    /// # app.send(VISITS, "ann", "/cart");
+    /// # assert_eq!(app.received(COUNTS), []);
+    /// # app.advance(Duration::from_secs(60));
+    /// # assert_eq!(app.received(COUNTS), [("ann".into(), 2)]);
+    /// ```
+    pub fn every(self, interval: Duration) {
+        let at = self.at;
+        let problem = |p: String| self.topology.problem(format!("every, for {at}: {p}"));
+        match (millis(interval, "the interval"), self.later) {
+            (Err(e), _) => problem(format!("{e:#}")),
+            (_, None) => problem(
+                "a session gets another key with each record, so it is always written with the checkpoint"
+                    .into(),
+            ),
+            (Ok(ms), Some(later)) => later(self.topology, ms),
+        }
+    }
+}
+
+/// The outputs of a table that are written later.
+pub(crate) struct Later<O> {
+    new: Mutex<Vec<LaterOut<O>>>,
+    all: OnceLock<Vec<LaterOut<O>>>,
+}
+
+pub(crate) struct LaterOut<O> {
+    /// The store with the keys that have changed.
+    changed: usize,
+    name: String,
+    pub out: Arc<Out<O>>,
+}
+
+impl<O> Clone for LaterOut<O> {
+    fn clone(&self) -> Self {
+        LaterOut {
+            changed: self.changed,
+            name: self.name.clone(),
+            out: self.out.clone(),
+        }
+    }
+}
+
+/// So that no key is empty, and all are between two others.
+fn entry(key: &[u8]) -> Vec<u8> {
+    [&[0], key].concat()
+}
+
+impl<O: 'static> Later<O> {
+    pub fn new() -> Self {
+        Later {
+            new: Mutex::default(),
+            all: OnceLock::new(),
+        }
+    }
+
+    pub fn complete(&self) {
+        let all = std::mem::take(&mut *self.new.lock().expect("no panics here"));
+        let _ = self.all.set(all);
+    }
+
+    /// `name` is that of the output.
+    pub fn add(
+        &self,
+        topology: &Topology,
+        name: &str,
+        flow: &Flow,
+        out: Out<O>,
+        at: &'static Location<'static>,
+    ) -> LaterOut<O> {
+        let info = StoreInfo::new(
+            format!("{name}{NOTES}"),
+            KeySchema::Struct(vec![KeySchema::Bytes]),
+            <()>::schema(),
+        );
+        let out = LaterOut {
+            changed: topology.add_store::<()>(info, SHARED, flow, at),
+            name: name.to_string(),
+            out: Arc::new(out),
+        };
+        self.new.lock().expect("no panics here").push(out.clone());
+        out
+    }
+
+    /// The value of the key has changed.
+    pub fn note(&self, cx: &mut Cx<'_>, key: &[u8]) {
+        for out in self.all.get().into_iter().flatten() {
+            out.note(cx, key);
+        }
+    }
+
+    /// Makes sure that `take` finds what there is in this range.
+    pub fn load(&self, cx: &mut Cx<'_>, to: &[u8]) -> Result<()> {
+        let all = self.all.get().into_iter().flatten();
+        all_of(all.map(|out| {
+            let changed = cx.whole::<()>(out.changed);
+            changed.first_keys(&[0], &entry(to), usize::MAX).map(drop)
+        }))
+    }
+
+    /// Those that do not have the value of the key yet. From here on, they count as if they had.
+    pub fn take(&self, cx: &mut Cx<'_>, key: &[u8]) -> Result<Vec<Arc<Out<O>>>> {
+        let mut outs = Vec::new();
+        for out in self.all.get().into_iter().flatten() {
+            let changed = cx.whole::<()>(out.changed);
+            if changed.read(&entry(key))?.is_some() {
+                changed.put(&entry(key), None);
+                outs.push(out.out.clone());
+            }
+        }
+        Ok(outs)
+    }
+}
+
+impl<O: 'static> LaterOut<O> {
+    pub fn note(&self, cx: &mut Cx<'_>, key: &[u8]) {
+        cx.whole::<()>(self.changed).put(&entry(key), Some(()));
+    }
+
+    /// Calls `send` for each key that has changed, whenever the time passes a multiple of `every`.
+    pub fn tick(
+        self,
+        topology: &Topology,
+        flow: &Flow,
+        every: i64,
+        send: impl Fn(&mut Cx<'_>, &[u8]) -> Result<()> + Send + Sync + 'static,
+    ) {
+        let call = move |cx: &mut Cx<'_>, _, _| {
+            let n = cx.round;
+            let keys = cx.whole::<()>(self.changed).first_keys(&[0], &[1], n)?;
+            all_of(keys.iter().map(|key| {
+                cx.whole::<()>(self.changed).put(key, None);
+                send(cx, &key[1..])
+            }))?;
+            Ok(Fired {
+                sent: !keys.is_empty(),
+                again: keys.len() == n,
+                open: None,
+            })
+        };
+        let tick = Tick {
+            due: Arc::new(move |_, before, now| before / every < now / every),
+            counts: false,
+            gate: None,
+            name: format!("what has changed for {}", self.name),
+            scope: flow.scopes[0],
+            call: Arc::new(call),
+        };
+        topology.tick(topology.tick_order(), flow.source(), tick);
+    }
+}

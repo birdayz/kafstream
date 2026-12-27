@@ -15,8 +15,9 @@ use kafka_client::records::HeadersRef;
 use smallvec::SmallVec;
 
 use crate::aggregate::{take_with_len, write_with_len};
+use crate::every::{Later, Sending, Start};
 use crate::gate::{Gate, time_behind};
-use crate::graph::{Consumer, Cx, HeldBack, Item, Outputs, StoreKind, Tee};
+use crate::graph::{Consumer, Cx, HeldBack, Item, Out, Outputs, StoreKind, Tee};
 use crate::key::split_window;
 use crate::processor::end_of;
 use crate::row::Accepts;
@@ -581,7 +582,7 @@ impl<'t, K: Key, V: Clone + 'static, M: 'static> WindowedStream<'t, K, V, M> {
             before: flow.gates.clone(),
         });
         let closing = closing.behind(&gate);
-        let table = WindowTable {
+        let mut table = WindowTable {
             topology,
             outputs: topology.outputs(),
             flow: flow.clone(),
@@ -591,6 +592,7 @@ impl<'t, K: Key, V: Clone + 'static, M: 'static> WindowedStream<'t, K, V, M> {
             closing,
             keep,
             after,
+            later: None,
             chosen: Mutex::default(),
             at: self.at,
             key: PhantomData,
@@ -614,6 +616,7 @@ impl<'t, K: Key, V: Clone + 'static, M: 'static> WindowedStream<'t, K, V, M> {
             keep,
             gate,
             outputs: table.outputs.clone(),
+            later: topology.later(),
             changes: table.changes.clone(),
             changes_scope: table.changed.scopes[0],
             closed: table.closed.clone(),
@@ -623,7 +626,11 @@ impl<'t, K: Key, V: Clone + 'static, M: 'static> WindowedStream<'t, K, V, M> {
         };
         let order = topology.tick_order();
         let (consumer, tick) = match kind {
-            Kind::Aligned(windows) => run.aligned(topology, &flow, windows, at),
+            Kind::Aligned(windows) => {
+                let (consumer, tick, later) = run.aligned(topology, &flow, windows, at);
+                table.later = Some(later);
+                (consumer, tick)
+            }
             Kind::Session(gap) => run.sessions(topology, &flow, gap, at),
         };
         topology.tick(order, flow.source(), tick);
@@ -675,6 +682,9 @@ impl<'t, K: Key, V: Clone + 'static> WindowedStream<'t, K, V, Session> {
     }
 }
 
+/// Writes to an output once in so many milliseconds. The name is that of the output.
+type SendLater<O> = Arc<dyn Fn(&Topology, i64, Out<O>, &str, &'static Location<'static>)>;
+
 /// One value for each key and window.
 ///
 /// - [`to`](Self::to) and [`to_sink`](Self::to_sink) always have the newest value, also after late records.
@@ -690,6 +700,8 @@ pub struct WindowTable<'t, K, O> {
     closing: Flow,
     keep: i64,
     after: Arc<AtomicI64>,
+    /// How to write something less often than with each checkpoint. Not for sessions.
+    later: Option<SendLater<O>>,
     /// By whom `after` was set.
     chosen: Mutex<Option<(i64, &'static Location<'static>)>>,
     at: &'static Location<'static>,
@@ -701,24 +713,45 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
     /// from the state stay there.
     ///
     /// A session that grows is another window than before. The one before is deleted from the topic.
-    pub fn to(&self, topic: Topic<Windowed<K>, O>)
+    #[track_caller]
+    pub fn to(&self, topic: Topic<Windowed<K>, O>) -> Sending<'t>
     where
         O: Value,
     {
         let sink = self.topology.sink::<Windowed<K>>(topic.name(), &self.flow);
-        self.outputs.add(to_topic(sink));
+        let name = format!("{}.topic", topic.name());
+        self.sending(name, to_topic(sink), Location::caller())
     }
 
     /// Writes only the newest value of each window in each batch, after Kafka commits.
     #[track_caller]
-    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<Windowed<K>, O>>)
+    pub fn to_sink(
+        &self,
+        name: &str,
+        sink: impl ExactlyOnceSink<Item = SinkRecord<Windowed<K>, O>>,
+    ) -> Sending<'t>
     where
         O: Value,
     {
-        let sink =
-            self.topology
-                .external_sink(self.flow.source(), name, true, sink, Location::caller());
-        self.outputs.add(to_external(sink));
+        let at = Location::caller();
+        let sink = self
+            .topology
+            .external_sink(self.flow.source(), name, true, sink, at);
+        self.sending(format!("{name}.sink"), to_external(sink), at)
+    }
+
+    fn sending(&self, name: String, out: Out<O>, at: &'static Location<'static>) -> Sending<'t> {
+        let i = self.outputs.add(out);
+        let outputs = self.outputs.clone();
+        let later = self.later.clone().map(|later| {
+            let start = move |topology: &Topology, every| {
+                if let Some(out) = outputs.take(i) {
+                    later(topology, every, out, &name, at);
+                }
+            };
+            Box::new(start) as Start
+        });
+        Sending::new(self.topology, later, at)
     }
 
     /// The new value of a window after each change.
@@ -792,7 +825,7 @@ impl<'t, K: Key, O: 'static> WindowTable<'t, K, O> {
     }
 }
 
-const SHARED: StoreKind = StoreKind::Map { keyed: false };
+pub(crate) const SHARED: StoreKind = StoreKind::Map { keyed: false };
 
 // What is in the store next to that of the windows, by the first byte of the key.
 /// Which windows they are.
@@ -803,7 +836,7 @@ const CORRECTIONS: &[u8] = b"c";
 /// Both of them, for tools.
 pub const COUNTERS: [&[u8]; 2] = [LATE, CORRECTIONS];
 /// What comes after the name of the store in the name of that.
-pub const NOTES: &str = ".windows";
+pub const NOTES: &str = ".notes";
 /// Everything before this key is closed.
 const CLOSED: &[u8] = b"p";
 /// Followed by the key of a window that is closed, although others before it are not.
@@ -820,6 +853,8 @@ struct Run<K, V, A, O> {
     /// Before what is behind `closed`.
     gate: Arc<Gate>,
     outputs: Arc<Outputs<O>>,
+    /// Those that are not written with each checkpoint.
+    later: Arc<Later<O>>,
     changes: Arc<Tee<O>>,
     changes_scope: usize,
     closed: Arc<Tee<O>>,
@@ -953,7 +988,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         flow: &Flow,
         windows: Arc<dyn Aligned>,
         at: &'static Location<'static>,
-    ) -> (Consumer<V>, Tick) {
+    ) -> (Consumer<V>, Tick, SendLater<O>) {
         let schema = KeySchema::Struct(vec![Windowed::<K>::schema()]);
         let info = StoreInfo::new(&*self.name, schema, A::schema());
         self.store = topology.add_store::<A>(info, SHARED, flow, at);
@@ -991,12 +1026,23 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 let ends = |d: i64| ends.may_end(before.saturating_sub(d), now.saturating_sub(d));
                 before < now && (ends(due.after()) || ends(due.keep))
             }),
+            counts: false,
             gate: Some(run.gate.clone()),
             name: format!("the windows of {}", run.name),
             scope: 0,
             call: Arc::new(move |cx, _, _| tick.close_windows(cx, &*closes)),
         };
-        (consumer, tick)
+        let flow = flow.clone();
+        let later = Arc::new(move |topology: &Topology, every, out, name: &str, at| {
+            let to = run.later.add(topology, name, &flow, out, at);
+            let (run, out) = (run.clone(), to.out.clone());
+            to.tick(topology, &flow, every, move |cx, entry| {
+                // It has to be in memory.
+                cx.whole::<A>(run.store).read(entry)?;
+                run.send_later(cx, entry, &out)
+            });
+        });
+        (consumer, tick, later)
     }
 
     fn add_to_windows(
@@ -1049,11 +1095,25 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 let value = (self.steps.own)(state, &self.changes);
                 self.send_change(cx, &rest, window, value)?;
             }
+            self.later.note(cx, &entry);
         }
         match corrects {
             true => self.corrects(cx),
             false => Ok(()),
         }
+    }
+
+    /// Writes the current value of a window. If it is deleted, that has happened before.
+    fn send_later(&self, cx: &mut Cx<'_>, entry: &[u8], out: &Out<O>) -> Result<()> {
+        let mut key = BytesMut::new();
+        Windowed::<K>::read_part(&mut &entry[..])?.write(&mut key);
+        let now = cx.time();
+        cx.send_found(out, &key, now, |cx, send| {
+            if let Some(state) = cx.find::<A>(self.store, entry) {
+                (self.steps.show)(state, &mut |value| send(Some(value)));
+            }
+        });
+        Ok(())
     }
 
     /// A late record is about to change a window whose time is up. If the tick has not come to it yet, its result is
@@ -1131,6 +1191,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         if let Some(upto) = behind(now.saturating_sub(self.keep)) {
             // Not before its result is sent.
             let upto = upto.min(closed);
+            self.later.load(cx, &upto)?;
             let store = cx.whole::<A>(self.store);
             let entries = store.first_keys(&[], &upto, n)?;
             again |= entries.len() == n;
@@ -1160,6 +1221,9 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
     }
 
     fn delete(&self, cx: &mut Cx<'_>, entry: &[u8], now: i64) -> Result<()> {
+        for out in self.later.take(cx, entry)? {
+            self.send_later(cx, entry, &out)?;
+        }
         let store = cx.whole::<A>(self.store);
         let slot = store.slot(entry)?;
         let is_dirty = store.is_dirty(slot);
@@ -1345,6 +1409,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 let now = time_behind(now, &due.gate.before, gates);
                 due.gate.looked(before) < due.gate.looked(now)
             }),
+            counts: false,
             gate: Some(run.gate.clone()),
             name: format!("the sessions of {}", run.name),
             scope: 0,

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use kafka_client::records::HeadersRef;
 
+use crate::every::Sending;
 use crate::graph::{Consumer, Cx, Out, Outputs, Tee, flush};
 use crate::stream::{Flow, Stream};
 use crate::topology::Topology;
@@ -43,6 +44,11 @@ struct Changed {
     store: usize,
     was: bool,
 }
+
+const NOTHING: Changed = Changed {
+    store: usize::MAX,
+    was: false,
+};
 
 #[derive(Clone)]
 pub(crate) struct Base {
@@ -137,24 +143,62 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     ///
     /// This saves a lot of records if keys change often. If every single change matters, use
     /// `changes().to(..)`.
-    pub fn to(&self, topic: Topic<K, A>)
+    ///
+    /// It can also be less often than that, see [`Sending::every`].
+    #[track_caller]
+    pub fn to(&self, topic: Topic<K, A>) -> Sending<'t>
     where
         A: Value,
     {
         let sink = self.topology.sink::<K>(topic.name(), &self.flow);
-        self.outputs.add(to_topic(sink));
+        let name = format!("{}.topic", topic.name());
+        self.sending(name, to_topic(sink), Location::caller())
     }
 
     /// Writes only the newest change of each key in each batch, after Kafka commits.
     #[track_caller]
-    pub fn to_sink(&self, name: &str, sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>)
+    pub fn to_sink(
+        &self,
+        name: &str,
+        sink: impl ExactlyOnceSink<Item = SinkRecord<K, A>>,
+    ) -> Sending<'t>
     where
         A: Value,
     {
-        let sink =
-            self.topology
-                .external_sink(self.flow.source(), name, true, sink, Location::caller());
-        self.outputs.add(to_external(sink));
+        let at = Location::caller();
+        let sink = self
+            .topology
+            .external_sink(self.flow.source(), name, true, sink, at);
+        self.sending(format!("{name}.sink"), to_external(sink), at)
+    }
+
+    fn sending(&self, name: String, out: Out<A>, at: &'static Location<'static>) -> Sending<'t> {
+        let i = self.outputs.add(out);
+        let (outputs, view, flow) = (self.outputs.clone(), self.view.clone(), self.flow.clone());
+        let later = move |topology: &Topology, every| {
+            let Some(out) = outputs.take(i) else { return };
+            let to = topology.later().add(topology, &name, &flow, out, at);
+            for base in &view.stores {
+                let (to, view, store) = (to.clone(), view.clone(), base.store);
+                base.touched.add(Arc::new(move |cx, item| {
+                    let was = item.value;
+                    // There was or is a value.
+                    if (view.has)(cx, Changed { store, was }) || (view.has)(cx, NOTHING) {
+                        to.note(cx, item.key.unwrap_or_default());
+                    }
+                    Ok(())
+                }));
+            }
+            let (scope, out) = (flow.scopes[0], to.out.clone());
+            to.tick(topology, &flow, every, move |cx, key| {
+                cx.with_key(scope, Some(key), |cx| {
+                    let now = cx.time();
+                    cx.send_found(&out, key, now, |cx, send| (view.look)(cx, send));
+                    Ok(())
+                })
+            });
+        };
+        Sending::new(self.topology, Some(Box::new(later)), at)
     }
 
     /// The new value of a key after each change. If a key is deleted, there is none.
