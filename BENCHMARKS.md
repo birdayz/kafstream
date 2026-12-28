@@ -28,7 +28,8 @@ ones. It takes about 4% more CPU time and 6% more instructions per record, measu
 (10M orders, two runs each).
 
 **Since 2026-12-28**, keys are looked up in groups (P-9). Measured in turns on the same topic, 30M orders, 1M customers, 16
-partitions, 12 processing threads, on the same machine while it had little else to do:
+partitions, 4 processing threads, on the same machine while it had little else to do. So about 4 cores are busy, and one of them
+does 1.1M records per second:
 
 | | Before | Now |
 |---|---|---|
@@ -54,7 +55,7 @@ load around 85). S3 latency was added: 20 ms per read, 60 ms per write.
 | Kafka Streams, restore from the changelog topic (`dev/bench-recovery.sh`) | all 20M customers | 36 s | |
 
 **Since 2026-12-28**, a task processes while its state is still being loaded (S-5). Measured in turns with 19M keys on 32
-tasks, the same S3 latency, on a machine with little else to do:
+tasks, 4 processing threads, the same S3 latency, on a machine with little else to do:
 
 | Orders | Time until all are processed, before | Now | Single keys loaded |
 |---|---|---|---|

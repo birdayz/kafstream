@@ -24,8 +24,9 @@ slower.
 
 **S-5** (done) **A task starts to process while the scan is still running.** Keys that are needed before the
 scan got to them are loaded one by one. For that, there is a budget: 256 keys, and one more for every 2,048
-entries that the scan has read. If that is used up, the task waits for the scan. All tasks share the requests to
-object storage (P-6), and with more of them, the scan had to wait in line.
+entries that the scan has read. If that is used up, the task waits for the scan. A single key costs about half a
+millisecond of CPU, as much as 200 entries of the scan. With 80,000 of them, random keys took twice as long in
+total.
 
 What the scan brings can be older than what is in memory. So it only adds what is not there, and nothing leaves
 the memory until it is done. When it has read everything, a key that is not in memory does not exist. Proven by

@@ -19,9 +19,9 @@ use crate::Result;
 use crate::state::TaskDb;
 use crate::world::World;
 
-/// So many keys may be loaded one by one in any case, and one more for so many entries that the scan has read. All tasks
-/// share the requests to object storage (P-6), and with more of them, the scan had to wait in line: with random
-/// keys, everything took twice as long.
+/// So many keys may be loaded one by one in any case, and one more for so many entries that the scan has read. A single key
+/// takes about half a millisecond of CPU, as much as 200 entries of the scan. With too many of them, everything took
+/// twice as long.
 const LOADS: usize = 256;
 const SCANNED: usize = 2048;
 

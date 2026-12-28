@@ -57,7 +57,8 @@ index has 8 bytes for each key, with the hash, so it can grow without a look at 
 Checked by `index.rs::is_like_a_map`, `store.rs::is_like_a_map_that_is_always_in_memory`.
 
 *What it brings:* with 1M customers, 0.92 instead of 1.15 us per record, and 4.3M instead of 3.4M records per
-second (16 partitions, 12 cores, four runs each in turns). The number of instructions is almost the same.
+second (16 partitions, 4 processing threads, four runs each in turns). The number of instructions is almost the
+same.
 
 *What was tried and did not help:* unpacking LZ4 without a copy in between, and processing each group right
 after it was looked up, so that records are read only once. That is 5% fewer instructions, but 1% of the time.
