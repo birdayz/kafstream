@@ -473,8 +473,9 @@ pub trait StateStore: Any + Send {
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()>;
-    /// Adds an entry from the database before processing starts. Returns false if there is no room.
-    fn preload(&mut self, key: &[u8], value: &[u8]) -> Result<bool>;
+    /// Adds entries from the database, which can be old ones. What is in memory already is newer, and stays. Returns
+    /// false if there is no room for all of them.
+    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<bool>;
     /// Adds everything that changed since the last checkpoint.
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes);
     /// Adds everything that changed since the last call of this method. Only right after
@@ -562,13 +563,23 @@ impl<V: Value> StateStore for Cache<V> {
         Ok(())
     }
 
-    fn preload(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
-        if self.len() >= self.capacity {
-            return Ok(false);
+    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<bool> {
+        let hashes: Vec<_> = entries.iter().map(|(key, _)| self.hash(key)).collect();
+        for (n, ((key, value), hash)) in entries.iter().zip(&hashes).enumerate() {
+            if let Some(hash) = hashes.get(n + AHEAD) {
+                self.index.soon(*hash);
+            }
+            let is_it = |i: u32| *self.entries[i as usize].key == **key;
+            if self.index.find(*hash, is_it).is_some() {
+                continue;
+            }
+            if self.len() >= self.capacity {
+                return Ok(false);
+            }
+            let slot = self.add(*hash, key);
+            self.wanted.pop();
+            self.loaded(slot, Some(value))?;
         }
-        let slot = self.want(key);
-        self.wanted.clear();
-        self.loaded(slot, Some(value))?;
         Ok(true)
     }
 

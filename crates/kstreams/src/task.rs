@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
 use crate::output::{Output, When, partition_for};
+use crate::preload::{self, Loaded, Preload};
 use crate::repair;
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
@@ -106,6 +107,10 @@ struct Task {
     unapplied_bytes: usize,
     /// Everything in the database is also in memory, so a missing key does not exist.
     complete: bool,
+    /// As long as the state is still being loaded.
+    preload: Option<Preload>,
+    /// Nothing of it was left out because a store is full.
+    has_room: bool,
     buffers: Vec<Vec<u8>>,
     /// What is not processed yet of the last chunk, and its source.
     rest: Option<(usize, Fetched)>,
@@ -233,28 +238,21 @@ async fn run_with(
         processor.track_tables();
     }
     let store_ids = stores.ids;
-    let mut complete = true;
+    let mut orders = Vec::new();
     let infos = store_ids.iter().zip(&sub.stores);
     for (store, (id, info)) in processor.stores().into_iter().zip(infos) {
         store.set_capacity(cx.config.cached_entries);
-        if epoch > 0 {
-            // Of windows, the newest ones will be needed (W-12).
-            let order = match info.key.by_time() {
-                true => IterationOrder::Descending,
-                false => IterationOrder::Ascending,
-            };
-            let mut entries = db.scan(*id, order).await?;
-            let mut left = cx.config.preloaded_entries;
-            while let Some(kv) = entries.next().await? {
-                if left == 0 || !store.preload(&kv.key[1..], &kv.value)? {
-                    complete = false;
-                    break;
-                }
-                left -= 1;
-                cx.stats.preloaded.fetch_add(1, Relaxed);
-            }
-        }
+        // Of windows, the newest ones will be needed (W-12).
+        let order = match info.key.by_time() {
+            true => IterationOrder::Descending,
+            false => IterationOrder::Ascending,
+        };
+        orders.push((*id, order));
     }
+    let preload = (epoch > 0 && !orders.is_empty()).then(|| {
+        let limit = cx.config.preloaded_entries;
+        Preload::start(db.clone(), orders, limit, &cx.world)
+    });
     let sinks = sub
         .sinks
         .iter()
@@ -319,7 +317,9 @@ async fn run_with(
         unpublished: false,
         applied: epoch,
         unapplied_bytes: 0,
-        complete,
+        complete: preload.is_none(),
+        preload,
+        has_room: true,
         buffers: Vec::new(),
         rest: None,
         chosen: 0,
@@ -400,6 +400,8 @@ impl Task {
             });
             let room = sink_room_now
                 && (self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT);
+            // Otherwise the scan of the state goes on first.
+            let may_load = self.preload.as_ref().is_none_or(|p| p.slice().is_some());
             tokio::select! {
                 biased;
                 () = stopped(stop) => return Ok(()),
@@ -429,10 +431,11 @@ impl Task {
                     }
                     self.idle_advance(before).await?;
                 }
+                loaded = preload::next(&mut self.preload) => self.preloaded(loaded?)?,
                 // If something has to be sent again, then now and not with the next batch.
                 result = step(&mut self.producer),
                     if self.producer.as_ref().is_some_and(Producer::is_waiting) => result?,
-                chunk = next(&mut self.rest, &mut self.sources, merged), if room => match chunk? {
+                chunk = next(&mut self.rest, &mut self.sources, merged), if room && may_load => match chunk? {
                     Some((source, fetched)) => self.process(source, fetched).await?,
                     None => self.process_merged().await?,
                 },
@@ -448,6 +451,47 @@ impl Task {
                 }
             }
             self.send_early().await?;
+        }
+    }
+
+    /// Takes what the scan has read into memory.
+    fn preloaded(&mut self, loaded: Loaded) -> Result<()> {
+        let Some(preload) = &mut self.preload else {
+            return Ok(());
+        };
+        match loaded {
+            Loaded::Some(i, entries) => {
+                preload.scanned += entries.len();
+                let entries: Vec<_> = entries.iter().collect();
+                let store = &mut self.processor.stores()[i];
+                if self.cx.world.has(Bug::LoadOver) {
+                    for (key, value) in &entries {
+                        let slot = store.want(key);
+                        store.loaded(slot, Some(value))?;
+                    }
+                }
+                if !store.preload(&entries)? {
+                    preload.is_full(i);
+                    self.has_room = false;
+                }
+                let count = entries.len() as u64;
+                self.cx.stats.preloaded.fetch_add(count, Relaxed);
+            }
+            Loaded::End { whole } => {
+                tracing::info!("{}: loaded in {:?}", self.id, preload.started.elapsed());
+                self.complete = whole && self.has_room;
+                self.preload = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many records to process next.
+    fn limit(&self) -> usize {
+        match &self.preload {
+            _ if self.cx.world.has(Bug::WholeChunks) => usize::MAX,
+            Some(preload) => preload.slice().unwrap_or(1).min(self.slice),
+            None => self.slice,
         }
     }
 
@@ -474,7 +518,14 @@ impl Task {
             }
             for key in &keys {
                 while !self.processor.try_repair(sink, key, &mut self.output)? {
-                    load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                    load_missing(
+                        &self.cx,
+                        &self.db,
+                        &mut *self.processor,
+                        &self.store_ids,
+                        &mut self.preload,
+                    )
+                    .await?;
                 }
             }
         }
@@ -541,13 +592,11 @@ impl Task {
     /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
+        let loads = self.preload.as_ref().map_or(0, |p| p.loads);
         self.limit_calls();
         let wall = self.cx.world.now();
         let end = self.clock.sources[source].end();
-        let limit = match self.cx.world.has(Bug::WholeChunks) {
-            true => usize::MAX,
-            false => self.slice,
-        };
+        let limit = self.limit();
         let batches = fetched.batches()?;
         let position = self.sources[source].position;
         let mut buffers = std::mem::take(&mut self.buffers);
@@ -597,12 +646,16 @@ impl Task {
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
         self.rest = next.map(|_| (source, fetched));
         let more = self.rest.is_some();
+        if let Some(preload) = &mut self.preload {
+            preload.processed(count, loads);
+        }
         self.slice_done(source, count, started, waited, more).await
     }
 
     /// The same for several sources: the oldest record of all of them comes first (T-6).
     async fn process_merged(&mut self) -> Result<()> {
         let started = Instant::now();
+        let loads = self.preload.as_ref().map_or(0, |p| p.loads);
         self.limit_calls();
         let wall = self.cx.world.now();
         let chunks: Vec<_> = self.sources.iter_mut().map(|s| s.chunk.take()).collect();
@@ -635,10 +688,7 @@ impl Task {
             };
             heads.push(records.into_iter().flatten().skip_while(new).peekable());
         }
-        let limit = match self.cx.world.has(Bug::WholeChunks) {
-            true => usize::MAX,
-            false => self.slice,
-        };
+        let limit = self.limit();
         let mut chosen: Vec<_> = self.sources.iter().map(|s| s.chosen).collect();
         let mut slice = Vec::new();
         // Which one is next stays as it is until its record is taken.
@@ -698,6 +748,9 @@ impl Task {
             }
         }
         let more = self.sources.iter().any(|s| s.chunk.is_some());
+        if let Some(preload) = &mut self.preload {
+            preload.processed(count, loads);
+        }
         self.slice_done(0, count, started, waited, more).await
     }
 
@@ -737,9 +790,13 @@ impl Task {
                 .for_each(|s| drop(s.take_wanted()));
         } else {
             let parallel = self.cx.config.parallel_loads;
+            let mut all = 0;
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
-                let loaded = self.db.load_wanted(*id, store, parallel).await?;
-                self.cx.stats.loaded.fetch_add(loaded, Relaxed);
+                all += self.db.load_wanted(*id, store, parallel).await?;
+            }
+            self.cx.stats.loaded.fetch_add(all, Relaxed);
+            if let Some(preload) = &mut self.preload {
+                preload.loads += all as usize;
             }
         }
         let mut waited = before.elapsed();
@@ -764,7 +821,14 @@ impl Task {
             self.processor.rewind();
             (self.output.slice, self.clock) = (slice, clock);
             let before = Instant::now();
-            load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+            load_missing(
+                &self.cx,
+                &self.db,
+                &mut *self.processor,
+                &self.store_ids,
+                &mut self.preload,
+            )
+            .await?;
             waited += before.elapsed();
         }
         waited += if self.processor.has_ticks() {
@@ -884,7 +948,14 @@ impl Task {
                 return Ok(waited);
             }
             let at = Instant::now();
-            load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+            load_missing(
+                &self.cx,
+                &self.db,
+                &mut *self.processor,
+                &self.store_ids,
+                &mut self.preload,
+            )
+            .await?;
             waited += at.elapsed();
         }
     }
@@ -946,7 +1017,14 @@ impl Task {
             };
             let output = &mut self.output;
             while !(self.processor).try_finish(&mut answered, output, careful)? {
-                load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                load_missing(
+                    &self.cx,
+                    &self.db,
+                    &mut *self.processor,
+                    &self.store_ids,
+                    &mut self.preload,
+                )
+                .await?;
             }
         }
     }
@@ -976,7 +1054,14 @@ impl Task {
             if careful {
                 while !self.processor.try_process(source, &r, output, false)? {
                     let before = Instant::now();
-                    load_missing(&self.cx, &self.db, &mut *self.processor, &self.store_ids).await?;
+                    load_missing(
+                        &self.cx,
+                        &self.db,
+                        &mut *self.processor,
+                        &self.store_ids,
+                        &mut self.preload,
+                    )
+                    .await?;
                     waited += before.elapsed();
                 }
             } else {
@@ -1202,9 +1287,12 @@ impl Task {
         self.unpublished = true;
         if applied {
             self.applied = self.epoch;
-            for store in self.processor.stores() {
-                if store.evict(self.applied) {
-                    self.complete = false;
+            // While others are being loaded, what is dropped could come back as it was before.
+            if self.preload.is_none() {
+                for store in self.processor.stores() {
+                    if store.evict(self.applied) {
+                        self.complete = false;
+                    }
                 }
             }
         }
@@ -1249,14 +1337,19 @@ async fn load_missing(
     db: &TaskDb,
     processor: &mut dyn TaskProcessor,
     ids: &[u8],
+    preload: &mut Option<Preload>,
 ) -> Result<()> {
+    let mut all = 0;
     for (store, id) in processor.stores().into_iter().zip(ids) {
         if store.is_missing() {
-            let loaded = db
+            all += db
                 .load_missing(*id, store, cx.config.parallel_loads)
                 .await?;
-            cx.stats.loaded.fetch_add(loaded, Relaxed);
         }
+    }
+    cx.stats.loaded.fetch_add(all, Relaxed);
+    if let Some(preload) = preload {
+        preload.loads += all as usize;
     }
     Ok(())
 }

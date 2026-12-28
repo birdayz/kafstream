@@ -54,6 +54,8 @@ pub struct World {
     /// How many windows are closed at once.
     pub(crate) round: usize,
     pub(crate) files: Files,
+    /// How long the scan of the state rests after each piece.
+    pub(crate) scan_pause: Duration,
 }
 
 /// How databases write their files, and when they clean up.
@@ -92,6 +94,8 @@ pub enum Bug {
     EvictEarly,
     /// State that is not in memory looks as if it did not exist.
     IgnoreMissing,
+    /// What is loaded in the background replaces what is in memory.
+    LoadOver,
     /// A checkpoint has to wait until a whole chunk is processed.
     WholeChunks,
     /// A sink sees a batch before the Kafka checkpoint commits.
@@ -149,6 +153,7 @@ impl World {
             early_requests: EARLY_REQUESTS,
             round: 1000,
             files: Files::default(),
+            scan_pause: Duration::ZERO,
         }
     }
 
@@ -174,6 +179,7 @@ impl World {
             early_requests: EARLY_REQUESTS,
             round: 1000,
             files: Files::default(),
+            scan_pause: Duration::ZERO,
         }
     }
 
@@ -230,6 +236,13 @@ impl World {
     #[cfg(feature = "simulation")]
     pub fn with_table_interval(mut self, interval: Duration) -> Self {
         self.table_interval = interval;
+        self
+    }
+
+    /// The scan of the state takes long, as if there was a lot.
+    #[cfg(feature = "simulation")]
+    pub fn with_scan_pause(mut self, pause: Duration) -> Self {
+        self.scan_pause = pause;
         self
     }
 

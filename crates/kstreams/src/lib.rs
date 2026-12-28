@@ -94,6 +94,7 @@ mod loose;
 pub mod meter;
 mod near;
 mod output;
+mod preload;
 mod processor;
 #[cfg(test)]
 mod protocol;

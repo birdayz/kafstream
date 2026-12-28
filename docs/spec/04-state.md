@@ -14,16 +14,25 @@ Checked by `store.rs::loads_each_key_once_and_tracks_changes`.
 database are dropped, those that were not used for the longest time first.
 Checked by `store.rs::evicts_only_what_the_database_has`, `Task.lean::evicted_entries_come_back`.
 
-**S-4** (done) When a task starts, it loads up to `preloaded_entries` per store with a scan, then starts to
-process. Other entries are loaded when they are needed.
+**S-4** (done) When a task starts, it loads up to `preloaded_entries` per store with a scan. Other entries are
+loaded when they are needed.
 No test: only seen in benchmarks.
 
 *Why:* an aggregation needs the old value of each key. Reading them one by one takes a read from S3 and 100 to
 300 us of CPU each. For 17M keys and random access, the scan was five times faster. For few active keys it is
 slower.
 
-**S-5** (planned) A task starts to process while the scan is still running. Keys that are needed before the scan
-got to them are loaded right away.
+**S-5** (done) **A task starts to process while the scan is still running.** Keys that are needed before the
+scan got to them are loaded one by one. For that, there is a budget: 256 keys, and one more for every 2,048
+entries that the scan has read. If that is used up, the task waits for the scan. All tasks share the requests to
+object storage (P-6), and with more of them, the scan had to wait in line.
+
+What the scan brings can be older than what is in memory. So it only adds what is not there, and nothing leaves
+the memory until it is done. When it has read everything, a key that is not in memory does not exist. Proven by
+`Preload.lean::always_right`, `Preload.lean::complete_at_the_end`.
+Checked by `sim.rs::old_state_that_replaces_new_is_found`, `sim.rs::output_is_correct_after_any_faults`.
+
+*Why nothing may leave:* `Preload.lean::dropped_entries_come_back_old`.
 
 **S-24** (done) **A clock that is wrong does not stop anybody else.** SlateDB refuses whatever seems to be older
 than what it has. So the clock of a database starts at the time of its last write or newest file, if the clock

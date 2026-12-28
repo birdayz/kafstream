@@ -1,4 +1,5 @@
 import KStreams.Basic
+import KStreams.Preload
 import KStreams.Protocol
 import KStreams.Invariant
 import KStreams.Task

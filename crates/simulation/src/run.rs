@@ -30,7 +30,7 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 20] = [
+pub const BUGS: [Bug; 21] = [
     Bug::MissingAtOnce,
     Bug::AwayIsMissing,
     Bug::KeepSchemaId,
@@ -49,6 +49,7 @@ pub const BUGS: [Bug; 20] = [
     Bug::CommitBeforeStage,
     Bug::ReadUncommitted,
     Bug::EvictEarly,
+    Bug::LoadOver,
     Bug::IgnoreMissing,
     Bug::SinkBeforeCommit,
 ];
@@ -204,6 +205,7 @@ struct Runner {
     /// How many windows are closed at once.
     round: usize,
     files: Files,
+    scan_pause: Duration,
     /// Some of the input has values that nobody can read, or impossible times.
     strange: bool,
     /// How far the clocks of the hosts can be from the real time, in milliseconds.
@@ -287,7 +289,8 @@ impl Runner {
             .with_batch_bytes(self.batch_bytes)
             .with_round(self.round)
             .with_table_interval(self.table_interval)
-            .with_files(self.files.clone());
+            .with_files(self.files.clone())
+            .with_scan_pause(self.scan_pause);
         let world = if self.shape.period.is_some() {
             let cluster = self.cluster.clone();
             world.with_checkpoint_observer(Arc::new(move |producer, partition, source, times| {
@@ -732,6 +735,11 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             keep: Duration::from_millis(dice.u64(5000..60_000)),
         }
     };
+    let scan_pause = {
+        let mut dice = sim.dice();
+        let most = [0, 0, 100, 1000][dice.usize(..4)];
+        Duration::from_millis(dice.u64(0..=most))
+    };
     let strange = sim.dice().u8(..4) == 0;
     let skew = {
         let mut dice = sim.dice();
@@ -761,6 +769,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         round,
         table_interval,
         files,
+        scan_pause,
         strange,
         skew,
         slots: AtomicUsize::new(instances),

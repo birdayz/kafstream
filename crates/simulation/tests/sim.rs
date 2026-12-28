@@ -119,6 +119,11 @@ fn state_that_is_missing_without_a_word_is_found() {
 }
 
 #[test]
+fn old_state_that_replaces_new_is_found() {
+    is_found(Bug::LoadOver, 500);
+}
+
+#[test]
 fn a_checkpoint_with_open_calls_is_found() {
     let options = Options {
         bug: Some(Bug::OpenCalls),
