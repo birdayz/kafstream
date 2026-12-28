@@ -1,6 +1,7 @@
 # 11 Kafka client
 
-Our own, in `crates/kafka-client`. It will be used by mimir-rs too.
+Our own, in `crates/kafka-client`. **This is the one that counts**: other projects use it from here, and what
+they need is added here (K-17).
 
 **K-1** (done) Record batches are decoded and encoded by our own code, which borrows from the fetch buffer. All
 other messages use the `kafka-protocol` crate.
@@ -144,3 +145,22 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::apache_kafka`.
 
 *Why it is a rule:* Kafka names a leader some moments before it accepts anything, so the first records failed.
 Redpanda does not do that.
+
+## Other projects
+
+**K-17** (planned) **mimir-rs uses this crate instead of its own client.** Decided on 2026-12-28, to be done
+later. The crate depends on nothing else in this repository, so it needs no repository of its own.
+
+| Project | Its client today | Plan |
+|---|---|---|
+| mimir-rs | its own, ported from Grafana Mimir (AGPL), with `kafka-protocol` 0.14 | uses this one |
+| kaf | `krafka` with a small patch, behind the crate `kaf-client` | stays, because it needs most admin calls, AWS logins and the newer group types |
+
+1. Compare what mimir-rs needs of the batch format and compression with what is here, and add what is missing.
+2. Then connections, TLS and logins, and the partitioner.
+3. mimir-rs switches over in a branch. Its tests that compare the traffic with the Go version have to stay
+   green.
+
+- **Code only goes from here to mimir-rs**, never back, because of its license (K-9).
+- The upper half stays separate: mimir-rs has the retries and metrics of the Go version on purpose, and we have
+  transactions (K-8, K-16).
