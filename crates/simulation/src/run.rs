@@ -692,15 +692,23 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     let calm = Instant::now();
     // Until the windows are closed, for example.
-    let target = sim.now_ms() + shape.settled_after();
+    let mut target = sim.now_ms() + shape.settled_after();
     // With ticks there is always something to do, and maybe never a moment without a transaction.
     let idle = runner.config.idle_after.unwrap_or_default().as_millis() as i64;
     let end = target + idle + shape.behind();
     runner.end_of_time.store(end, Relaxed);
+    // Slow calls can still be open when the time gets to its end. What they change is written at the next time, so there has
+    // to be one after everything is processed.
+    let mut every = shape.every.map(|ms| ms as i64);
     loop {
         let left = runner.unprocessed(target)?;
         if left.is_empty() {
-            break;
+            let Some(every) = every.take() else {
+                break;
+            };
+            target += every;
+            runner.end_of_time.store(end + every, Relaxed);
+            continue;
         }
         if calm.elapsed() > PATIENCE {
             bail!("not done after {PATIENCE:?}: {}; {about}", left.join(", "));

@@ -139,7 +139,7 @@ pub struct Shape {
     dedupes: bool,
     ends: Vec<End>,
     /// How often tables are written, if not with each checkpoint.
-    every: Option<u64>,
+    pub(crate) every: Option<u64>,
     external: u8,
     /// Which of these only take items, and whether there is no topic in front of them.
     loose: (u8, bool),

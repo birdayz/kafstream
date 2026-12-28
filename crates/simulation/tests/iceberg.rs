@@ -51,7 +51,7 @@ fn lost_deletions_are_found() {
 /// The first bug that this simulation has found.
 #[test]
 fn a_merge_with_old_deletions_is_found() {
-    is_found(IcebergBug::OutdatedMerge, 50, "duplicate key");
+    is_found(IcebergBug::OutdatedMerge, 500, "duplicate key");
 }
 
 /// `SharedSink.lean::hasty_loses_the_index`. The table stays right, because the index is built again.

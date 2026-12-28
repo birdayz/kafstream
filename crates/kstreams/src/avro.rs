@@ -251,13 +251,12 @@ impl Schemas {
             let mut later = Vec::new();
             for (id, waits, first) in left {
                 let asked = Instant::now();
-                let found = match registry.find(topic, id).await {
-                    Err(_) if bug == Some(Bug::AwayIsMissing) => None,
-                    found => found?,
-                };
+                let found = registry.find(topic, id).await;
+                let ignored = found.is_err() && bug == Some(Bug::AwayIsMissing);
+                let found = if ignored { None } else { found? };
                 // Only answers count, and not the time without any: it once gave up right after the registry was back.
                 let long_enough = first.is_some_and(|first| asked >= first + SPREADS);
-                if found.is_none() && waits && !long_enough {
+                if found.is_none() && waits && !long_enough && !ignored {
                     later.push((id, waits, first.or(Some(Instant::now()))));
                     continue;
                 }
