@@ -552,10 +552,11 @@ impl Task {
         for (batch, buf) in batches.iter().zip(&mut buffers) {
             records.push(batch.records(buf)?);
         }
+        let mut loading = Duration::ZERO;
         if self.processor.needs_schemas(source) {
             let new = records.iter().flat_map(Clone::clone);
             let source = &mut self.sources[source];
-            load_schemas(&self.cx, source, fetched.next_offset, new).await?;
+            loading = load_schemas(&self.cx, source, fetched.next_offset, new).await?;
         }
         // A batch may start before the position, if we continue in the middle of it.
         let (mut skip, mut count) = (0, 0);
@@ -579,7 +580,7 @@ impl Task {
             .take(count);
         self.output.slice = self.clock.slice(source, wall);
         let of = move |r| (source, r);
-        let waited = self.run_slice::<_, false>(records, of, wall).await?;
+        let waited = loading + self.run_slice::<_, false>(records, of, wall).await?;
         self.clock.finish(source, self.output.slice);
         self.buffers = buffers;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
@@ -603,6 +604,7 @@ impl Task {
         buffers.resize_with(n.max(buffers.len()), Vec::new);
         let mut buffer = buffers.iter_mut();
         let mut heads = Vec::with_capacity(batches.len());
+        let mut loading = Duration::ZERO;
         for (i, batches) in batches.iter().enumerate() {
             let mut records = Vec::with_capacity(batches.len());
             for batch in batches {
@@ -614,7 +616,8 @@ impl Task {
                 .filter(|_| self.processor.needs_schemas(i))
             {
                 let new = records.iter().flat_map(Clone::clone);
-                load_schemas(&self.cx, &mut self.sources[i], chunk.next_offset, new).await?;
+                let source = &mut self.sources[i];
+                loading += load_schemas(&self.cx, source, chunk.next_offset, new).await?;
             }
             let new = move |r: &kafka_client::Result<RawRecord<'_>>| {
                 r.as_ref().is_ok_and(|r| r.offset < position)
@@ -671,7 +674,7 @@ impl Task {
             })
             .collect();
         let records = slice.iter().map(|r| Ok(*r));
-        let waited = self.run_slice::<_, true>(records, |r| r, wall).await?;
+        let waited = loading + self.run_slice::<_, true>(records, |r| r, wall).await?;
         let count = slice.len();
         drop(slice);
         self.buffers = buffers;
@@ -1247,17 +1250,19 @@ async fn load_missing(
     Ok(())
 }
 
-/// Gets the schemas that these records have and that nobody has asked for yet. Records of a chunk come here with each of its
+/// Gets the schemas that these records have and that nobody has asked for yet. Returns how long that took, which says nothing
+/// about how much work a record is. Records of a chunk come here with each of its
 /// slices, and are only looked at once.
 async fn load_schemas(
     cx: &Shared,
     source: &mut Source,
     end: i64,
     records: impl Iterator<Item = kafka_client::Result<RawRecord<'_>>>,
-) -> Result<()> {
+) -> Result<Duration> {
     if source.schemas_to >= end {
-        return Ok(());
+        return Ok(Duration::ZERO);
     }
+    let started = Instant::now();
     let mut ids = BTreeSet::new();
     for r in records {
         let r = r?;
@@ -1269,7 +1274,7 @@ async fn load_schemas(
     }
     cx.schemas.load(&source.topic, ids, cx.world.bug).await?;
     source.schemas_to = end;
-    Ok(())
+    Ok(started.elapsed())
 }
 
 async fn step(producer: &mut Option<Producer>) -> Result<()> {

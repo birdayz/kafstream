@@ -236,26 +236,29 @@ impl Schemas {
         let Some(registry) = &self.registry else {
             return Ok(());
         };
-        let started = Instant::now();
-        let mut left = Vec::new();
+        // For each, whether to wait for it, and when the registry has first said that it does not have it.
+        let mut left: Vec<(Id, bool, Option<Instant>)> = Vec::new();
         for id in ids {
             match self.known.read().get(&id) {
                 Some(Known::Schema(..)) => {}
                 Some(Known::Missing(_, at)) if at.elapsed() < ASK_AGAIN => {}
                 // It has been given enough time before.
-                Some(Known::Missing(..)) => left.push((id, true)),
-                None => left.push((id, bug == Some(Bug::MissingAtOnce))),
+                Some(Known::Missing(..)) => left.push((id, false, None)),
+                None => left.push((id, bug != Some(Bug::MissingAtOnce), None)),
             }
         }
         while !left.is_empty() {
             let mut later = Vec::new();
-            for (id, waited) in left {
+            for (id, waits, first) in left {
+                let asked = Instant::now();
                 let found = match registry.find(topic, id).await {
                     Err(_) if bug == Some(Bug::AwayIsMissing) => None,
                     found => found?,
                 };
-                if found.is_none() && !waited && started.elapsed() < SPREADS {
-                    later.push((id, false));
+                // Only answers count, and not the time without any: it once gave up right after the registry was back.
+                let long_enough = first.is_some_and(|first| asked >= first + SPREADS);
+                if found.is_none() && waits && !long_enough {
+                    later.push((id, waits, first.or(Some(Instant::now()))));
                     continue;
                 }
                 let missing = |why: String| Known::Missing(why, Instant::now());
@@ -485,6 +488,74 @@ mod tests {
                 d: false
             }
         );
+    }
+
+    /// A registry whose nodes learn of a schema one after the other, and that is away in between.
+    struct Slow(Instant);
+
+    impl schema_registry::Transport for Slow {
+        fn send(
+            &self,
+            _: schema_registry::Request,
+        ) -> futures::future::BoxFuture<'_, Result<schema_registry::Answer, String>> {
+            let no = (404, r#"{"error_code": 40403, "message": ""}"#);
+            let answer = match self.0.elapsed().as_millis() {
+                ..1000 => Ok(no),
+                1000..12_000 => Err("away".to_string()),
+                12_000..12_500 => Ok(no),
+                _ => Ok((200, r#"{"schema": "\"string\""}"#)),
+            };
+            let answer = answer.map(|(status, body)| schema_registry::Answer {
+                status,
+                body: body.into(),
+            });
+            Box::pin(async move { answer })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_answers_say_that_a_schema_is_missing() {
+        let id = Id::Number(7);
+        let load = async |started: Instant| {
+            let registry = SchemaRegistry::new("http://registry");
+            let schemas = Schemas::new(Some(registry.transport(Arc::new(Slow(started)))));
+            schemas.load("t", BTreeSet::from([id]), None).await.unwrap();
+            matches!(schemas.known.read().get(&id), Some(Known::Schema(..)))
+        };
+        let started = Instant::now();
+        assert!(load(started).await);
+        // Right after it was back, one node still did not know it.
+        assert!(started.elapsed() >= Duration::from_millis(12_500));
+        // This one never gets it.
+        struct Empty;
+        impl schema_registry::Transport for Empty {
+            fn send(
+                &self,
+                _: schema_registry::Request,
+            ) -> futures::future::BoxFuture<'_, Result<schema_registry::Answer, String>>
+            {
+                let body = r#"{"error_code": 40403, "message": ""}"#.to_string();
+                Box::pin(async { Ok(schema_registry::Answer { status: 404, body }) })
+            }
+        }
+        let registry = SchemaRegistry::new("http://registry").transport(Arc::new(Empty));
+        let schemas = Schemas::new(Some(registry));
+        let started = Instant::now();
+        schemas.load("t", BTreeSet::from([id]), None).await.unwrap();
+        assert!(
+            (5..7).contains(&started.elapsed().as_secs()),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            schemas.known.read().get(&id),
+            Some(Known::Missing(..))
+        ));
+        // From then on, nobody waits for it any more.
+        tokio::time::sleep(ASK_AGAIN).await;
+        let started = Instant::now();
+        schemas.load("t", BTreeSet::from([id]), None).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

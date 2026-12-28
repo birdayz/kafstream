@@ -155,8 +155,10 @@ Checked by `registry_app.rs::writers_can_have_other_schemas`,
 
 **G-22** (done) **A schema only counts as missing after 5 seconds.** A registry can have several nodes. A writer
 registers a schema on one of them, and its first record can be faster than the way of the schema to the others.
-So we ask again until one of them has it. The same is true for the schemas that it refers to.
-Checked by `sim.rs::a_schema_that_is_not_everywhere_yet_and_counts_as_missing_is_found`.
+So we ask again until one of them has it. The same is true for the schemas that it refers to. The 5 seconds are
+between two answers that it is not there. Time without an answer does not count.
+Checked by `sim.rs::a_schema_that_is_not_everywhere_yet_and_counts_as_missing_is_found`,
+`avro.rs::only_answers_say_that_a_schema_is_missing`.
 
 *Why it is a rule:* these records were dead letters at first, although nothing was wrong with them. The
 simulation has found this. *What it costs:* the partition of a record with an ID that nobody has registered
