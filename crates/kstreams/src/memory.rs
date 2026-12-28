@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use crate::machine::Machine;
@@ -31,6 +31,8 @@ const TRICKLE: Duration = Duration::from_secs(1);
 pub(crate) const TURN: usize = 1000;
 
 const MIB: u64 = 1 << 20;
+/// What a task needs while it starts.
+const START: u64 = 64 * MIB;
 
 /// What stays free (E-3).
 pub(crate) fn reserve(limit: u64) -> u64 {
@@ -60,13 +62,12 @@ pub(crate) struct Plan {
     pub budget: u64,
     /// Dropping does not help, because the database does not have the changes yet.
     pub tight: bool,
-    /// The reserve is half used up. So nothing new is read.
+    /// Some of the reserve is used up. So nothing new is read.
     pub hold: bool,
 }
 
 impl Control {
-    /// `soon` is what the limit will be.
-    pub fn step(&mut self, limit: u64, soon: u64, used: u64, held: u64) -> Plan {
+    pub fn step(&mut self, limit: u64, used: u64, held: u64) -> Plan {
         self.held.push_back(held);
         if self.held.len() > RETURNED {
             self.held.pop_front();
@@ -77,16 +78,14 @@ impl Control {
         let rest = used.saturating_sub(most);
         // More right now, less slowly: some work comes and goes, such as compactions.
         self.rest = rest.max(self.rest - self.rest.saturating_sub(rest).div_ceil(RETURNED as u64));
-        // If there will be less, only the state makes room for that. Everything else goes on as long as it can.
-        let wanted = self::target(soon.min(limit));
         let (target, reserve) = (target(limit), reserve(limit));
         // Stores only grow into memory that is free right now. So wherever this is wrong, they do not make it worse.
-        let free = wanted.saturating_sub(used);
+        let free = target.saturating_sub(used);
         self.hold = match self.hold {
-            true => used > target + reserve / 4,
-            false => used > target + reserve / 2,
+            true => used > target,
+            false => used > target + reserve / 4,
         };
-        let mut budget = wanted.saturating_sub(self.rest).min(held + free);
+        let mut budget = target.saturating_sub(self.rest).min(held + free);
         if self.hold {
             // Close to the limit, it is better to drop too much than to be killed.
             budget = budget.min(held.saturating_sub(used - target));
@@ -122,6 +121,11 @@ pub(crate) struct Memory {
     line: AtomicU64,
     hold: watch::Sender<bool>,
     tight: AtomicBool,
+    /// Changes that are not saved yet, of all tasks.
+    unsaved: AtomicI64,
+    saved: Notify,
+    /// Tasks that are starting right now.
+    starting: AtomicU64,
     pub look: Look,
 }
 
@@ -141,6 +145,7 @@ pub(crate) struct Look {
 
 struct Held {
     bytes: AtomicI64,
+    unsaved: AtomicI64,
     /// Some of its entries: when they were used, and how many bytes each of them stands for.
     samples: Mutex<Vec<(u64, u64)>>,
 }
@@ -157,6 +162,9 @@ impl Default for Memory {
             line: AtomicU64::new(u64::MAX),
             hold: watch::Sender::default(),
             tight: AtomicBool::new(false),
+            unsaved: AtomicI64::new(0),
+            saved: Notify::new(),
+            starting: AtomicU64::new(0),
             look: Look::default(),
         }
     }
@@ -177,15 +185,51 @@ impl Memory {
     }
 
     pub fn is_tight(&self) -> bool {
-        self.tight.load(Relaxed) || self.on_hold()
+        self.tight.load(Relaxed) || self.is_full()
+    }
+
+    /// The reserve is being used.
+    pub fn is_full(&self) -> bool {
+        *self.hold.borrow() || self.held() > self.line.load(Relaxed)
     }
 
     pub fn on_hold(&self) -> bool {
-        *self.hold.borrow() || self.held() > self.line.load(Relaxed)
+        self.is_full() || self.has_much_to_save()
+    }
+
+    /// Until a change is in object storage, it needs several times its size, also for what SlateDB notes about each entry.
+    /// With fast input, that would fill the memory before anybody measures it (E-14).
+    fn has_much_to_save(&self) -> bool {
+        self.unsaved.load(Relaxed) > self.may_be_unsaved() as i64
+    }
+
+    pub fn may_be_unsaved(&self) -> u64 {
+        self.target() / 50
     }
 
     pub fn orders(&self) -> watch::Receiver<Order> {
         self.orders.subscribe()
+    }
+
+    /// The limit without the reserve.
+    pub fn target(&self) -> u64 {
+        target(self.look.limit.load(Relaxed))
+    }
+
+    /// Waits until there is room for one more task that starts (E-13). It reads what the last owner has not finished, which
+    /// needs more memory than anything later. One of them can always start.
+    pub async fn start(self: &Arc<Self>) -> Starting {
+        let each = START.min(self.target() / 8);
+        loop {
+            let others = self.starting.fetch_add(1, Relaxed);
+            let one = Starting(self.clone());
+            let used = self.look.used.load(Relaxed) + others * each;
+            if others == 0 || used < self.target() {
+                return one;
+            }
+            drop(one);
+            tokio::time::sleep(EVERY).await;
+        }
     }
 
     /// While the memory is almost full, each task still has a turn so often. So nothing waits forever (E-7), and each
@@ -199,19 +243,24 @@ impl Memory {
     pub async fn changes(&self) {
         let mut hold = self.hold.subscribe();
         // Nobody says when the stores hold less.
-        let _ = tokio::time::timeout(EVERY, hold.changed()).await;
+        let _ = tokio::time::timeout(EVERY, async {
+            tokio::select! {
+                _ = hold.changed() => {}
+                () = self.saved.notified() => {}
+            }
+        })
+        .await;
     }
 
     /// Looks at the machine again. Returns the limit if it is another one than before.
     pub fn step(&self, control: &mut Control, machine: &dyn Machine) -> Option<u64> {
         let held = self.held();
         let room = machine.memory(held);
-        let was_on_hold = self.on_hold();
-        let soon = machine.wish().map_or(room.limit, |w| w.min(room.limit));
-        let plan = control.step(room.limit, soon, room.used, held);
+        let was_on_hold = self.is_full();
+        let plan = control.step(room.limit, room.used, held);
         self.budget.store(plan.budget, Relaxed);
         self.line
-            .store(plan.budget + reserve(room.limit) / 2, Relaxed);
+            .store(plan.budget + reserve(room.limit) / 4, Relaxed);
         self.hold
             .send_if_modified(|h| std::mem::replace(h, plan.hold) != plan.hold);
         let too_much = held > plan.budget;
@@ -233,8 +282,8 @@ impl Memory {
         self.look.used.store(room.used, Relaxed);
         self.look.held.store(held, Relaxed);
         self.look.budget.store(plan.budget, Relaxed);
-        let before = self.look.limit.swap(soon, Relaxed);
-        (before.abs_diff(soon) > before / 10).then_some(soon)
+        let before = self.look.limit.swap(room.limit, Relaxed);
+        (before.abs_diff(room.limit) > before / 10).then_some(room.limit)
     }
 
     /// If everything goes that was not used since then, it is about so many bytes (E-4).
@@ -253,6 +302,15 @@ impl Memory {
     }
 }
 
+/// A task that starts, until it knows its state.
+pub(crate) struct Starting(Arc<Memory>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.starting.fetch_sub(1, Relaxed);
+    }
+}
+
 /// What one task holds. Nothing any more when it ends.
 pub(crate) struct Share {
     memory: Arc<Memory>,
@@ -265,6 +323,7 @@ impl Share {
         let id = memory.next.fetch_add(1, Relaxed);
         let held = Arc::new(Held {
             bytes: AtomicI64::new(0),
+            unsaved: AtomicI64::new(0),
             samples: Mutex::default(),
         });
         memory.tasks.lock().insert(id, held.clone());
@@ -274,6 +333,26 @@ impl Share {
     pub fn set(&self, bytes: u64) {
         let before = self.held.bytes.swap(bytes as i64, Relaxed);
         self.memory.held.fetch_add(bytes as i64 - before, Relaxed);
+    }
+
+    pub fn unsaved(&self, bytes: u64) {
+        let before = self.held.unsaved.swap(bytes as i64, Relaxed);
+        self.memory
+            .unsaved
+            .fetch_add(bytes as i64 - before, Relaxed);
+        if (bytes as i64) < before {
+            self.memory.saved.notify_waiters();
+        }
+    }
+
+    /// Whether it should save something at once, if all together have too much. There is always one of them that should.
+    pub fn has_much_to_save(&self) -> bool {
+        let tasks = self.memory.tasks.lock().len() as u64;
+        self.how_much_is_unsaved() * tasks > self.memory.may_be_unsaved()
+    }
+
+    pub fn how_much_is_unsaved(&self) -> u64 {
+        self.held.unsaved.load(Relaxed) as u64
     }
 
     pub fn dropped(&self, bytes: u64) {
@@ -294,13 +373,14 @@ impl Share {
         let budget = self.memory.budget();
         let part = budget / self.memory.tasks.lock().len().max(1) as u64;
         let own = self.held.bytes.load(Relaxed).max(0) as u64;
-        !self.memory.on_hold() && (self.memory.held() < budget || own < part)
+        !self.memory.is_full() && (self.memory.held() < budget || own < part)
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
         self.set(0);
+        self.unsaved(0);
         self.memory.tasks.lock().remove(&self.id);
     }
 }
@@ -340,7 +420,7 @@ mod tests {
             let real = self.held + rest;
             let spare = self.used.saturating_sub(real);
             self.used = real + spare - (spare * self.returns).div_ceil(100);
-            self.plan = self.control.step(limit, limit, self.used, self.held);
+            self.plan = self.control.step(limit, self.used, self.held);
             if self.held > self.plan.budget {
                 self.held = self.plan.budget - self.plan.budget / 20;
             } else if !self.plan.hold {
@@ -404,24 +484,47 @@ mod tests {
         }
     }
 
-    /// Kubernetes only makes the limit smaller if there is room, so somebody has to make it.
     #[test]
-    fn makes_room_for_a_smaller_limit() {
-        let mut p = Process::new(50);
-        for _ in 0..1000 {
-            p.step(4 * GIB, GIB / 2, GIB / 100);
+    fn only_those_with_much_to_save_do_it() {
+        for seed in 0..1000 {
+            let mut random = fastrand::Rng::with_seed(seed);
+            let memory = Arc::new(Memory::default());
+            memory.look.limit.store(GIB, Relaxed);
+            let tasks: Vec<_> = (0..random.usize(1..30))
+                .map(|_| Share::new(memory.clone()))
+                .collect();
+            for t in &tasks {
+                t.unsaved(random.u64(..memory.may_be_unsaved() / 4));
+            }
+            if memory.on_hold() {
+                assert!(tasks.iter().any(Share::has_much_to_save), "seed {seed}");
+            }
         }
-        assert!(p.used > 3 * GIB);
-        for _ in 0..200 {
-            p.plan = p.control.step(4 * GIB, GIB, p.used, p.held);
-            assert!(!p.plan.hold);
-            p.held = p.held.min(p.plan.budget);
-            p.used = p.held + GIB / 2;
-        }
-        assert!(p.used < GIB && p.held > GIB / 5, "{} {}", p.used, p.held);
-        // That is not enough for the rest. So nothing is left of the state, and everything else goes on.
-        let plan = p.control.step(4 * GIB, GIB / 4, p.used, p.held);
-        assert_eq!((plan.budget, plan.hold), (0, false));
+        let memory = Arc::new(Memory::default());
+        memory.look.limit.store(GIB, Relaxed);
+        let (busy, quiet) = (Share::new(memory.clone()), Share::new(memory.clone()));
+        busy.unsaved(memory.may_be_unsaved());
+        quiet.unsaved(1000);
+        assert!(memory.on_hold() && busy.has_much_to_save() && !quiet.has_much_to_save());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_can_always_start() {
+        let memory = Arc::new(Memory::default());
+        memory.look.limit.store(GIB, Relaxed);
+        // Less than two times 64 MB are free.
+        memory.look.used.store(target(GIB) - 100 * MIB, Relaxed);
+        let first = memory.start().await;
+        let second = memory.start().await;
+        let wait = Duration::from_secs(60);
+        assert!(tokio::time::timeout(wait, memory.start()).await.is_err());
+        drop(first);
+        let third = memory.start().await;
+        memory.look.used.store(GIB, Relaxed);
+        drop(second);
+        assert!(tokio::time::timeout(wait, memory.start()).await.is_err());
+        drop(third);
+        let _last = memory.start().await;
     }
 
     #[test]

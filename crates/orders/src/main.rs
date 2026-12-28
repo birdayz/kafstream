@@ -186,7 +186,7 @@ struct Run {
     /// MiB of memory to use, instead of what the container has.
     #[arg(long)]
     memory: Option<u64>,
-    /// Pretends that there is only memory for so many KiB of state, for tests.
+    /// Pretends that there is only memory for so many KiB of state, up to 32 MiB, for tests.
     #[arg(long)]
     state_memory: Option<u64>,
     #[arg(long)]
@@ -497,14 +497,16 @@ async fn iceberg_does_not_depend_on_the_output_topic() -> Result<()> {
     Ok(())
 }
 
-/// Half of the limit stays free if it is this small.
+/// Others use almost all of the memory, and leave this for the state.
 struct Pretend(u64);
 
 impl Machine for Pretend {
     fn memory(&self, held: u64) -> Room {
+        const LIMIT: u64 = 64 << 20;
+        // Half of a limit this small stays free.
         Room {
-            limit: self.0 * 2,
-            used: held,
+            limit: LIMIT,
+            used: LIMIT / 2 - self.0 + held,
         }
     }
 }
@@ -548,7 +550,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
         world.early_requests = n;
     }
     if let Some(kib) = args.state_memory {
-        world.machine = Some(Arc::new(Pretend(kib << 10)));
+        world.machine = Some(Arc::new(Pretend((kib << 10).min(32 << 20))));
     }
     let app = App::new(topology(&args).await?, config)
         .object_store(Arc::new(store))

@@ -487,6 +487,8 @@ pub trait StateStore: Any + Send {
     fn at(&mut self, tick: u16);
     /// How many bytes it has in memory, about.
     fn held(&self) -> u64;
+    /// How much of it was changed since the last checkpoint.
+    fn unsaved(&self) -> u64;
     /// Some entries that are chosen at random.
     fn sample(&mut self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>);
     /// Keys that have to be loaded, and forgets them.
@@ -586,6 +588,10 @@ impl<V: Value> StateStore for Cache<V> {
             .map_or(0, |o| o.len() * 2 * size_of::<ShortKey>());
         let entries = self.len() * (size_of::<Entry<V>>() + self.elsewhere);
         (entries + self.index.bytes() + order) as u64
+    }
+
+    fn unsaved(&self) -> u64 {
+        (self.dirty.len() * (size_of::<Entry<V>>() + self.elsewhere)) as u64
     }
 
     fn sample(&mut self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>) {

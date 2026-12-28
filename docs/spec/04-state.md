@@ -47,7 +47,13 @@ clock that was a year ahead, nobody could have opened their state for a year.
 *What it does not cover:* a reader (S-12) keeps the files that it needs for 72 hours, by its own clock. If the
 clock of the database is ahead of that, they can be deleted earlier, and the reader fails.
 
-**S-13** (building) SlateDB has write buffers for each database, so memory grows with the number of tasks. So
+**S-25** (done) **A checkpoint never waits for itself.** SlateDB lets writes wait if too much is not in a file
+yet. For that, somebody has to flush, and only checkpoints do. So whoever has to wait flushes.
+Checked by `state.rs::nobody_waits_forever_for_a_flush`.
+
+*Why:* a task with more than 128 MB of changes that were not flushed stood still forever.
+
+**S-13** (done) SlateDB has write buffers for each database, so memory grows with the number of tasks. So
 that they do not add up, a file has less than 16 MB if there is little memory for each task (E-6).
 No test: only seen in measurements.
 

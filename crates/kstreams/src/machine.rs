@@ -13,19 +13,11 @@ pub trait Machine: Send + Sync {
     /// `held` is what the stores have counted, for simulations.
     fn memory(&self, held: u64) -> Room;
 
-    /// Somebody wants to change the limit to this. A smaller one only comes if less than that is in use.
-    fn wish(&self) -> Option<u64> {
-        None
-    }
-
     /// How many threads can run at the same time. `None` if that does not change.
     fn cpus(&self) -> Option<usize> {
         None
     }
 }
-
-/// Kubernetes writes the limit there that a container should have, if the pod asks for it with the downward API.
-const WISH: &str = "etc/podinfo/memory";
 
 /// The real one.
 pub(crate) struct Container {
@@ -130,10 +122,6 @@ impl Machine for Container {
             .unwrap_or(unknown)
     }
 
-    fn wish(&self) -> Option<u64> {
-        number(&self.root.join(WISH)).filter(|w| *w > 0)
-    }
-
     fn cpus(&self) -> Option<usize> {
         let limit = self.cpu_limit().unwrap_or(f64::MAX);
         Some(limit.round().clamp(1.0, 1024.0) as usize)
@@ -217,11 +205,6 @@ mod tests {
         std::fs::write(root.join("sys/fs/cgroup/pod/cpu.max"), "max 100000").unwrap();
         assert_eq!(c.memory(0), room(4 * GB, GB));
         assert_eq!(c.cpus(), Some(1024));
-        // Kubernetes wants to take some of it away.
-        assert_eq!(c.wish(), None);
-        std::fs::create_dir_all(root.join("etc/podinfo")).unwrap();
-        std::fs::write(root.join(WISH), "3221225472").unwrap();
-        assert_eq!(c.wish(), Some(3 * GB));
         let set = Container::at(&root, Some(2 * GB));
         assert_eq!(set.memory(0), room(2 * GB, GB));
         std::fs::remove_dir_all(root).unwrap();

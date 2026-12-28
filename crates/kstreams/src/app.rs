@@ -15,7 +15,7 @@ use kafka_client::{Client, Security};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use slatedb::db_cache::foyer::FoyerCache;
-use slatedb::db_cache::{CachedEntry, CachedKey, DbCache};
+use slatedb::db_cache::{CachedEntry, DbCache};
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::limit::LimitStore;
 use tokio::runtime::Handle;
@@ -188,6 +188,13 @@ pub(crate) struct Shared {
     /// How many tasks this instance has, running or not.
     pub assigned: AtomicU32,
     pub memory: Arc<Memory>,
+}
+
+impl Shared {
+    /// One of so many parts of the target, divided by the tasks of this instance.
+    pub fn part_of_target(&self, parts: u64) -> u64 {
+        self.memory.target() / parts / u64::from(self.assigned.load(Relaxed).max(1))
+    }
 }
 
 const MAX_REBALANCE: Duration = Duration::from_secs(10);
@@ -373,14 +380,8 @@ impl App {
             .with_shards(16)
             .build();
         let mut fetch = config.fetch.clone();
-        // All partitions can come to this instance, with a few of these pieces for each of them.
-        let piece = target / 8 / (3 * tasks.len().max(1) as u64);
-        fetch.partition_max_bytes = fetch
-            .partition_max_bytes
-            .min(piece.clamp(1 << 16, 1 << 30) as i32);
-        fetch.max_bytes = fetch
-            .max_bytes
-            .min((target / 32).clamp(1 << 20, 1 << 30) as i32);
+        let sources = tasks.len();
+        (fetch.partition_max_bytes, fetch.max_bytes) = fetch_limits(&fetch, sources, target);
         fetch.read_committed &= !world.has(Bug::ReadUncommitted);
         let shared = Arc::new(Shared {
             app_id,
@@ -407,7 +408,14 @@ impl App {
             memory: memory.clone(),
         });
         // On threads that never wait for the functions of the user.
-        let watch = watch_machine(machine, memory, control, blocks, work);
+        let fetch = (shared.config.fetch.clone(), sources);
+        let fetcher = shared.fetcher.clone();
+        let limits = move |target| {
+            let (partition, all) = fetch_limits(&fetch.0, fetch.1, target);
+            fetcher.limit(partition, all);
+            blocks.resize(self::blocks(target)).map_err(Into::into)
+        };
+        let watch = watch_machine(machine, memory, control, limits, work);
         let _watch = Aborted(shared.io.spawn(watch));
         let mut running = Running {
             shared: shared.clone(),
@@ -452,12 +460,24 @@ fn blocks(target: u64) -> usize {
     (target / 10) as usize
 }
 
+/// How much is fetched at once, of a partition and of all together. All partitions can come to this instance, with a few of
+/// these pieces for each of them.
+fn fetch_limits(config: &FetchConfig, tasks: usize, target: u64) -> (i32, i32) {
+    let piece = target / 32 / (3 * tasks.max(1) as u64);
+    let piece = piece.clamp(1 << 16, 1 << 30) as i32;
+    let all = (target / 32).clamp(1 << 20, 1 << 30) as i32;
+    (
+        config.partition_max_bytes.min(piece),
+        config.max_bytes.min(all),
+    )
+}
+
 /// Follows what the container has (E-1 to E-12).
 async fn watch_machine(
     machine: Arc<dyn Machine>,
     memory: Arc<Memory>,
     mut control: Control,
-    cache: foyer::Cache<CachedKey, CachedEntry>,
+    buffers: impl Fn(u64) -> Result<()>,
     mut work: Threads,
 ) -> Result<()> {
     let mut timer = tokio::time::interval(memory::EVERY);
@@ -479,7 +499,7 @@ async fn watch_machine(
                 mib(limit),
                 mib(target)
             );
-            if let Err(e) = cache.resize(blocks(target)) {
+            if let Err(e) = buffers(target) {
                 tracing::warn!("the cache for blocks keeps its size: {e}");
             }
             first = false;

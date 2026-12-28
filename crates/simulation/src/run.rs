@@ -89,7 +89,39 @@ pub fn catch_panics() {
     });
 }
 
+/// If a loop does not wait for anything, simulated time stands still and the run never ends. Then nobody would see why.
+struct Watchdog(std::sync::mpsc::Sender<()>);
+
+impl Watchdog {
+    fn new(seed: u64) -> Self {
+        /// Even in a debug build, a run takes only some seconds.
+        const SECONDS: u32 = 300;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // One by one: if somebody stops the process for an hour, that is not our time.
+            for _ in 0..SECONDS {
+                match wait.recv_timeout(Duration::from_secs(1)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
+                }
+            }
+            eprintln!(
+                "seed {seed}: has not ended after {SECONDS} s. Does something loop without waiting?"
+            );
+            std::process::exit(3);
+        });
+        Watchdog(done)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
 pub fn run(seed: u64, options: &Options) -> Result<Report> {
+    let _watchdog = Watchdog::new(seed);
     catch_panics();
     PANICS.with_borrow_mut(Vec::clear);
     // Some libraries use the generator of the thread.
@@ -225,7 +257,6 @@ struct Room {
 struct RoomNow {
     limit: u64,
     rest: u64,
-    wish: Option<u64>,
     /// Memory that was given back is still counted for a while.
     late: Vec<(Instant, u64)>,
     lag: Duration,
@@ -236,7 +267,6 @@ impl Room {
         let now = Mutex::new(RoomNow {
             limit: 0,
             rest: 0,
-            wish: None,
             late: Vec::new(),
             lag: Duration::ZERO,
         });
@@ -259,7 +289,6 @@ impl Room {
         };
         let mut now = self.now.lock().unwrap();
         (now.limit, now.rest) = (limit, rest);
-        now.wish = (dice.u8(..4) == 0).then(|| dice.u64(..20_000));
         now.lag = Duration::from_millis([0, 0, 1000, 20_000][dice.usize(..4)]);
         (limit, rest)
     }
@@ -273,10 +302,6 @@ impl Room {
 }
 
 impl Machine for Room {
-    fn wish(&self) -> Option<u64> {
-        self.now.lock().unwrap().wish
-    }
-
     fn memory(&self, held: u64) -> kstreams::runtime::Room {
         let mut now = self.now.lock().unwrap();
         let (at, lag) = (Instant::now(), now.lag);
@@ -822,7 +847,10 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     let scan_pause = {
         let mut dice = sim.dice();
         let most = [0, 0, 100, 1000][dice.usize(..4)];
-        Duration::from_millis(dice.u64(0..=most))
+        let pause = dice.u64(0..=most);
+        // Otherwise there are thousands of runs without a drop just then.
+        let is_slow = options.bug == Some(Bug::DropWhileLoading);
+        Duration::from_millis(if is_slow { 1000 } else { pause })
     };
     let strange = sim.dice().u8(..4) == 0;
     let skew = {

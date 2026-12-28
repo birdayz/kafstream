@@ -19,12 +19,12 @@ run() { # name, arguments
 }
 $orders --threads 8 gen --topic $T --records 40000000 --customers 20000000 --partitions 32
 run "build" --until-end
-run "open only, right after the build" --preload 0 --seconds 90
-run "open only, compacted" --preload 0 --seconds 10
-gen 20000000 && run "lazy, orders from all 20M customers" --preload 0 --until-end
-gen 200000 && run "lazy, orders from 200k active customers" --preload 0 --until-end
+run "open only, right after the build" --state-memory 1000 --seconds 90
+run "open only, compacted" --state-memory 1000 --seconds 10
+gen 20000000 && run "lazy, orders from all 20M customers" --state-memory 1000 --until-end
+gen 200000 && run "lazy, orders from 200k active customers" --state-memory 1000 --until-end
 gen 20000000 && run "preload everything, orders from all customers" --until-end
 gen 200000 && run "preload everything, orders from 200k active customers" --until-end
-gen 20000000 && run "preload 100k per task, orders from all customers" --cached 100000 --preload 100000 --until-end
+gen 20000000 && run "2 GB of memory, orders from all customers" --memory 2000 --until-end
 $orders drop $T $T-out
 echo finished

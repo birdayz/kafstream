@@ -21,8 +21,7 @@ use tokio::time::Instant;
 
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
-use crate::memory;
-use crate::memory::{OLDEST, Order, Share, TURN};
+use crate::memory::{OLDEST, Order, Share, Starting, TURN};
 use crate::output::{Output, When, partition_for};
 use crate::preload::{self, Loaded, Preload};
 use crate::repair;
@@ -34,13 +33,15 @@ use crate::topology::{SubTopology, TaskProcessor};
 use crate::world::Bug;
 use crate::{Result, Timestamp};
 
-/// Changes that may be in redo records only. All of them have to be read after a crash.
-const MAX_UNAPPLIED: usize = 64 << 20;
+/// Changes that may be in redo records only. All of them have to be read after a crash, and are in memory several times then.
+const MAX_UNAPPLIED: u64 = 16 << 20;
 /// Output that may pile up while a checkpoint is in progress.
 const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
 const SLICE: Duration = Duration::from_millis(100);
 const FIRST_SLICE: usize = 64;
+/// Not even less because of the memory. Each slice unpacks what was fetched once more.
+const LEAST_SLICE: usize = 256;
 /// So many keys are looked up at the same time.
 const GROUP: usize = 32;
 /// Of each source, if its keys have to be in the same partition as those of others.
@@ -58,9 +59,7 @@ async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
         block_cache: cx.block_cache.clone(),
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
         world: cx.world.clone(),
-        share: memory::target(cx.memory.look.limit.load(Relaxed))
-            / 16
-            / u64::from(cx.assigned.load(Relaxed).max(1)),
+        share: cx.part_of_target(64),
     };
     let path = cx.layout.task_db(&id.sub, id.partition);
     TaskDb::open(&path, cx.store.clone(), options).await
@@ -126,6 +125,12 @@ struct Task {
     turn: usize,
     /// When to look at the age of the entries again.
     next_look: Instant,
+    /// How many there were then.
+    looked_at: usize,
+    /// Bytes that a record has changed on average, in the last slice that has changed something.
+    each: u64,
+    /// Bytes in the checkpoint that is running.
+    saving: u64,
     random: fastrand::Rng,
     buffers: Vec<Vec<u8>>,
     /// What is not processed yet of the last chunk, and its source.
@@ -156,6 +161,11 @@ pub(crate) async fn run(
     got_on: Arc<AtomicBool>,
 ) -> Result<()> {
     let started = Instant::now();
+    let mut asked = stop.clone();
+    let turn = tokio::select! {
+        turn = cx.memory.start() => turn,
+        () = stopped(&mut asked) => return Ok(()),
+    };
     // The order matters. First the database: from here on, nobody else writes state. Then the producer:
     // from here on, nobody commits what was written before. Only then the offsets are final. In another
     // order, an owner that hangs in between can wake up with old offsets, lock out its successor, and
@@ -170,7 +180,10 @@ pub(crate) async fn run(
         None => claim(&cx, sub, &id).await,
     };
     let result = match claimed {
-        Ok(claimed) => run_with(cx, sub, id, (stop, got_on), db.clone(), claimed, started).await,
+        Ok(claimed) => {
+            let run = (stop, got_on, turn);
+            run_with(cx, sub, id, run, db.clone(), claimed, started).await
+        }
         Err(e) => Err(e),
     };
     // Also after an error, to end its background work.
@@ -202,7 +215,7 @@ async fn run_with(
     cx: Arc<Shared>,
     sub: &SubTopology,
     id: TaskId,
-    (mut stop, got_on): (watch::Receiver<bool>, Arc<AtomicBool>),
+    (mut stop, got_on, turn): (watch::Receiver<bool>, Arc<AtomicBool>, Starting),
     db: TaskDb,
     (producer, committed): Claimed,
     started: Instant,
@@ -212,6 +225,7 @@ async fn run_with(
     let recovered = db.recover(epoch).await?;
     let saved = db.recover_output(epoch).await?;
     let stores = db.open_stores(epoch, &sub.stores).await?;
+    drop(turn);
     if epoch > 0 {
         for name in &stores.new {
             tracing::warn!(
@@ -339,6 +353,9 @@ async fn run_with(
         share: Share::new(cx.memory.clone()),
         orders: cx.memory.orders(),
         next_look: Instant::now(),
+        looked_at: 0,
+        each: 100,
+        saving: 0,
         next_turn: Instant::now(),
         turn: TURN,
         random: fastrand::Rng::with_seed(cx.world.seed()),
@@ -423,10 +440,13 @@ impl Task {
                 false => !hold || self.next_turn <= Instant::now(),
             };
             // Otherwise nothing could be dropped until all of it is there.
-            if hold && self.preload.is_some() {
+            if self.preload.is_some() && self.cx.memory.is_full() {
                 self.stop_loading();
             }
-            let written = self.progressed || self.unapplied_bytes > 0;
+            let written = match self.cx.memory.is_full() {
+                true => self.progressed || self.unapplied_bytes > 0,
+                false => self.progressed && self.share.has_much_to_save(),
+            };
             let backlog = self.writer.as_ref().map(|w| w.backlog.clone());
             let sink_room_now = backlog.as_ref().is_none_or(|b| {
                 b.bytes.load(Relaxed) + self.output.external_waiting()
@@ -504,6 +524,8 @@ impl Task {
     fn count_memory(&mut self) {
         let held = self.processor.stores().iter().map(|s| s.held()).sum();
         self.share.set(held);
+        let unsaved: u64 = self.processor.stores().iter().map(|s| s.unsaved()).sum();
+        self.share.unsaved(unsaved + self.saving);
     }
 
     /// Before each slice.
@@ -512,9 +534,12 @@ impl Task {
         for s in self.processor.stores() {
             s.at(tick);
         }
-        if self.next_look > Instant::now() {
+        // Nothing is known about entries that have just come.
+        let entries: usize = self.processor.stores().iter().map(|s| s.len()).sum();
+        if self.next_look > Instant::now() && entries < self.looked_at * 2 + 1000 {
             return;
         }
+        self.looked_at = entries;
         self.next_look = Instant::now() + Duration::from_secs(1);
         let mut samples = Vec::new();
         for s in self.processor.stores() {
@@ -618,11 +643,14 @@ impl Task {
 
     /// How many records to process next.
     fn limit(&self) -> usize {
+        // So that all tasks together do not get far over what may be unsaved.
+        let part = self.cx.part_of_target(50) / self.each.max(1);
+        let most = (part as usize).max(LEAST_SLICE);
         match &self.preload {
             _ if self.cx.world.has(Bug::WholeChunks) => usize::MAX,
-            _ if self.cx.memory.on_hold() => self.slice.min(self.turn),
-            Some(preload) => preload.slice().unwrap_or(1).min(self.slice),
-            None => self.slice,
+            _ if self.cx.memory.on_hold() => self.slice.min(self.turn).min(most),
+            Some(preload) => preload.slice().unwrap_or(1).min(self.slice).min(most),
+            None => self.slice.min(most),
         }
     }
 
@@ -1009,7 +1037,17 @@ impl Task {
         // would keep each other busy forever.
         self.progressed |= count > 0;
         self.cx.stats.processed(count as u64, started.elapsed());
+        let before = self.share.how_much_is_unsaved();
         self.count_memory();
+        let grown = self.share.how_much_is_unsaved().saturating_sub(before);
+        if let Some(each) = grown.checked_div(count as u64).filter(|e| *e > 0) {
+            self.each = each;
+        }
+        // They are for the next slice. But all tasks together can have a lot of them.
+        let size: usize = self.buffers.iter().map(Vec::capacity).sum();
+        if size as u64 > self.cx.part_of_target(16) {
+            self.buffers = Vec::new();
+        }
         self.turn = self.turn.saturating_sub(count);
         if self.turn == 0 {
             self.turn = TURN;
@@ -1311,10 +1349,11 @@ impl Task {
             store.collect_changes(epoch, *id, &mut changes);
         }
         self.unapplied_bytes += changes.bytes();
+        self.saving = changes.bytes() as u64;
         let every = self.cx.config.apply_every.max(1);
         let apply = last
             || epoch.is_multiple_of(every)
-            || self.unapplied_bytes > MAX_UNAPPLIED
+            || self.unapplied_bytes as u64 > self.cx.part_of_target(64).min(MAX_UNAPPLIED)
             || self.cx.memory.is_tight();
         let all = apply.then(|| {
             self.unapplied_bytes = 0;
@@ -1423,6 +1462,8 @@ impl Task {
             .insert(self.id.clone(), Timestamp::from_millis(time));
         self.producer = Some(producer);
         self.checkpoint = None;
+        self.saving = 0;
+        self.count_memory();
         let Some(applied) = applied else {
             return Ok(());
         };

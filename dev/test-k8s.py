@@ -4,7 +4,7 @@
     ORDERS=/path/to/orders dev/test-k8s.py [--seconds 300] [--seed 1] [--keep]
 
 Starts k3s in a container, with Kafka, S3 and the application `orders` in it. While orders come in, sometimes ten times as
-many as usual, pods come and go, are killed, get more or less memory and CPU, and something else in them needs memory. In
+many as usual, pods come and go, are killed, get more memory, and more or less CPU, and something else in them needs memory. In
 the end, every order has to count exactly once, and Linux must not have killed anybody because of its memory.
 
 `ORDERS` is a release build that runs on Debian 12. Needs docker, 12 GB of memory, and a few GB of disk.
@@ -141,19 +141,14 @@ spec:
         imagePullPolicy: Never
         command: [/orders, --threads, "8", run, --topic, in, --output, out, --app, a, --emit, every, --interval, "500", --progress]
         resources: {{ requests: {{ memory: 128Mi, cpu: 100m }}, limits: {{ memory: 512Mi, cpu: "1" }} }}
-        volumeMounts: [{{ name: podinfo, mountPath: /etc/podinfo }}]
         env:{indent(ENV, 4)}
-      volumes:
-      - name: podinfo
-        downwardAPI:
-          items: [{{ path: memory, resourceFieldRef: {{ containerName: app, resource: limits.memory }} }}]
 """
 
 
 def up():
     sh("docker", "rm", "-f", "-v", NAME, check=False)
     sh("docker", "build", "-q", "-t", APP, "-f", "-", os.path.dirname(os.path.abspath(os.environ["ORDERS"])),
-       text=f"FROM debian:12-slim\nCOPY {os.path.basename(os.environ['ORDERS'])} /orders\n")
+       text=f"FROM debian:12-slim\nRUN apt-get -qq update && apt-get -qq install -y ca-certificates > /dev/null\nCOPY {os.path.basename(os.environ['ORDERS'])} /orders\n")
     sh("docker", "run", "-d", "--name", NAME, "--privileged", K3S, "server", "--disable", "traefik,metrics-server,servicelb",
        # A disk that is almost full is no reason to throw everybody out.
        "--kubelet-arg=eviction-hard=nodefs.available<1%,imagefs.available<1%,memory.available<100Mi",
@@ -185,8 +180,8 @@ def look():
     for p in pods():
         name, c = p["metadata"]["name"], p["status"]["containerStatuses"][0]
         text = k("exec", name, "--", "sh", "-c", "cd /sys/fs/cgroup; cat memory.max memory.current cpu.max; grep -E '^(oom_kill|max) ' memory.events; "
-                 "grep -E '^(anon) ' memory.stat; cat /etc/podinfo/memory", check=False).split()
-        if len(text) < 11:
+                 "grep -E '^(anon) ' memory.stat", check=False).split()
+        if len(text) < 10:
             continue
         oom = int(text[text.index("oom_kill") + 1])
         if oom > seen.get(name, 0) or c["restartCount"] > 0:
@@ -196,7 +191,7 @@ def look():
                 say("KILLED", name, "events", oom, "restarts", c["restartCount"], c.get("lastState"))
         last = k("logs", name, "--tail=30", check=False).splitlines()
         room = next((l for l in reversed(last) if " k/s " in l), "")
-        now[name] = {"limit": int(text[0]) >> 20, "used": int(text[text.index("anon") + 1]) >> 20, "wish": int(text[-1]) >> 20,
+        now[name] = {"limit": int(text[0]) >> 20, "used": int(text[text.index("anon") + 1]) >> 20,
                      "cpu": text[2], "line": re.sub(r"checkpoint p50", "cp", room.strip())}
     samples.append((time.time() - begin, now))
     return now
@@ -222,7 +217,7 @@ def write(rate, seconds):
 
 
 def chaos():
-    size = 512
+    has = {}
     end = time.time() + args.seconds
     while time.time() < end:
         time.sleep(dice.uniform(2, 12))
@@ -240,10 +235,12 @@ def chaos():
             say("kill", one)
             k("delete", "pod", one, "--grace-period=0", "--force", check=False)
         elif what == "memory":
-            size = dice.choice([384, 512, 768, 1024, 1536])
+            # Less is not supported (E-9).
+            size = dice.choice([256, 512])
             for name in names:
-                resize(name, memory=size)
-            say("all pods get", size, "MiB")
+                has[name] = min(2048, has.get(name, 512) + size)
+                resize(name, memory=has[name])
+            say("all pods get", size, "MiB more")
         elif what == "cpu":
             cpu = dice.choice([0.5, 1, 2, 3])
             for name in names:
@@ -260,7 +257,7 @@ def chaos():
             k("exec", one, "--", "sh", "-c", f"(head -c {some}M /dev/zero; sleep 8) | tail -c {some}M > /dev/null &", check=False)
         if dice.random() < 0.5:
             for name, v in look().items():
-                say("    ", name[-5:], v["used"], "of", v["limit"], "MiB, wish", v["wish"], "|", v["line"])
+                say("    ", name[-5:], v["used"], "of", v["limit"], "MiB |", v["line"])
 
 
 def main():
@@ -276,10 +273,10 @@ def main():
     say("no more faults")
     for w in writers:
         assert w.wait() == 0, w.stderr.read()
-    # A smaller limit has to come without a restart, also while the memory is in use.
+    # More memory has to come without a restart.
     k("scale", "deployment/app", "--replicas=3")
     until("three pods", 60, lambda: len(pods()) == 3)
-    for size in (1536, 512):
+    for size in (2048,):
         for p in pods():
             resize(p["metadata"]["name"], memory=size, cpu=2)
         start = time.time()

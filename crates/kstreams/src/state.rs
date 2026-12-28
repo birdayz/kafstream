@@ -131,8 +131,13 @@ impl Changes {
     }
 
     pub fn freeze(self) -> FrozenChanges {
+        // It has grown by doubling, and lives until everything in it is in files.
+        let is_loose = self.buf.capacity() > self.buf.len() / 4 * 5 + 1024;
         FrozenChanges {
-            buf: self.buf.freeze(),
+            buf: match is_loose {
+                true => Bytes::copy_from_slice(&self.buf),
+                false => self.buf.freeze(),
+            },
             entries: self.entries,
         }
     }
@@ -244,13 +249,14 @@ impl TaskDb {
             min_age: files.keep,
             dry_run: false,
         };
-        let bytes = files.bytes.min((options.share as usize).max(1 << 20));
+        let bytes = files.bytes.min((options.share as usize).max(256 << 10));
         let settings = Settings {
             // Only checkpoints decide when to write.
             flush_interval: None,
             manifest_poll_interval: Duration::from_secs(5),
             l0_sst_size_bytes: bytes,
-            max_unflushed_bytes: bytes * 8,
+            // Whoever writes faster has to wait. Each of them needs several times its size in memory.
+            max_unflushed_bytes: bytes * 3,
             compactor_options: None,
             garbage_collector_options: Some(GarbageCollectorOptions {
                 manifest_options: Some(delete),
@@ -318,10 +324,20 @@ impl TaskDb {
         })
     }
 
+    /// Not durable before the next [`flush`](Self::flush).
     async fn write(&self, mut batch: WriteBatch) -> Result<()> {
         batch.put(WRITTEN, []);
-        self.db.write(batch).await?;
-        Ok(())
+        let mut write = std::pin::pin!(self.db.write(batch));
+        // If there is too much that is not in a file yet, SlateDB lets each write wait for the oldest part of it. That does
+        // not become a file before it is flushed, and nobody else would do that (S-25).
+        let mut wait = Duration::from_millis(10);
+        loop {
+            match tokio::time::timeout(wait, &mut write).await {
+                Ok(done) => return done.map(drop).map_err(Into::into),
+                Err(_) => self.flush().await?,
+            }
+            wait = (wait * 2).min(Duration::from_secs(1));
+        }
     }
 
     /// Brings the database to the checkpoint that Kafka has committed, 0 for none. Fails if somebody else has
@@ -357,7 +373,7 @@ impl TaskDb {
         }
         // Also if there is nothing to change: only this write shows that the database is still our own.
         self.write(batch).await?;
-        self.db.flush().await?;
+        self.flush().await?;
         Ok(result)
     }
 
@@ -449,7 +465,7 @@ impl TaskDb {
         }
         batch.put(COMMITTED, (epoch - 1).to_be_bytes());
         self.write(batch).await?;
-        self.db.flush().await?;
+        self.flush().await?;
         self.redo.lock().extend(keys);
         Ok(())
     }
@@ -473,7 +489,7 @@ impl TaskDb {
         let mut batch = WriteBatch::new();
         batch.put(COMMITTED, epoch.to_be_bytes());
         self.write(batch).await?;
-        Ok(self.db.flush().await?)
+        self.flush().await
     }
 
     /// Finds the IDs of these stores, and gives new ones to those that are not in the database yet. Fails if
@@ -850,6 +866,35 @@ mod tests {
 
     fn recovered(applied: u64, dropped: u64) -> Recovered {
         Recovered { applied, dropped }
+    }
+
+    /// SlateDB lets writes wait if too much is not in a file yet, and nobody else would flush it.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_forever_for_a_flush() {
+        for seed in 0..40 {
+            let mut random = fastrand::Rng::with_seed(seed);
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let mut world = World::real();
+            world.files.bytes = random.usize(100..3000);
+            let db = open_in(&store, world).await;
+            db.recover(0).await.unwrap();
+            for epoch in 1..=60 {
+                let names: Vec<_> = (0..random.usize(..60))
+                    .map(|i| format!("key {i}"))
+                    .collect();
+                let all = names.iter().map(|k| (&k[..], Some(epoch)));
+                let all = changes(&all.collect::<Vec<_>>());
+                let some = async {
+                    // Without a checkpoint that would flush.
+                    for _ in 0..random.usize(1..4) {
+                        db.apply(epoch - 1, &all).await.unwrap();
+                    }
+                    db.stage(epoch, &all).await.unwrap();
+                };
+                let limit = Duration::from_secs(60);
+                tokio::time::timeout(limit, some).await.expect("it waits");
+            }
+        }
     }
 
     /// Stops at every point and starts again from what is in the object store.

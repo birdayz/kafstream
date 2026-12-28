@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -45,6 +46,9 @@ impl Default for FetchConfig {
         }
     }
 }
+
+/// Bytes for a partition, and for all of them together.
+type Limits = (AtomicI32, AtomicI32);
 
 /// What one fetch returned for a partition. Not decoded yet, so that this work happens in the
 /// consumer's task.
@@ -101,6 +105,7 @@ pub struct Fetcher {
     commands: mpsc::UnboundedSender<Command>,
     wake: Arc<Notify>,
     buffered: usize,
+    limits: Arc<Limits>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
@@ -166,15 +171,26 @@ impl Drop for PartitionStream {
 }
 
 impl Fetcher {
+    /// From the next request on, `partition_max_bytes` and `max_bytes`.
+    pub fn limit(&self, partition: i32, all: i32) {
+        self.limits.0.store(partition, Relaxed);
+        self.limits.1.store(all, Relaxed);
+    }
+
     pub fn new(client: Client, config: FetchConfig) -> Self {
+        let limits = Arc::new((
+            AtomicI32::new(config.partition_max_bytes),
+            AtomicI32::new(config.max_bytes),
+        ));
         let (commands, rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
         let buffered = config.buffered;
-        tokio::spawn(run(client, config, rx, wake.clone()));
+        tokio::spawn(run(client, config, limits.clone(), rx, wake.clone()));
         Fetcher {
             commands,
             wake,
             buffered,
+            limits,
             next_id: Default::default(),
         }
     }
@@ -218,6 +234,7 @@ struct Done {
 async fn run(
     client: Client,
     config: FetchConfig,
+    limits: Arc<Limits>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     wake: Arc<Notify>,
 ) {
@@ -226,7 +243,15 @@ async fn run(
     let mut fetches: FuturesUnordered<BoxFuture<'static, Done>> = FuturesUnordered::new();
     let mut tick = 0;
     loop {
-        let retry_at = start_fetches(&client, &config, &mut parts, &mut busy, &mut fetches).await;
+        let retry_at = start_fetches(
+            &client,
+            &config,
+            &limits,
+            &mut parts,
+            &mut busy,
+            &mut fetches,
+        )
+        .await;
         let retry = async {
             match retry_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -259,6 +284,7 @@ async fn run(
 async fn start_fetches(
     client: &Client,
     config: &FetchConfig,
+    limits: &Limits,
     parts: &mut BTreeMap<Key, Part>,
     busy: &mut HashSet<(i32, u8)>,
     fetches: &mut FuturesUnordered<BoxFuture<'static, Done>>,
@@ -299,7 +325,7 @@ async fn start_fetches(
                     .with_partition(key.1)
                     .with_current_leader_epoch(-1)
                     .with_fetch_offset(part.offset)
-                    .with_partition_max_bytes(config.partition_max_bytes),
+                    .with_partition_max_bytes(limits.0.load(Relaxed)),
             );
             started.push((key, part.id));
         }
@@ -315,7 +341,7 @@ async fn start_fetches(
             .with_replica_id(BrokerId(-1))
             .with_max_wait_ms(config.max_wait.as_millis() as i32)
             .with_min_bytes(1)
-            .with_max_bytes(config.max_bytes)
+            .with_max_bytes(limits.1.load(Relaxed))
             .with_isolation_level(config.read_committed as i8)
             .with_session_epoch(-1)
             .with_topics(topics);
