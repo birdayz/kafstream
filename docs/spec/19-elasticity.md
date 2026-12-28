@@ -11,18 +11,22 @@ Nothing of this is built. All numbers here are first guesses until they are meas
 
 ## Memory
 
-**E-1** (planned) **The limit is read again every second.** It is the smallest of: `memory.max` of the cgroup
-and of all above it, the memory of the machine, and `Config::memory`, if that is set. With cgroup v1 the file
-has another name.
+**E-1** (planned) **A new limit is seen at once.** The limits are files, so inotify tells us when somebody
+writes a new one. They are also read again every second, together with the memory in use (E-2), in case an event
+does not come. The limit is the smallest of: `memory.max` of the cgroup and of all above it, the memory of the
+machine, and `Config::memory`, if that is set. With cgroup v1 the file has another name.
 
-*Why every second:* nobody tells a process that its limit has changed. The file has the new value at once.
+*Tried* with Docker, cgroup v2 and Linux 7.2: a process in the container gets the event within 50 ms after
+`docker update`, for `memory.max` and `cpu.max`. Not tried with Kubernetes, or where containers have another
+kernel, such as gVisor. That is why there is the second way.
 
 **E-2** (planned) **What counts is what the container really uses**, not a sum of what we know about:
 `memory.current` without the file pages that Linux can drop at any time. Without a cgroup, it is the memory of
 the process.
 
 *Why:* entries are any Rust types, so nobody knows their size. The measurement has everything in it: large
-values, buffers, SlateDB, memory that the allocator has not given back, and what the user's own code needs.
+values, buffers, SlateDB, memory that the allocator has not given back, and what the user's own code needs. It
+is read every second, because its file changes all the time and Linux sends no events for it.
 
 **E-3** (planned) **A reserve stays free:** 20% of the limit, but at least 100 MB and at most 1 GB. The rest is
 the *target*.
@@ -131,9 +135,9 @@ time that tasks have waited for memory. An age of a few seconds means: this inst
 
 ## CPU
 
-**E-12** (planned) **The number of threads that process at the same time follows the CPU limit**, which is read
-again every second too (`cpu.max`). Without a limit, it is the number of CPUs of the machine. `Config::threads`
-is the most there can be.
+**E-12** (planned) **The number of threads that process at the same time follows the CPU limit**, which is
+noticed in the same way (`cpu.max`, E-1). Without a limit, it is the number of CPUs of the machine.
+`Config::threads` is the most there can be.
 
 *Why:* today it is read once at the start (P-8). With more CPU later, nothing would get faster. With less, Linux
 stops all threads for parts of each 100 ms, also those for the heartbeats.
