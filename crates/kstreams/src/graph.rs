@@ -1250,6 +1250,7 @@ mod tests {
     fn run(chunk: usize, careful: bool) -> Vec<(String, u64)> {
         let subs = topology().subs().unwrap();
         let mut p = (subs[0].processor)(0);
+        p.set_schemas(&Arc::new(Schemas::own()));
         let mut out = Output::new([("out".into(), 1)]);
         let values: Vec<_> = (0..60u64)
             .map(|i| (format!("k{}", i * i % 7), i.to_be_bytes()))
