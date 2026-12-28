@@ -19,7 +19,6 @@ bytes = "1"
 fastrand = "2"
 foldhash = "0.2"
 futures = "0.3"
-hashbrown = { version = "0.16", default-features = false }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 kafka-client = { path = "../kafka-client" }
 kstreams-derive = { path = "../kstreams-derive" }

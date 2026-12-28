@@ -87,6 +87,7 @@ mod every;
 mod gate;
 mod graph;
 mod groups;
+mod index;
 mod key;
 pub mod layout;
 mod loose;

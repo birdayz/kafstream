@@ -7,9 +7,9 @@ use std::hash::BuildHasher;
 use std::ops::{Bound, Range};
 
 use bytes::{Bytes, BytesMut};
-use hashbrown::HashTable;
 use smallvec::SmallVec;
 
+use crate::index::{Index, soon};
 use crate::output::When;
 use crate::state::Changes;
 use crate::{Result, Value};
@@ -47,7 +47,7 @@ struct Entry<V> {
 /// keys it needs with [`want`](Self::want), and finds them loaded when it processes the records.
 pub struct Cache<V> {
     hasher: foldhash::fast::RandomState,
-    index: HashTable<u32>,
+    index: Index,
     entries: Vec<Entry<V>>,
     free: Vec<u32>,
     wanted: Vec<u32>,
@@ -114,7 +114,7 @@ impl<V: Value> Cache<V> {
     pub fn new() -> Self {
         Cache {
             hasher: Default::default(),
-            index: HashTable::new(),
+            index: Index::default(),
             entries: Vec::new(),
             free: Vec::new(),
             wanted: Vec::new(),
@@ -135,12 +135,27 @@ impl<V: Value> Cache<V> {
     /// Makes sure that the key is loaded before processing starts.
     #[inline]
     pub fn want(&mut self, key: &[u8]) -> Slot {
+        self.want_with(self.hash(key), key)
+    }
+
+    #[inline]
+    fn hash(&self, key: &[u8]) -> u32 {
         let hash = self.hasher.hash_one(key);
+        (hash ^ hash >> 32) as u32
+    }
+
+    #[inline]
+    fn want_with(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entries = &mut self.entries;
-        if let Some(&i) = self.index.find(hash, |i| *entries[*i as usize].key == *key) {
+        if let Some(i) = self.index.find(hash, |i| *entries[i as usize].key == *key) {
             entries[i as usize].used = true;
             return Slot(i);
         }
+        self.add(hash, key)
+    }
+
+    #[inline(never)]
+    fn add(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entry = Entry {
             key: SmallVec::from_slice(key),
             value: None,
@@ -161,9 +176,7 @@ impl<V: Value> Cache<V> {
                 u32::try_from(self.entries.len() - 1).expect("less than 4 billion entries per task")
             }
         };
-        let (entries, hasher) = (&self.entries, &self.hasher);
-        self.index
-            .insert_unique(hash, i, |i| hasher.hash_one(&*entries[*i as usize].key));
+        self.index.insert(hash, i);
         if let Some(order) = self.order.get_mut() {
             order.insert(SmallVec::from_slice(key), i);
         }
@@ -183,9 +196,8 @@ impl<V: Value> Cache<V> {
     }
 
     fn position(&self, key: &[u8]) -> Option<u32> {
-        let hash = self.hasher.hash_one(key);
-        let found = (self.index).find(hash, |i| *self.entries[*i as usize].key == *key);
-        found.copied()
+        let is_it = |i: u32| *self.entries[i as usize].key == *key;
+        self.index.find(self.hash(key), is_it)
     }
 
     /// Looks up a key without loading it.
@@ -347,11 +359,9 @@ impl<V: Value> Cache<V> {
     }
 
     fn remove(&mut self, i: u32) {
+        let hash = self.hash(&self.entries[i as usize].key);
+        self.index.remove(hash, i);
         let e = &mut self.entries[i as usize];
-        let hash = self.hasher.hash_one(&*e.key);
-        if let Ok(found) = self.index.find_entry(hash, |j| *j == i) {
-            found.remove();
-        }
         if let Some(order) = self.order.get_mut() {
             order.remove(&e.key);
         }
@@ -407,11 +417,32 @@ impl<V: Value> Cache<V> {
 
     /// Everything that changed since the last checkpoint, or since the table was last written.
     pub(crate) fn changed(&self, when: When) -> impl Iterator<Item = (&[u8], Option<&V>)> {
-        self.list(when).iter().map(|i| {
+        let list = self.list(when);
+        list.iter().enumerate().map(|(n, i)| {
+            soon_of(&self.entries, list, n);
             let e = &self.entries[*i as usize];
             (&*e.key, e.value.as_ref())
         })
     }
+}
+
+/// So many entries are loaded into the cache of the processor at the same time.
+pub(crate) const AHEAD: usize = 8;
+
+/// Those entries are all over the memory. When it is the turn of number `n` in the list, the one after a few others is needed
+/// soon.
+#[inline]
+fn soon_of<V>(entries: &[Entry<V>], list: &[u32], n: usize) {
+    if let Some(i) = list.get(n + AHEAD) {
+        entry_soon(&entries[*i as usize]);
+    }
+}
+
+#[inline]
+fn entry_soon<V>(e: &Entry<V>) {
+    soon(&e.key);
+    // It can be larger than one line of the cache, and not only starts anywhere in it.
+    soon(&e.used);
 }
 
 pub(crate) fn not_loaded() -> crate::Error {
@@ -422,6 +453,11 @@ pub(crate) fn not_loaded() -> crate::Error {
 pub trait StateStore: Any + Send {
     /// Makes sure that the key is loaded before processing starts.
     fn want(&mut self, key: &[u8]) -> Slot;
+    /// The same for many of them, which is faster.
+    fn want_all(&mut self, keys: &[&[u8]], slots: &mut Vec<Slot>);
+    /// It is needed in a moment.
+    #[doc(hidden)]
+    fn soon(&self, slot: Slot);
     #[doc(hidden)]
     fn tick_slot(&mut self, key: &[u8]) -> Slot;
     #[doc(hidden)]
@@ -486,6 +522,31 @@ impl<V: Value> StateStore for Cache<V> {
         Cache::want(self, key)
     }
 
+    fn want_all(&mut self, keys: &[&[u8]], slots: &mut Vec<Slot>) {
+        const TOGETHER: usize = 32;
+        for keys in keys.chunks(TOGETHER) {
+            let mut hashes = [0; TOGETHER];
+            for (hash, key) in hashes.iter_mut().zip(keys) {
+                *hash = self.hash(key);
+                self.index.soon(*hash);
+            }
+            for hash in &hashes[..keys.len()] {
+                // Most likely it is the first one with this hash.
+                if let Some(i) = self.index.find(*hash, |_| true) {
+                    entry_soon(&self.entries[i as usize]);
+                }
+            }
+            for (hash, key) in hashes.iter().zip(keys) {
+                slots.push(self.want_with(*hash, key));
+            }
+        }
+    }
+
+    #[inline]
+    fn soon(&self, slot: Slot) {
+        entry_soon(&self.entries[slot.0 as usize]);
+    }
+
     fn set_capacity(&mut self, entries: usize) {
         self.capacity = entries;
     }
@@ -512,7 +573,9 @@ impl<V: Value> StateStore for Cache<V> {
     }
 
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes) {
-        for i in self.dirty.drain(..) {
+        let dirty = std::mem::take(&mut self.dirty);
+        for (n, &i) in dirty.iter().enumerate() {
+            soon_of(&self.entries, &dirty, n);
             let e = &mut self.entries[i as usize];
             (e.dirty, e.unsent) = (false, false);
             e.epoch = epoch;
@@ -522,6 +585,8 @@ impl<V: Value> StateStore for Cache<V> {
             }
             changes.push(store, &e.key, e.value.as_ref());
         }
+        self.dirty = dirty;
+        self.dirty.clear();
     }
 
     fn track(&mut self) {
@@ -540,11 +605,15 @@ impl<V: Value> StateStore for Cache<V> {
 
     fn collect_unapplied(&mut self, store: u8, changes: &mut Changes) {
         debug_assert!(self.dirty.is_empty());
-        for i in self.unapplied.drain(..) {
+        let unapplied = std::mem::take(&mut self.unapplied);
+        for (n, &i) in unapplied.iter().enumerate() {
+            soon_of(&self.entries, &unapplied, n);
             let e = &mut self.entries[i as usize];
             e.unapplied = false;
             changes.push(store, &e.key, e.value.as_ref());
         }
+        self.unapplied = unapplied;
+        self.unapplied.clear();
     }
 
     fn evict(&mut self, applied: u64) -> bool {

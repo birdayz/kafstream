@@ -809,6 +809,12 @@ pub trait TaskProcessor: Send {
         Ok(())
     }
 
+    /// The same for many of them.
+    #[doc(hidden)]
+    fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
+        records.iter().try_for_each(|r| self.prefetch(source, r))
+    }
+
     /// What decides about the order of records from several sources (T-6).
     #[doc(hidden)]
     fn timestamp(&self, _source: usize, record: &RawRecord<'_>) -> i64 {

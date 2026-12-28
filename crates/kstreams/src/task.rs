@@ -14,6 +14,7 @@ use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::{Batch, Record as RawRecord};
 use schema_registry::wire::{self, VALUE_HEADER};
 use slatedb::IterationOrder;
+use smallvec::SmallVec;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -37,6 +38,8 @@ const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
 const SLICE: Duration = Duration::from_millis(100);
 const FIRST_SLICE: usize = 64;
+/// So many keys are looked up at the same time.
+const GROUP: usize = 32;
 /// Of each source, if its keys have to be in the same partition as those of others.
 const KEYS_TO_CHECK: usize = 1000;
 /// Several rounds of calls (A-52) should not take longer than that together.
@@ -563,6 +566,7 @@ impl Task {
         let (mut skip, mut count) = (0, 0);
         // Where the next slice starts, if there is one.
         let mut next = None;
+        let mut group = SmallVec::<[RawRecord<'_>; GROUP]>::new();
         for r in records.iter().flat_map(Clone::clone) {
             let r = r?;
             if r.offset < position {
@@ -571,11 +575,17 @@ impl Task {
                 next = Some(r.offset);
                 break;
             } else {
-                self.processor.prefetch(source, &r)?;
                 self.check_partition(source, &r)?;
+                group.push(r);
+                if group.len() == GROUP {
+                    self.processor.prefetch_all(source, &group)?;
+                    group.clear();
+                }
                 count += 1;
             }
         }
+        self.processor.prefetch_all(source, &group)?;
+        drop(group);
         let records = (records.iter().flat_map(Clone::clone))
             .skip(skip)
             .take(count);

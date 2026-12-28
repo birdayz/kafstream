@@ -49,6 +49,19 @@ No test: only seen in benchmarks.
 *Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
 line behind all busy tasks.
 
+**P-9** (done) **Waiting for the memory is the most expensive part**, more than any computation, once there are
+more keys than fit into the cache of the processor. So the keys of 32 records are looked up at the same time:
+first their hashes, then the places in the index, then the entries, and each step tells the processor what it
+needs next. The same goes for the state of the records that come next, and for the list of what has changed. The
+index has 8 bytes for each key, with the hash, so it can grow without a look at the keys.
+Checked by `index.rs::is_like_a_map`, `store.rs::is_like_a_map_that_is_always_in_memory`.
+
+*What it brings:* with 1M customers, 0.92 instead of 1.15 us per record, and 4.3M instead of 3.4M records per
+second (16 partitions, 12 cores, four runs each in turns). The number of instructions is almost the same.
+
+*What was tried and did not help:* unpacking LZ4 without a copy in between, and processing each group right
+after it was looked up, so that records are read only once. That is 5% fewer instructions, but 1% of the time.
+
 **P-8** (done) Processing has threads of its own, `Config::threads`, by default one per CPU. So the runtime of
 the user stays free for the rest of the application, such as an HTTP server. It cannot be held up by us, nor
 hold us up.

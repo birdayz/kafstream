@@ -14,7 +14,7 @@ use crate::calls::{Answered, Call, Calls, Origin, Work};
 use crate::gate::{Gate, Gates, time_behind};
 use crate::output::{Output, When};
 use crate::sink::Binding;
-use crate::store::{Cache, Slot, StateStore, not_loaded};
+use crate::store::{AHEAD, Cache, Slot, StateStore, not_loaded};
 use crate::stream::Rest;
 use crate::tick::{Fired, Ticked};
 use crate::topology::TaskProcessor;
@@ -820,6 +820,14 @@ impl Graph {
         (careful, look_ahead): (bool, bool),
     ) -> Result<Outcome> {
         let from = &self.parts.sources[source];
+        for &i in &from.stores {
+            let s = &self.stores[i];
+            if let Some(slot) = s.slots.get(self.at + AHEAD)
+                && *slot != Slot::UNUSED
+            {
+                s.store.soon(*slot);
+            }
+        }
         let mut cx = Cx {
             extracted: &mut self.extracted,
             stores: &mut self.stores,
@@ -893,6 +901,13 @@ impl TaskProcessor for Graph {
 
     #[inline]
     fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
+        self.prefetch_all(source, std::slice::from_ref(record))
+    }
+
+    fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
         if self.chunk_is_over {
             (self.chunk_is_over, self.at) = (false, 0);
             self.stores.iter_mut().for_each(|s| s.slots.clear());
@@ -901,13 +916,19 @@ impl TaskProcessor for Graph {
         if self.parts.sources.len() > 1 {
             // The records of a chunk come from different sources, and each of them has a place in every store.
             let others = (0..self.stores.len()).filter(|i| !from.contains(i));
-            others.for_each(|i| self.stores[i].slots.push(Slot::UNUSED));
+            let unused = || std::iter::repeat_n(Slot::UNUSED, records.len());
+            others.for_each(|i| self.stores[i].slots.extend(unused()));
         }
+        let keys = records.iter().map(|r| r.key.unwrap_or_default());
+        let keys: SmallVec<[&[u8]; 32]> = keys.collect();
         for &i in from {
             let s = &mut self.stores[i];
             match self.parts.stores[i].kind {
-                StoreKind::Keyed => s.slots.push(s.store.want(record.key.unwrap_or_default())),
-                StoreKind::Single => s.slots.push(s.store.want(&[])),
+                StoreKind::Keyed => s.store.want_all(&keys, &mut s.slots),
+                StoreKind::Single => {
+                    let slot = s.store.want(&[]);
+                    s.slots.extend(std::iter::repeat_n(slot, records.len()));
+                }
                 StoreKind::Map { .. } => {}
             }
         }
