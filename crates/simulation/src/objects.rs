@@ -1,11 +1,13 @@
 //! Object storage as one host sees it: slow, and sometimes failing.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
+use chrono::{DateTime, Utc};
 use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{
@@ -19,11 +21,34 @@ use crate::{Host, Sim};
 const READ: Duration = Duration::from_millis(15);
 const WRITE: Duration = Duration::from_millis(40);
 
+/// What all hosts share. The objects have simulated times too, because SlateDB deletes those that are old.
+#[derive(Debug, Default)]
+pub struct Objects {
+    all: InMemory,
+    written: Mutex<BTreeMap<Path, DateTime<Utc>>>,
+}
+
+impl Objects {
+    fn note(&self, at: &Path, sim: &Sim) {
+        let now = DateTime::from_timestamp_millis(sim.now_ms()).expect("in range");
+        let mut written = self.written.lock().expect("no panics here");
+        written.insert(at.clone(), now);
+    }
+
+    fn correct(&self, mut meta: ObjectMeta) -> ObjectMeta {
+        let written = self.written.lock().expect("no panics here");
+        if let Some(at) = written.get(&meta.location) {
+            meta.last_modified = *at;
+        }
+        meta
+    }
+}
+
 #[derive(Clone)]
 pub struct Storage {
     pub sim: Arc<Sim>,
     pub host: Arc<Host>,
-    pub shared: Arc<InMemory>,
+    pub shared: Arc<Objects>,
 }
 
 impl fmt::Debug for Storage {
@@ -83,8 +108,12 @@ impl Storage {
 impl ObjectStore for Storage {
     async fn put_opts(&self, at: &Path, data: PutPayload, o: PutOptions) -> Result<PutResult> {
         let what = format!("put {at} ({} bytes)", data.content_length());
-        self.request(what, WRITE, self.shared.put_opts(at, data, o))
-            .await
+        let put = async {
+            let done = self.shared.all.put_opts(at, data, o).await?;
+            self.shared.note(at, &self.sim);
+            Ok(done)
+        };
+        self.request(what, WRITE, put).await
     }
 
     async fn put_multipart_opts(
@@ -92,7 +121,7 @@ impl ObjectStore for Storage {
         at: &Path,
         o: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        let begin = self.shared.put_multipart_opts(at, o);
+        let begin = self.shared.all.put_multipart_opts(at, o);
         let inner = self.request(format!("begin {at}"), WRITE, begin).await?;
         Ok(Box::new(Upload {
             at: at.clone(),
@@ -103,7 +132,12 @@ impl ObjectStore for Storage {
 
     async fn get_opts(&self, at: &Path, o: GetOptions) -> Result<GetResult> {
         let what = format!("get {at}");
-        self.request(what, READ, self.shared.get_opts(at, o)).await
+        let get = async {
+            let mut found = self.shared.all.get_opts(at, o).await?;
+            found.meta = self.shared.correct(found.meta);
+            Ok(found)
+        };
+        self.request(what, READ, get).await
     }
 
     fn delete_stream(
@@ -117,7 +151,7 @@ impl ObjectStore for Storage {
                 let at = at?;
                 let what = format!("delete {at}");
                 storage
-                    .request(what, WRITE, storage.shared.delete(&at))
+                    .request(what, WRITE, storage.shared.all.delete(&at))
                     .await?;
                 Ok(at)
             }
@@ -129,9 +163,12 @@ impl ObjectStore for Storage {
         let (storage, prefix) = (self.clone(), prefix.cloned());
         let list = async move {
             let what = format!("list {}", prefix.as_ref().map_or("", |p| p.as_ref()));
-            let all = async { Ok(storage.shared.list(prefix.as_ref())) };
+            let all = async { Ok(storage.shared.all.list(prefix.as_ref())) };
             match storage.request(what, READ, all).await {
-                Ok(all) => all,
+                Ok(all) => {
+                    let shared = storage.shared.clone();
+                    all.map_ok(move |meta| shared.correct(meta)).boxed()
+                }
                 Err(e) => stream::once(async { Err(e) }).boxed(),
             }
         };
@@ -140,14 +177,23 @@ impl ObjectStore for Storage {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let what = format!("list {}", prefix.map_or("", |p| p.as_ref()));
-        self.request(what, READ, self.shared.list_with_delimiter(prefix))
-            .await
+        let list = async {
+            let mut found = self.shared.all.list_with_delimiter(prefix).await?;
+            let all = std::mem::take(&mut found.objects).into_iter();
+            found.objects = all.map(|meta| self.shared.correct(meta)).collect();
+            Ok(found)
+        };
+        self.request(what, READ, list).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> Result<()> {
         let what = format!("copy {from} {to}");
-        self.request(what, WRITE, self.shared.copy_opts(from, to, o))
-            .await
+        let copy = async {
+            self.shared.all.copy_opts(from, to, o).await?;
+            self.shared.note(to, &self.sim);
+            Ok(())
+        };
+        self.request(what, WRITE, copy).await
     }
 }
 
@@ -168,9 +214,12 @@ impl MultipartUpload for Upload {
 
     async fn complete(&mut self) -> Result<PutResult> {
         let what = format!("complete {}", self.at);
-        self.storage
-            .request(what, WRITE, self.inner.complete())
-            .await
+        let complete = async {
+            let done = self.inner.complete().await?;
+            self.storage.shared.note(&self.at, &self.storage.sim);
+            Ok(done)
+        };
+        self.storage.request(what, WRITE, complete).await
     }
 
     async fn abort(&mut self) -> Result<()> {

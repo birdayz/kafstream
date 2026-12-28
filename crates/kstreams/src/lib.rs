@@ -162,7 +162,7 @@ pub mod runtime {
     pub use crate::output::partition_for;
     pub use crate::topology::StoreInfo;
     pub use crate::window::{COUNTERS, NOTES, sessions_of};
-    pub use crate::world::{Bug, World};
+    pub use crate::world::{Bug, Files, World};
     pub use kafka_client::records::Record as RawRecord;
 }
 

@@ -138,7 +138,7 @@ It only needs what our client uses.
 
 Exactly-once sink requests can be slow, fail before a write, or lose the answer after a write.
 
-Not there yet: clocks that differ, and strange input.
+Not there yet: strange input.
 
 ### What is checked
 

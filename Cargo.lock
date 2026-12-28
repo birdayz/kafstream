@@ -2978,6 +2978,7 @@ dependencies = [
  "apache-avro 0.23.0",
  "async-trait",
  "bytes",
+ "chrono",
  "fastrand",
  "foldhash 0.2.0",
  "futures",

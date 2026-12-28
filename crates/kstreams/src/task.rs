@@ -538,7 +538,7 @@ impl Task {
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
         self.limit_calls();
-        let wall = self.cx.world.clock.now().timestamp_millis();
+        let wall = self.cx.world.now();
         let end = self.clock.sources[source].end();
         let limit = match self.cx.world.has(Bug::WholeChunks) {
             true => usize::MAX,
@@ -593,7 +593,7 @@ impl Task {
     async fn process_merged(&mut self) -> Result<()> {
         let started = Instant::now();
         self.limit_calls();
-        let wall = self.cx.world.clock.now().timestamp_millis();
+        let wall = self.cx.world.now();
         let chunks: Vec<_> = self.sources.iter_mut().map(|s| s.chunk.take()).collect();
         let mut batches: Vec<Vec<Batch>> = Vec::with_capacity(chunks.len());
         for chunk in &chunks {

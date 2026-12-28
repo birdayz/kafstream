@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use fastrand::Rng;
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::time::Instant;
@@ -105,17 +105,23 @@ impl Sim {
     }
 
     pub fn clock(self: &Arc<Self>) -> Arc<dyn SystemClock> {
-        Arc::new(Clock(self.start))
+        self.clock_that_is(0)
+    }
+
+    /// A clock that is ahead by some milliseconds, or behind.
+    pub fn clock_that_is(self: &Arc<Self>, ahead: i64) -> Arc<dyn SystemClock> {
+        let ahead = TimeDelta::milliseconds(ahead);
+        Arc::new(Clock(self.start, ahead))
     }
 }
 
 /// The clock for SlateDB.
 #[derive(Debug)]
-struct Clock(Instant);
+struct Clock(Instant, TimeDelta);
 
 impl SystemClock for Clock {
     fn now(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp(EPOCH, 0).expect("in range") + self.0.elapsed()
+        DateTime::from_timestamp(EPOCH, 0).expect("in range") + self.0.elapsed() + self.1
     }
 
     fn sleep<'a>(&'a self, d: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {

@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use chrono::Utc;
 use kafka_client::network::{Network, Tcp};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::{Handle, Runtime};
@@ -26,7 +27,10 @@ type CheckpointObserver = Arc<dyn Fn((i64, i16), i32, &str, Advances) + Send + S
 #[derive(Clone)]
 pub struct World {
     pub(crate) network: Arc<dyn Network>,
+    /// For databases. It never goes back, and does not notice when somebody sets the time.
     pub(crate) clock: Arc<dyn SystemClock>,
+    /// The time that the system says it is, in milliseconds since 1970.
+    wall: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// The last seed that was handed out, if this is a simulation.
     seeds: Option<Arc<AtomicU64>>,
     pub(crate) bug: Option<Bug>,
@@ -48,6 +52,30 @@ pub struct World {
     pub early_requests: u32,
     /// How many windows are closed at once.
     pub(crate) round: usize,
+    pub(crate) files: Files,
+}
+
+/// How databases write their files, and when they clean up.
+#[derive(Clone, Debug)]
+pub struct Files {
+    /// How much is collected in memory until it becomes a file.
+    pub bytes: usize,
+    pub compact_every: Duration,
+    pub delete_every: Duration,
+    /// Nothing is deleted that is younger.
+    pub keep: Duration,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Files {
+            // Each task has buffers of this size, so the defaults of SlateDB would add up.
+            bytes: 16 << 20,
+            compact_every: Duration::from_secs(5),
+            delete_every: Duration::from_secs(600),
+            keep: Duration::from_secs(300),
+        }
+    }
 }
 
 /// Bugs that the simulation has to find (V-20).
@@ -104,6 +132,7 @@ impl World {
         World {
             network: Arc::new(Tcp),
             clock: Arc::new(DefaultSystemClock::new()),
+            wall: Arc::new(|| Utc::now().timestamp_millis()),
             seeds: None,
             #[cfg(feature = "simulation")]
             observe_time: None,
@@ -118,15 +147,18 @@ impl World {
             table_interval: Duration::from_secs(1),
             early_requests: EARLY_REQUESTS,
             round: 1000,
+            files: Files::default(),
         }
     }
 
     /// Everything runs on the current runtime, which has to have simulated time.
     #[cfg(feature = "simulation")]
     pub fn simulated(network: Arc<dyn Network>, clock: Arc<dyn SystemClock>, seed: u64) -> Self {
+        let same = clock.clone();
         World {
             network,
             clock,
+            wall: Arc::new(move || same.now().timestamp_millis()),
             seeds: Some(Arc::new(AtomicU64::new(seed))),
             observe_time: None,
             #[cfg(feature = "simulation")]
@@ -140,7 +172,15 @@ impl World {
             table_interval: Duration::from_secs(1),
             early_requests: EARLY_REQUESTS,
             round: 1000,
+            files: Files::default(),
         }
+    }
+
+    /// Somebody can set the time while the application runs.
+    #[cfg(feature = "simulation")]
+    pub fn with_wall(mut self, wall: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.wall = wall;
+        self
     }
 
     /// Observes an input topic, partition, processed position and task time at every advance.
@@ -192,6 +232,13 @@ impl World {
         self
     }
 
+    /// Writes small files, so that there are compactions without a lot of data.
+    #[cfg(feature = "simulation")]
+    pub fn with_files(mut self, files: Files) -> Self {
+        self.files = files;
+        self
+    }
+
     /// Closes windows in small steps.
     #[cfg(feature = "simulation")]
     pub fn with_round(mut self, windows: usize) -> Self {
@@ -204,6 +251,11 @@ impl World {
     pub fn with_sink_backlog_bytes(mut self, bytes: usize) -> Self {
         self.sink_backlog_bytes = bytes.max(1);
         self
+    }
+
+    /// What the system says, in milliseconds since 1970. A clock that is corrected can go back.
+    pub(crate) fn now(&self) -> i64 {
+        (self.wall)()
     }
 
     /// Takes the time that the functions of the user need. Nothing outside of simulations.

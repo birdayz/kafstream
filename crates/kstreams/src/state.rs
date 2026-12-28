@@ -14,18 +14,27 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
-use slatedb::config::{CompactorOptions, DbReaderOptions, ScanOptions, Settings};
+use slatedb::admin::Admin;
+use slatedb::config::{
+    CompactorOptions, DbReaderOptions, GarbageCollectorDirectoryOptions, GarbageCollectorOptions,
+    ScanOptions, Settings,
+};
 use slatedb::db_cache::DbCache;
+use slatedb::manifest::VersionedManifest;
 use slatedb::object_store::ObjectStore;
 use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
+use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
 
 use crate::registry::{OpenStores, Registry};
@@ -45,6 +54,8 @@ const REDO: &[u8] = &[META, b'r'];
 const OUTBOX: &[u8] = &[META, b'q'];
 const STORES: &[u8] = &[META, b's'];
 const SINKS: &[u8] = &[META, b'k'];
+/// Changes with each write, so the database knows when the last one was.
+const WRITTEN: &[u8] = &[META, b'w'];
 const REDO_CHUNK: usize = 1 << 20;
 
 fn outbox_key(epoch: u64, name: &str, chunk: usize) -> Bytes {
@@ -184,6 +195,36 @@ pub(crate) struct DbOptions {
     pub world: World,
 }
 
+/// SlateDB refuses whatever seems to be older than what it has. So the clock of a database must not be behind that of
+/// whoever has written to it before, no matter which of them is right (S-24).
+#[derive(Debug)]
+struct DbClock {
+    of: Arc<dyn SystemClock>,
+    /// Milliseconds.
+    ahead: AtomicI64,
+}
+
+impl SystemClock for DbClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.of.now() + TimeDelta::milliseconds(self.ahead.load(Relaxed))
+    }
+
+    fn sleep<'a>(&'a self, d: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.of.sleep(d)
+    }
+
+    fn ticker<'a>(&'a self, d: Duration) -> SystemClockTicker<'a> {
+        SystemClockTicker::new(self, d)
+    }
+}
+
+/// The newest file, or the newest entry in one. In milliseconds.
+fn last_time(manifest: &VersionedManifest) -> Option<i64> {
+    let files = manifest.all_sst_views();
+    let files = files.map(|f| f.sst.id.value().timestamp_ms() as i64);
+    files.chain([manifest.last_l0_clock_tick()]).max()
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskDb {
     db: Db,
@@ -194,35 +235,90 @@ pub(crate) struct TaskDb {
 impl TaskDb {
     /// Opens the database and fences whoever had it open before.
     pub async fn open(path: &str, store: Arc<dyn ObjectStore>, options: DbOptions) -> Result<Self> {
+        let world = &options.world;
+        let files = &world.files;
+        let delete = GarbageCollectorDirectoryOptions {
+            interval: Some(files.delete_every),
+            min_age: files.keep,
+            dry_run: false,
+        };
         let settings = Settings {
             // Only checkpoints decide when to write.
             flush_interval: None,
             manifest_poll_interval: Duration::from_secs(5),
-            // Each task has buffers of this size, so the defaults would add up.
-            l0_sst_size_bytes: 16 << 20,
-            max_unflushed_bytes: 128 << 20,
+            l0_sst_size_bytes: files.bytes,
+            max_unflushed_bytes: files.bytes * 8,
             compactor_options: None,
+            garbage_collector_options: Some(GarbageCollectorOptions {
+                manifest_options: Some(delete),
+                wal_options: Some(delete),
+                compacted_options: Some(delete),
+                compactions_options: Some(delete),
+                ..Default::default()
+            }),
             ..Default::default()
         };
-        let world = options.world;
-        let compactor = CompactorBuilder::new(path, store.clone())
-            .with_options(CompactorOptions::default())
-            .with_system_clock(world.clock.clone())
-            .with_seed(world.seed())
-            .with_runtime(options.background.clone());
-        let db = Db::builder(path, store)
-            .with_system_clock(world.clock.clone())
-            .with_seed(world.seed())
-            .with_settings(settings)
-            .with_compactor_builder(compactor)
-            .with_gc_runtime(options.background)
-            .with_db_cache(options.block_cache, options.block_cache_id)
-            .build()
-            .await?;
+        let clock = Arc::new(DbClock {
+            of: world.clock.clone(),
+            ahead: AtomicI64::new(0),
+        });
+        let open = || {
+            let (store, background) = (store.clone(), options.background.clone());
+            let compactor = CompactorBuilder::new(path, store.clone())
+                .with_options(CompactorOptions {
+                    poll_interval: files.compact_every,
+                    ..Default::default()
+                })
+                .with_system_clock(clock.clone())
+                .with_seed(world.seed())
+                .with_runtime(background.clone());
+            Db::builder(path, store)
+                .with_system_clock(clock.clone())
+                .with_seed(world.seed())
+                .with_settings(settings.clone())
+                .with_compactor_builder(compactor)
+                .with_gc_runtime(background)
+                .with_db_cache(options.block_cache.clone(), options.block_cache_id)
+                .build()
+        };
+        let started = clock.now().timestamp_millis();
+        let mut db = open().await;
+        let last = match &db {
+            Ok(db) => {
+                let written = db.get_key_value(WRITTEN).await?;
+                last_time(&db.manifest()).max(written.map(|kv| kv.create_ts))
+            }
+            // Maybe because of the clock.
+            Err(_) => {
+                let admin = Admin::builder(path, store.clone()).build();
+                let manifest = admin.read_manifest(None).await?;
+                manifest.as_ref().and_then(last_time)
+            }
+        };
+        // Without entries, it is the lowest of all numbers.
+        if let Some(last) = last.filter(|t| *t > started) {
+            let behind = last - started;
+            if behind > 1000 {
+                let behind = Duration::from_millis(behind as u64);
+                tracing::warn!("{path}: the clock is {behind:?} behind that of the last owner");
+            }
+            clock.ahead.store(behind, Relaxed);
+            // It may have written files with the old time already, which nobody accepts.
+            if let Ok(db) = db {
+                let _ = db.close().await;
+            }
+            db = open().await;
+        }
         Ok(TaskDb {
-            db,
+            db: db?,
             redo: Arc::default(),
         })
+    }
+
+    async fn write(&self, mut batch: WriteBatch) -> Result<()> {
+        batch.put(WRITTEN, []);
+        self.db.write(batch).await?;
+        Ok(())
     }
 
     /// Brings the database to the checkpoint that Kafka has committed, 0 for none. Fails if somebody else has
@@ -257,7 +353,7 @@ impl TaskDb {
             batch.delete(key);
         }
         // Also if there is nothing to change: only this write shows that the database is still our own.
-        self.db.write(batch).await?;
+        self.write(batch).await?;
         self.db.flush().await?;
         Ok(result)
     }
@@ -303,7 +399,7 @@ impl TaskDb {
             });
         }
         if !drop.is_empty() {
-            self.db.write(drop).await?;
+            self.write(drop).await?;
         }
         Ok(by_sink)
     }
@@ -314,8 +410,7 @@ impl TaskDb {
             deletes.delete(outbox_key(batch.epoch, name, i));
         }
         // If this is not durable yet and the task crashes, the position suppresses a replay.
-        self.db.write(deletes).await?;
-        Ok(())
+        self.write(deletes).await
     }
 
     /// Makes the changes of a checkpoint durable. All checkpoints before it have to be committed.
@@ -350,7 +445,7 @@ impl TaskDb {
             keys.push(key);
         }
         batch.put(COMMITTED, (epoch - 1).to_be_bytes());
-        self.db.write(batch).await?;
+        self.write(batch).await?;
         self.db.flush().await?;
         self.redo.lock().extend(keys);
         Ok(())
@@ -367,13 +462,14 @@ impl TaskDb {
         for key in std::mem::take(&mut *self.redo.lock()) {
             batch.delete(key);
         }
-        self.db.write(batch).await?;
-        Ok(())
+        self.write(batch).await
     }
 
     /// Lets readers know that the last checkpoint is committed. Otherwise the next one does that.
     pub async fn publish(&self, epoch: u64) -> Result<()> {
-        self.db.put(COMMITTED, epoch.to_be_bytes()).await?;
+        let mut batch = WriteBatch::new();
+        batch.put(COMMITTED, epoch.to_be_bytes());
+        self.write(batch).await?;
         Ok(self.db.flush().await?)
     }
 
@@ -384,7 +480,9 @@ impl TaskDb {
         let (now, opened) = before.open(epoch, stores)?;
         if now != before {
             // Becomes durable before anything that is written under a new ID.
-            self.db.put(STORES, serde_json::to_vec(&now)?).await?;
+            let mut batch = WriteBatch::new();
+            batch.put(STORES, serde_json::to_vec(&now)?);
+            self.write(batch).await?;
         }
         Ok(opened)
     }
@@ -524,7 +622,7 @@ impl SinkStorage {
             }
         }
         if !batch.is_empty() {
-            self.db.db.write(batch).await?;
+            self.db.write(batch).await?;
         }
         Ok(())
     }
@@ -717,11 +815,15 @@ mod tests {
     use super::*;
 
     async fn open(store: &Arc<dyn ObjectStore>) -> TaskDb {
+        open_in(store, World::real()).await
+    }
+
+    async fn open_in(store: &Arc<dyn ObjectStore>, world: World) -> TaskDb {
         let options = DbOptions {
             background: Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
-            world: World::real(),
+            world,
         };
         TaskDb::open("db", store.clone(), options).await.unwrap()
     }
@@ -895,6 +997,36 @@ mod tests {
         assert!(first.is_closed() && !second.is_closed());
         assert_eq!(a2.get(b"x2").await.unwrap().unwrap(), "2");
         second.close().await.unwrap();
+    }
+
+    /// The clocks of two owners are a year apart.
+    #[tokio::test]
+    async fn an_owner_whose_clock_is_behind_goes_on() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let value = "x".repeat(1 << 20);
+        for epoch in 1..10 {
+            let year = 365 * 24 * 3600 * 1000;
+            let mut world = World::real();
+            world.clock = Arc::new(DbClock {
+                of: world.clock,
+                ahead: AtomicI64::new(if epoch % 3 == 1 { year } else { 0 }),
+            });
+            let db = open_in(&store, world).await;
+            let start = tokio::time::Instant::now();
+            assert_eq!(db.recover(epoch - 1).await.unwrap().dropped, 0);
+            // More than fits into one file, so there are some, and there is also something in the log.
+            let mut changes = Changes::default();
+            for i in 0..20 {
+                changes.push(FIRST_STORE, format!("{i}").as_bytes(), Some(&value));
+            }
+            db.stage(epoch, &changes.freeze()).await.unwrap();
+            db.apply(epoch, &FrozenChanges::default()).await.unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "it has waited");
+            match epoch % 2 {
+                0 => db.close().await.unwrap(),
+                _ => db.publish(epoch).await.unwrap(),
+            }
+        }
     }
 
     /// A key that is written in one checkpoint and deleted in a later one, both not applied.

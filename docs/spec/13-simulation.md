@@ -82,6 +82,13 @@ time, and the dead letters are those that nobody can read.
 Checked by `sim.rs::output_is_correct_after_any_faults`,
 `sim.rs::a_schema_that_is_not_everywhere_yet_and_counts_as_missing_is_found`.
 
+## Clocks
+
+**D-16** (done) In half of the runs, the clock of each host is ahead or behind, by up to 2 or 30 seconds. It can
+be set to another time while the application runs. The input has timestamps for which the fastest clock is just
+not too fast, so still no record may be late (T-3).
+Checked by `sim.rs::output_is_correct_after_any_faults`.
+
 ## Iceberg
 
 The server is the in-memory catalog with in-memory table files. An instance reaches both services through its

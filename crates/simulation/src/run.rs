@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use kstreams::runtime::{Bug, World, partition_for};
+use kstreams::runtime::{Bug, Files, World, partition_for};
 use kstreams::{App, Config, SchemaRegistry};
-use slatedb::object_store::memory::InMemory;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -21,7 +20,7 @@ use crate::iceberg::{ENDPOINTS, Lake};
 use crate::joins;
 use crate::kafka::BROKERS;
 use crate::network::Wire;
-use crate::objects::Storage;
+use crate::objects::{Objects, Storage};
 use crate::registry::{Link, Registry};
 use crate::sales::{self, Writers};
 use crate::sink::{LooseSink, SimSink, Sinks};
@@ -186,7 +185,7 @@ pub(crate) fn committed_time(meta: &str) -> i64 {
 struct Runner {
     sim: Arc<Sim>,
     cluster: Arc<Cluster>,
-    objects: Arc<InMemory>,
+    objects: Arc<Objects>,
     shape: Shape,
     sinks: Arc<Sinks>,
     lake: Option<Arc<Lake>>,
@@ -204,6 +203,9 @@ struct Runner {
     table_interval: Duration,
     /// How many windows are closed at once.
     round: usize,
+    files: Files,
+    /// How far the clocks of the hosts can be from the real time, in milliseconds.
+    skew: i64,
     /// For new slots.
     slots: AtomicUsize,
 }
@@ -214,6 +216,8 @@ struct Instance {
     /// There is another one in its place. If it ends, nobody starts it again.
     replaced: Arc<AtomicBool>,
     host: Arc<Host>,
+    /// How far the clock is ahead, in milliseconds. It can be set at any time.
+    ahead: Arc<AtomicI64>,
     stop: watch::Sender<bool>,
     run: JoinHandle<()>,
 }
@@ -225,6 +229,9 @@ impl Runner {
             (dice.u32(..), dice.u64(..))
         };
         let host = Arc::new(Host::new(format!("host-{slot}-{:04x}", n & 0xffff)));
+        let ahead = self.sim.dice().i64(-self.skew..=self.skew);
+        let skew = self.skew;
+        let wall = Arc::new(AtomicI64::new(ahead));
         let wire = Wire {
             sim: self.sim.clone(),
             host: host.clone(),
@@ -234,7 +241,7 @@ impl Runner {
         let cluster = self.cluster.clone();
         let sim = self.sim.clone();
         let delay = self.config.idle_after.unwrap().as_millis() as i64;
-        let world = World::simulated(Arc::new(wire), self.sim.clock(), seed)
+        let world = World::simulated(Arc::new(wire), self.sim.clock_that_is(ahead), seed)
             .with_time_observer(Arc::new(move |t, p, pos, time| {
                 // Also check empty partitions, where there is no next record to compare with.
                 let outside = [sales::TOPIC]
@@ -247,7 +254,7 @@ impl Runner {
                     INPUTS[0]
                 };
                 let upper = if outside.into_iter().any(|o| o == t) {
-                    sim.now_ms() - delay
+                    sim.now_ms() + skew - delay
                 } else {
                     (0..cluster.partitions(writer))
                         .map(|w| {
@@ -264,12 +271,17 @@ impl Runner {
                 }
                 times.note(t, p, pos, time);
             }))
+            .with_wall({
+                let (sim, wall) = (self.sim.clone(), wall.clone());
+                Arc::new(move || sim.now_ms() + wall.load(Relaxed))
+            })
             .with_end_of_time(self.end_of_time.clone())
             .with_bug(self.bug)
             .with_slow(self.slow)
             .with_batch_bytes(self.batch_bytes)
             .with_round(self.round)
-            .with_table_interval(self.table_interval);
+            .with_table_interval(self.table_interval)
+            .with_files(self.files.clone());
         let world = if self.shape.period.is_some() {
             let cluster = self.cluster.clone();
             world.with_checkpoint_observer(Arc::new(move |producer, partition, source, times| {
@@ -303,7 +315,9 @@ impl Runner {
         let replaced = Arc::new(AtomicBool::new(false));
         let gone = replaced.clone();
         let (sim, name, shape) = (self.sim.clone(), host.name.clone(), self.shape.clone());
-        self.sim.log(format_args!("{name}: starts"));
+        self.sim.log(format_args!(
+            "{name}: starts, with a clock that is {ahead} ms ahead"
+        ));
         let (sinks, cluster, for_sink) = (self.sinks.clone(), self.cluster.clone(), host.clone());
         let lake = self.lake.clone();
         let run = tokio::spawn(async move {
@@ -355,6 +369,7 @@ impl Runner {
             slot,
             replaced,
             host,
+            ahead: wall,
             stop,
             run,
         }
@@ -368,6 +383,19 @@ impl Runner {
             // Often shorter than the client tries, and sometimes longer.
             let seconds = self.sim.dice().f64() * 45.0;
             writers.registry.go_away(Duration::from_secs_f64(seconds));
+            return Ok(());
+        }
+        if self.skew > 0 && self.sim.dice().u8(..5) == 0 {
+            let (i, ahead) = {
+                let mut dice = self.sim.dice();
+                let ahead = dice.i64(-self.skew..=self.skew);
+                (dice.usize(..instances.len()), ahead)
+            };
+            let name = &instances[i].host.name;
+            self.sim.log(format_args!(
+                "{name}: the clock is set, to {ahead} ms ahead"
+            ));
+            instances[i].ahead.store(ahead, Relaxed);
             return Ok(());
         }
         let (what, i, seconds, broker) = {
@@ -588,6 +616,20 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     let round = sim.dice().usize(1..6);
     let table_interval = Duration::from_millis(sim.dice().u64(5..1000));
+    let files = {
+        let mut dice = sim.dice();
+        Files {
+            bytes: dice.usize(100..4000),
+            compact_every: Duration::from_millis(dice.u64(100..5000)),
+            delete_every: Duration::from_millis(dice.u64(1000..20_000)),
+            keep: Duration::from_millis(dice.u64(5000..60_000)),
+        }
+    };
+    let skew = {
+        let mut dice = sim.dice();
+        let most = [0, 0, 2000, 30_000][dice.usize(..4)];
+        dice.i64(0..=most)
+    };
     let runner = Runner {
         sim: sim.clone(),
         cluster: cluster.clone(),
@@ -610,6 +652,8 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         batch_bytes: sim.dice().usize(1..2000),
         round,
         table_interval,
+        files,
+        skew,
         slots: AtomicUsize::new(instances),
     };
 
@@ -622,7 +666,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
                 && sim.dice().u8(..3) == 0
             {
                 let delay = runner.config.idle_after.unwrap().as_millis() as i64;
-                writers.write(&sim, &cluster, sim.now_ms() - delay);
+                writers.write(&sim, &cluster, sim.now_ms() + skew - delay);
                 continue;
             }
             let mut dice = sim.dice();
@@ -634,9 +678,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             drop(dice);
             let partition = partition_for(key.as_bytes(), partitions as usize) as i32;
             let bytes = value.to_be_bytes();
-            // Exactly on the boundary of T-3: even one millisecond too far can make a record late.
+            // Exactly on the boundary of T-3: even one millisecond too far can make a record late. The fastest clock counts.
             let delay = runner.config.idle_after.unwrap().as_millis() as i64;
-            let (topic_name, now) = (INPUTS[topic], sim.now_ms() - delay);
+            let (topic_name, now) = (INPUTS[topic], sim.now_ms() + skew - delay);
             if let Some(table) = table {
                 let value = (!delete).then_some(&bytes[..]);
                 let topic = joins::TOPICS[table];
@@ -692,7 +736,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     let calm = Instant::now();
     // Until the windows are closed, for example.
-    let mut target = sim.now_ms() + shape.settled_after();
+    let mut target = sim.now_ms() + skew + shape.settled_after();
     // With ticks there is always something to do, and maybe never a moment without a transaction.
     let idle = runner.config.idle_after.unwrap_or_default().as_millis() as i64;
     let end = target + idle + shape.behind();

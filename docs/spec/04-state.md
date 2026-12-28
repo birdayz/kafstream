@@ -25,6 +25,18 @@ slower.
 **S-5** (planned) A task starts to process while the scan is still running. Keys that are needed before the scan
 got to them are loaded right away.
 
+**S-24** (done) **A clock that is wrong does not stop anybody else.** SlateDB refuses whatever seems to be older
+than what it has. So the clock of a database starts at the time of its last write or newest file, if the clock
+of the instance is behind that. From then on it runs on. It is only for the database: the time of the task (T-2)
+and that of the records do not depend on it.
+Checked by `state.rs::an_owner_whose_clock_is_behind_goes_on`, `sim.rs::output_is_correct_after_any_faults`.
+
+*Why it is a rule:* after an instance whose clock was a minute ahead, its tasks stood still for a minute. With a
+clock that was a year ahead, nobody could have opened their state for a year.
+
+*What it does not cover:* a reader (S-12) keeps the files that it needs for 72 hours, by its own clock. If the
+clock of the database is ahead of that, they can be deleted earlier, and the reader fails.
+
 **S-13** (open) SlateDB has write buffers for each database, so memory grows with the number of tasks. How much,
 and what a limit per instance would look like, is not measured yet.
 

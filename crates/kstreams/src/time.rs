@@ -244,7 +244,7 @@ impl Poller {
             local.push((tx, sub.sources.len()));
         }
         let early = if cx.world.has(Bug::EndFirst) {
-            let sent = cx.world.clock.now().timestamp_millis();
+            let sent = cx.world.now();
             let ends = cx.client.end_offsets(&inputs).await?;
             // Exercise a slow answer: writers can finish a checkpoint in the gap.
             tokio::time::sleep(cx.config.checkpoint_interval).await;
@@ -257,12 +257,12 @@ impl Poller {
         let (sent, ends) = match early {
             Some(pair) => pair,
             None => {
-                let sent = cx.world.clock.now().timestamp_millis();
+                let sent = cx.world.now();
                 (sent, cx.client.end_offsets(&inputs).await?)
             }
         };
         let at = if cx.world.has(Bug::OwnClock) {
-            cx.world.clock.now().timestamp_millis()
+            cx.world.now()
         } else {
             sent
         };

@@ -34,6 +34,9 @@ Checked by `task.rs::restores_time_with_the_position_of_each_source`,
 **once**, to the clock of the instance at the start of its slice (A-51). A future timestamp stays on the record
 but does not keep advancing time. A missing or negative timestamp stays on the record and does not advance time.
 If the clock jumps back, keep the time already reached.
+
+The clock is what the system says at that moment, not what it said at the start plus the time since. Many
+machines set their clock a few seconds after they have started, and a virtual machine can be stopped for hours.
 Checked by `time.rs::time_is_limited_once_and_survives_a_clock_jump`.
 
 **T-3** (done) For the same partitions, time can also advance without records. Ask the broker for the end,
@@ -42,9 +45,9 @@ the time of the question minus `idle_after` (default 30 s). `None` turns this of
 
 Silence alone cannot make a record late if Kafka acknowledges it within `idle_after` plus grace of its timestamp
 (V-A3). This assumes the question's clock is no later than the time of a subsequent acknowledgement. Clock skew
-or a jump back can break this assumption. An earlier record can still make it late (T-2). See
-`Time.lean::not_late_because_of_quiet` and `Time.lean::own_clock_makes_records_late` for why the time of the
-answer or any later clock reading is unsafe.
+or a jump back can break this assumption: a clock that is ahead by some time takes it away from `idle_after`. An
+earlier record can still make it late (T-2). See `Time.lean::not_late_because_of_quiet` and
+`Time.lean::own_clock_makes_records_late` for why the time of the answer or any later clock reading is unsafe.
 Checked by `sim.rs::advancing_by_the_own_clock_is_found`,
 `time.rs::the_slowest_partition_counts_even_when_empty`.
 
