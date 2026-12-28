@@ -5369,6 +5369,7 @@ name = "simulation"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "apache-avro 0.23.0",
  "arrow-array",
  "async-trait",
  "bytes",
@@ -5382,6 +5383,8 @@ dependencies = [
  "kafka-protocol",
  "kstreams",
  "kstreams-iceberg",
+ "schema-registry",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "slatedb",

@@ -14,6 +14,7 @@ containers = ["dep:redpanda", "dep:testcontainers-modules"]
 redpanda = { package = "testcontainers-redpanda", path = "../testcontainers-redpanda", features = ["redpanda"], optional = true }
 testcontainers-modules = { version = "0.16", features = ["kafka"], optional = true }
 anyhow = "1"
+apache-avro = { version = "0.23", features = ["derive"] }
 arrow-array = "58.4"
 iceberg = "0.11"
 kstreams-iceberg = { path = "../kstreams-iceberg", features = ["simulation"] }
@@ -30,6 +31,8 @@ futures = "0.3"
 kafka-client = { path = "../kafka-client" }
 kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client"] }
 kstreams = { path = "../kstreams", features = ["simulation"] }
+schema-registry = { path = "../schema-registry" }
+schemars = "1"
 slatedb = "0.18"
 slatedb-common = "0.18"
 tokio = { version = "1", features = ["full", "test-util"] }

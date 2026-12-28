@@ -5,7 +5,7 @@
 //! change without anybody having to know what it was.
 
 use std::any::TypeId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use apache_avro::writer::datum::GenericDatumWriter;
 use apache_avro::{AvroSchema, Schema};
 use bytes::{BufMut, BytesMut};
 use kafka_client::records::HeadersRef;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use schema_registry::SchemaRegistry;
 use schema_registry::wire::{self, Id, VALUE_HEADER};
 use serde::Serialize;
@@ -23,9 +23,13 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 
 use crate::Result;
+use crate::world::Bug;
 
 /// So long is a schema missing before the registry is asked again.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
+/// So long can it take until all nodes of a registry have a new schema. Its first records can be faster.
+const SPREADS: Duration = Duration::from_secs(5);
+const ASK_SOON: Duration = Duration::from_millis(200);
 
 /// The schema of a type. There are only as many as types, so they stay in memory for good.
 pub struct Type {
@@ -174,9 +178,24 @@ impl Reader {
     }
 }
 
+/// A schema and those that it needs.
+type Kept = &'static (Schema, Vec<Schema>);
+
+/// Parses a schema, which then stays in memory for good. There are not many, and each of them is kept only once.
+fn keep(schema: &str, references: &[String]) -> Result<Kept> {
+    static KEPT: Mutex<BTreeMap<(String, Vec<String>), Kept>> = Mutex::new(BTreeMap::new());
+    let mut kept = KEPT.lock();
+    let key = (schema.to_string(), references.to_vec());
+    if let Some(known) = kept.get(&key) {
+        return Ok(known);
+    }
+    let new = Box::leak(Box::new(Schema::parse_str_with_list(schema, references)?));
+    kept.insert(key, new);
+    Ok(new)
+}
+
 enum Known {
-    /// They stay in memory. A topic does not have many.
-    Schema(&'static Schema, Vec<&'static Schema>),
+    Schema(Kept),
     /// Why there is none, and when the registry was asked.
     Missing(String, Instant),
 }
@@ -208,34 +227,57 @@ impl Schemas {
 
     /// Gets the schemas that are not known yet. An error means that the registry does not work. One that it does not have
     /// is a problem of the record.
-    pub(crate) async fn load(&self, topic: &str, ids: BTreeSet<Id>) -> Result<()> {
+    pub(crate) async fn load(
+        &self,
+        topic: &str,
+        ids: BTreeSet<Id>,
+        bug: Option<Bug>,
+    ) -> Result<()> {
         let Some(registry) = &self.registry else {
             return Ok(());
         };
+        let started = Instant::now();
+        let mut left = Vec::new();
         for id in ids {
             match self.known.read().get(&id) {
-                Some(Known::Schema(..)) => continue,
-                Some(Known::Missing(_, at)) if at.elapsed() < ASK_AGAIN => continue,
-                _ => {}
+                Some(Known::Schema(..)) => {}
+                Some(Known::Missing(_, at)) if at.elapsed() < ASK_AGAIN => {}
+                // It has been given enough time before.
+                Some(Known::Missing(..)) => left.push((id, true)),
+                None => left.push((id, bug == Some(Bug::MissingAtOnce))),
             }
-            let missing = |why: String| Known::Missing(why, Instant::now());
-            let found = match registry.find(topic, id).await? {
-                None => missing(format!("the schema registry does not have the schema {id}")),
-                Some(s) if s.kind != "AVRO" => {
-                    missing(format!("the schema {id} is {}, not Avro", s.kind))
+        }
+        while !left.is_empty() {
+            let mut later = Vec::new();
+            for (id, waited) in left {
+                let found = match registry.find(topic, id).await {
+                    Err(_) if bug == Some(Bug::AwayIsMissing) => None,
+                    found => found?,
+                };
+                if found.is_none() && !waited && started.elapsed() < SPREADS {
+                    later.push((id, false));
+                    continue;
                 }
-                Some(s) => match Schema::parse_str_with_list(&s.schema, &s.references) {
-                    Err(e) => missing(format!("the schema {id} is not valid: {e}")),
-                    Ok((schema, more)) => {
-                        let keep = |s| &*Box::leak(Box::new(s));
-                        Known::Schema(keep(schema), more.into_iter().map(keep).collect())
+                let missing = |why: String| Known::Missing(why, Instant::now());
+                let found = match found {
+                    None => missing(format!("the schema registry does not have the schema {id}")),
+                    Some(s) if s.kind != "AVRO" => {
+                        missing(format!("the schema {id} is {}, not Avro", s.kind))
                     }
-                },
-            };
-            if let Known::Missing(why, _) = &found {
-                tracing::warn!("{topic}: {why}");
+                    Some(s) => match keep(&s.schema, &s.references) {
+                        Err(e) => missing(format!("the schema {id} is not valid: {e:#}")),
+                        Ok(schema) => Known::Schema(schema),
+                    },
+                };
+                if let Known::Missing(why, _) = &found {
+                    tracing::warn!("{topic}: {why}");
+                }
+                self.known.write().insert(id, found);
             }
-            self.known.write().insert(id, found);
+            left = later;
+            if !left.is_empty() {
+                tokio::time::sleep(ASK_SOON).await;
+            }
         }
         Ok(())
     }
@@ -246,7 +288,9 @@ impl Schemas {
             return Ok(r.clone());
         }
         let reader = match self.known.read().get(&id) {
-            Some(Known::Schema(theirs, more)) => Reader::new(theirs, more.clone(), of.schema)?,
+            Some(Known::Schema((theirs, more))) => {
+                Reader::new(theirs, more.iter().collect(), of.schema)?
+            }
             Some(Known::Missing(why, _)) => bail!("{why}"),
             None => bail!("the schema {id} has not been loaded"),
         };
@@ -257,9 +301,8 @@ impl Schemas {
 
     #[cfg(test)]
     fn add(&self, id: Id, schema: &str, references: &[&str]) {
-        let (schema, more) = Schema::parse_str_with_list(schema, references).unwrap();
-        let keep = |s| &*Box::leak(Box::new(s));
-        let known = Known::Schema(keep(schema), more.into_iter().map(keep).collect());
+        let references: Vec<_> = references.iter().map(|r| r.to_string()).collect();
+        let known = Known::Schema(keep(schema, &references).unwrap());
         self.known.write().insert(id, known);
     }
 }

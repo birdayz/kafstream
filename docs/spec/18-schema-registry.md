@@ -40,7 +40,8 @@ Checked by `wire.rs::ids_before_a_value_are_found`, `wire.rs::anything_else_stay
 **G-2** (done) **An ID stays with the value that it is about.** Headers of the input go to the output (A-11),
 but this one only if nobody has changed the value. After `key_by`, a record has no `__key_schema_id` any more.
 Whoever writes `Vec<u8>` or `Bytes` says what they are, so there it stays.
-Checked by `schemas.rs::an_id_stays_with_the_value_that_it_is_about`.
+Checked by `schemas.rs::an_id_stays_with_the_value_that_it_is_about`,
+`sim.rs::an_id_that_stays_with_another_value_is_found`.
 
 *Why it is a rule:* before that, all headers were copied. So the output had the schema of the input, and tools
 showed wrong values.
@@ -149,7 +150,17 @@ only once. A schema that the registry does not have, a value without an ID and o
 of the record (A-20), so they can go to the dead letters. If the registry is away and a new ID comes, the task
 tries again until it is back. IDs that are known need no registry.
 Checked by `registry_app.rs::writers_can_have_other_schemas`,
-`client.rs::a_registry_that_restarts_is_asked_again`.
+`client.rs::a_registry_that_restarts_is_asked_again`,
+`sim.rs::a_registry_that_is_away_and_counts_as_empty_is_found`, `sim.rs::output_is_correct_after_any_faults`.
+
+**G-22** (done) **A schema only counts as missing after 5 seconds.** A registry can have several nodes. A writer
+registers a schema on one of them, and its first record can be faster than the way of the schema to the others.
+So we ask again until one of them has it. The same is true for the schemas that it refers to.
+Checked by `sim.rs::a_schema_that_is_not_everywhere_yet_and_counts_as_missing_is_found`.
+
+*Why it is a rule:* these records were dead letters at first, although nothing was wrong with them. The
+simulation has found this. *What it costs:* the partition of a record with an ID that nobody has registered
+waits 5 seconds, once for each ID.
 
 **G-19** (done) **Avro without a registry is an error at the start**, for topics that are read and for those
 that are written. `SchemaId::None` allows to write without, if the readers have the schema from somewhere else.
@@ -158,6 +169,9 @@ Checked by `schemas.rs::avro_needs_a_registry`.
 **G-20** (done) An `Option` has the default `null` in the schema. The crate `apache-avro` does not say that by
 itself, and then the field could not be added to a type later.
 Checked by `avro.rs::an_option_has_a_default`.
+
+A number as an ID (instead of a GUID) means something in one context only. If writers use another one than we
+do, their number can belong to another schema in ours. Nobody can notice that, so both have to use the same one.
 
 What a type does not have is lost when a record is only passed on: it is written again with our schema. Avro has
 no unsigned numbers, so `u64` becomes 8 bytes that other languages do not take for a number. Better use `i64`.

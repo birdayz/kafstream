@@ -51,10 +51,10 @@ struct Large {
 }
 
 /// Time and value of each record.
-#[derive(Json, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 struct Items(Vec<(i64, u64)>);
 
-#[derive(Json, Serialize, Deserialize, Debug, Clone)]
+#[derive(Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone)]
 struct Event {
     closed: bool,
     /// Of the task.
@@ -62,7 +62,7 @@ struct Event {
     items: Items,
 }
 
-#[derive(Json, Serialize, Deserialize, Debug, Clone)]
+#[derive(Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone)]
 struct Moved {
     key: String,
     items: Items,
@@ -459,7 +459,7 @@ fn read<V: Value>(cluster: &Cluster, topic: Topic<Win, V>, p: i32) -> Result<Vec
             key.end().as_millis(),
             key.into_key(),
         );
-        Ok((id, r.value.map(V::read).transpose()?))
+        Ok((id, r.value.map(|v| V::read(V::bare(v))).transpose()?))
     })?;
     all.into_iter().collect()
 }
@@ -467,7 +467,8 @@ fn read<V: Value>(cluster: &Cluster, topic: Topic<Win, V>, p: i32) -> Result<Vec
 pub(crate) fn dead_but_not_late(cluster: &Cluster, p: i32) -> Result<Vec<Seen>> {
     let all = cluster.records("dead", p, |r| {
         let headers: kstreams::Headers = r.headers.into();
-        (headers.text("kstreams.error") != Some("late")).then(|| Seen {
+        let sales = headers.text("kstreams.topic") == Some(crate::sales::TOPIC);
+        (!sales && headers.text("kstreams.error") != Some("late")).then(|| Seen {
             offset: r.offset,
             key: r.key.map(<[u8]>::to_vec),
             value: r.value.map(<[u8]>::to_vec),

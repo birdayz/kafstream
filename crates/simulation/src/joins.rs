@@ -40,11 +40,15 @@ pub(crate) struct Joins {
 }
 
 /// The values of both sides, or of a record and a table.
-#[derive(Json, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord,
+)]
 struct Both(Option<u64>, Option<u64>);
 
 /// How many entries of the joined table are in a group, and the sums of both sides.
-#[derive(Json, Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(
+    Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq,
+)]
 struct Sums(u64, u64, u64);
 
 impl Both {
@@ -57,10 +61,12 @@ impl Both {
 /// Time and value.
 type Item = (i64, u64);
 
-#[derive(Json, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord,
+)]
 struct Pair(Option<Item>, Option<Item>);
 
-#[derive(Json, Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Json, schemars::JsonSchema, Serialize, Deserialize, Debug, Clone, Copy)]
 struct Timed(i64, u64);
 
 impl Joins {
@@ -309,7 +315,7 @@ fn item(r: &kstreams::runtime::RawRecord<'_>) -> Result<(String, Item)> {
 fn read<K: Key, V: Value>(cluster: &Cluster, topic: &str, p: i32) -> Result<Vec<(K, Option<V>)>> {
     let all = cluster.records(topic, p, |r| {
         let key = K::read(r.key.context("no key")?)?;
-        Ok((key, r.value.map(V::read).transpose()?))
+        Ok((key, r.value.map(|v| V::read(V::bare(v))).transpose()?))
     })?;
     all.into_iter().collect()
 }

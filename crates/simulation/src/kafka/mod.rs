@@ -267,8 +267,20 @@ impl Cluster {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
     ) {
+        self.append_with(topic, partition, time, key, value, HeadersRef::default());
+    }
+
+    pub fn append_with(
+        &self,
+        topic: &str,
+        partition: i32,
+        time: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
         let mut b = BatchBuilder::default();
-        b.push_with(time, key, value, HeadersRef::default());
+        b.push_with(time, key, value, headers);
         let data = b.finish(
             kafka_client::compression::KafkaCompression::None,
             Stamp::NONE,

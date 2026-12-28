@@ -12,6 +12,7 @@ use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, 
 use crate::iceberg;
 use crate::joins::{self, Joins};
 use crate::kafka::Seen;
+use crate::sales::{self, Sales};
 use crate::sink::{LooseSink, SimSink};
 use crate::windows::Windows;
 use crate::{Cluster, Sim};
@@ -145,6 +146,8 @@ pub struct Shape {
     pub(crate) period: Option<i64>,
     pub(crate) windows: Option<Windows>,
     pub(crate) joins: Option<Joins>,
+    /// Only if there is a schema registry.
+    pub(crate) sales: Option<Sales>,
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
@@ -225,6 +228,7 @@ impl Shape {
             period: random.bool().then(|| random.i64(200..4000)),
             windows: random.bool().then(|| Windows::random(random)),
             joins: random.bool().then(|| Joins::random(random)),
+            sales: (random.u8(..3) == 0).then(|| Sales::random(random)),
         }
     }
 
@@ -251,6 +255,9 @@ impl Shape {
         }
         if let Some(joins) = &self.joins {
             joins.branch(&t, s.clone());
+        }
+        if let Some(sales) = &self.sales {
+            sales.branch(&t);
         }
         s = apply(s, &self.before, sim);
         if self.moves {
@@ -396,7 +403,13 @@ impl Shape {
         let tables = tables.map(str::to_string);
         let loose = (0..self.ends.len()).filter(|i| self.loose_at(*i) && !self.loose.1);
         let loose = loose.map(|i| format!("app-{}-repartition", self.output(i)));
-        let all = inputs.chain(moved).chain(windows).chain(tables);
+        let sales = self.sales.iter();
+        let sales = sales.flat_map(|_| [sales::TOPIC, sales::MOVED].map(str::to_string));
+        let all = inputs
+            .chain(moved)
+            .chain(windows)
+            .chain(tables)
+            .chain(sales);
         all.chain(loose).collect()
     }
 
@@ -410,6 +423,7 @@ impl Shape {
         let shape = Shape {
             windows: None,
             joins: None,
+            sales: None,
             // In the end, it makes no difference.
             every: None,
             ..self.clone()

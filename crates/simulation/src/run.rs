@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use kstreams::runtime::{Bug, World, partition_for};
-use kstreams::{App, Config};
+use kstreams::{App, Config, SchemaRegistry};
 use slatedb::object_store::memory::InMemory;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -22,6 +22,8 @@ use crate::joins;
 use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::Storage;
+use crate::registry::{Link, Registry};
+use crate::sales::{self, Writers};
 use crate::sink::{LooseSink, SimSink, Sinks};
 use crate::{Cluster, Host, Sim};
 pub use kstreams_iceberg::simulation::Bug as IcebergBug;
@@ -29,7 +31,10 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 17] = [
+pub const BUGS: [Bug; 20] = [
+    Bug::MissingAtOnce,
+    Bug::AwayIsMissing,
+    Bug::KeepSchemaId,
     Bug::ForgetRepair,
     Bug::ForgetUnsent,
     Bug::KeepOld,
@@ -185,6 +190,8 @@ struct Runner {
     shape: Shape,
     sinks: Arc<Sinks>,
     lake: Option<Arc<Lake>>,
+    /// If there is a schema registry.
+    writers: Option<Arc<Writers>>,
     times: Arc<Monitor>,
     end_of_time: Arc<AtomicI64>,
     config: Config,
@@ -230,13 +237,22 @@ impl Runner {
         let world = World::simulated(Arc::new(wire), self.sim.clock(), seed)
             .with_time_observer(Arc::new(move |t, p, pos, time| {
                 // Also check empty partitions, where there is no next record to compare with.
-                let upper = if INPUTS.contains(&t) || joins::TOPICS.contains(&t) {
+                let outside = [sales::TOPIC]
+                    .into_iter()
+                    .chain(INPUTS)
+                    .chain(joins::TOPICS);
+                let writer = if t == sales::MOVED {
+                    sales::TOPIC
+                } else {
+                    INPUTS[0]
+                };
+                let upper = if outside.into_iter().any(|o| o == t) {
                     sim.now_ms() - delay
                 } else {
-                    (0..cluster.partitions(INPUTS[0]))
+                    (0..cluster.partitions(writer))
                         .map(|w| {
                             cluster
-                                .progress("app", INPUTS[0], w)
+                                .progress("app", writer, w)
                                 .0
                                 .map_or(0, |(_, meta)| sent_time(&meta))
                         })
@@ -270,6 +286,16 @@ impl Runner {
             shared: self.objects.clone(),
         };
         let mut config = self.config.clone();
+        config.schema_registry =
+            self.writers
+                .as_ref()
+                .zip(self.shape.sales.as_ref())
+                .map(|(w, sales)| {
+                    let (registry, host) = (w.registry.clone(), host.clone());
+                    let of = SchemaRegistry::new("http://registry").schema_id(sales.place());
+                    let of = of.transport(Arc::new(Link { registry, host }));
+                    of.context(if sales.context { "staging" } else { "" })
+                });
         if config.instance_id.is_some() {
             config.instance_id = Some(format!("instance-{slot}"));
         }
@@ -336,6 +362,14 @@ impl Runner {
 
     /// Something happens to one of the instances, or to Kafka.
     async fn fault(&self, instances: &mut Vec<Instance>) -> Result<()> {
+        if let Some(writers) = &self.writers
+            && self.sim.dice().u8(..5) == 0
+        {
+            // Often shorter than the client tries, and sometimes longer.
+            let seconds = self.sim.dice().f64() * 45.0;
+            writers.registry.go_away(Duration::from_secs_f64(seconds));
+            return Ok(());
+        }
         let (what, i, seconds, broker) = {
             let mut dice = self.sim.dice();
             let broker = dice.i32(0..BROKERS);
@@ -544,6 +578,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     for topic in &INPUTS[..shape.inputs] {
         cluster.create_topic(topic, partitions);
     }
+    if shape.sales.is_some() {
+        cluster.create_topic(sales::TOPIC, partitions);
+    }
     if shape.joins.is_some() {
         for topic in joins::TOPICS {
             cluster.create_topic(topic, partitions);
@@ -559,6 +596,12 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         sinks: Arc::default(),
         lake: (options.iceberg || options.iceberg_bug.is_some())
             .then(|| Lake::new(sim.clone(), cluster.clone(), options.iceberg_bug)),
+        writers: shape.sales.as_ref().map(|sales| {
+            Arc::new(Writers::new(
+                Registry::new(sim.clone(), sales.old),
+                sales.clone(),
+            ))
+        }),
         times: Arc::default(),
         end_of_time: Arc::new(AtomicI64::new(i64::MAX)),
         config,
@@ -575,6 +618,13 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         let pause = Duration::from_secs_f64(seconds / records as f64);
         while input.len() < records {
             tokio::time::sleep(sim.delay(pause)).await;
+            if let Some(writers) = &runner.writers
+                && sim.dice().u8(..3) == 0
+            {
+                let delay = runner.config.idle_after.unwrap().as_millis() as i64;
+                writers.write(&sim, &cluster, sim.now_ms() - delay);
+                continue;
+            }
             let mut dice = sim.dice();
             let topic = dice.usize(..shape.inputs);
             let (key, value) = (format!("k{}", dice.u8(..12)), dice.u64(..10_000));
@@ -622,6 +672,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     sim.log(format_args!("no more faults"));
     sim.calm();
     cluster.start_brokers();
+    if let Some(writers) = &runner.writers {
+        writers.registry.come_back();
+    }
     if running.is_empty() {
         running.push(runner.start(0));
     }
@@ -664,6 +717,14 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             return Err(e.context(about));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if let Some(writers) = &runner.writers {
+        while let Err(e) = writers.check(&cluster) {
+            if calm.elapsed() > PATIENCE {
+                return Err(e.context(about));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
     // Nothing more may come.
     tokio::time::sleep(Duration::from_secs(3)).await;

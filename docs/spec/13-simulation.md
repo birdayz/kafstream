@@ -70,6 +70,18 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `confo
 fail before it has an effect, or after it.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
+## Schema registry
+
+**D-15** (done) A third of the runs have a schema registry with several nodes, sometimes one from before there
+were GUIDs. It can be away for up to 45 seconds, which is longer than a client tries. A request or its answer
+can get lost, or take 10 seconds. A node can be up to 2 seconds behind the one that takes new schemas. The
+writers of the input have three versions of an Avro type, one of them with a reference, and register each right
+before they use it. Some of their records cannot be read by anybody. In the end, each record of the output has
+an ID that its subject has, each subject has one version no matter how many instances have started at the same
+time, and the dead letters are those that nobody can read.
+Checked by `sim.rs::output_is_correct_after_any_faults`,
+`sim.rs::a_schema_that_is_not_everywhere_yet_and_counts_as_missing_is_found`.
+
 ## Iceberg
 
 The server is the in-memory catalog with in-memory table files. An instance reaches both services through its

@@ -89,6 +89,12 @@ pub enum Bug {
     ForgetUnsent,
     /// The old value of a key stays in its group.
     KeepOld,
+    /// A schema that one node of the registry does not have yet counts as missing.
+    MissingAtOnce,
+    /// While the registry is away, all schemas count as missing.
+    AwayIsMissing,
+    /// The ID of its schema stays with a record whose value has changed.
+    KeepSchemaId,
     /// A window is deleted before its last change was written to the topic of the table.
     DeleteEarly,
 }

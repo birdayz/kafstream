@@ -63,7 +63,15 @@ fn check_partition(
         committed.len()
     );
     // Tables are repaired after a crash. For streams, only those keep the same keys that do not depend on the order.
-    const STREAMS: [&str; 5] = ["ticks", "windows", "windows-large", "looked-up", "pairs"];
+    const STREAMS: [&str; 7] = [
+        "sales-copy",
+        "sales-cents",
+        "ticks",
+        "windows",
+        "windows-large",
+        "looked-up",
+        "pairs",
+    ];
     let is_stream = STREAMS.contains(&topic) || topic.starts_with("out-") && !is_table(topic);
     if is_stream || !early.is_empty() {
         return Ok(());

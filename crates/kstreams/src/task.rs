@@ -1267,7 +1267,7 @@ async fn load_schemas(
         let header = r.headers.get(VALUE_HEADER);
         ids.extend(r.value.and_then(|v| Some(wire::find(header, v)?.0)));
     }
-    cx.schemas.load(&source.topic, ids).await?;
+    cx.schemas.load(&source.topic, ids, cx.world.bug).await?;
     source.schemas_to = end;
     Ok(())
 }

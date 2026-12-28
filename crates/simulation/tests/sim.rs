@@ -108,6 +108,22 @@ fn deleting_a_window_too_early_is_found() {
     is_found(Bug::DeleteEarly, 200);
 }
 
+/// A record is often faster than its schema, which has to get to all nodes of the registry.
+#[test]
+fn a_schema_that_is_not_everywhere_yet_and_counts_as_missing_is_found() {
+    is_found(Bug::MissingAtOnce, 500);
+}
+
+#[test]
+fn a_registry_that_is_away_and_counts_as_empty_is_found() {
+    is_found(Bug::AwayIsMissing, 500);
+}
+
+#[test]
+fn an_id_that_stays_with_another_value_is_found() {
+    is_found(Bug::KeepSchemaId, 200);
+}
+
 #[test]
 fn forgetting_the_time_of_a_gate_is_found() {
     is_found(Bug::IgnoreGates, 200);

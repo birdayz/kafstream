@@ -446,9 +446,10 @@ impl SchemaRegistry {
         }
         let found: Found = read(&path, &answer)?;
         let mut references = Vec::new();
-        caller
-            .references(&found, &mut Vec::new(), &mut references)
-            .await?;
+        if !(caller.references(&found, &mut Vec::new(), &mut references)).await? {
+            // The node that we have asked has only a part of it.
+            return Ok(None);
+        }
         let schema = found.schema.ok_or_else(|| Error::Strange {
             what: path,
             message: "there is no schema".into(),
@@ -540,13 +541,13 @@ fn pick(all: &[Reference], names: &[String]) -> Vec<Reference> {
 type Same<'a> = &'a (dyn Fn(&str) -> Option<Vec<i32>> + Send + Sync);
 
 impl Caller<'_> {
-    /// Adds the schemas that one needs, and those that they need.
+    /// Adds the schemas that one needs, and those that they need. Returns whether they are there.
     async fn references(
         &self,
         of: &Found,
         seen: &mut Vec<(String, i32)>,
         out: &mut Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         for r in of.references.iter().flatten() {
             let subject = match r.subject.starts_with(':') {
                 true => r.subject.clone(),
@@ -559,11 +560,17 @@ impl Caller<'_> {
             }
             let path = format!("/subjects/{}/versions/{}", encode(&this.0), this.1);
             seen.push(this);
-            let found: Found = read(&path, &self.call("GET", &path, None).await?)?;
-            Box::pin(self.references(&found, seen, out)).await?;
+            let answer = self.call("GET", &path, None).await?;
+            if answer.status == 404 {
+                return Ok(false);
+            }
+            let found: Found = read(&path, &answer)?;
+            if !Box::pin(self.references(&found, seen, out)).await? {
+                return Ok(false);
+            }
             out.extend(found.schema);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Finds a schema, or registers it. `same` looks at one that is stored already, and says where the message is in it.

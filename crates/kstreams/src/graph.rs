@@ -451,7 +451,12 @@ impl Cx<'_> {
         let sink = self.parts.sink_at[sink];
         // It names the schema of the value that it came with. Whoever writes bytes has to know what is in there (G-2).
         let clean = match raw {
-            None if !headers.is_empty() && !is_bytes::<V>() => without(headers, VALUE_HEADER),
+            None if !headers.is_empty()
+                && !is_bytes::<V>()
+                && self.bug != Some(Bug::KeepSchemaId) =>
+            {
+                without(headers, VALUE_HEADER)
+            }
             _ => None,
         };
         let headers = clean.as_ref().map_or(headers, Headers::as_ref);
