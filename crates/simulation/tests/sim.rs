@@ -91,7 +91,8 @@ fn a_function_that_panics_leaves_no_database_behind() {
             tokio::time::sleep(Duration::from_secs(60)).await;
             users.push(Arc::strong_count(&clock));
         }
-        assert!(tries.load(Relaxed) > 20);
+        // The pause gets longer (O-48).
+        assert!((15..35).contains(&tries.load(Relaxed)), "{tries:?}");
         let (least, most) = (users.iter().min().unwrap(), users.iter().max().unwrap());
         assert!(most - least < 10, "{users:?}");
         app.abort();

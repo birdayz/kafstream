@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -128,6 +128,8 @@ struct Task {
     /// Ticks that have more to do.
     unfinished: BTreeSet<usize>,
     stop: watch::Receiver<bool>,
+    /// There was a checkpoint since the start.
+    got_on: Arc<AtomicBool>,
 }
 
 pub(crate) async fn run(
@@ -135,6 +137,7 @@ pub(crate) async fn run(
     sub: &SubTopology,
     id: TaskId,
     stop: watch::Receiver<bool>,
+    got_on: Arc<AtomicBool>,
 ) -> Result<()> {
     let started = Instant::now();
     // The order matters. First the database: from here on, nobody else writes state. Then the producer:
@@ -151,7 +154,7 @@ pub(crate) async fn run(
         None => claim(&cx, sub, &id).await,
     };
     let result = match claimed {
-        Ok(claimed) => run_with(cx, sub, id, stop, db.clone(), claimed, started).await,
+        Ok(claimed) => run_with(cx, sub, id, (stop, got_on), db.clone(), claimed, started).await,
         Err(e) => Err(e),
     };
     // Also after an error, to end its background work.
@@ -183,7 +186,7 @@ async fn run_with(
     cx: Arc<Shared>,
     sub: &SubTopology,
     id: TaskId,
-    mut stop: watch::Receiver<bool>,
+    (mut stop, got_on): (watch::Receiver<bool>, Arc<AtomicBool>),
     db: TaskDb,
     (producer, committed): Claimed,
     started: Instant,
@@ -329,6 +332,7 @@ async fn run_with(
         slice: FIRST_SLICE,
         warned: false,
         stop: stop.clone(),
+        got_on,
         cx,
         id,
     };
@@ -1285,6 +1289,7 @@ impl Task {
             return Ok(());
         };
         self.unpublished = true;
+        self.got_on.store(true, Relaxed);
         if applied {
             self.applied = self.epoch;
             // While others are being loaded, what is dropped could come back as it was before.
@@ -1529,6 +1534,8 @@ fn failpoint(name: &str) {
 }
 
 pub(crate) const RESTART_DELAY: Duration = Duration::from_millis(500);
+/// If a task fails again and again without a checkpoint in between.
+pub(crate) const LONGEST_DELAY: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {

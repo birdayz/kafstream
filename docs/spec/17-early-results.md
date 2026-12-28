@@ -133,9 +133,10 @@ Checked by `early.rs::confirmed_output_waits_for_the_checkpoint`.
 *Why there is a choice after all:* whoever writes the application often does not control its readers, and the
 Java client reads what is not committed if nobody tells it otherwise.
 
-**O-48** (planned) With `on_error: Retry` (A-20), a task that fails goes back to its checkpoint again and again,
+**O-48** (done) With `on_error: Retry` (A-20), a task that fails goes back to its checkpoint again and again,
 and sends the records before the error each time. Each try ends with an abort. The pause between two tries gets
-longer, up to 10 s.
+longer, from half a second to 10 s, until there is a checkpoint.
+Checked by `sim.rs::a_function_that_panics_leaves_no_database_behind`.
 
 ## Why early is the default
 

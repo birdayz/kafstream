@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -28,7 +28,7 @@ use crate::assign::assign_tasks;
 use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
 use crate::schemas::{self, Marks};
-use crate::task::{self, RESTART_DELAY};
+use crate::task::{self, LONGEST_DELAY, RESTART_DELAY};
 use crate::time::Poller;
 use crate::topology::{SubTopology, Topology};
 use crate::world::{Bug, World};
@@ -610,12 +610,14 @@ async fn supervise(
         tracing::error!("{id}: assigned by an instance with a different topology");
         return;
     };
+    let mut pause = RESTART_DELAY;
     while !*stop.borrow() {
+        let got_on = Arc::new(AtomicBool::new(false));
         let run = {
             let (shared, sub) = (shared.clone(), sub.clone());
-            let (id, stop) = (id.clone(), stop.clone());
+            let (id, stop, got_on) = (id.clone(), stop.clone(), got_on.clone());
             // A task of its own turns a panic in user code into an error.
-            tokio::spawn(async move { task::run(shared, &sub, id, stop).await })
+            tokio::spawn(async move { task::run(shared, &sub, id, stop, got_on).await })
         };
         let error = match run.await {
             Ok(Ok(())) => return,
@@ -627,14 +629,19 @@ async fn supervise(
             tracing::info!("{id}: stopped without a last checkpoint: {error:#}");
             return;
         }
-        tracing::warn!("{id}: restarting after: {error:#}");
+        // The same record will most likely fail again, and each try has its price (O-48).
+        if got_on.load(Relaxed) {
+            pause = RESTART_DELAY;
+        }
+        tracing::warn!("{id}: restarting in {pause:?} after: {error:#}");
         shared.stats.restarts.fetch_add(1, Relaxed);
         // Somebody else may have the task by now, and would be locked out by another start.
         let confirmed = shared.membership.confirmed_after(Instant::now());
         tokio::select! {
-            _ = async { tokio::join!(tokio::time::sleep(RESTART_DELAY), confirmed) } => {}
+            _ = async { tokio::join!(tokio::time::sleep(pause), confirmed) } => {}
             _ = stop.wait_for(|s| *s) => {}
         }
+        pause = (pause * 2).min(LONGEST_DELAY);
     }
 }
 
