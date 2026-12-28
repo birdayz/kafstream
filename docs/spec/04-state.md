@@ -47,8 +47,8 @@ clock that was a year ahead, nobody could have opened their state for a year.
 *What it does not cover:* a reader (S-12) keeps the files that it needs for 72 hours, by its own clock. If the
 clock of the database is ahead of that, they can be deleted earlier, and the reader fails.
 
-**S-13** (open) SlateDB has write buffers for each database, so memory grows with the number of tasks. How much,
-and what a limit per instance would look like, is not measured yet.
+**S-13** (open) SlateDB has write buffers for each database, so memory grows with the number of tasks. How much
+is not measured yet. The limit for an instance is in [19](19-elasticity.md).
 
 **S-19** (planned) If the state of a key is not in memory, and the aggregation can be merged (A-28), the change
 is written without reading the old state: "+120" instead of a new total. The parts are merged when somebody
