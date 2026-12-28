@@ -212,6 +212,9 @@ impl Membership {
 
 /// Runs a [`Topology`]. Start as many instances as you like, on any machines: they share the work, and
 /// take over from each other when one ends.
+/// When it is worth a warning, in milliseconds.
+const CLOCK_IS_WRONG: i64 = 5000;
+
 pub struct App {
     topology: Topology,
     config: Config,
@@ -329,7 +332,16 @@ impl App {
         let partitions = prepare_topics(&client, &subs, config.replication).await?;
         let layout = Layout::new(&app_id);
         let info = AppInfo::new(&app_id, &subs, |s| partitions[&s.sources[0]]);
-        layout.save(&*store, &info, descriptors).await?;
+        let ahead = layout.save(&*store, &info, descriptors, &world).await?;
+        if ahead.abs() >= CLOCK_IS_WRONG {
+            let by = Duration::from_millis(ahead.unsigned_abs());
+            let side = if ahead > 0 { "ahead of" } else { "behind" };
+            let wait = config.idle_after;
+            tracing::warn!(
+                "the clock of this machine is {by:?} {side} that of the object storage. If it is ahead by more than \
+                 `idle_after` ({wait:?}), records can come too late for windows and joins"
+            );
+        }
         let tasks: Vec<TaskId> = info
             .subs
             .iter()

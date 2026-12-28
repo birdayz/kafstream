@@ -19,6 +19,7 @@ use slatedb::object_store::{
 
 use crate::Result;
 use crate::topology::{StoreInfo, SubTopology};
+use crate::world::World;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppInfo {
@@ -111,6 +112,15 @@ impl AppInfo {
     }
 }
 
+/// Somebody else has written down the time between two looks at our clock, without the fraction of the second.
+fn ahead(before: i64, written: i64, after: i64) -> i64 {
+    match written {
+        _ if written + 1000 < before => before - written - 1000,
+        _ if written > after => after - written,
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Layout {
     app_id: String,
@@ -137,16 +147,21 @@ impl Layout {
 
     /// Saves what the application consists of. Fails if its tasks are not compatible with an earlier version.
     ///
-    /// Has to be done before any task starts, so that others know about this version.
+    /// Has to be done before any task starts, so that others know about this version. Returns by how many milliseconds
+    /// our clock is ahead of that of the object storage, or behind (R-19).
     pub(crate) async fn save(
         &self,
         store: &dyn ObjectStore,
         info: &AppInfo,
         descriptors: Vec<u8>,
-    ) -> Result<()> {
+        world: &World,
+    ) -> Result<i64> {
         self.join(store, info).await?;
+        let before = world.now();
         store.put(&self.descriptors(), descriptors.into()).await?;
-        Ok(())
+        // If others have written it again since, that does not matter: it was also right now.
+        let written = store.head(&self.descriptors()).await?.last_modified;
+        Ok(ahead(before, written.timestamp_millis(), world.now()))
     }
 
     async fn join(&self, store: &dyn ObjectStore, info: &AppInfo) -> Result<()> {
@@ -242,7 +257,12 @@ mod tests {
         let t = Topology::new("app");
         build(&t);
         let info = AppInfo::new("app", &t.subs()?, |_| partitions);
-        Layout::new("app").save(objects, &info, Vec::new()).await
+        let world = World::real();
+        let layout = Layout::new("app");
+        layout
+            .save(objects, &info, Vec::new(), &world)
+            .await
+            .map(drop)
     }
 
     fn separate(t: &Topology) {
@@ -348,6 +368,21 @@ mod tests {
 
         async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> Stored<()> {
             self.0.copy_opts(from, to, o).await
+        }
+    }
+
+    #[test]
+    fn a_wrong_clock_is_noticed() {
+        // The question takes 300 ms, and the answer has no fraction of the second.
+        let ahead = |by: i64| {
+            let now = 1_800_000_000_700;
+            super::ahead(now + by, (now + 100) / 1000 * 1000, now + 300 + by)
+        };
+        for by in [0, 200, -300, 1000, -1000] {
+            assert!(ahead(by).abs() < 2000, "{by}");
+        }
+        for by in [10_000, 3_600_000, -10_000, -3_600_000] {
+            assert!((ahead(by) - by).abs() < 2000, "{by}");
         }
     }
 

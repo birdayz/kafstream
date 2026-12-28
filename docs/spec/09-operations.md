@@ -44,6 +44,14 @@ seconds then keeps its tasks. One that is started again with its `instance_id` g
 (R-4).
 No test: the simulation has one thread.
 
+**R-19** (done) **An instance whose clock is wrong says so.** When it starts, it compares its clock with that of
+the object storage. From 5 seconds on, there is a warning in the log. A clock that is ahead by more than
+`idle_after` makes records late that are not (T-3). One that is behind only makes results come later.
+Checked by `layout.rs::a_wrong_clock_is_noticed`.
+
+*Why only a warning:* nobody knows which of the two clocks is wrong. If it is that of the storage, no instance
+could start.
+
 **R-15** (planned) If a task has input but has not finished a slice (A-51) for 5 minutes, that is visible in the
 statistics and in the log. It is only started again if the configuration says so, because slow code looks the
 same as code that hangs.

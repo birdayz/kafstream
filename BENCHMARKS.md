@@ -27,6 +27,15 @@ The numbers above are from before the current API, which composes operators free
 ones. It takes about 4% more CPU time and 6% more instructions per record, measured in turns on the same topic
 (10M orders, two runs each).
 
+**Since 2026-12-28**, keys are looked up in groups (P-9). Measured in turns on the same topic, 30M orders, 1M customers, 16
+partitions, 12 processing threads, on the same machine while it had little else to do:
+
+| | Before | Now |
+|---|---|---|
+| Output once per checkpoint | 3.5M records/s, 1.11 us | 4.3M records/s, 0.92 us |
+| Output for every change | 2.4M records/s, 1.65 us | 2.8M records/s, 1.34 us |
+| Once per checkpoint, only 20,000 customers | 0.58 us | 0.54 us |
+
 With 1 processing thread kstreams-rs does 0.42M records/s, with 8 threads 1.9M. More than 4 threads did not
 help on this busy machine.
 
@@ -43,6 +52,17 @@ load around 85). S3 latency was added: 20 ms per read, 60 ms per write.
 | each key loaded when it is needed | 200k customers | 20 s | 5,300 |
 | 100k entries per task preloaded | all 20M customers, random | 108 s | 258,000 |
 | Kafka Streams, restore from the changelog topic (`dev/bench-recovery.sh`) | all 20M customers | 36 s | |
+
+**Since 2026-12-28**, a task processes while its state is still being loaded (S-5). Measured in turns with 19M keys on 32
+tasks, the same S3 latency, on a machine with little else to do:
+
+| Orders | Time until all are processed, before | Now | Single keys loaded |
+|---|---|---|---|
+| 1M, from 200k customers | 14.6 s | 5.8 s | 4,000 |
+| 1M, from all 20M customers, random | 14.5 s | 15.9 s | 16,000 |
+| 20,000, from all 20M customers, random | 14.3 s | 12.4 s | 11,000 |
+
+The first orders are processed after 1.1 s instead of 11 s.
 
 Opening the databases is not what takes the time: without any new orders, a task starts in 2.6 s (median of
 32 tasks at once on 4 threads, on the busy machine), and in 4.5 s when there is still a lot to compact. The
