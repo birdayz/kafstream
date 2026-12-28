@@ -20,7 +20,8 @@ use crate::task::EARLY_REQUESTS;
 type Observer = Arc<dyn Fn(&str, i32, i64, i64) + Send + Sync>;
 
 #[cfg(feature = "simulation")]
-pub(crate) type Advances = Vec<(i64, Option<Vec<u8>>)>;
+/// The time, and the key and value of a record in a stream.
+pub(crate) type Advances = Vec<(i64, Option<(Vec<u8>, Option<Vec<u8>>)>)>;
 #[cfg(feature = "simulation")]
 type CheckpointObserver = Arc<dyn Fn((i64, i16), i32, &str, Advances) + Send + Sync>;
 

@@ -56,6 +56,37 @@ fn lists(t: &Topology, window: impl Window<Merges = ()>, keep: u64, after: u64) 
     table.closed_after(ms(after)).to(CLOSED);
 }
 
+/// The largest one has once kept a task busy forever.
+#[test]
+fn a_time_that_cannot_be_right_is_an_error_of_the_record() {
+    let t = Topology::new("app");
+    t.on_error(OnError::dead_letters("dead"));
+    lists(&t, Hopping::new(ms(1000), ms(400)), 5000, 0);
+    let input = t.stream(IN);
+    let sessions = input.clone().window(Session::new(ms(500)));
+    sessions.count("sessions").to(COUNTS);
+    input
+        .clone()
+        .near(input.clone(), ms(500))
+        .join("pairs", |a, b| a + b)
+        .to(Topic::<String, i64>::new("pairs"));
+    input
+        .dedupe_by("seen", ms(500), |v| *v)
+        .to(Topic::<String, i64>::new("once"));
+    let mut app = driver(t);
+    let now = 1_800_000_000_000;
+    let wrong = [i64::MAX, i64::MIN, now * 1000, now * 1_000_000];
+    for (i, time) in wrong.into_iter().enumerate() {
+        send(&mut app, "a", time, i as i64);
+    }
+    // Without a time, and the last day.
+    send(&mut app, "a", -1, 8);
+    send(&mut app, "a", 253_402_300_799_999, 9);
+    let dead = app.received(DEAD);
+    assert_eq!(dead, (0..4).map(|v| ("a".into(), v)).collect::<Vec<_>>());
+    assert_eq!(app.received(COUNTS).len(), 2);
+}
+
 #[test]
 fn the_start_belongs_to_a_window_and_the_end_does_not() {
     let t = Topology::new("app");

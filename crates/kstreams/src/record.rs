@@ -74,6 +74,18 @@ impl Timestamp {
     }
 }
 
+/// The years from 1 to 9999. Most often somebody has written microseconds or nanoseconds, or the largest number there is.
+/// A window with such a time would never end.
+#[inline]
+pub(crate) fn possible(millis: i64) -> crate::Result<()> {
+    const YEARS: std::ops::Range<i64> = -62_135_596_800_000..253_402_300_800_000;
+    anyhow::ensure!(
+        YEARS.contains(&millis),
+        "the time of the record cannot be right: {millis} milliseconds since 1970 is not between the years 1 and 9999"
+    );
+    Ok(())
+}
+
 impl From<SystemTime> for Timestamp {
     fn from(t: SystemTime) -> Self {
         Timestamp(match t.duration_since(SystemTime::UNIX_EPOCH) {

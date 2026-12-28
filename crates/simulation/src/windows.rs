@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::Cluster;
 use crate::app::INPUTS;
 use crate::kafka::Seen;
+use crate::run::{is_readable, is_usable};
 
 type Win = Windowed<String>;
 
@@ -190,6 +191,10 @@ impl Windows {
         self.after + 2000
     }
 
+    pub fn every(&self) -> i64 {
+        self.every.unwrap_or(0)
+    }
+
     /// How long it takes until all windows are closed.
     pub fn settled_after(&self) -> i64 {
         let size = match self.kind {
@@ -229,11 +234,14 @@ impl Windows {
         type Item = (String, i64, u64);
         let mut input = Vec::<Item>::new();
         for topic in &INPUTS[..inputs] {
-            input.extend(cluster.records(topic, p, |r| {
-                let value = <u64 as Value>::read(r.value.unwrap()).unwrap();
-                let key = <String as Key>::read(r.key.unwrap()).unwrap();
-                (key, time_of(r.timestamp, value), value)
-            })?);
+            let all = cluster.records(topic, p, |r| {
+                is_usable(&r).then(|| {
+                    let value = <u64 as Value>::read(r.value.unwrap()).unwrap();
+                    let key = <String as Key>::read(r.key.unwrap()).unwrap();
+                    (key, time_of(r.timestamp, value), value)
+                })
+            })?;
+            input.extend(all.into_iter().flatten());
         }
         let events = read(cluster, EVENTS, p)?;
 
@@ -248,7 +256,10 @@ impl Windows {
             let items = sorted(event.items);
             if event.closed {
                 ensure!(closed.is_none(), "{id:?} is closed twice");
-                ensure!(id.1 + self.after <= event.now, "{id:?} is closed too early");
+                ensure!(
+                    id.1.saturating_add(self.after) <= event.now,
+                    "{id:?} is closed too early"
+                );
                 ensure!(
                     last.get(&id) == Some(&items),
                     "{id:?} is closed with {items:?}, but it was {:?}",
@@ -264,7 +275,7 @@ impl Windows {
                     .or_insert(event.now);
             }
             ensure!(
-                event.now < id.1 + self.keep,
+                event.now < id.1.saturating_add(self.keep),
                 "{id:?} has changed at {}, which is too late",
                 event.now
             );
@@ -280,7 +291,7 @@ impl Windows {
             if is_session {
                 continue;
             }
-            let due = id.1 + self.after;
+            let due = id.1.saturating_add(self.after);
             let in_time = items.iter().filter(|(_, at)| **at < due);
             let in_time: Vec<_> = in_time
                 .map(|((time, value, _), _)| (*time, *value))
@@ -300,7 +311,8 @@ impl Windows {
         if let Kind::Session(gap) = self.kind {
             let mut in_time = BTreeMap::<(String, i64, u64), usize>::new();
             for ((key, time, value, _), at) in &accepted {
-                if *at < time + gap + self.after {
+                let due = time.saturating_add(gap + self.after);
+                if *at < due && due <= now {
                     *in_time.entry((key.clone(), *time, *value)).or_default() += 1;
                 }
             }
@@ -348,7 +360,10 @@ impl Windows {
         for item in &late {
             let end = self.windows(item.1).iter().map(|w| w.1).max();
             let end = end.context("a record between the windows")?;
-            ensure!(end + self.keep <= now, "{item:?} is not late at {now}");
+            ensure!(
+                end.saturating_add(self.keep) <= now,
+                "{item:?} is not late at {now}"
+            );
         }
         if is_session {
             all.extend(late);
@@ -421,8 +436,10 @@ impl Windows {
             let items = sorted(Items(items));
             match got.remove(&id) {
                 Some(got) => ensure!(got == items, "{id:?} has {got:?}, not {items:?}"),
+                // The time of a task begins at zero, so it had no records in time.
+                None if id.1 + large.after <= 0 => {}
                 None => ensure!(
-                    id.1 + large.after + self.after + 1000 > now,
+                    id.1.saturating_add(large.after + self.after + 1000) > now,
                     "{id:?} is not closed at {now}"
                 ),
             }
@@ -468,7 +485,8 @@ pub(crate) fn dead_but_not_late(cluster: &Cluster, p: i32) -> Result<Vec<Seen>> 
     let all = cluster.records("dead", p, |r| {
         let headers: kstreams::Headers = r.headers.into();
         let sales = headers.text("kstreams.topic") == Some(crate::sales::TOPIC);
-        (!sales && headers.text("kstreams.error") != Some("late")).then(|| Seen {
+        let late = headers.text("kstreams.error") == Some("late");
+        (!sales && !late && is_readable(&r)).then(|| Seen {
             offset: r.offset,
             key: r.key.map(<[u8]>::to_vec),
             value: r.value.map(<[u8]>::to_vec),

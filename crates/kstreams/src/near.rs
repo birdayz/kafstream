@@ -271,6 +271,7 @@ where
     ) -> Result<()> {
         let (value, rest) = item.split();
         rest.require_key()?;
+        rest.require_time()?;
         let now = cx.time_behind(&self.gate.before);
         let time = rest.timestamp;
         if time.saturating_add(self.grace) < now {

@@ -29,6 +29,15 @@ pub struct Objects {
 }
 
 impl Objects {
+    /// Databases that nobody has closed hold themselves in memory, and all of this with them.
+    pub async fn clear(&self) {
+        let all: Vec<_> = self.all.list(None).map_ok(|o| o.location).collect().await;
+        for at in all.into_iter().flatten() {
+            let _ = self.all.delete(&at).await;
+        }
+        self.written.lock().expect("no panics here").clear();
+    }
+
     fn note(&self, at: &Path, sim: &Sim) {
         let now = DateTime::from_timestamp_millis(sim.now_ms()).expect("in range");
         let mut written = self.written.lock().expect("no panics here");

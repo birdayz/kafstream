@@ -870,6 +870,8 @@ const CLOSED: &[u8] = b"p";
 const EARLY: u8 = b'e';
 /// Followed by a time and a key: when to look at the sessions of the key again.
 const CHECK: u8 = b's';
+/// Those that ended up to this time are not in the state any more, if one has been deleted at all.
+const FORGOTTEN: &[u8] = b"f";
 
 /// Everything that the functions of a table with windows need.
 struct Run<K, V, A, O> {
@@ -944,6 +946,23 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         add_to_counter(self.notes(cx), CORRECTIONS)?;
         cx.corrects();
         Ok(())
+    }
+
+    /// Right before something is deleted because of its age. The results stay in the outputs.
+    fn forget(&self, cx: &mut Cx<'_>, now: i64) -> Result<()> {
+        let upto = now.saturating_sub(self.keep);
+        if self.outputs.is_used() && self.forgotten(cx)?.is_none_or(|before| before < upto) {
+            let upto = upto.to_be_bytes().to_vec();
+            self.notes(cx).put(FORGOTTEN, Some(upto));
+        }
+        Ok(())
+    }
+
+    fn forgotten(&self, cx: &mut Cx<'_>) -> Result<Option<i64>> {
+        let note = self.notes(cx).read(FORGOTTEN)?;
+        Ok(note
+            .and_then(|b| b[..].try_into().ok())
+            .map(i64::from_be_bytes))
     }
 
     /// State from other windows would be wrong without anybody noticing.
@@ -1082,6 +1101,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
     ) -> Result<()> {
         let (value, rest) = item.split();
         rest.require_key()?;
+        rest.require_time()?;
         let now = self.time(cx);
         let mut open: SmallVec<[(i64, i64); 4]> = SmallVec::new();
         windows.each(rest.timestamp, &mut |start, end| {
@@ -1132,12 +1152,17 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         }
     }
 
-    /// The same for a key of the topic. A window that is not there was never committed: it is only deleted when nothing can
-    /// change it any more (W-9).
+    /// The same for a key of the topic, if its last record was taken back at some time. A window that is not there was
+    /// never committed, or it was old. Then whoever had it before has repaired it already, and nobody has changed it since.
     fn find(&self, cx: &mut Cx<'_>, key: &[u8], out: &Out<O>) -> Result<()> {
         let mut entry = BytesMut::new();
-        Windowed::<K>::read(key)?.write_part(&mut entry);
-        cx.whole::<A>(self.store).read(&entry)?;
+        let window = Windowed::<K>::read(key)?;
+        window.write_part(&mut entry);
+        let is_there = cx.whole::<A>(self.store).read(&entry)?.is_some();
+        let forgotten = self.forgotten(cx)?;
+        if !is_there && forgotten.is_some_and(|upto| window.end.as_millis() <= upto) {
+            return Ok(());
+        }
         let now = cx.time();
         cx.send_found(out, key, now, |cx, send| {
             match cx.find::<A>(self.store, &entry) {
@@ -1154,6 +1179,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             .split_at_checked(topic_key.len().saturating_sub(16))
             .context("no session")?;
         let window = get_window(&mut window)?;
+        let forgotten = self.forgotten(cx)?;
         cx.with_key(0, Some(key), |cx| {
             let now = cx.time();
             cx.send_found(out, topic_key, now, |cx, send| {
@@ -1161,6 +1187,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 let shown = |s: &&One<A>| s.shown == Some(window);
                 match all.and_then(|all| all.list.iter().find(shown)) {
                     Some(s) => (self.steps.show)(&s.state, &mut |value| send(Some(value))),
+                    None if forgotten.is_some_and(|upto| window.1 <= upto) => {}
                     None => send(None),
                 }
             });
@@ -1260,6 +1287,9 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             let store = cx.whole::<A>(self.store);
             let entries = store.first_keys(&[], &upto, n)?;
             again |= entries.len() == n;
+            if !entries.is_empty() {
+                self.forget(cx, now)?;
+            }
             for entry in entries {
                 self.delete(cx, &entry, now)?;
             }
@@ -1512,6 +1542,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
     fn add_to_sessions(&self, cx: &mut Cx<'_>, gap: i64, item: Item<'_, V>) -> Result<()> {
         let (value, rest) = item.split();
         rest.require_key()?;
+        rest.require_time()?;
         let key = rest.key.unwrap_or_default();
         let now = self.time(cx);
         let (store, slot) = cx.store::<Sessions<A>>(self.store);
@@ -1554,6 +1585,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         }
         let is_old = |s: &One<A>| s.end.saturating_add(self.keep) <= now;
         if all.list.iter().any(is_old) {
+            self.forget(cx, now)?;
             changed = true;
             // The last changes have not been written yet.
             let at = cx.time();

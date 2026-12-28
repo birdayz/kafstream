@@ -70,6 +70,15 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `confo
 fail before it has an effect, or after it.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
+**D-17** (done) Databases write small files, from 100 bytes on, compact them every few seconds and delete what
+is not needed any more after 5 to 60 seconds. So all of that happens during a run, together with crashes. The
+times of the files are simulated. Sometimes SlateDB holds up a task until a compaction is done, for longer than
+its transaction may take.
+Checked by `sim.rs::output_is_correct_after_any_faults`.
+
+*Why:* with the sizes of production, no run had enough data for a single compaction. And with the real time of
+the files, runs would have been different on 15 January 2027, when the simulated time was over.
+
 ## Schema registry
 
 **D-15** (done) A third of the runs have a schema registry with several nodes, sometimes one from before there
@@ -87,6 +96,14 @@ Checked by `sim.rs::output_is_correct_after_any_faults`,
 **D-16** (done) In half of the runs, the clock of each host is ahead or behind, by up to 2 or 30 seconds. It can
 be set to another time while the application runs. The input has timestamps for which the fastest clock is just
 not too fast, so still no record may be late (T-3).
+Checked by `sim.rs::output_is_correct_after_any_faults`.
+
+## Strange input
+
+**D-18** (done) A quarter of the runs have records with a value that nobody can read, without a value, and with
+times that are missing, up to a minute late, hours in the future, in microseconds or nanoseconds, or the largest
+number that there is. Each record that cannot be read, or whose time cannot be right (T-15), has to be a dead
+letter exactly once, and the results have to be those of the others.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
 ## Iceberg

@@ -453,6 +453,7 @@ impl Task {
         if self.cx.world.has(Bug::ForgetRepair) {
             return Ok(());
         }
+        self.output.slice.time = self.clock.now;
         let partitions = self.cx.partitions[&self.sources[0].topic];
         for sink in self.processor.repairs() {
             let topic = self.output.topic(sink).clone();
@@ -975,8 +976,8 @@ impl Task {
             if self.cx.world.observe_checkpoint.is_some() {
                 // Those of tables are not in any stream.
                 let key = r.key.filter(|_| !self.first[source]);
-                self.advances
-                    .push((output.slice.time, key.map(<[u8]>::to_vec)));
+                let record = key.map(|k| (k.to_vec(), r.value.map(<[u8]>::to_vec)));
+                self.advances.push((output.slice.time, record));
             }
             #[cfg(feature = "simulation")]
             if let Some(observe) = &self.cx.world.observe_time {

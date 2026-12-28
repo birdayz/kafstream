@@ -367,7 +367,7 @@ impl<'a> Records<'a> {
         let len = varint(&mut self.data)?;
         let mut r = take(&mut self.data, len)?;
         take(&mut r, 1)?; // attributes, unused
-        let timestamp = self.base_timestamp + varint(&mut r)?;
+        let timestamp = self.base_timestamp.wrapping_add(varint(&mut r)?);
         let offset = self.base_offset + varint(&mut r)?;
         let key = nullable(&mut r)?;
         let value = nullable(&mut r)?;
@@ -491,7 +491,8 @@ impl BatchBuilder {
             self.max_timestamp = timestamp;
         }
         self.max_timestamp = self.max_timestamp.max(timestamp);
-        let ts = timestamp - self.base_timestamp;
+        // Like in Java, where the reader gets the same time back even if this is too large.
+        let ts = timestamp.wrapping_sub(self.base_timestamp);
         let offset = i64::from(self.count);
         let field = |f: Option<&[u8]>| f.map_or(1, |b| varint_len(b.len() as i64) + b.len());
         // The attributes take one byte.
@@ -581,6 +582,7 @@ mod tests {
             .collect();
         rows.push((1_700_000_000_000 - 5, None, Some(vec![1])));
         rows.push((1_700_000_000_000, Some(vec![]), None));
+
         rows
     }
 
@@ -595,7 +597,9 @@ mod tests {
     #[test]
     fn roundtrip() {
         for codec in CODECS {
-            let rows = rows();
+            let mut rows = rows();
+            // The difference between them does not fit into the number for it.
+            rows.extend([i64::MAX, i64::MIN].map(|time| (time, None, None)));
             let data = encode(&rows, codec, Stamp::NONE);
             assert_eq!(next_offset(&data), Some(rows.len() as i64));
             let batches = batches(data).unwrap();

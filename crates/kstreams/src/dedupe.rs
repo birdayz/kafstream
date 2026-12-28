@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 
 use crate::graph::{Consumer, Cx};
+use crate::record::possible;
 use crate::stream::Stream;
 use crate::tick::{Fired, Tick};
 use crate::topology::StoreInfo;
@@ -80,6 +81,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                     key.is_some(),
                     "the record has no key, so there is no state for it; use `key_by` first"
                 );
+                possible(item.timestamp)?;
                 K::read(key.unwrap_or_default())?.write_part(&mut entry);
                 id(&item.value).write_part(&mut entry);
                 match ids.is_new(cx, &entry, item.timestamp)? {

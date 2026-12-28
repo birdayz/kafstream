@@ -1091,6 +1091,11 @@ impl<'a> Rest<'a> {
     }
 
     #[inline]
+    /// For steps that put records in the order of their times, or forget what is old (T-15).
+    pub fn require_time(&self) -> Result<()> {
+        crate::record::possible(self.timestamp)
+    }
+
     pub fn require_key(&self) -> Result<()> {
         anyhow::ensure!(
             self.key.is_some(),

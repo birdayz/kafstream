@@ -3,6 +3,7 @@
 //! every step.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use kstreams::runtime::{Bug, World};
@@ -47,6 +48,54 @@ fn is_found(bug: Bug, seeds: u64) {
         ..Default::default()
     };
     assert!(find_failure(0..seeds, &options).is_some(), "{bug:?}");
+}
+
+/// SlateDB holds itself in memory until somebody closes it, and goes on with its work in the background.
+#[test]
+fn a_function_that_panics_leaves_no_database_behind() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 1);
+        let tries = Arc::new(AtomicUsize::new(0));
+        let t = Topology::new("app");
+        let count = tries.clone();
+        t.stream(Topic::<String, u64>::new("in"))
+            .map(move |v| {
+                count.fetch_add(1, Relaxed);
+                assert_ne!(v, 1, "a mistake of the user");
+                v
+            })
+            .count("counts")
+            .to(Topic::new("out"));
+        let wire = Wire {
+            sim: sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: cluster.clone(),
+        };
+        // Each database has the clock.
+        let clock = sim.clock();
+        let app = App::new(t, Config::new(Cluster::address(), "unused"))
+            .world(World::simulated(Arc::new(wire), clock.clone(), 1))
+            .object_store(Arc::new(InMemory::new()));
+        cluster.append("in", 0, 0, Some(b"k"), Some(&1u64.to_be_bytes()));
+        let app = tokio::spawn(app.run_until(std::future::pending()));
+        let mut users = Vec::new();
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            users.push(Arc::strong_count(&clock));
+        }
+        assert!(tries.load(Relaxed) > 20);
+        let (least, most) = (users.iter().min().unwrap(), users.iter().max().unwrap());
+        assert!(most - least < 10, "{users:?}");
+        app.abort();
+    });
 }
 
 #[test]

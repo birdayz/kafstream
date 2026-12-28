@@ -268,5 +268,9 @@ namespace KStreams
 #guard_msgs in #print axioms Resend.Late.accepted_is_right
 /-- info: 'KStreams.Resend.Late.same_epoch_is_wrong' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Resend.Late.same_epoch_is_wrong
+/-- info: 'KStreams.Early.gone_is_right' does not depend on any axioms -/
+#guard_msgs in #print axioms Early.gone_is_right
+/-- info: 'KStreams.Early.gone_has_its_value' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Early.gone_has_its_value
 
 end KStreams

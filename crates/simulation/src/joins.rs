@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use fastrand::Rng;
+use kstreams::runtime::RawRecord;
 use kstreams::{Json, Key, Record, Stream, Table, Timestamp, Topic, Topology, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::Cluster;
 use crate::app::INPUTS;
+use crate::run::{is_readable, is_usable};
 use crate::windows::time_of;
 
 /// They are read as tables.
@@ -138,10 +140,18 @@ impl Joins {
     }
 
     /// `now` is the time that all tasks have reached.
-    pub fn check(&self, cluster: &Cluster, inputs: usize, now: i64) -> Result<()> {
+    /// `after_windows` says that the records have been through a step that needs their time.
+    pub fn check(
+        &self,
+        cluster: &Cluster,
+        inputs: usize,
+        after_windows: bool,
+        now: i64,
+    ) -> Result<()> {
         let mut groups = BTreeMap::<u64, Sums>::new();
         for p in 0..cluster.partitions(INPUTS[0]) {
-            let both = self.check_tables(cluster, inputs, p).and_then(|both| {
+            let both = self.check_tables(cluster, inputs, after_windows, p);
+            let both = both.and_then(|both| {
                 self.check_pairs(cluster, inputs, now, p)?;
                 Ok(both)
             });
@@ -167,7 +177,13 @@ impl Joins {
     }
 
     /// Returns what the table of both has to be.
-    fn check_tables(&self, cluster: &Cluster, inputs: usize, p: i32) -> Result<Vec<Both>> {
+    fn check_tables(
+        &self,
+        cluster: &Cluster,
+        inputs: usize,
+        after_windows: bool,
+        p: i32,
+    ) -> Result<Vec<Both>> {
         // All values that a key has ever had.
         let histories = |topic: &str| -> Result<BTreeMap<String, Vec<Option<u64>>>> {
             let mut all = BTreeMap::new();
@@ -179,7 +195,22 @@ impl Joins {
         let (names, cities) = (histories(TOPICS[0])?, histories(TOPICS[1])?);
         let mut want = Vec::new();
         for topic in &INPUTS[..inputs] {
-            want.extend(read::<String, u64>(cluster, topic, p)?);
+            let all = cluster.records(topic, p, |r| {
+                let of = |r: &RawRecord<'_>| -> Result<_> {
+                    let key = <String as Key>::read(r.key.context("no key")?)?;
+                    Ok((
+                        key,
+                        Some(<u64 as Value>::read(r.value.context("no value")?)?),
+                    ))
+                };
+                let gets_there = match after_windows {
+                    true => is_usable(&r),
+                    false => is_readable(&r),
+                };
+                gets_there.then(|| of(&r)).transpose()
+            })?;
+            let all = all.into_iter().filter_map(Result::transpose);
+            want.extend(all.collect::<Result<Vec<_>>>()?);
         }
         let mut got = Vec::new();
         let mut at = BTreeMap::<String, usize>::new();
@@ -246,8 +277,8 @@ impl Joins {
             .collect::<Result<Vec<_>>>()?;
         let mut kept = BTreeMap::<String, Vec<Item>>::new();
         for topic in &INPUTS[..inputs] {
-            for r in cluster.records(topic, p, |r| item(&r))? {
-                let r = r?;
+            for r in cluster.records(topic, p, |r| is_usable(&r).then(|| item(&r)))? {
+                let Some(r) = r.transpose()? else { continue };
                 match late.iter().position(|l| *l == r) {
                     Some(i) => drop(late.swap_remove(i)),
                     None => kept.entry(r.0).or_default().push(r.1),
@@ -263,16 +294,19 @@ impl Joins {
         let mut maybe = Vec::new();
         for (key, all) in &kept {
             let (left, right): (Vec<Item>, Vec<_>) = all.iter().partition(|i| i.1 % 2 == 0);
-            let near = |a: &Item, b: &Item| (a.0 - b.0).abs() <= self.distance;
+            let near = |a: &Item, b: &Item| a.0.abs_diff(b.0) <= self.distance as u64;
             for a in &left {
                 let partners = right.iter().filter(|b| near(a, b));
                 want.extend(partners.map(|b| (key.clone(), Pair(Some(*a), Some(*b)))));
             }
-            let mut alone =
-                |item: &Item, pair: Pair| match item.0 + self.distance + self.grace + 1000 < now {
-                    true => want.push((key.clone(), pair)),
-                    false => maybe.push((key.clone(), pair)),
-                };
+            let mut alone = |item: &Item, pair: Pair| match item
+                .0
+                .saturating_add(self.distance + self.grace + 1000)
+                < now
+            {
+                true => want.push((key.clone(), pair)),
+                false => maybe.push((key.clone(), pair)),
+            };
             let mut single = |of: &[Item], others: &[Item], pair: fn(Item) -> Pair| {
                 let of = of.iter().filter(|a| !others.iter().any(|b| near(a, b)));
                 of.for_each(|a| alone(a, pair(*a)));

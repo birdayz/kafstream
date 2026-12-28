@@ -127,6 +127,16 @@ impl Processor for Buckets {
     }
 }
 
+/// A record of the input.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub topic: usize,
+    pub key: String,
+    pub value: u64,
+    /// Whether its time can be right (T-15).
+    pub possible: bool,
+}
+
 /// What an application does.
 #[derive(Debug, Clone)]
 pub struct Shape {
@@ -367,15 +377,28 @@ impl Shape {
         format!("out-{i}")
     }
 
+    pub(crate) fn uses_time_for_ids(&self) -> bool {
+        self.dedupes
+    }
+
     /// Checks what depends on the order in which the topics were read, and so has no reference.
     pub(crate) fn check_branches(&self, cluster: &Cluster, now: i64) -> Result<()> {
         if let Some(windows) = &self.windows {
             windows.check(cluster, self.inputs, now)?;
         }
         match &self.joins {
-            Some(joins) => joins.check(cluster, self.inputs, now),
+            Some(joins) => {
+                let after_windows = self.windows.is_some();
+                joins.check(cluster, self.inputs, after_windows, now)
+            }
             None => Ok(()),
         }
+    }
+
+    /// The longest time until a table is written.
+    pub(crate) fn longest_every(&self) -> i64 {
+        let windows = self.windows.as_ref().map_or(0, Windows::every);
+        windows.max(self.every.unwrap_or(0) as i64)
     }
 
     /// How much time has to pass after the last record until nothing more can come.
@@ -414,11 +437,7 @@ impl Shape {
     }
 
     /// Compares the committed output with that of the test driver. `read` returns what is in a topic.
-    pub fn check(
-        &self,
-        input: &[(usize, String, u64)],
-        read: impl Fn(&str) -> Result<Vec<Seen>>,
-    ) -> Result<()> {
+    pub fn check(&self, input: &[Sent], read: impl Fn(&str) -> Result<Vec<Seen>>) -> Result<()> {
         // What is late depends on when the tasks run.
         let shape = Shape {
             windows: None,
@@ -429,9 +448,19 @@ impl Shape {
             ..self.clone()
         };
         let mut reference = TestDriver::new(shape.topology());
-        for (topic, key, value) in input {
-            reference.send(In::new(INPUTS[*topic]), key.clone(), *value);
+        // Only these two have steps that need the time.
+        let needs_time = self.windows.is_some() || self.joins.is_some();
+        let mut dead = Vec::new();
+        for sent in input {
+            // They come first, so the others do not get such a record (A-21).
+            if needs_time && !sent.possible {
+                dead.push((sent.key.clone(), sent.value));
+                continue;
+            }
+            let topic = In::new(INPUTS[sent.topic]);
+            reference.send(topic, sent.key.clone(), sent.value);
         }
+        dead.extend(reference.received(In::new(DEAD)));
         for (i, end) in self.ends.iter().enumerate() {
             let topic = self.output(i);
             let want = reference.received(In::named(topic.clone()));
@@ -455,12 +484,11 @@ impl Shape {
                 in_order(&topic, &got, end.is_table())?;
             }
         }
-        let want = reference.received(In::new(DEAD));
         let got = read(DEAD)?
             .into_iter()
             .map(entry)
             .collect::<Result<Vec<_>>>()?;
-        same(DEAD, got, want)
+        same(DEAD, got, dead)
     }
 }
 

@@ -1,10 +1,11 @@
 //! Results can be read before the checkpoint that confirms them (O-41 to O-47 in `docs/spec`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use kstreams::runtime::{World, partition_for};
-use kstreams::{App, Config, Topic, Topology};
+use kstreams::{App, Config, OnError, Session, Stream, Topic, Topology, Tumbling, Windowed};
 use simulation::host::Health;
 use simulation::network::Wire;
 use simulation::{Cluster, Host, Raw, Sim};
@@ -12,6 +13,7 @@ use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
 const OUT: Topic<String, u64> = Topic::new("out");
+const WINDOWS: Topic<Windowed<String>, u64> = Topic::new("windows");
 
 const CHECKPOINT: Duration = Duration::from_secs(10);
 
@@ -274,6 +276,111 @@ fn crash(cut: Option<Duration>) {
         // They never notice the crash.
         assert!(sure == [10, 15, 22] || sure == [10, 22], "{sure:?}");
         second.abort();
+    });
+    runtime.shutdown_background();
+}
+
+/// The simulation has found it: after the second crash, the result of a window that was not in the state any more was
+/// deleted for readers that do not wait.
+#[test]
+fn a_window_that_is_forgotten_keeps_its_result() {
+    const KEEP: Duration = Duration::from_secs(5);
+    const SIZE: Duration = Duration::from_secs(1);
+    forgotten(|s| {
+        let table = s.window(Tumbling::new(SIZE)).keep(KEEP).count("counts");
+        table.to(WINDOWS);
+    });
+    forgotten(|s| {
+        let table = s.window(Session::new(SIZE)).keep(KEEP).count("counts");
+        table.to(WINDOWS);
+    });
+}
+
+fn forgotten(table: fn(Stream<'_, String, u64>)) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 1);
+        let store = Arc::new(InMemory::new());
+        // Something from outside, so the second try is not like the first.
+        let broken = Arc::new(AtomicBool::new(false));
+        let start = |name: &str| {
+            let t = Topology::new("app");
+            t.on_error(OnError::Skip);
+            let broken = broken.clone();
+            let s = t.stream(IN).try_map(move |v| {
+                anyhow::ensure!(v != 2 || !broken.load(Relaxed), "not now");
+                Ok(v)
+            });
+            // The others only take the time further.
+            table(s.filter(|v| *v < 10));
+            let host = Arc::new(Host::new(name.into()));
+            let wire = Wire {
+                sim: sim.clone(),
+                host: host.clone(),
+                cluster: cluster.clone(),
+            };
+            let config = Config {
+                checkpoint_interval: CHECKPOINT,
+                session_timeout: Duration::from_secs(6),
+                // Only the records take the time further.
+                idle_after: None,
+                ..Config::new(Cluster::address(), "unused")
+            };
+            let app = App::new(t, config)
+                .world(World::simulated(Arc::new(wire), sim.clock(), 1))
+                .object_store(store.clone());
+            (host, tokio::spawn(app.run_until(std::future::pending())))
+        };
+        let send = |time: i64, v: u64| {
+            cluster.append("in", 0, time, Some(b"ann"), Some(&v.to_be_bytes()));
+        };
+        let wait = || tokio::time::sleep(CHECKPOINT * 3);
+        let results = || {
+            if cluster.partitions(WINDOWS.name()) == 0 {
+                return Vec::new();
+            }
+            let all = cluster.raw(WINDOWS.name(), 0).unwrap().into_iter();
+            let all = all.filter_map(|r| match r {
+                Raw::Record(_, r) => Some(r.value.map(|v| v[7])),
+                Raw::Marker(_) => None,
+            });
+            all.collect::<Vec<_>>()
+        };
+        let now = sim.now_ms() / 1000 * 1000 - 20_000;
+        let (host, first) = start("first");
+        send(now, 1);
+        wait().await;
+        assert_eq!(results(), [Some(1)]);
+        // The transaction gets as far as the topic, and no further.
+        send(now, 2);
+        let sent = async {
+            while results().len() == 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let sent = tokio::time::timeout(CHECKPOINT * 3, sent).await;
+        sent.expect("a second result");
+        host.set(Health::Killed);
+        first.abort();
+        broken.store(true, Relaxed);
+        let (host, second) = start("second");
+        wait().await;
+        assert_eq!(results().last(), Some(&Some(1)));
+        send(now + 15_000, 10);
+        wait().await;
+        host.set(Health::Killed);
+        second.abort();
+        let (_, third) = start("third");
+        wait().await;
+        assert_eq!(results().last(), Some(&Some(1)), "{:?}", results());
+        third.abort();
     });
     runtime.shutdown_background();
 }

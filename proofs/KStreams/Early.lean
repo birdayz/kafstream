@@ -92,33 +92,41 @@ structure Table (K V : Type) where
   broken : K → Prop
   /-- The last record of each key in the topic, whoever has written it. -/
   last : K → V
+  /-- Dropped from the state because of its age, while its value stays in the topic: what is committed, and now. -/
+  savedGone : K → Prop
+  gone : K → Prop
 
 variable {K V : Type} [DecidableEq K]
 
 inductive Next : Table K V → Table K V → Prop
-  /-- Any key can get any value. -/
-  | change (t : Table K V) (k : K) (v : V) :
+  /-- Any key can get any value, unless it is too old for that. -/
+  | change (t : Table K V) (k : K) (v : V) : ¬t.gone k →
       Next t { t with value := fun x => if x = k then v else t.value x, unsent := fun x => x = k ∨ t.unsent x }
   /-- What a new owner does first, in a transaction that it aborts. So readers of committed records do not see it. -/
-  | repair (t : Table K V) (k : K) : (∀ x, t.value x = t.saved x) →
+  | repair (t : Table K V) (k : K) : (∀ x, t.value x = t.saved x) → ¬t.gone k →
       Next t { t with
         last := fun x => if x = k then t.saved k else t.last x
         broken := fun x => x ≠ k ∧ t.broken x }
   /-- At any time, for a key that has changed. -/
-  | write (t : Table K V) (k : K) :
+  | write (t : Table K V) (k : K) : ¬t.gone k →
       Next t { t with
         last := fun x => if x = k then t.value k else t.last x
         unsent := fun x => x ≠ k ∧ t.unsent x
         broken := fun x => x ≠ k ∧ t.broken x
         sent := fun x => x = k ∨ t.sent x }
+  /-- Only when everything is repaired, and its last value is written. -/
+  | forget (t : Table K V) (k : K) : (∀ x, ¬t.broken x) → ¬t.unsent k →
+      Next t { t with gone := fun x => x = k ∨ t.gone x }
   | commit (t : Table K V) : (∀ k, ¬t.unsent k ∧ ¬t.broken k) →
-      Next t { t with saved := t.value, sent := fun _ => False }
+      Next t { t with saved := t.value, sent := fun _ => False, savedGone := t.gone }
   | takeover (t : Table K V) :
       Next t { t with
-        value := t.saved, unsent := fun _ => False, sent := fun _ => False, broken := fun k => t.broken k ∨ t.sent k }
+        value := t.saved, unsent := fun _ => False, sent := fun _ => False, broken := fun k => t.broken k ∨ t.sent k
+        gone := t.savedGone }
 
 inductive Reachable (nothing : V) : Table K V → Prop
-  | start : Reachable nothing ⟨fun _ => nothing, fun _ => nothing, fun _ => False, fun _ => False, fun _ => False, fun _ => nothing⟩
+  | start : Reachable nothing ⟨fun _ => nothing, fun _ => nothing, fun _ => False, fun _ => False, fun _ => False, fun _ => nothing,
+      fun _ => False, fun _ => False⟩
   | next {s t : Table K V} : Reachable nothing s → Next s t → Reachable nothing t
 
 theorem good (nothing : V) (t : Table K V) (h : Reachable nothing t) :
@@ -128,20 +136,21 @@ theorem good (nothing : V) (t : Table K V) (h : Reachable nothing t) :
   | @next s t _ step ih =>
     intro x hb
     cases step with
-    | change k v =>
+    | change k v _ =>
       refine ⟨fun hu => ?_, (ih x hb).2⟩
       simp only [not_or] at hu
       simpa [hu.1] using (ih x hb).1 hu.2
-    | write k =>
+    | write k _ =>
       by_cases hx : x = k
       · subst hx; simp
       · simp only [ne_eq, hx, not_false_eq_true, true_and, false_or, ite_false] at hb ⊢
         exact ih x hb
-    | repair k same =>
+    | repair k same _ =>
       by_cases hx : x = k
       · subst hx; simp [same]
       · simp only [ne_eq, hx, not_false_eq_true, true_and, ite_false] at hb ⊢
         exact ih x hb
+    | forget k _ _ => exact ih x hb
     | commit all => exact ⟨(ih x hb).1, fun _ => (ih x hb).1 (all x).1⟩
     | takeover =>
       simp only [not_or] at hb
@@ -153,6 +162,37 @@ theorem last_value_is_right (nothing : V) (t : Table K V) (h : Reachable nothing
     (all : ∀ k, ¬t.unsent k ∧ ¬t.broken k) :
     ∀ k, t.last k = t.value k :=
   fun k => (good nothing t h k (all k).2).1 (all k).1
+
+/-- What a new owner does not find in the state because of its age does not need a repair: whoever had it before has done that.
+So it can be told apart from a key that was never committed, and nothing is written for it. -/
+theorem gone_is_right (nothing : V) (t : Table K V) (h : Reachable nothing t) :
+    ∀ k, (t.gone k → ¬t.broken k) ∧ (t.savedGone k → t.gone k ∧ ¬t.sent k) := by
+  induction h with
+  | start => exact fun _ => ⟨False.elim, False.elim⟩
+  | @next s t _ step ih =>
+    intro x
+    have hx := ih x
+    cases step with
+    | change k v _ => exact hx
+    | repair k _ _ => exact ⟨fun hg hb => hx.1 hg hb.2, hx.2⟩
+    | write k there =>
+      refine ⟨fun hg hb => hx.1 hg hb.2, fun hs => ⟨(hx.2 hs).1, ?_⟩⟩
+      rintro (rfl | h)
+      · exact there (hx.2 hs).1
+      · exact (hx.2 hs).2 h
+    | forget k whole _ => exact ⟨fun _ => whole x, fun hs => ⟨Or.inr (hx.2 hs).1, (hx.2 hs).2⟩⟩
+    | commit all => exact ⟨fun _ => (all x).2, fun hg => ⟨hg, id⟩⟩
+    | takeover =>
+      refine ⟨fun hs => ?_, fun hs => ⟨hs, id⟩⟩
+      rintro (hb | h)
+      · exact hx.1 (hx.2 hs).1 hb
+      · exact (hx.2 hs).2 h
+
+/-- The value is in the topic, and a deletion instead of it would be wrong. -/
+theorem gone_has_its_value (nothing : V) (t : Table K V) (h : Reachable nothing t) (k : K) (hg : t.savedGone k) :
+    t.last k = t.saved k :=
+  have ⟨hn, hs⟩ := (gone_is_right nothing t h k).2 hg
+  (good nothing t h k ((gone_is_right nothing t h k).1 hn)).2 hs
 
 /-- What such a reader sees of a topic. -/
 def lastSeen {R : Type} (log : List (Entry R)) : Option R :=

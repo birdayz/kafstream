@@ -120,6 +120,16 @@ Checked by `time.rs::a_value_sets_both_the_record_and_the_task_time`,
 `time.rs::a_decoding_error_does_not_advance_time`, `time.rs::two_reads_cannot_disagree_about_the_timestamp`,
 `time.rs::a_timestamp_cannot_be_chosen_after_a_map`, `time.rs::a_written_topic_cannot_choose_another_timestamp`.
 
+**T-15** (done) **A time that cannot be right is an error of the record** (A-20) in each step that uses it:
+windows, joins of two streams, and `dedupe_by`. That is everything outside of the years 1 to 9999. Other steps
+pass it on, and it does not advance the time of the task further than the clock (T-2). A record without a time
+(-1) is from 1970, so in most cases too late.
+Checked by `windows.rs::a_time_that_cannot_be_right_is_an_error_of_the_record`,
+`sim.rs::output_is_correct_after_any_faults`.
+
+*Why:* somebody writes microseconds or nanoseconds. Such a window would never end, and its state would stay for
+good. The largest number of all has kept a task busy forever, also after a restart.
+
 **T-8** (done) Advance time **before** processing each record. `cx.time()` sees that time, also on a retry for
 missing state. Looking ahead and prefetching cannot advance it. For a single-source slice, compute the minimum
 of the other sources once. The default path then adds a few comparisons per record, no clock call or allocation.

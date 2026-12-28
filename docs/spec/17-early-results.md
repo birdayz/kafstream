@@ -85,14 +85,20 @@ more. After each commit, such a reader has exactly the committed value of each k
   there was a crash.
 - It costs one small request for each topic when a task starts. Only after a crash there is more to read, at
   most what was sent since the last checkpoint.
+- A window that is too old is not in the state any more, but its result stays in the topic (W-9). For such a
+  key, nothing is written: whoever had it before has repaired it already, and nobody could change it since. The
+  store remembers up to which end it has dropped windows, so this is not mixed up with a window that was never
+  committed. The simulation has found that it was deleted for such readers after a second crash (seed 161).
 - While the brokers cannot be reached, it waits. Only their answer that there is nothing more counts. The
   simulation has found that it once gave up after 5 seconds (seed 9001178).
 - Of streams, a reader can see records twice, or some that never come again. There is no value that could be
   written again.
 - If several steps write to the same topic, nobody knows whose key it is, and it is not repaired.
 
-Proven by `Early.lean::last_value_is_right`. `Early.lean::without_repair_it_stays_wrong` shows why it is needed.
+Proven by `Early.lean::last_value_is_right`, `Early.lean::gone_is_right`, `Early.lean::gone_has_its_value`.
+`Early.lean::without_repair_it_stays_wrong` shows why it is needed.
 Checked by `early.rs::after_a_crash_the_saved_value_comes_back`,
+`early.rs::a_window_that_is_forgotten_keeps_its_result`,
 `early.rs::the_saved_value_also_comes_back_without_a_network`,
 `sim.rs::values_that_were_taken_back_and_stay_are_found`, `sim.rs::output_is_correct_after_any_faults`.
 

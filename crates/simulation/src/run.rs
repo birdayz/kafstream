@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::app::{Destination, INPUTS, Shape};
+use crate::app::{Destination, INPUTS, Sent, Shape};
 use crate::host::Health;
 use crate::iceberg::{ENDPOINTS, Lake};
 use crate::joins;
@@ -204,6 +204,8 @@ struct Runner {
     /// How many windows are closed at once.
     round: usize,
     files: Files,
+    /// Some of the input has values that nobody can read, or impossible times.
+    strange: bool,
     /// How far the clocks of the hosts can be from the real time, in milliseconds.
     skew: i64,
     /// For new slots.
@@ -240,7 +242,11 @@ impl Runner {
         let times = self.times.clone();
         let cluster = self.cluster.clone();
         let sim = self.sim.clone();
-        let delay = self.config.idle_after.unwrap().as_millis() as i64;
+        // Records from the future take the time up to the clock, and not further.
+        let delay = match self.strange {
+            true => 0,
+            false => self.config.idle_after.unwrap().as_millis() as i64,
+        };
         let world = World::simulated(Arc::new(wire), self.sim.clock_that_is(ahead), seed)
             .with_time_observer(Arc::new(move |t, p, pos, time| {
                 // Also check empty partitions, where there is no next record to compare with.
@@ -286,6 +292,12 @@ impl Runner {
             let cluster = self.cluster.clone();
             world.with_checkpoint_observer(Arc::new(move |producer, partition, source, times| {
                 if INPUTS.contains(&source) {
+                    // The others do not get to the step with the ticks.
+                    let key = |(key, value): (_, Option<Vec<u8>>)| {
+                        value.filter(|v| is_number(v)).map(|_| key)
+                    };
+                    let times = times.into_iter();
+                    let times = times.map(|(time, r)| (time, r.and_then(key))).collect();
                     cluster.histories.stage(producer, partition, times);
                 }
             }))
@@ -531,6 +543,21 @@ impl Runner {
         Ok(())
     }
 
+    /// The highest time that a task has committed.
+    fn latest_time(&self) -> i64 {
+        let of = |topic: &String| {
+            let parts = 0..self.cluster.partitions(topic);
+            let all = parts.filter_map(|p| self.cluster.progress("app", topic, p).0);
+            all.map(|(_, meta)| committed_time(&meta)).max()
+        };
+        self.shape
+            .sources()
+            .iter()
+            .filter_map(of)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Records that are committed in the input of a task, but not processed.
     fn unprocessed(&self, target: i64) -> Result<Vec<String>> {
         let mut all = Vec::new();
@@ -557,6 +584,86 @@ impl Runner {
         }
         Ok(all)
     }
+}
+
+/// The time of a record, and if its value is not a number, whether there is one at all.
+fn strange_input(sim: &Sim, now: i64, needs_time: bool) -> (i64, Option<bool>) {
+    let mut dice = sim.dice();
+    let time = match dice.u8(..40) {
+        0 => now - dice.i64(0..60_000),
+        1 => now + dice.i64(3_600_000..7_200_000),
+        // IDs from 1970 are forgotten right away, and the reference does not know that.
+        _ if needs_time => now,
+        // Without a time.
+        2 => -1,
+        3 => 0,
+        // Of somebody who counts microseconds or nanoseconds.
+        4 => now * 1000,
+        5 => now * 1_000_000,
+        6 => i64::MAX,
+        _ => now,
+    };
+    let broken = match dice.u8(..20) {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    };
+    (time, broken)
+}
+
+/// Otherwise the record is a dead letter of all steps that need the time (T-15).
+fn is_possible(time: i64) -> bool {
+    time < 253_402_300_800_000
+}
+
+/// For steps that need the time.
+pub(crate) fn is_usable(r: &kstreams::runtime::RawRecord<'_>) -> bool {
+    is_readable(r) && is_possible(r.timestamp)
+}
+
+/// Whoever reads the input has to be able to use it.
+pub(crate) fn is_readable(r: &kstreams::runtime::RawRecord<'_>) -> bool {
+    r.value.is_some_and(is_number)
+}
+
+fn is_number(value: &[u8]) -> bool {
+    value.len() == 8
+}
+
+/// Records that nobody can read are dead letters, once, and those without a value are not.
+fn check_unreadable(cluster: &Cluster, shape: &Shape) -> Result<()> {
+    let mut want = Vec::new();
+    for topic in &INPUTS[..shape.inputs] {
+        for p in 0..cluster.partitions(topic) {
+            let all = cluster.records(topic, p, |r| {
+                let broken = r.value.is_some() && !is_readable(&r);
+                broken.then(|| (topic.to_string(), p, r.offset))
+            })?;
+            want.extend(all.into_iter().flatten());
+        }
+    }
+    let mut got = Vec::new();
+    for p in 0..cluster.partitions("dead") {
+        let all = cluster.records("dead", p, |r| {
+            let headers: kstreams::Headers = r.headers.into();
+            let text = |name| headers.text(name).unwrap_or_default().to_string();
+            let topic = text("kstreams.topic");
+            let broken = INPUTS.contains(&&topic[..]) && !is_readable(&r);
+            let place = |name| text(name).parse().unwrap_or(-1);
+            broken.then(|| {
+                (
+                    topic,
+                    place("kstreams.partition") as i32,
+                    place("kstreams.offset"),
+                )
+            })
+        })?;
+        got.extend(all.into_iter().flatten());
+    }
+    got.sort();
+    want.sort();
+    ensure!(got == want, "dead letters for {got:?}, not for {want:?}");
+    Ok(())
 }
 
 async fn simulate(seed: u64, options: &Options) -> Result<Report> {
@@ -625,6 +732,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             keep: Duration::from_millis(dice.u64(5000..60_000)),
         }
     };
+    let strange = sim.dice().u8(..4) == 0;
     let skew = {
         let mut dice = sim.dice();
         let most = [0, 0, 2000, 30_000][dice.usize(..4)];
@@ -653,6 +761,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         round,
         table_interval,
         files,
+        strange,
         skew,
         slots: AtomicUsize::new(instances),
     };
@@ -687,14 +796,23 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
                 cluster.append(topic, partition, now, Some(key.as_bytes()), value);
                 continue;
             }
-            cluster.append(
-                topic_name,
-                partition,
-                now,
-                Some(key.as_bytes()),
-                Some(&bytes),
-            );
-            input.push((topic, key, value));
+            let (now, broken) = match runner.strange {
+                true => strange_input(&sim, now, shape.uses_time_for_ids()),
+                false => (now, None),
+            };
+            let bytes = match broken {
+                None => Some(&bytes[..]),
+                Some(broken) => broken.then_some(&bytes[..3]),
+            };
+            cluster.append(topic_name, partition, now, Some(key.as_bytes()), bytes);
+            if broken.is_none() {
+                input.push(Sent {
+                    topic,
+                    key,
+                    value,
+                    possible: is_possible(now),
+                });
+            }
         }
     };
     let mut running: Vec<_> = (0..instances).map(|slot| runner.start(slot)).collect();
@@ -743,18 +861,25 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     runner.end_of_time.store(end, Relaxed);
     // Slow calls can still be open when the time gets to its end. What they change is written at the next time, so there has
     // to be one after everything is processed.
-    let mut every = shape.every.map(|ms| ms as i64);
+    // A record from the future has taken it as far as the clock, which can be later than all of this.
+    let every = shape.longest_every();
+    let mut once_more = (every > 0 || strange).then_some(every);
     loop {
         let left = runner.unprocessed(target)?;
         if left.is_empty() {
-            let Some(every) = every.take() else {
+            let Some(every) = once_more.take() else {
                 break;
             };
-            target += every;
-            runner.end_of_time.store(end + every, Relaxed);
+            target = target.max(runner.latest_time()) + every;
+            runner
+                .end_of_time
+                .store(target + idle + shape.behind(), Relaxed);
             continue;
         }
         if calm.elapsed() > PATIENCE {
+            // Then this is only what came of it.
+            let failures = sim.failures();
+            ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
             bail!("not done after {PATIENCE:?}: {}; {about}", left.join(", "));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -841,9 +966,14 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
     let is_table = |topic: &str| shape.is_table(topic);
     crate::early::check(&cluster, INPUTS[0], is_table).with_context(|| about.clone())?;
-    if let Err(e) = runner.times.check(&cluster, &shape) {
+    // Whether something was late does not say anything if the times are not in order.
+    if !runner.strange
+        && let Err(e) = runner.times.check(&cluster, &shape)
+    {
         bail!("{e:#}; {about}");
     }
+    check_unreadable(&cluster, &shape).with_context(|| about.clone())?;
+    runner.objects.clear().await;
     Ok(Report {
         trace: sim.trace(),
         simulated: sim.elapsed(),
