@@ -31,4 +31,5 @@ import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
 import KStreams.Resend
+import KStreams.Memory
 import KStreams.Check

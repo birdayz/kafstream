@@ -18,8 +18,8 @@ use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Security};
 use kstreams::layout::open_store;
 use kstreams::meter::{Latency, Metered};
-use kstreams::runtime::{RawRecord, World, partition_for};
-use kstreams::{App, Config, SchemaRegistry, Topic, Topology};
+use kstreams::runtime::{Machine, RawRecord, Room, World, partition_for};
+use kstreams::{App, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
 use prost::Message;
 
 mod postgres_latency;
@@ -183,12 +183,12 @@ struct Run {
     /// Checkpoints between two times that the changes are written to the actual keys.
     #[arg(long, default_value_t = 10)]
     apply_every: u64,
-    /// Entries that each task keeps in memory.
-    #[arg(long, default_value_t = 1_000_000)]
-    cached: usize,
-    /// Entries that each task loads before it starts processing.
-    #[arg(long, default_value_t = 1_000_000)]
-    preload: usize,
+    /// MiB of memory to use, instead of what the container has.
+    #[arg(long)]
+    memory: Option<u64>,
+    /// Pretends that there is only memory for so many KiB of state, for tests.
+    #[arg(long)]
+    state_memory: Option<u64>,
     #[arg(long)]
     instance: Option<String>,
     /// Append each paid order's new customer total to Postgres.
@@ -497,6 +497,18 @@ async fn iceberg_does_not_depend_on_the_output_topic() -> Result<()> {
     Ok(())
 }
 
+/// Half of the limit stays free if it is this small.
+struct Pretend(u64);
+
+impl Machine for Pretend {
+    fn memory(&self, held: u64) -> Room {
+        Room {
+            limit: self.0 * 2,
+            used: held,
+        }
+    }
+}
+
 /// (user + system time in seconds, peak memory in MiB)
 fn usage() -> (f64, u64) {
     // SAFETY: getrusage fills in the struct, and all-zero is a valid value for it.
@@ -522,8 +534,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.threads = threads;
     config.apply_every = args.apply_every;
-    config.cached_entries = args.cached;
-    config.preloaded_entries = args.preload;
+    config.memory = args.memory.map(|mib| mib << 20);
     config.instance_id = args.instance.clone();
     // So that the tests that kill instances do not take long.
     config.session_timeout = Duration::from_secs(10);
@@ -535,6 +546,9 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     let mut world = World::real();
     if let Some(n) = args.early_requests {
         world.early_requests = n;
+    }
+    if let Some(kib) = args.state_memory {
+        world.machine = Some(Arc::new(Pretend(kib << 10)));
     }
     let app = App::new(topology(&args).await?, config)
         .object_store(Arc::new(store))
@@ -578,12 +592,13 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
                         format!("  sink waiting {} KiB", now.sink_backlog_bytes / 1024)
                     });
                 eprintln!(
-                    "{:>5.1}s  {:>7.0} k/s  loaded {:>7}  checkpoint p50 {:.0} ms  p99 {:.0} ms{backlog}",
+                    "{:>5.1}s  {:>7.0} k/s  loaded {:>7}  checkpoint p50 {:.0} ms  p99 {:.0} ms{backlog}  {}",
                     started.elapsed().as_secs_f64(),
                     (now.input - last.input) as f64 / 1000.0,
                     now.loaded - last.loaded,
                     stats.checkpoint.quantile(0.5),
                     stats.checkpoint.quantile(0.99),
+                    room(&now),
                 );
             }
             last = now;
@@ -619,6 +634,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
         per_record(s.processing.as_nanos() as f64)
     );
     println!("memory             {rss} MiB peak");
+    println!("room               {}", room(&s));
     println!(
         "state              {} changes, {} keys written, {} preloaded, {} loaded",
         s.changed_keys, s.applied_keys, s.preloaded, s.loaded
@@ -644,6 +660,20 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
         requests.cost()
     );
     Ok(())
+}
+
+/// What the application makes of its memory.
+fn room(s: &StatsSnapshot) -> String {
+    format!(
+        "limit {} used {} state {} of {} MiB, dropped {} after {:.0} s, held up {:.1} s",
+        s.memory_limit >> 20,
+        s.memory_used >> 20,
+        s.state_bytes >> 20,
+        s.state_budget >> 20,
+        s.dropped,
+        s.state_age.as_secs_f64(),
+        s.held_up.as_secs_f64()
+    )
 }
 
 /// Waits until the group has committed everything that is in the topic now.

@@ -34,22 +34,93 @@ const NOTHING: Place = Place {
 
 /// Which entry has a key. Whoever has a key looks at the places from that of its hash on, until there is an empty one.
 /// Most often that is one piece of memory. The hashes are here too, so nobody has to look at the entries to grow.
+///
+/// There are many small ones of them, by the first bits of the hash. So when one grows, only little is copied (E-8).
 #[derive(Debug, Default)]
 pub(crate) struct Index {
+    parts: Vec<Part>,
+}
+
+const PART_BITS: u32 = 6;
+const LEAST: usize = 4;
+
+#[derive(Debug, Default)]
+struct Part {
     /// None at all, or a power of two. At least a third of them is empty.
     places: Vec<Place>,
     len: usize,
 }
 
 impl Index {
+    #[inline(always)]
+    fn part(&self, hash: u32) -> Option<&Part> {
+        self.parts.get((hash >> (32 - PART_BITS)) as usize)
+    }
+
+    fn part_mut(&mut self, hash: u32) -> &mut Part {
+        if self.parts.is_empty() {
+            self.parts.resize_with(1 << PART_BITS, Part::default);
+        }
+        &mut self.parts[(hash >> (32 - PART_BITS)) as usize]
+    }
+
+    /// `is_it` compares the key of an entry.
+    #[inline]
+    pub fn find(&self, hash: u32, is_it: impl FnMut(u32) -> bool) -> Option<u32> {
+        self.part(hash)?.find(hash, is_it)
+    }
+
+    #[inline]
+    pub fn soon(&self, hash: u32) {
+        if let Some(part) = self.part(hash)
+            && !part.places.is_empty()
+        {
+            soon(&part.places[hash as usize & (part.places.len() - 1)]);
+        }
+    }
+
+    /// There must not be one with the same key.
+    pub fn insert(&mut self, hash: u32, entry: u32) {
+        debug_assert_ne!(entry, EMPTY);
+        self.part_mut(hash).insert(hash, entry);
+    }
+
+    pub fn remove(&mut self, hash: u32, entry: u32) {
+        self.part_mut(hash).remove(hash, entry);
+    }
+
+    /// The entry is somewhere else now.
+    pub fn replace(&mut self, hash: u32, old: u32, new: u32) {
+        self.part_mut(hash).replace(hash, old, new);
+    }
+
+    pub fn bytes(&self) -> usize {
+        let places: usize = self.parts.iter().map(|p| p.places.len()).sum();
+        places * size_of::<Place>() + self.parts.len() * size_of::<Part>()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.parts.iter().map(|p| p.len).sum()
+    }
+
+    #[cfg(test)]
+    fn check(&self) {
+        for p in &self.parts {
+            assert!(p.places.is_empty() || p.len * 3 <= p.places.len() * 2);
+            assert!(p.places.len() <= LEAST || p.len * 8 >= p.places.len());
+        }
+    }
+}
+
+impl Part {
     #[inline]
     fn next(&self, i: usize) -> usize {
         (i + 1) & (self.places.len() - 1)
     }
 
-    /// `is_it` compares the key of an entry.
     #[inline]
-    pub fn find(&self, hash: u32, mut is_it: impl FnMut(u32) -> bool) -> Option<u32> {
+    fn find(&self, hash: u32, mut is_it: impl FnMut(u32) -> bool) -> Option<u32> {
         if self.places.is_empty() {
             return None;
         }
@@ -66,26 +137,20 @@ impl Index {
         }
     }
 
-    #[inline]
-    pub fn soon(&self, hash: u32) {
-        if !self.places.is_empty() {
-            soon(&self.places[hash as usize & (self.places.len() - 1)]);
-        }
-    }
-
-    /// There must not be one with the same key.
-    pub fn insert(&mut self, hash: u32, entry: u32) {
-        debug_assert_ne!(entry, EMPTY);
+    fn insert(&mut self, hash: u32, entry: u32) {
         if (self.len + 1) * 3 > self.places.len() * 2 {
-            let places = vec![NOTHING; (self.places.len() * 2).max(16)];
-            for old in std::mem::replace(&mut self.places, places) {
-                if old.entry != EMPTY {
-                    self.put(old);
-                }
-            }
+            self.resize((self.places.len() * 2).max(LEAST));
         }
         self.put(Place { hash, entry });
         self.len += 1;
+    }
+
+    fn resize(&mut self, places: usize) {
+        for old in std::mem::replace(&mut self.places, vec![NOTHING; places]) {
+            if old.entry != EMPTY {
+                self.put(old);
+            }
+        }
     }
 
     fn put(&mut self, new: Place) {
@@ -96,18 +161,31 @@ impl Index {
         self.places[i] = new;
     }
 
-    pub fn remove(&mut self, hash: u32, entry: u32) {
+    /// Where the entry is.
+    fn place(&self, hash: u32, entry: u32) -> Option<usize> {
         if self.places.is_empty() {
-            return;
+            return None;
         }
-        let mask = self.places.len() - 1;
-        let mut hole = hash as usize & mask;
-        while self.places[hole].entry != entry {
-            if self.places[hole].entry == EMPTY {
-                return;
+        let mut i = hash as usize & (self.places.len() - 1);
+        while self.places[i].entry != entry {
+            if self.places[i].entry == EMPTY {
+                return None;
             }
-            hole = self.next(hole);
+            i = self.next(i);
         }
+        Some(i)
+    }
+
+    fn replace(&mut self, hash: u32, old: u32, new: u32) {
+        let i = self.place(hash, old).expect("it is in the index");
+        self.places[i].entry = new;
+    }
+
+    fn remove(&mut self, hash: u32, entry: u32) {
+        let Some(mut hole) = self.place(hash, entry) else {
+            return;
+        };
+        let mask = self.places.len() - 1;
         // Those behind it would not be found any more. So each of them moves here, unless its own place is after this one.
         let mut i = hole;
         loop {
@@ -124,6 +202,9 @@ impl Index {
         }
         self.places[hole] = NOTHING;
         self.len -= 1;
+        if self.places.len() > LEAST && self.len * 8 < self.places.len() {
+            self.resize(self.places.len() / 2);
+        }
     }
 }
 
@@ -158,14 +239,19 @@ mod tests {
                         index.remove(hash(entry), entry);
                         model.remove(&entry);
                     }
-                    _ => {}
+                    _ => {
+                        // It moves somewhere else, and back.
+                        index.replace(hash(entry), entry, 1000);
+                        assert_eq!(index.find(hash(entry), |e| e == 1000), Some(1000));
+                        index.replace(hash(entry), 1000, entry);
+                    }
                 }
-                assert_eq!(index.len, model.len());
+                assert_eq!(index.len(), model.len());
                 for entry in 0..100 {
                     let found = index.find(hash(entry), |e| e == entry);
                     assert_eq!(found.is_some(), model.contains_key(&entry), "seed {seed}");
                 }
-                assert!(index.places.is_empty() || index.len * 3 <= index.places.len() * 2);
+                index.check();
             }
         }
     }

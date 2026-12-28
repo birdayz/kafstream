@@ -2975,6 +2975,7 @@ dependencies = [
  "chrono",
  "fastrand",
  "foldhash 0.2.0",
+ "foyer",
  "futures",
  "jiff 1.1.1",
  "kafka-client",

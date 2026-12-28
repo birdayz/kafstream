@@ -193,6 +193,8 @@ pub(crate) struct DbOptions {
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_id: u64,
     pub world: World,
+    /// Memory for what is not in a file yet.
+    pub share: u64,
 }
 
 /// SlateDB refuses whatever seems to be older than what it has. So the clock of a database must not be behind that of
@@ -242,12 +244,13 @@ impl TaskDb {
             min_age: files.keep,
             dry_run: false,
         };
+        let bytes = files.bytes.min((options.share as usize).max(1 << 20));
         let settings = Settings {
             // Only checkpoints decide when to write.
             flush_interval: None,
             manifest_poll_interval: Duration::from_secs(5),
-            l0_sst_size_bytes: files.bytes,
-            max_unflushed_bytes: files.bytes * 8,
+            l0_sst_size_bytes: bytes,
+            max_unflushed_bytes: bytes * 8,
             compactor_options: None,
             garbage_collector_options: Some(GarbageCollectorOptions {
                 manifest_options: Some(delete),
@@ -824,6 +827,7 @@ mod tests {
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world,
+            share: 1 << 30,
         };
         TaskDb::open("db", store.clone(), options).await.unwrap()
     }

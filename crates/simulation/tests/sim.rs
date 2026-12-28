@@ -125,6 +125,16 @@ fn old_state_that_replaces_new_is_found() {
 }
 
 #[test]
+fn entries_that_are_dropped_while_others_are_loaded_are_found() {
+    is_found(Bug::DropWhileLoading, 2000);
+}
+
+#[test]
+fn a_task_that_waits_for_memory_forever_is_found() {
+    is_found(Bug::WaitForMemory, 500);
+}
+
+#[test]
 fn a_checkpoint_with_open_calls_is_found() {
     let options = Options {
         bug: Some(Bug::OpenCalls),

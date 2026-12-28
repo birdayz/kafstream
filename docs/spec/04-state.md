@@ -10,12 +10,12 @@ Checked by `crash.rs::at_random`.
 all its keys is loaded, many keys at a time. Functions never wait.
 Checked by `store.rs::loads_each_key_once_and_tracks_changes`.
 
-**S-3** (done) A task keeps up to `cached_entries` per store in memory. Only entries whose value is in the
-database are dropped, those that were not used for the longest time first.
-Checked by `store.rs::evicts_only_what_the_database_has`, `Task.lean::evicted_entries_come_back`.
+**S-3** (done) A task keeps as many entries in memory as there is room for ([19](19-elasticity.md)). Only
+entries whose value is in the database are dropped, those that were not used for the longest time first.
+Checked by `store.rs::drops_only_what_the_database_has`, `Task.lean::evicted_entries_come_back`.
 
-**S-4** (done) When a task starts, it loads up to `preloaded_entries` per store with a scan. Other entries are
-loaded when they are needed.
+**S-4** (done) When a task starts, it loads its state with a scan, as far as there is room (E-5). Other entries
+are loaded when they are needed.
 No test: only seen in benchmarks.
 
 *Why:* an aggregation needs the old value of each key. Reading them one by one takes a read from S3 and 100 to
@@ -47,8 +47,9 @@ clock that was a year ahead, nobody could have opened their state for a year.
 *What it does not cover:* a reader (S-12) keeps the files that it needs for 72 hours, by its own clock. If the
 clock of the database is ahead of that, they can be deleted earlier, and the reader fails.
 
-**S-13** (open) SlateDB has write buffers for each database, so memory grows with the number of tasks. How much
-is not measured yet. The limit for an instance is in [19](19-elasticity.md).
+**S-13** (building) SlateDB has write buffers for each database, so memory grows with the number of tasks. So
+that they do not add up, a file has less than 16 MB if there is little memory for each task (E-6).
+No test: only seen in measurements.
 
 **S-19** (planned) If the state of a key is not in memory, and the aggregation can be merged (A-28), the change
 is written without reading the old state: "+120" instead of a new total. The parts are merged when somebody

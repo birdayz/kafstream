@@ -13,6 +13,7 @@ use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::Result;
+use crate::machine::Machine;
 use crate::output::BATCH_BYTES;
 use crate::task::EARLY_REQUESTS;
 
@@ -56,6 +57,8 @@ pub struct World {
     pub(crate) files: Files,
     /// How long the scan of the state rests after each piece.
     pub(crate) scan_pause: Duration,
+    /// Instead of the one that this runs on.
+    pub machine: Option<Arc<dyn Machine>>,
 }
 
 /// How databases write their files, and when they clean up.
@@ -130,6 +133,10 @@ pub enum Bug {
     KeepSchemaId,
     /// A window is deleted before its last change was written to the topic of the table.
     DeleteEarly,
+    /// Entries are dropped while others are being loaded, and come back as they were before.
+    DropWhileLoading,
+    /// While the memory is almost full, nobody processes anything.
+    WaitForMemory,
 }
 
 impl World {
@@ -154,6 +161,7 @@ impl World {
             round: 1000,
             files: Files::default(),
             scan_pause: Duration::ZERO,
+            machine: None,
         }
     }
 
@@ -180,6 +188,7 @@ impl World {
             round: 1000,
             files: Files::default(),
             scan_pause: Duration::ZERO,
+            machine: None,
         }
     }
 
@@ -321,11 +330,102 @@ pub(crate) struct Background {
     runtime: Option<Runtime>,
 }
 
+/// Stops some of the threads of a runtime, so that not more of them run than there are CPUs (E-12). A thread that sleeps in a
+/// task cannot do anything else, and costs nothing.
+pub(crate) struct Threads {
+    handle: Handle,
+    all: usize,
+    stopped: Arc<(parking_lot::Mutex<usize>, parking_lot::Condvar)>,
+    /// How many of them have been told to sleep.
+    sleeping: usize,
+}
+
+impl Threads {
+    pub fn new(handle: Handle, all: usize) -> Self {
+        Threads {
+            handle,
+            all,
+            stopped: Arc::default(),
+            sleeping: 0,
+        }
+    }
+
+    /// Returns how many run from now on, if that is another number than before.
+    pub fn run(&mut self, threads: usize) -> Option<usize> {
+        let wanted = self.all - threads.clamp(1, self.all);
+        if wanted == self.sleeping {
+            return None;
+        }
+        *self.stopped.0.lock() = wanted;
+        self.stopped.1.notify_all();
+        for n in self.sleeping..wanted {
+            let stopped = self.stopped.clone();
+            self.handle.spawn(async move {
+                // One task of a thread cannot be taken over by others: the one that it would run next. This takes its place,
+                // so that nobody is left behind here.
+                tokio::spawn(async {});
+                let mut wanted = stopped.0.lock();
+                while *wanted > n {
+                    stopped.1.wait(&mut wanted);
+                }
+            });
+        }
+        self.sleeping = wanted;
+        Some(self.all - wanted)
+    }
+}
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        // Otherwise the runtime could not end.
+        *self.stopped.0.lock() = 0;
+        self.stopped.1.notify_all();
+    }
+}
+
 impl Drop for Background {
     fn drop(&mut self) {
         // A runtime must not be dropped the normal way inside of another one.
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only so many threads work at the same time, also if that changes, and no task is left behind.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "this is about threads")]
+    fn threads_come_and_go() {
+        use std::sync::atomic::AtomicUsize;
+        let work = World::real().threads("test", 8).unwrap();
+        let mut threads = Threads::new(work.handle.clone(), 8);
+        for n in [3, 1, 8, 2, 100, 1, 5] {
+            threads.run(n);
+            // Whoever has something to do ends that first.
+            std::thread::sleep(Duration::from_millis(50));
+            let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (tx, rx) = std::sync::mpsc::channel();
+            for _ in 0..40 {
+                let (now, most, tx) = (now.clone(), most.clone(), tx.clone());
+                work.handle.spawn(async move {
+                    for _ in 0..5 {
+                        most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                        std::thread::sleep(Duration::from_millis(1));
+                        now.fetch_sub(1, Relaxed);
+                        // Wakes up on whatever thread is free.
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tx.send(()).unwrap();
+                });
+            }
+            for _ in 0..40 {
+                rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            assert_eq!(most.load(Relaxed), n.min(8));
         }
     }
 }

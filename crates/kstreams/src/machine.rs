@@ -1,0 +1,268 @@
+//! What the process may use: from the cgroup of its container, or of the whole machine.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Room {
+    /// More than that, and Linux kills the process.
+    pub limit: u64,
+    pub used: u64,
+}
+
+pub trait Machine: Send + Sync {
+    /// `held` is what the stores have counted, for simulations.
+    fn memory(&self, held: u64) -> Room;
+
+    /// Somebody wants to change the limit to this. A smaller one only comes if less than that is in use.
+    fn wish(&self) -> Option<u64> {
+        None
+    }
+
+    /// How many threads can run at the same time. `None` if that does not change.
+    fn cpus(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// Kubernetes writes the limit there that a container should have, if the pod asks for it with the downward API.
+const WISH: &str = "etc/podinfo/memory";
+
+/// The real one.
+pub(crate) struct Container {
+    root: PathBuf,
+    /// The cgroup of this process and those above it, as directories.
+    v2: Vec<PathBuf>,
+    /// What the user has set.
+    most: Option<u64>,
+}
+
+impl Container {
+    pub fn new(most: Option<u64>) -> Self {
+        Self::at(Path::new("/"), most)
+    }
+
+    fn at(root: &Path, most: Option<u64>) -> Self {
+        let top = root.join("sys/fs/cgroup");
+        let own = std::fs::read_to_string(root.join("proc/self/cgroup")).unwrap_or_default();
+        let own = own.lines().find_map(|l| l.strip_prefix("0::/"));
+        // In a container, this is most often just "/". It can also be the path outside, which is not there.
+        let inner = top.join(own.unwrap_or_default());
+        let v2 = match inner.is_dir() {
+            true => (inner.ancestors())
+                .take_while(|p| p.starts_with(&top))
+                .map(Path::to_path_buf)
+                .collect(),
+            false => vec![top],
+        };
+        Container {
+            root: root.to_path_buf(),
+            v2,
+            most,
+        }
+    }
+
+    /// The tightest limit of all cgroups, and what is used of it.
+    fn cgroup(&self) -> Option<Room> {
+        let v2 = self.v2.iter().filter_map(|dir| {
+            let limit = number(&dir.join("memory.max"))?;
+            let used = number(&dir.join("memory.current"))?;
+            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+            // Linux drops pages of files when it needs the memory, but not those in a tmpfs.
+            let files = field(&stat, "file").saturating_sub(field(&stat, "shmem"));
+            Some(Room {
+                limit,
+                used: used.saturating_sub(files),
+            })
+        });
+        v2.min_by_key(|r| r.limit).or_else(|| {
+            let dir = self.root.join("sys/fs/cgroup/memory");
+            let limit = number(&dir.join("memory.limit_in_bytes"))?;
+            let used = number(&dir.join("memory.usage_in_bytes"))?;
+            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+            let files = field(&stat, "total_cache").saturating_sub(field(&stat, "total_shmem"));
+            Some(Room {
+                limit,
+                used: used.saturating_sub(files),
+            })
+        })
+    }
+
+    fn cpu_limit(&self) -> Option<f64> {
+        let v2 = self.v2.iter().filter_map(|dir| {
+            let max = std::fs::read_to_string(dir.join("cpu.max")).ok()?;
+            let (quota, period) = max.trim().split_once(' ')?;
+            Some(quota.parse::<f64>().ok()? / period.parse::<f64>().ok()?)
+        });
+        v2.min_by(f64::total_cmp).or_else(|| {
+            let dir = self.root.join("sys/fs/cgroup/cpu");
+            // Without a limit it is -1.
+            let quota = number(&dir.join("cpu.cfs_quota_us"))? as f64;
+            Some(quota / number(&dir.join("cpu.cfs_period_us"))? as f64)
+        })
+    }
+}
+
+impl Machine for Container {
+    fn memory(&self, _: u64) -> Room {
+        let info = std::fs::read_to_string(self.root.join("proc/meminfo")).unwrap_or_default();
+        let (all, free) = (
+            field(&info, "MemTotal:") << 10,
+            field(&info, "MemAvailable:") << 10,
+        );
+        let status =
+            std::fs::read_to_string(self.root.join("proc/self/status")).unwrap_or_default();
+        let own = field(&status, "RssAnon:") << 10;
+        // Others need some of the machine too, so without a limit it is what they leave.
+        let machine = Room {
+            limit: (own + free).min(all),
+            used: own,
+        };
+        let set = self.most.map(|limit| Room { limit, used: own });
+        let rooms = [self.cgroup(), Some(machine), set];
+        let least = rooms.into_iter().flatten().filter(|r| r.limit > 0);
+        // Not on Linux: as if there were 2 GB.
+        let unknown = Room {
+            limit: 2 << 30,
+            used: 0,
+        };
+        least
+            .min_by_key(|r| r.limit.saturating_sub(r.used))
+            .unwrap_or(unknown)
+    }
+
+    fn wish(&self) -> Option<u64> {
+        number(&self.root.join(WISH)).filter(|w| *w > 0)
+    }
+
+    fn cpus(&self) -> Option<usize> {
+        let limit = self.cpu_limit().unwrap_or(f64::MAX);
+        Some(limit.round().clamp(1.0, 1024.0) as usize)
+    }
+}
+
+fn number(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn field(text: &str, name: &str) -> u64 {
+    let line = text.lines().find_map(|l| {
+        let mut words = l.split_whitespace();
+        (words.next()? == name).then(|| words.next())?
+    });
+    line.and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// All CPUs that the process may run on, whatever the limit of the container is now.
+pub(crate) fn all_cpus() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mask = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed:"));
+    let count = mask.map_or(0, |m| {
+        let digits = m.chars().filter_map(|c| c.to_digit(16));
+        digits.map(u32::count_ones).sum::<u32>() as usize
+    });
+    match count {
+        0 => std::thread::available_parallelism().map_or(4, usize::from),
+        n => n,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    fn files(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("kstreams-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let machine = [
+            (
+                "proc/meminfo",
+                "MemTotal: 16777216 kB\nMemFree: 1 kB\nMemAvailable: 8388608 kB\n",
+            ),
+            ("proc/self/status", "RssAnon:\t  1048576 kB\n"),
+        ];
+        for (path, text) in machine.iter().chain(files) {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn the_tightest_limit_counts() {
+        let root = files(
+            "v2",
+            &[
+                ("proc/self/cgroup", "0::/pod/app\n"),
+                ("sys/fs/cgroup/pod/memory.max", "3221225472\n"),
+                ("sys/fs/cgroup/pod/memory.current", "2147483648\n"),
+                (
+                    "sys/fs/cgroup/pod/memory.stat",
+                    "anon 5\nfile 1073741824\nshmem 0\n",
+                ),
+                ("sys/fs/cgroup/pod/cpu.max", "250000 100000\n"),
+                ("sys/fs/cgroup/pod/app/memory.max", "max\n"),
+                ("sys/fs/cgroup/pod/app/memory.current", "1\n"),
+                ("sys/fs/cgroup/pod/app/cpu.max", "max 100000\n"),
+            ],
+        );
+        let room = |limit, used| Room { limit, used };
+        let c = Container::at(&root, None);
+        assert_eq!(c.memory(0), room(3 * GB, GB));
+        assert_eq!(c.cpus(), Some(3));
+        // It changes while we run.
+        std::fs::write(root.join("sys/fs/cgroup/pod/memory.max"), "4294967296").unwrap();
+        std::fs::write(root.join("sys/fs/cgroup/pod/cpu.max"), "max 100000").unwrap();
+        assert_eq!(c.memory(0), room(4 * GB, GB));
+        assert_eq!(c.cpus(), Some(1024));
+        // Kubernetes wants to take some of it away.
+        assert_eq!(c.wish(), None);
+        std::fs::create_dir_all(root.join("etc/podinfo")).unwrap();
+        std::fs::write(root.join(WISH), "3221225472").unwrap();
+        assert_eq!(c.wish(), Some(3 * GB));
+        let set = Container::at(&root, Some(2 * GB));
+        assert_eq!(set.memory(0), room(2 * GB, GB));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_cgroups_and_none_at_all() {
+        let v1 = files(
+            "v1",
+            &[
+                ("proc/self/cgroup", "4:memory:/docker/x\n"),
+                ("sys/fs/cgroup/memory/memory.limit_in_bytes", "1073741824"),
+                ("sys/fs/cgroup/memory/memory.usage_in_bytes", "600"),
+                (
+                    "sys/fs/cgroup/memory/memory.stat",
+                    "cache 1\ntotal_cache 100\ntotal_shmem 1\n",
+                ),
+                ("sys/fs/cgroup/cpu/cpu.cfs_quota_us", "-1"),
+                ("sys/fs/cgroup/cpu/cpu.cfs_period_us", "100000"),
+            ],
+        );
+        let c = Container::at(&v1, None);
+        assert_eq!(
+            c.memory(0),
+            Room {
+                limit: GB,
+                used: 501
+            }
+        );
+        assert_eq!(c.cpus(), Some(1024));
+        std::fs::remove_dir_all(v1).unwrap();
+        // Of 16 GB, others leave 8, and we have one of those that are used.
+        let none = files("none", &[]);
+        let c = Container::at(&none, None);
+        assert_eq!(
+            c.memory(0),
+            Room {
+                limit: 9 * GB,
+                used: GB
+            }
+        );
+        std::fs::remove_dir_all(none).unwrap();
+    }
+}

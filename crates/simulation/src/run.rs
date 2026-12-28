@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use kstreams::runtime::{Bug, Files, World, partition_for};
+use kstreams::runtime::{Bug, Files, Machine, World, partition_for};
 use kstreams::{App, Config, SchemaRegistry};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -30,7 +30,7 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 21] = [
+pub const BUGS: [Bug; 23] = [
     Bug::MissingAtOnce,
     Bug::AwayIsMissing,
     Bug::KeepSchemaId,
@@ -50,6 +50,8 @@ pub const BUGS: [Bug; 21] = [
     Bug::ReadUncommitted,
     Bug::EvictEarly,
     Bug::LoadOver,
+    Bug::DropWhileLoading,
+    Bug::WaitForMemory,
     Bug::IgnoreMissing,
     Bug::SinkBeforeCommit,
 ];
@@ -214,7 +216,82 @@ struct Runner {
     slots: AtomicUsize,
 }
 
+/// The memory of a host: how much there is, and what is used by others than the stores. Both change at any time.
+struct Room {
+    sim: Arc<Sim>,
+    now: Mutex<RoomNow>,
+}
+
+struct RoomNow {
+    limit: u64,
+    rest: u64,
+    wish: Option<u64>,
+    /// Memory that was given back is still counted for a while.
+    late: Vec<(Instant, u64)>,
+    lag: Duration,
+}
+
+impl Room {
+    fn new(sim: Arc<Sim>) -> Self {
+        let now = Mutex::new(RoomNow {
+            limit: 0,
+            rest: 0,
+            wish: None,
+            late: Vec::new(),
+            lag: Duration::ZERO,
+        });
+        let room = Room { sim, now };
+        room.change();
+        room
+    }
+
+    /// There can be too little for any state, too.
+    fn change(&self) -> (u64, u64) {
+        let mut dice = self.sim.dice();
+        let limit = match dice.u8(..4) {
+            0 => dice.u64(1..4_000),
+            1 => 1 << 40,
+            _ => dice.u64(4_000..40_000),
+        };
+        let rest = match dice.u8(..4) {
+            0 => dice.u64(..limit * 2),
+            _ => dice.u64(..limit.min(20_000) / 3 + 1),
+        };
+        let mut now = self.now.lock().unwrap();
+        (now.limit, now.rest) = (limit, rest);
+        now.wish = (dice.u8(..4) == 0).then(|| dice.u64(..20_000));
+        now.lag = Duration::from_millis([0, 0, 1000, 20_000][dice.usize(..4)]);
+        (limit, rest)
+    }
+
+    fn calm(&self, plenty: bool) {
+        let mut now = self.now.lock().unwrap();
+        if plenty {
+            now.limit = 1 << 40;
+        }
+    }
+}
+
+impl Machine for Room {
+    fn wish(&self) -> Option<u64> {
+        self.now.lock().unwrap().wish
+    }
+
+    fn memory(&self, held: u64) -> kstreams::runtime::Room {
+        let mut now = self.now.lock().unwrap();
+        let (at, lag) = (Instant::now(), now.lag);
+        now.late.push((at, held));
+        now.late.retain(|(then, _)| at - *then <= lag);
+        let held = now.late.iter().map(|(_, h)| *h).max().unwrap_or(held);
+        kstreams::runtime::Room {
+            limit: now.limit,
+            used: now.rest + held,
+        }
+    }
+}
+
 struct Instance {
+    room: Arc<Room>,
     /// Stays the same when it is started again, like its instance ID.
     slot: usize,
     /// There is another one in its place. If it ends, nobody starts it again.
@@ -307,6 +384,9 @@ impl Runner {
         } else {
             world
         };
+        let room = Arc::new(Room::new(self.sim.clone()));
+        let mut world = world;
+        world.machine = Some(room.clone());
         let storage = Storage {
             sim: self.sim.clone(),
             host: host.clone(),
@@ -381,6 +461,7 @@ impl Runner {
             }
         });
         Instance {
+            room,
             slot,
             replaced,
             host,
@@ -411,6 +492,15 @@ impl Runner {
                 "{name}: the clock is set, to {ahead} ms ahead"
             ));
             instances[i].ahead.store(ahead, Relaxed);
+            return Ok(());
+        }
+        if self.sim.dice().u8(..5) == 0 {
+            let i = self.sim.dice().usize(..instances.len());
+            let (limit, rest) = instances[i].room.change();
+            let name = &instances[i].host.name;
+            self.sim.log(format_args!(
+                "{name}: has {limit} bytes of memory now, and others need {rest}"
+            ));
             return Ok(());
         }
         let (what, i, seconds, broker) = {
@@ -682,12 +772,6 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         config.checkpoint_interval = Duration::from_millis(dice.u64(20..1500));
         config.idle_after = Some(Duration::from_secs(2));
         config.apply_every = dice.u64(1..6);
-        if dice.bool() {
-            config.cached_entries = dice.usize(1..8);
-        }
-        if dice.bool() {
-            config.preloaded_entries = dice.usize(0..8);
-        }
         config.parallel_loads = dice.usize(1..8);
         config.session_timeout = Duration::from_millis(dice.u64(2000..10_000));
         config.transaction_timeout = Duration::from_millis(dice.u64(3000..60_000));
@@ -846,10 +930,13 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     if let Some(writers) = &runner.writers {
         writers.registry.come_back();
     }
+    // Even if there is never enough, everything has to be processed.
+    let plenty = sim.dice().bool();
     if running.is_empty() {
         running.push(runner.start(0));
     }
     for i in &mut running {
+        i.room.calm(plenty);
         i.host.mend();
         if *i.stop.borrow() {
             // The faults have ended before it was started again.

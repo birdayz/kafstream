@@ -56,6 +56,7 @@ impl TestTask {
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world: World::real(),
+            share: 1 << 30,
         };
         let db = TaskDb::open("task", self.objects.clone(), options).await?;
         Ok(SinkTask {

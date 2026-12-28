@@ -10,7 +10,9 @@ use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 
 use crate::index::{Index, soon};
+use crate::memory::OLDEST;
 use crate::output::When;
+use crate::segments::{SEGMENT, Segments};
 use crate::state::Changes;
 use crate::{Result, Value};
 
@@ -36,9 +38,18 @@ struct Entry<V> {
     unsent: bool,
     /// Changed since the changes were last applied, and listed in `unapplied`.
     unapplied: bool,
-    /// Used since the eviction last came by.
-    used: bool,
     free: bool,
+    /// When it was used last, in ticks (`Memory::tick`). This starts again from zero after two hours.
+    used: u16,
+}
+
+/// One entry of many, to find out how old they are.
+#[derive(Debug, Clone, Copy)]
+pub struct Sample {
+    /// Ticks since it was used.
+    pub age: u16,
+    /// How many bytes it stands for.
+    pub bytes: u64,
 }
 
 /// A key-value store. `None` stands for a key that does not exist.
@@ -48,7 +59,7 @@ struct Entry<V> {
 pub struct Cache<V> {
     hasher: foldhash::fast::RandomState,
     index: Index,
-    entries: Vec<Entry<V>>,
+    entries: Segments<Entry<V>>,
     free: Vec<u32>,
     wanted: Vec<u32>,
     dirty: Vec<u32>,
@@ -56,8 +67,10 @@ pub struct Cache<V> {
     /// The table is also written between two checkpoints.
     track: bool,
     unapplied: Vec<u32>,
-    /// Entries to keep in memory.
-    capacity: usize,
+    now: u16,
+    /// Bytes that an entry has elsewhere, on average.
+    elsewhere: usize,
+    /// Where the search for old entries goes on.
     hand: usize,
     /// Everything that is in the database is in memory too. So what is not here does not exist.
     complete: bool,
@@ -115,14 +128,15 @@ impl<V: Value> Cache<V> {
         Cache {
             hasher: Default::default(),
             index: Index::default(),
-            entries: Vec::new(),
+            entries: Segments::new(),
             free: Vec::new(),
             wanted: Vec::new(),
             dirty: Vec::new(),
             unsent: Vec::new(),
             track: false,
             unapplied: Vec::new(),
-            capacity: usize::MAX,
+            now: 0,
+            elsewhere: 0,
             hand: 0,
             complete: true,
             known: BTreeMap::new(),
@@ -148,7 +162,7 @@ impl<V: Value> Cache<V> {
     fn want_with(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entries = &mut self.entries;
         if let Some(i) = self.index.find(hash, |i| *entries[i as usize].key == *key) {
-            entries[i as usize].used = true;
+            entries[i as usize].used = self.now;
             return Slot(i);
         }
         self.add(hash, key)
@@ -163,8 +177,8 @@ impl<V: Value> Cache<V> {
             dirty: false,
             unsent: false,
             unapplied: false,
-            used: true,
             free: false,
+            used: self.now,
         };
         let i = match self.free.pop() {
             Some(i) => {
@@ -224,7 +238,7 @@ impl<V: Value> Cache<V> {
     /// The place of a key, for changing its value, or an error if it has to be loaded first.
     pub(crate) fn slot(&mut self, key: &[u8]) -> Result<Slot> {
         if let Some(i) = self.position(key) {
-            self.entries[i as usize].used = true;
+            self.entries[i as usize].used = self.now;
             return Ok(Slot(i));
         }
         self.read(key)?;
@@ -432,7 +446,7 @@ pub(crate) const AHEAD: usize = 8;
 /// Those entries are all over the memory. When it is the turn of number `n` in the list, the one after a few others is needed
 /// soon.
 #[inline]
-fn soon_of<V>(entries: &[Entry<V>], list: &[u32], n: usize) {
+fn soon_of<V>(entries: &Segments<Entry<V>>, list: &[u32], n: usize) {
     if let Some(i) = list.get(n + AHEAD) {
         entry_soon(&entries[*i as usize]);
     }
@@ -469,21 +483,34 @@ pub trait StateStore: Any + Send {
     fn unsent(&self) -> bool;
     #[doc(hidden)]
     fn sent(&mut self);
-    fn set_capacity(&mut self, entries: usize);
+    /// The time from here on.
+    fn at(&mut self, tick: u16);
+    /// How many bytes it has in memory, about.
+    fn held(&self) -> u64;
+    /// Some entries that are chosen at random.
+    fn sample(&mut self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>);
     /// Keys that have to be loaded, and forgets them.
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
     fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()>;
-    /// Adds entries from the database, which can be old ones. What is in memory already is newer, and stays. Returns
-    /// false if there is no room for all of them.
-    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<bool>;
+    /// Adds entries from the database, which can be old ones. What is in memory already is newer, and stays.
+    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<()>;
     /// Adds everything that changed since the last checkpoint.
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes);
     /// Adds everything that changed since the last call of this method. Only right after
     /// `collect_changes`, so that nothing is in there that is not part of a checkpoint.
     fn collect_unapplied(&mut self, store: u8, changes: &mut Changes);
-    /// Drops entries above the capacity, except those that changed after the checkpoint `applied`:
-    /// the database does not have them yet. Returns whether it dropped anything.
-    fn evict(&mut self, applied: u64) -> bool;
+    /// Drops entries that were not used for so many ticks, except those that changed after the checkpoint `applied`: the
+    /// database does not have them yet. Looks at `most` of them, and goes on there the next time. `more` gets the bytes
+    /// of each one that is gone, and says whether to go on. Returns whether something is only in the database now.
+    fn drop_old(
+        &mut self,
+        applied: u64,
+        age: u16,
+        most: usize,
+        more: &mut dyn FnMut(u64) -> bool,
+    ) -> bool;
+    /// Gives back memory of entries that are gone, if there is enough of it.
+    fn shrink(&mut self);
     /// Whether everything in the database is in memory too.
     fn set_complete(&mut self, complete: bool);
     /// From here on, changes can be undone.
@@ -548,8 +575,56 @@ impl<V: Value> StateStore for Cache<V> {
         entry_soon(&self.entries[slot.0 as usize]);
     }
 
-    fn set_capacity(&mut self, entries: usize) {
-        self.capacity = entries;
+    fn at(&mut self, tick: u16) {
+        self.now = tick;
+    }
+
+    fn held(&self) -> u64 {
+        let order = self
+            .order
+            .get()
+            .map_or(0, |o| o.len() * 2 * size_of::<ShortKey>());
+        let entries = self.len() * (size_of::<Entry<V>>() + self.elsewhere);
+        (entries + self.index.bytes() + order) as u64
+    }
+
+    fn sample(&mut self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>) {
+        const SAMPLES: usize = 100;
+        /// It takes too long to look at many large values.
+        const ENOUGH: usize = 1 << 20;
+        if self.len() == 0 {
+            return;
+        }
+        let from = samples.len();
+        // What has nothing to clean up has no memory elsewhere.
+        let has_more = std::mem::needs_drop::<V>();
+        let mut elsewhere = 0;
+        let mut buf = BytesMut::new();
+        for _ in 0..2 * SAMPLES {
+            let e = &self.entries[random.usize(..self.entries.len())];
+            if e.free {
+                continue;
+            }
+            if e.key.spilled() {
+                elsewhere += e.key.len();
+            }
+            if let Some(value) = e.value.as_ref().filter(|_| has_more) {
+                buf.clear();
+                value.write(&mut buf);
+                elsewhere += buf.len();
+            }
+            let age = self.now.wrapping_sub(e.used);
+            samples.push(Sample { age, bytes: 0 });
+            if samples.len() == from + SAMPLES || elsewhere > ENOUGH {
+                break;
+            }
+        }
+        let count = samples.len() - from;
+        if let Some(each) = elsewhere.checked_div(count) {
+            self.elsewhere = each;
+            let bytes = self.held() / count as u64;
+            samples[from..].iter_mut().for_each(|s| s.bytes = bytes);
+        }
     }
 
     fn take_wanted(&mut self) -> Vec<(Slot, Bytes)> {
@@ -563,7 +638,7 @@ impl<V: Value> StateStore for Cache<V> {
         Ok(())
     }
 
-    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<bool> {
+    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<()> {
         let hashes: Vec<_> = entries.iter().map(|(key, _)| self.hash(key)).collect();
         for (n, ((key, value), hash)) in entries.iter().zip(&hashes).enumerate() {
             if let Some(hash) = hashes.get(n + AHEAD) {
@@ -573,14 +648,11 @@ impl<V: Value> StateStore for Cache<V> {
             if self.index.find(*hash, is_it).is_some() {
                 continue;
             }
-            if self.len() >= self.capacity {
-                return Ok(false);
-            }
             let slot = self.add(*hash, key);
             self.wanted.pop();
             self.loaded(slot, Some(value))?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes) {
@@ -627,30 +699,88 @@ impl<V: Value> StateStore for Cache<V> {
         self.unapplied.clear();
     }
 
-    fn evict(&mut self, applied: u64) -> bool {
+    fn drop_old(
+        &mut self,
+        applied: u64,
+        age: u16,
+        most: usize,
+        more: &mut dyn FnMut(u64) -> bool,
+    ) -> bool {
         // Nobody holds a slot between two chunks, but keys that wait to be loaded would get lost.
         if !self.wanted.is_empty() {
             return false;
         }
-        let before = self.len();
-        // Two rounds: the first one may only clear the `used` marks.
-        for _ in 0..2 * self.entries.len() {
-            if self.len() <= self.capacity {
-                break;
-            }
+        let mut dropped = false;
+        let bytes = (size_of::<Entry<V>>() + self.elsewhere + 12) as u64;
+        for _ in 0..most.min(self.entries.len()) {
             self.hand = (self.hand + 1) % self.entries.len();
             let e = &mut self.entries[self.hand];
-            if e.free || e.dirty || e.unapplied || e.epoch > applied || std::mem::take(&mut e.used)
-            {
+            if e.free {
                 continue;
             }
+            let not_used = self.now.wrapping_sub(e.used);
+            if not_used > OLDEST {
+                // Otherwise it would look new again after another hour.
+                e.used = self.now.wrapping_sub(OLDEST);
+            }
+            if not_used < age || e.dirty || e.unapplied || e.epoch > applied {
+                continue;
+            }
+            // Whoever does not exist is not missed.
+            dropped |= e.value.is_some();
             self.remove(self.hand as u32);
+            if !more(bytes) {
+                break;
+            }
         }
-        let dropped = self.len() < before;
         if dropped {
             self.known.clear();
         }
         dropped
+    }
+
+    fn shrink(&mut self) {
+        /// Moving entries takes time.
+        const AT_ONCE: usize = 16;
+        let spare = self.free.len() / SEGMENT;
+        let lists = [&self.wanted, &self.dirty, &self.unsent, &self.unapplied];
+        // Those have the places of entries in them.
+        let quiet = lists.iter().all(|l| l.is_empty()) && !self.undo.on;
+        if !quiet || spare == 0 || self.free.len() < self.entries.len() / 8 {
+            return;
+        }
+        let keep = self.entries.segments() - spare.min(AT_ONCE);
+        let end = keep * SEGMENT;
+        self.free.retain(|i| (*i as usize) < end);
+        for old in end..self.entries.len() {
+            let e = &mut self.entries[old];
+            if e.free {
+                continue;
+            }
+            let gone = Entry {
+                key: SmallVec::new(),
+                value: None,
+                epoch: 0,
+                dirty: false,
+                unsent: false,
+                unapplied: false,
+                free: true,
+                used: 0,
+            };
+            let e = std::mem::replace(e, gone);
+            let new = self
+                .free
+                .pop()
+                .expect("there are more free places than that");
+            self.index.replace(self.hash(&e.key), old as u32, new);
+            if let Some(order) = self.order.get_mut() {
+                order.insert(e.key.clone(), new);
+            }
+            self.entries[new as usize] = e;
+        }
+        self.entries.truncate(keep);
+        self.free.shrink_to(self.free.len() * 2);
+        self.hand = 0;
     }
 
     fn set_complete(&mut self, complete: bool) {
@@ -738,6 +868,16 @@ impl<V: Value> StateStore for Cache<V> {
 mod tests {
     use super::*;
 
+    impl<V: Value> Cache<V> {
+        fn drop_all(&mut self, applied: u64, age: u16, down_to: u64) -> bool {
+            let mut left = self.held().saturating_sub(down_to);
+            self.drop_old(applied, age, usize::MAX, &mut |bytes| {
+                left = left.saturating_sub(bytes);
+                left > 0
+            })
+        }
+    }
+
     /// Any sequence of operations, with entries that come and go, does the same as a plain map.
     #[test]
     fn is_like_a_map_that_is_always_in_memory() {
@@ -752,7 +892,7 @@ mod tests {
             model.extend(db.clone());
             let mut s = Cache::<u64>::new();
             s.set_complete(false);
-            s.set_capacity(random.usize(..12));
+            let most = random.u64(..12) * 60;
             for epoch in 1..15 {
                 for _ in 0..random.usize(..12) {
                     record(&mut s, &mut db, &mut model, &mut random);
@@ -768,7 +908,10 @@ mod tests {
                     };
                 }
                 assert_eq!(db, model, "seed {seed}");
-                s.evict(epoch);
+                s.at(epoch as u16);
+                if s.drop_all(epoch, random.u16(..3), most) {
+                    s.set_complete(false);
+                }
             }
         }
     }
@@ -904,29 +1047,95 @@ mod tests {
     }
 
     #[test]
-    fn evicts_only_what_the_database_has() {
+    fn drops_only_what_the_database_has() {
         let mut s = Cache::<u64>::new();
-        s.set_capacity(2);
         for i in 0..5 {
             set(&mut s, i, 1);
         }
         assert_eq!((changed(&mut s, 1), unapplied(&mut s)), (5, 5));
-        assert!(!s.evict(0)); // not applied yet
+        assert!(!s.drop_all(0, 0, 0)); // not applied yet
         for i in 5..10 {
             set(&mut s, i, 2);
         }
         // Checkpoint 1 is applied. The keys of checkpoint 2 are still changing, which must not keep the
         // others in memory.
-        assert!(s.evict(1));
+        assert!(s.drop_all(1, 0, 0));
         assert_eq!(s.len(), 5);
         assert_eq!((changed(&mut s, 2), unapplied(&mut s)), (5, 5));
-        assert!(s.evict(2));
-        assert_eq!(s.len(), 2);
-        // Freed places are used again, and evicted keys are loaded again.
+        assert!(s.drop_all(2, 0, s.held() - 100));
+        assert_eq!(s.len(), 3);
+        // Freed places are used again, and dropped keys are loaded again.
         for i in 0..5 {
             s.want(&[i]);
         }
         assert!(s.take_wanted().len() >= 3);
         assert!(s.entries.len() <= 10);
+    }
+
+    #[test]
+    fn drops_what_was_not_used_for_long() {
+        let mut s = Cache::<u64>::new();
+        for i in 0..100 {
+            s.at((u16::MAX - 50).wrapping_add(i));
+            set(&mut s, i as u8, 1);
+        }
+        // A key that does not exist can go too, and is not missed.
+        set(&mut s, 200, 1);
+        *s.get_mut(Slot(100)) = None;
+        assert_eq!((changed(&mut s, 1), unapplied(&mut s)), (101, 101));
+        s.at(48 + 30);
+        assert!(s.drop_all(1, 80, 0));
+        assert_eq!(s.len(), 101 - 50);
+        assert!(s.find(&[49]).is_none() && s.find(&[50]).is_some());
+        // The first one after an hour, and the others stay old even if nobody looks for a long time.
+        s.at(30 + OLDEST + 100);
+        assert!(!s.drop_all(1, u16::MAX, 0));
+        s.at(30 + OLDEST + 100 + OLDEST);
+        s.drop_all(1, u16::MAX, 0);
+        s.at(60_000);
+        let mut samples = Vec::new();
+        s.sample(&mut fastrand::Rng::with_seed(1), &mut samples);
+        assert!(samples.iter().all(|s| s.age >= OLDEST));
+        assert!(s.drop_all(1, OLDEST, 0));
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn gives_memory_back() {
+        let mut s = Cache::<Vec<u8>>::new();
+        let key = |i: u32| format!("a key that is longer than sixteen bytes {i}").into_bytes();
+        let n = 10 * SEGMENT as u32;
+        for i in 0..n {
+            s.at((i * 100 / n) as u16);
+            s.put(&key(i), Some(vec![1; 100]));
+        }
+        let all = KeyRange {
+            from: Bytes::new(),
+            to: None,
+            limit: None,
+        };
+        assert_eq!(s.read_range(all.clone()).unwrap().count(), n as usize);
+        let mut c = Changes::default();
+        s.collect_changes(1, 1, &mut c);
+        s.shrink();
+        assert_eq!(s.entries.segments(), 10);
+        let mut c = Changes::default();
+        s.collect_unapplied(1, &mut c);
+        s.sample(&mut fastrand::Rng::with_seed(1), &mut Vec::new());
+        // What is really there: key, value, entry, and two places in the index at least.
+        let least = n as u64 * (45 + 100 + size_of::<Entry<Vec<u8>>>() as u64);
+        assert!(
+            (least..least * 3 / 2).contains(&s.held()),
+            "{} {least}",
+            s.held()
+        );
+        s.drop_all(1, 30, 0);
+        s.shrink();
+        assert_eq!(s.entries.segments(), 3);
+        assert!(s.held() < least / 2);
+        for i in 0..n {
+            assert_eq!(s.find(&key(i)).is_some(), i * 100 / n > 69, "{i}");
+        }
+        assert_eq!(s.read_range(all).unwrap().count(), s.len());
     }
 }

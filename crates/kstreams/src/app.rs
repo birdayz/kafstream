@@ -14,8 +14,8 @@ use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::{Client, Security};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use slatedb::db_cache::DbCache;
-use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
+use slatedb::db_cache::foyer::FoyerCache;
+use slatedb::db_cache::{CachedEntry, CachedKey, DbCache};
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::limit::LimitStore;
 use tokio::runtime::Handle;
@@ -27,11 +27,13 @@ use tokio::time::Instant;
 use crate::assign::assign_tasks;
 use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
+use crate::machine::{self, Container, Machine};
+use crate::memory::{self, Control, Memory};
 use crate::schemas::{self, Marks};
 use crate::task::{self, LONGEST_DELAY, RESTART_DELAY};
 use crate::time::Poller;
 use crate::topology::{SubTopology, Topology};
-use crate::world::{Bug, World};
+use crate::world::{Bug, Threads, World};
 use crate::{Result, SchemaRegistry, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
@@ -77,13 +79,10 @@ pub struct Config {
     /// Checkpoints between two times that the changes are written to the actual keys of the database.
     /// More of them mean less work for keys that change often, but more to do after a crash.
     pub apply_every: u64,
-    /// Entries that each store of a task keeps in memory.
-    pub cached_entries: usize,
-    /// Entries that each store of a task loads before it starts processing. Others are loaded when they
-    /// are needed.
-    pub preloaded_entries: usize,
-    /// Memory for blocks read from object storage, shared by all tasks.
-    pub block_cache_bytes: u64,
+    /// How many bytes of memory the process may use. By default, as much as its container may, also if that changes while it
+    /// runs. Without a container, whatever others leave free on the machine. Some of it always stays free, and state that
+    /// does not fit is loaded when it is needed. So more memory makes it faster, and nothing else.
+    pub memory: Option<u64>,
     /// Reads from the database that one task has in flight.
     pub parallel_loads: usize,
     /// Requests to object storage that all tasks together have in flight. There can be twice as many
@@ -102,8 +101,9 @@ pub struct Config {
     /// How long the functions of `map_async` are tried again before it is an error of the record. It should be
     /// less than `transaction_timeout`.
     pub call_timeout: Duration,
-    /// For the functions of the topology, by default one for each CPU. Tasks share them. There are a few more
-    /// for checkpoints, sinks and work in the background.
+    /// For the functions of the topology, at most. Tasks share them. By default there is one for each CPU of the machine, but
+    /// not more run at the same time than the container has CPUs, also if that changes. There are a few more for
+    /// checkpoints, sinks and work in the background.
     pub threads: usize,
 }
 
@@ -117,9 +117,7 @@ impl Config {
             checkpoint_interval: Duration::from_secs(1),
             idle_after: Some(Duration::from_secs(30)),
             apply_every: 10,
-            cached_entries: 1_000_000,
-            preloaded_entries: 1_000_000,
-            block_cache_bytes: 256 << 20,
+            memory: None,
             parallel_loads: 256,
             storage_requests: 256,
             instance_id: None,
@@ -128,7 +126,7 @@ impl Config {
             replication: 1,
             fetch: FetchConfig::default(),
             call_timeout: Duration::from_secs(30),
-            threads: std::thread::available_parallelism().map_or(4, usize::from),
+            threads: machine::all_cpus(),
         }
     }
 
@@ -187,6 +185,9 @@ pub(crate) struct Shared {
     pub times: Poller,
     /// How many tasks are running.
     pub running: AtomicU32,
+    /// How many tasks this instance has, running or not.
+    pub assigned: AtomicU32,
+    pub memory: Arc<Memory>,
 }
 
 const MAX_REBALANCE: Duration = Duration::from_secs(10);
@@ -271,9 +272,11 @@ impl App {
     /// The work is done on threads of its own (see [`Config::threads`]). So the current runtime stays free for the
     /// rest of the application, such as an HTTP server.
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
-        let threads = self.world.threads("kstreams-work", self.config.threads)?;
+        let count = self.config.threads.max(1);
+        let threads = self.world.threads("kstreams-work", count)?;
+        let work = Threads::new(threads.handle.clone(), count);
         let (stopping, asked) = watch::channel(false);
-        let mut run = Aborted(threads.handle.spawn(self.run_here(asked)));
+        let mut run = Aborted(threads.handle.spawn(self.run_here(asked, work)));
         let mut stop = std::pin::pin!(stop);
         let result = tokio::select! {
             biased;
@@ -292,7 +295,7 @@ impl App {
         }
     }
 
-    async fn run_here(self, mut stop: watch::Receiver<bool>) -> Result<()> {
+    async fn run_here(self, mut stop: watch::Receiver<bool>, work: Threads) -> Result<()> {
         let App {
             topology,
             config,
@@ -357,12 +360,27 @@ impl App {
         let background = world.threads("kstreams-bg", 2)?;
         let sinks = world.threads("kstreams-sinks", 2)?;
         let io_client = connect(io.handle.clone()).await?;
-        let cache = FoyerCacheOptions {
-            max_capacity: config.block_cache_bytes,
-            // The default is the number of CPUs, and the simulation has to do the same on every machine.
-            shards: 16,
+        let machine: Arc<dyn Machine> = match &world.machine {
+            Some(machine) => machine.clone(),
+            None => Arc::new(Container::new(config.memory)),
         };
+        let memory = stats.memory.clone();
+        let mut control = Control::default();
+        let target = memory::target(memory.step(&mut control, &*machine).unwrap_or_default());
+        let blocks = foyer::CacheBuilder::new(blocks(target))
+            .with_weighter(|_, v: &CachedEntry| v.size())
+            // The default is the number of CPUs, and the simulation has to do the same on every machine.
+            .with_shards(16)
+            .build();
         let mut fetch = config.fetch.clone();
+        // All partitions can come to this instance, with a few of these pieces for each of them.
+        let piece = target / 8 / (3 * tasks.len().max(1) as u64);
+        fetch.partition_max_bytes = fetch
+            .partition_max_bytes
+            .min(piece.clamp(1 << 16, 1 << 30) as i32);
+        fetch.max_bytes = fetch
+            .max_bytes
+            .min((target / 32).clamp(1 << 20, 1 << 30) as i32);
         fetch.read_committed &= !world.has(Bug::ReadUncommitted);
         let shared = Arc::new(Shared {
             app_id,
@@ -375,7 +393,7 @@ impl App {
             io: io.handle.clone(),
             background: background.handle.clone(),
             sinks: sinks.handle.clone(),
-            block_cache: Arc::new(FoyerCache::new_with_opts(cache)),
+            block_cache: Arc::new(FoyerCache::new_with_cache(blocks.clone())),
             block_cache_ids: AtomicU64::new(0),
             stats,
             schemas: Arc::new(Schemas::new(config.schema_registry.clone())),
@@ -385,7 +403,12 @@ impl App {
             membership: Arc::default(),
             times: Poller::new(&info),
             running: AtomicU32::new(0),
+            assigned: AtomicU32::new(0),
+            memory: memory.clone(),
         });
+        // On threads that never wait for the functions of the user.
+        let watch = watch_machine(machine, memory, control, blocks, work);
+        let _watch = Aborted(shared.io.spawn(watch));
         let mut running = Running {
             shared: shared.clone(),
             subs: Arc::new(subs),
@@ -421,6 +444,56 @@ impl App {
             let _ = group.await;
         }
         result
+    }
+}
+
+/// How much memory blocks of files may take, for this target (E-6).
+fn blocks(target: u64) -> usize {
+    (target / 10) as usize
+}
+
+/// Follows what the container has (E-1 to E-12).
+async fn watch_machine(
+    machine: Arc<dyn Machine>,
+    memory: Arc<Memory>,
+    mut control: Control,
+    cache: foyer::Cache<CachedKey, CachedEntry>,
+    mut work: Threads,
+) -> Result<()> {
+    let mut timer = tokio::time::interval(memory::EVERY);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut warned, mut first) = (None::<Instant>, true);
+    let mib = |bytes: u64| bytes >> 20;
+    loop {
+        if let Some(threads) = machine.cpus().and_then(|n| work.run(n)) {
+            tracing::info!(
+                "processes with {threads} threads from now on, as many as there are CPUs"
+            );
+        }
+        let changed = memory.step(&mut control, &*machine);
+        let limit = memory.look.limit.load(Relaxed);
+        if changed.is_some() || first {
+            let target = memory::target(limit);
+            tracing::info!(
+                "may use {} MiB of memory, and wants to use {} of it",
+                mib(limit),
+                mib(target)
+            );
+            if let Err(e) = cache.resize(blocks(target)) {
+                tracing::warn!("the cache for blocks keeps its size: {e}");
+            }
+            first = false;
+        }
+        if memory.on_hold() && warned.is_none_or(|w| w.elapsed() > Duration::from_secs(60)) {
+            warned = Some(Instant::now());
+            tracing::warn!(
+                "the memory is almost full, so nothing new is read for now: {} of {} MiB, {} of it state",
+                mib(memory.look.used.load(Relaxed)),
+                mib(limit),
+                mib(memory.held())
+            );
+        }
+        timer.tick().await;
     }
 }
 
@@ -558,6 +631,7 @@ struct Running {
 impl Running {
     fn update(&mut self, assigned: Vec<TaskId>) {
         tracing::info!("assigned {} tasks", assigned.len());
+        self.shared.assigned.store(assigned.len() as u32, Relaxed);
         self.tasks.retain(|_, (_, handle)| !handle.is_finished());
         for (id, (stop, _)) in &self.tasks {
             if !assigned.contains(id) {
@@ -688,6 +762,7 @@ pub struct Stats {
     pub(crate) preloaded: AtomicU64,
     pub(crate) restarts: AtomicU64,
     pub(crate) sink_backlog_bytes: AtomicU64,
+    pub(crate) memory: Arc<Memory>,
     pub(crate) times: Mutex<BTreeMap<TaskId, Timestamp>>,
     pub(crate) ticks: AtomicU64,
     pub(crate) late: AtomicU64,
@@ -720,6 +795,18 @@ pub struct StatsSnapshot {
     pub restarts: u64,
     /// Bytes of staged or committed sink output not yet acknowledged, for local tasks.
     pub sink_backlog_bytes: u64,
+    /// What the container may use, and what it does use.
+    pub memory_limit: u64,
+    pub memory_used: u64,
+    /// How much of it is state, and how much may be.
+    pub state_bytes: u64,
+    pub state_budget: u64,
+    /// How long the entries that were dropped last had not been used. If that is only a few seconds, more memory would help.
+    pub state_age: Duration,
+    /// Entries that were dropped to make room.
+    pub dropped: u64,
+    /// How long nothing was read because the memory was almost full.
+    pub held_up: Duration,
 }
 
 impl Stats {
@@ -752,6 +839,13 @@ impl Stats {
             preloaded: self.preloaded.load(Relaxed),
             restarts: self.restarts.load(Relaxed),
             sink_backlog_bytes: self.sink_backlog_bytes.load(Relaxed),
+            memory_limit: self.memory.look.limit.load(Relaxed),
+            memory_used: self.memory.look.used.load(Relaxed),
+            state_bytes: self.memory.held(),
+            state_budget: self.memory.look.budget.load(Relaxed),
+            state_age: Duration::from_millis(self.memory.look.age.load(Relaxed)),
+            dropped: self.memory.look.dropped.load(Relaxed),
+            held_up: Duration::from_millis(self.memory.look.held_up.load(Relaxed)),
         }
     }
 }

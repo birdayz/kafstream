@@ -21,6 +21,8 @@ use tokio::time::Instant;
 
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
+use crate::memory;
+use crate::memory::{OLDEST, Order, Share, TURN};
 use crate::output::{Output, When, partition_for};
 use crate::preload::{self, Loaded, Preload};
 use crate::repair;
@@ -43,6 +45,8 @@ const FIRST_SLICE: usize = 64;
 const GROUP: usize = 32;
 /// Of each source, if its keys have to be in the same partition as those of others.
 const KEYS_TO_CHECK: usize = 1000;
+/// Between two checkpoints because of the memory.
+const SOONEST: Duration = Duration::from_millis(100);
 /// Several rounds of calls (A-52) should not take longer than that together.
 const CALL_ROUNDS: Duration = Duration::from_secs(1);
 /// How long open calls may hold up a task that is asked to stop.
@@ -54,6 +58,9 @@ async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
         block_cache: cx.block_cache.clone(),
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
         world: cx.world.clone(),
+        share: memory::target(cx.memory.look.limit.load(Relaxed))
+            / 16
+            / u64::from(cx.assigned.load(Relaxed).max(1)),
     };
     let path = cx.layout.task_db(&id.sub, id.partition);
     TaskDb::open(&path, cx.store.clone(), options).await
@@ -109,8 +116,17 @@ struct Task {
     complete: bool,
     /// As long as the state is still being loaded.
     preload: Option<Preload>,
-    /// Nothing of it was left out because a store is full.
+    /// Nothing of it was left out because the memory is full.
     has_room: bool,
+    share: Share,
+    orders: watch::Receiver<Order>,
+    /// When to process something although the memory is almost full.
+    next_turn: Instant,
+    /// How many records are left of this turn.
+    turn: usize,
+    /// When to look at the age of the entries again.
+    next_look: Instant,
+    random: fastrand::Rng,
     buffers: Vec<Vec<u8>>,
     /// What is not processed yet of the last chunk, and its source.
     rest: Option<(usize, Fetched)>,
@@ -243,8 +259,7 @@ async fn run_with(
     let store_ids = stores.ids;
     let mut orders = Vec::new();
     let infos = store_ids.iter().zip(&sub.stores);
-    for (store, (id, info)) in processor.stores().into_iter().zip(infos) {
-        store.set_capacity(cx.config.cached_entries);
+    for (id, info) in infos {
         // Of windows, the newest ones will be needed (W-12).
         let order = match info.key.by_time() {
             true => IterationOrder::Descending,
@@ -252,10 +267,8 @@ async fn run_with(
         };
         orders.push((*id, order));
     }
-    let preload = (epoch > 0 && !orders.is_empty()).then(|| {
-        let limit = cx.config.preloaded_entries;
-        Preload::start(db.clone(), orders, limit, &cx.world)
-    });
+    let preload =
+        (epoch > 0 && !orders.is_empty()).then(|| Preload::start(db.clone(), orders, &cx.world));
     let sinks = sub
         .sinks
         .iter()
@@ -323,6 +336,12 @@ async fn run_with(
         complete: preload.is_none(),
         preload,
         has_room: true,
+        share: Share::new(cx.memory.clone()),
+        orders: cx.memory.orders(),
+        next_look: Instant::now(),
+        next_turn: Instant::now(),
+        turn: TURN,
+        random: fastrand::Rng::with_seed(cx.world.seed()),
         buffers: Vec::new(),
         rest: None,
         chosen: 0,
@@ -397,12 +416,24 @@ impl Task {
             self.ticks(self.clock.now).await?;
         }
         loop {
+            self.look_at_memory();
+            let hold = self.cx.memory.on_hold();
+            let may_process = match self.cx.world.has(Bug::WaitForMemory) {
+                true => !hold,
+                false => !hold || self.next_turn <= Instant::now(),
+            };
+            // Otherwise nothing could be dropped until all of it is there.
+            if hold && self.preload.is_some() {
+                self.stop_loading();
+            }
+            let written = self.progressed || self.unapplied_bytes > 0;
             let backlog = self.writer.as_ref().map(|w| w.backlog.clone());
             let sink_room_now = backlog.as_ref().is_none_or(|b| {
                 b.bytes.load(Relaxed) + self.output.external_waiting()
                     < self.cx.world.sink_backlog_bytes
             });
             let room = sink_room_now
+                && may_process
                 && (self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT);
             // Otherwise the scan of the state goes on first.
             let may_load = self.preload.as_ref().is_none_or(|p| p.slice().is_some());
@@ -414,8 +445,19 @@ impl Task {
                     return result.and_then(|()| bail!("{}: sink writer stopped", self.id));
                 },
                 () = sink_room(&backlog), if !sink_room_now => {}
+                changed = self.orders.changed() => {
+                    changed.context("nobody looks after the memory")?;
+                    self.make_room();
+                }
+                // Only what is in the database can be dropped.
+                () = tokio::time::sleep_until(self.last_commit + SOONEST),
+                    if hold && written && self.checkpoint.is_none() => self.start_checkpoint(false)?,
+                () = self.cx.memory.changes(), if !may_process => {}
                 _ = timer.tick(), if self.checkpoint.is_none() => {
                     if self.progressed {
+                        self.start_checkpoint(false)?;
+                    } else if self.unapplied_bytes > 0 && self.cx.memory.is_tight() {
+                        // A quiet task cannot drop them otherwise.
                         self.start_checkpoint(false)?;
                     } else if self.unpublished {
                         self.db.publish(self.epoch).await?;
@@ -458,6 +500,86 @@ impl Task {
         }
     }
 
+    /// Tells the others how much this task holds.
+    fn count_memory(&mut self) {
+        let held = self.processor.stores().iter().map(|s| s.held()).sum();
+        self.share.set(held);
+    }
+
+    /// Before each slice.
+    fn look_at_memory(&mut self) {
+        let tick = self.cx.memory.tick() as u16;
+        for s in self.processor.stores() {
+            s.at(tick);
+        }
+        if self.next_look > Instant::now() {
+            return;
+        }
+        self.next_look = Instant::now() + Duration::from_secs(1);
+        let mut samples = Vec::new();
+        for s in self.processor.stores() {
+            s.sample(&mut self.random, &mut samples);
+        }
+        self.share.samples(&samples);
+        self.count_memory();
+        if self.preload.is_some() {
+            return;
+        }
+        // Once an entry was dropped, each new key has to be looked for in the database. So it has to be worth it (E-10).
+        let bytes = |old: bool| -> u64 {
+            let some = samples.iter().filter(|s| !old || s.age >= OLDEST);
+            some.map(|s| s.bytes).sum()
+        };
+        let worth = bytes(true) * 4 > bytes(false);
+        let age = if worth { OLDEST } else { u16::MAX };
+        for s in self.processor.stores() {
+            // Everything within ten minutes.
+            let some = s.len() / 600 + 100;
+            let mut gone = 0;
+            self.complete &= !s.drop_old(self.applied, age, some, &mut |b| {
+                gone += b;
+                true
+            });
+            self.share.dropped(gone);
+        }
+    }
+
+    /// Drops what was not used for the longest time, if the stores of this instance hold too much (E-4).
+    fn make_room(&mut self) {
+        let order = *self.orders.borrow_and_update();
+        let memory = self.cx.memory.clone();
+        // While others are being loaded, what is dropped could come back as it was before.
+        let loading = self.preload.is_some() && !self.cx.world.has(Bug::DropWhileLoading);
+        if loading || memory.held() <= memory.budget() {
+            return;
+        }
+        let age = memory.tick().saturating_sub(order.until);
+        let age = age.min(OLDEST.into()) as u16;
+        for s in self.processor.stores() {
+            if memory.held() <= order.goal {
+                break;
+            }
+            // Others want to run too. The next order comes soon.
+            let most = (s.len() / 4).max(1 << 18);
+            let share = &self.share;
+            self.complete &= !s.drop_old(self.applied, age, most, &mut |bytes| {
+                share.dropped(bytes);
+                memory.held() > order.goal
+            });
+        }
+        self.count_memory();
+    }
+
+    /// Whatever is not in memory yet will be loaded when it is needed.
+    fn stop_loading(&mut self) {
+        tracing::info!(
+            "{}: does not load more, because the memory is almost full",
+            self.id
+        );
+        self.preload = None;
+        self.complete = false;
+    }
+
     /// Takes what the scan has read into memory.
     fn preloaded(&mut self, loaded: Loaded) -> Result<()> {
         let Some(preload) = &mut self.preload else {
@@ -474,9 +596,12 @@ impl Task {
                         store.loaded(slot, Some(value))?;
                     }
                 }
-                if !store.preload(&entries)? {
-                    preload.is_full(i);
+                if self.has_room && !self.share.has_room() {
+                    preload.is_full();
                     self.has_room = false;
+                }
+                if self.has_room {
+                    store.preload(&entries)?;
                 }
                 let count = entries.len() as u64;
                 self.cx.stats.preloaded.fetch_add(count, Relaxed);
@@ -487,6 +612,7 @@ impl Task {
                 self.preload = None;
             }
         }
+        self.count_memory();
         Ok(())
     }
 
@@ -494,6 +620,7 @@ impl Task {
     fn limit(&self) -> usize {
         match &self.preload {
             _ if self.cx.world.has(Bug::WholeChunks) => usize::MAX,
+            _ if self.cx.memory.on_hold() => self.slice.min(self.turn),
             Some(preload) => preload.slice().unwrap_or(1).min(self.slice),
             None => self.slice,
         }
@@ -882,6 +1009,12 @@ impl Task {
         // would keep each other busy forever.
         self.progressed |= count > 0;
         self.cx.stats.processed(count as u64, started.elapsed());
+        self.count_memory();
+        self.turn = self.turn.saturating_sub(count);
+        if self.turn == 0 {
+            self.turn = TURN;
+            self.next_turn = Instant::now() + self.cx.memory.pause();
+        }
         self.count_late();
         if more {
             // Others want to run too.
@@ -1179,18 +1312,23 @@ impl Task {
         }
         self.unapplied_bytes += changes.bytes();
         let every = self.cx.config.apply_every.max(1);
-        let apply = last || epoch.is_multiple_of(every) || self.unapplied_bytes > MAX_UNAPPLIED;
+        let apply = last
+            || epoch.is_multiple_of(every)
+            || self.unapplied_bytes > MAX_UNAPPLIED
+            || self.cx.memory.is_tight();
         let all = apply.then(|| {
             self.unapplied_bytes = 0;
             let mut all = Changes::default();
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
                 store.collect_unapplied(*id, &mut all);
             }
+            // Now no list has places of entries in it.
+            self.processor.stores().into_iter().for_each(|s| s.shrink());
             all.freeze()
         });
         if apply && self.cx.world.has(Bug::EvictEarly) {
             for store in self.processor.stores() {
-                self.complete &= !store.evict(u64::MAX);
+                self.complete &= !store.drop_old(u64::MAX, 0, usize::MAX, &mut |_| true);
             }
         }
         let changes = changes.freeze();
@@ -1292,14 +1430,8 @@ impl Task {
         self.got_on.store(true, Relaxed);
         if applied {
             self.applied = self.epoch;
-            // While others are being loaded, what is dropped could come back as it was before.
-            if self.preload.is_none() {
-                for store in self.processor.stores() {
-                    if store.evict(self.applied) {
-                        self.complete = false;
-                    }
-                }
-            }
+            // More can be dropped than before.
+            self.make_room();
         }
         Ok(())
     }

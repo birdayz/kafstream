@@ -117,6 +117,7 @@ impl World {
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world: crate::runtime::World::real(),
+            share: 1 << 30,
         };
         let db = TaskDb::open("db", self.store.clone(), options).await;
         owner.db = Some(db.unwrap());

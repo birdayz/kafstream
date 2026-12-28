@@ -25,6 +25,9 @@ use crate::world::World;
 const LOADS: usize = 256;
 const SCANNED: usize = 2048;
 
+/// Bytes that the scan hands over at once, if the values are large.
+const PIECE: usize = 1 << 20;
+
 /// Keys and values in one piece. Those of SlateDB are parts of a block that is shared, and two threads would wait for each
 /// other to count who still uses it.
 #[derive(Default)]
@@ -65,8 +68,8 @@ pub(crate) enum Loaded {
 pub(crate) struct Preload {
     loaded: mpsc::Receiver<Result<Loaded>>,
     scan: JoinHandle<()>,
-    /// Stores that have no more room.
-    full: Arc<[AtomicBool]>,
+    /// There is no more room.
+    full: Arc<AtomicBool>,
     pub started: Instant,
     /// Entries that the scan has read, and keys that were loaded one by one.
     pub scanned: usize,
@@ -82,19 +85,14 @@ impl Drop for Preload {
 }
 
 impl Preload {
-    /// Loads up to `limit` entries of each store, some at a time.
-    pub fn start(
-        db: TaskDb,
-        stores: Vec<(u8, IterationOrder)>,
-        limit: usize,
-        world: &World,
-    ) -> Self {
+    /// Loads the entries of all stores, some at a time.
+    pub fn start(db: TaskDb, stores: Vec<(u8, IterationOrder)>, world: &World) -> Self {
         let (together, pause) = (world.round, world.scan_pause);
-        let full: Arc<[AtomicBool]> = stores.iter().map(|_| AtomicBool::new(false)).collect();
+        let full = Arc::new(AtomicBool::new(false));
         let (tx, loaded) = mpsc::channel(4);
         let is_full = full.clone();
         let scan = tokio::spawn(async move {
-            if let Err(e) = scan(&db, &stores, limit, (together, pause), &is_full, &tx).await {
+            if let Err(e) = scan(&db, &stores, (together, pause), &is_full, &tx).await {
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -114,9 +112,9 @@ impl Preload {
         next.context("the scan of the state has stopped")?
     }
 
-    /// There is no room for more entries of this store.
-    pub fn is_full(&self, store: usize) {
-        self.full[store].store(true, Relaxed);
+    /// There is no room for more entries.
+    pub fn is_full(&self) {
+        self.full.store(true, Relaxed);
     }
 
     /// How many records to process next, if they need as many keys as the last ones. `None` if the scan has to go on first.
@@ -139,26 +137,25 @@ impl Preload {
 async fn scan(
     db: &TaskDb,
     stores: &[(u8, IterationOrder)],
-    limit: usize,
     (together, pause): (usize, Duration),
-    full: &[AtomicBool],
+    full: &AtomicBool,
     tx: &mpsc::Sender<Result<Loaded>>,
 ) -> Result<()> {
     let mut whole = true;
     for (i, (id, order)) in stores.iter().enumerate() {
         let mut entries = db.scan(*id, *order).await?;
-        let (mut left, mut some) = (limit, Entries::default());
+        let mut some = Entries::default();
         loop {
             let next = entries.next().await?;
-            let no_room = next.is_some() && (left == 0 || full[i].load(Relaxed));
+            let no_room = next.is_some() && full.load(Relaxed);
             whole &= !no_room;
             let next = next.filter(|_| !no_room);
             let is_last = next.is_none();
             if let Some(kv) = &next {
                 some.push(&kv.key[1..], &kv.value);
             }
-            left = left.saturating_sub(1);
-            if some.len() >= together || is_last && some.len() > 0 {
+            let is_enough = some.len() >= together || some.data.len() >= PIECE;
+            if is_enough || is_last && some.len() > 0 {
                 let some = std::mem::take(&mut some);
                 if tx.send(Ok(Loaded::Some(i, some))).await.is_err() {
                     return Ok(());

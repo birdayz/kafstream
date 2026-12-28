@@ -10,6 +10,7 @@ import KStreams.Later
 import KStreams.Dedupe
 import KStreams.Groups
 import KStreams.Early
+import KStreams.Memory
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted
@@ -272,5 +273,17 @@ namespace KStreams
 #guard_msgs in #print axioms Early.gone_is_right
 /-- info: 'KStreams.Early.gone_has_its_value' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Early.gone_has_its_value
+/-- info: 'KStreams.Memory.dropping_changes_nothing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Memory.dropping_changes_nothing
+/-- info: 'KStreams.Memory.growing_is_safe' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Memory.growing_is_safe
+/-- info: 'KStreams.Memory.arrives' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Memory.arrives
+/-- info: 'KStreams.Memory.something_can_be_done' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Memory.something_can_be_done
+/-- info: 'KStreams.Memory.everything_is_processed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Memory.everything_is_processed
+/-- info: 'KStreams.Memory.waiting_for_memory_is_forever' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Memory.waiting_for_memory_is_forever
 
 end KStreams
