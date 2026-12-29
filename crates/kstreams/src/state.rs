@@ -24,7 +24,6 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use kafka_client::Client;
-use kafka_client::client::CommittedOffset;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
 use slatedb::config::{
@@ -694,55 +693,85 @@ fn number(value: Option<Bytes>) -> Result<u64> {
     }
 }
 
-/// What the tasks of an application have committed. Kafka knows that.
-pub struct Commits(BTreeMap<(String, i32), CommittedOffset>);
+/// Reads the state of an application from outside, also while it runs or when nobody runs it. It writes nothing, and does not
+/// disturb anybody.
+///
+/// Object storage is enough. Then the state is as of when it was last written to files, a minute ago at most while there is
+/// input. The changes since then are in the log, and only Kafka knows where. So with a client, there is everything that is
+/// committed (C-19 in `docs/spec`):
+///
+/// ```no_run
+/// # async fn example() -> kstreams::Result<()> {
+/// use kstreams::layout::{Layout, open_store};
+/// use kstreams::state::AppReader;
+/// use kstreams::{Client, Security};
+///
+/// let store = open_store("s3://bucket/state")?;
+/// let client = Client::connect_with("localhost:9092", "my-tool", Security::from_env()?).await?;
+/// let states = AppReader::new(store.clone(), "order-totals").with_wal(client);
+///
+/// let (app, _) = Layout::new("order-totals").load(&*store).await?;
+/// if let Some(task) = states.task(&app.subs[0], 0).await? {
+///     println!("at checkpoint {}", task.epoch());
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Clone)]
+pub struct AppReader {
+    app: String,
+    store: Arc<dyn ObjectStore>,
+    kafka: Option<Client>,
+}
 
-impl Commits {
-    pub async fn load(client: &Client, app: &str) -> Result<Self> {
-        Ok(Commits(client.all_committed_offsets(app).await?))
+impl AppReader {
+    pub fn new(store: Arc<dyn ObjectStore>, app: &str) -> Self {
+        AppReader {
+            app: app.to_string(),
+            store,
+            kafka: None,
+        }
     }
 
-    /// How many records of a source count as processed.
-    pub fn offset(&self, topic: &str, partition: i32) -> i64 {
-        let of = (topic.to_string(), partition);
-        self.0.get(&of).map_or(0, |c| c.offset)
+    /// Reads the log too. The client is for the Kafka cluster of the application, and only reads the offsets of its group.
+    #[must_use]
+    pub fn with_wal(mut self, client: Client) -> Self {
+        self.kafka = Some(client);
+        self
     }
 
-    fn of(&self, sub: &SubInfo, partition: i32) -> Result<Committed> {
-        let own = self.0.iter();
-        let own = own.filter(|((topic, p), _)| *p == partition && sub.sources.contains(topic));
-        let own = own.map(|(of, c)| (of.clone(), c.clone())).collect();
-        let Checkpoint { epoch, places, .. } = last_checkpoint(&sub.name, &own)?;
-        Ok(Committed { epoch, places })
+    /// The state of a task as it is now. `None` if it has never started.
+    pub async fn task(&self, sub: &SubInfo, partition: i32) -> Result<Option<Reader>> {
+        let opened = self.open(sub, partition).await;
+        opened.with_context(|| format!("cannot read the state of {}/{partition}", sub.name))
+    }
+
+    async fn open(&self, sub: &SubInfo, partition: i32) -> Result<Option<Reader>> {
+        let (mut committed, mut offsets) = (None, BTreeMap::new());
+        // Before the files are opened. Otherwise there could be a gap between them and the log.
+        if let Some(client) = &self.kafka {
+            let parts: Vec<_> = sub.sources.iter().map(|t| (&t[..], partition)).collect();
+            let own = client.latest_committed_offsets(&self.app, &parts).await?;
+            let Checkpoint { epoch, places, .. } = last_checkpoint(&sub.name, &own)?;
+            committed = Some(Committed { epoch, places });
+            offsets = own.into_iter().map(|((t, _), c)| (t, c.offset)).collect();
+        }
+        let layout = Layout::new(&self.app);
+        let wal = Wal::outside(self.store.clone(), &layout.wal());
+        let path = layout.task_db(&sub.name, partition);
+        let reader = Reader::open_at(&path, self.store.clone(), wal, committed).await?;
+        Ok(reader.map(|r| Reader { offsets, ..r }))
     }
 }
 
-/// Committed state of a task, which does not change for as long as this lives. Reading writes nothing to object storage
-/// and does not disturb the owner.
+/// Committed state of a task, which does not change for as long as this lives, see [`AppReader`].
 pub struct Reader {
     db: DbReader,
     epoch: u64,
     stores: Registry,
+    offsets: BTreeMap<String, i64>,
 }
 
 impl Reader {
-    /// With `commits`, it is the state of these commits, or a newer one. Without, it is as of when it was last written to a
-    /// file, which can be a minute ago. `None` if the task has never started.
-    pub async fn open(
-        app: &str,
-        sub: &SubInfo,
-        partition: i32,
-        store: Arc<dyn ObjectStore>,
-        commits: Option<&Commits>,
-    ) -> Result<Option<Self>> {
-        let layout = Layout::new(app);
-        let committed = commits.map(|c| c.of(sub, partition)).transpose()?;
-        let wal = Wal::outside(store.clone(), &layout.wal());
-        let path = layout.task_db(&sub.name, partition);
-        let reader = Self::open_at(&path, store, wal, committed).await;
-        reader.with_context(|| format!("cannot read the state of {}/{partition}", sub.name))
-    }
-
     pub(crate) async fn open_at(
         path: &str,
         store: Arc<dyn ObjectStore>,
@@ -773,7 +802,13 @@ impl Reader {
             .await?;
         let epoch = number(db.get(APPLIED).await?)?;
         let stores = registry(db.get(STORES).await?)?;
-        Ok(Some(Reader { db, epoch, stores }))
+        let offsets = BTreeMap::new();
+        Ok(Some(Reader {
+            db,
+            epoch,
+            stores,
+            offsets,
+        }))
     }
 
     /// Ends its background work.
@@ -784,6 +819,12 @@ impl Reader {
     /// The checkpoint that this state belongs to.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// How many records of a source were committed when Kafka was asked. The state can have more by now. `None` without
+    /// Kafka, or if there is no commit.
+    pub fn offset(&self, topic: &str) -> Option<i64> {
+        self.offsets.get(topic).copied()
     }
 
     /// The ID of a store, and its types. `None` if this task has not started with it yet.

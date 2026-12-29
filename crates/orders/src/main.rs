@@ -19,7 +19,7 @@ use kafka_client::{Client, Security};
 use kstreams::layout::{Layout, open_store};
 use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{Machine, RawRecord, Room, World, partition_for};
-use kstreams::state::{Commits, Reader};
+use kstreams::state::AppReader;
 use kstreams::{App, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
 use prost::Message;
 
@@ -700,11 +700,10 @@ async fn check_state(brokers: &str, app: &str, topic: &str, state: &str) -> Resu
         return Ok(());
     };
     let sub = info.subs.first().context("no tasks")?;
-    let before = Commits::load(&client, app).await?;
+    let states = AppReader::new(store, app).with_wal(client.clone());
     let (mut seen, mut newer) = (0, 0);
     for p in 0..sub.partitions {
-        let reader = Reader::open(app, sub, p, store.clone(), Some(&before)).await?;
-        let Some(reader) = reader else {
+        let Some(reader) = states.task(sub, p).await? else {
             continue;
         };
         let mut orders = 0;
@@ -715,8 +714,9 @@ async fn check_state(brokers: &str, app: &str, topic: &str, state: &str) -> Resu
             }
         }
         // Meanwhile there may have been another commit.
-        let after = Commits::load(&client, app).await?;
-        let (least, most) = (before.offset(topic, p), after.offset(topic, p));
+        let after = client.latest_committed_offsets(app, &[(topic, p)]).await?;
+        let most = after.values().next().map_or(0, |c| c.offset);
+        let least = reader.offset(topic).unwrap_or(0);
         ensure!(
             (least..=most).contains(&orders),
             "partition {p}: the state has {orders} orders, and {least} to {most} are committed"

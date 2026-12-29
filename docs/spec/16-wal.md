@@ -101,7 +101,12 @@ changes are, and SlateDB reads them from our log, as for a new owner (`with_wal_
 everything that is committed, and never anything else. If the files are newer than what Kafka has said, they are
 enough. The other way round there could be a gap: files from before a flush, and a commit from after it, which
 does not name those changes any more. It writes nothing, and the state does not change for as long as it is
-open. Proven by `Wal.lean::reader`, `Wal.lean::tables_first_has_a_gap`.
+open.
+
+The log is an option: `AppReader::new(store, app)` only needs object storage, and sees what is in files.
+`.with_wal(client)` adds the log, and takes a Kafka client that is connected already. The reader asks Kafka
+itself each time that it opens a task, so nobody can get the order wrong. Proven by `Wal.lean::reader`,
+`Wal.lean::tables_first_has_a_gap`.
 Checked by `state.rs::readers_that_ask_kafka_see_the_last_commit`,
 `protocol.rs::exactly_once_in_every_interleaving`, `sim.rs::output_is_correct_after_any_faults`,
 `crash.rs::at_random`.

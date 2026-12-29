@@ -14,7 +14,7 @@ use kstreams::layout::{AppInfo, Layout, SubInfo, open_store};
 use kstreams::runtime::{
     COUNTERS, NOTES, StoreInfo, list_of, partition_for, sessions_of, show_bounds,
 };
-use kstreams::state::{Commits, Reader};
+use kstreams::state::{AppReader, Reader};
 use kstreams::{KeySchema, ValueSchema};
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
 use serde_json::{Map, Value};
@@ -169,7 +169,7 @@ async fn apps(store: &dyn ObjectStore) -> Result<()> {
 
 async fn show(store: Arc<dyn ObjectStore>, app: &str, kafka: Option<Client>) -> Result<()> {
     let (info, _) = load(&*store, app).await?;
-    let commits = commits(&kafka, app).await?;
+    let states = states(store, app, &kafka);
     for sub in &info.subs {
         println!(
             "{}: {} -> {}",
@@ -185,13 +185,9 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, kafka: Option<Client>) -> 
         for s in sub.stores.iter().filter(|s| notes(s).is_none()) {
             println!("  store {}: {}", s.name, s.value);
         }
-        let lags = match kafka.iter().zip(&commits).next() {
-            Some((client, commits)) => Some(lags(client, commits, sub).await?),
-            None => None,
-        };
         let mut table = new_table(&["PARTITION", "CHECKPOINT", "LAG"]);
         let readers: Vec<Option<Reader>> = futures::stream::iter(0..sub.partitions)
-            .map(|p| Reader::open(app, sub, p, store.clone(), commits.as_ref()))
+            .map(|p| states.task(sub, p))
             .buffered(16)
             .try_collect()
             .await?;
@@ -203,6 +199,10 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, kafka: Option<Client>) -> 
                 );
             }
         }
+        let lags = match &kafka {
+            Some(client) => Some(lags(client, &readers, sub).await?),
+            None => None,
+        };
         let epochs = readers.iter().map(|r| r.as_ref().map(Reader::epoch));
         for (p, epoch) in epochs.enumerate() {
             let or_dash = |x: Option<String>| x.unwrap_or("-".into());
@@ -239,23 +239,25 @@ async fn counters(tasks: &[Option<Reader>], notes: &str) -> Result<[u64; 2]> {
 }
 
 /// Records per partition that are not covered by a checkpoint yet.
-async fn lags(client: &Client, commits: &Commits, sub: &SubInfo) -> Result<Vec<i64>> {
+async fn lags(client: &Client, tasks: &[Option<Reader>], sub: &SubInfo) -> Result<Vec<i64>> {
     let mut lags = vec![0; sub.partitions as usize];
     for topic in &sub.sources {
         for p in 0..sub.partitions {
             let end = client.list_offset(topic, p, LATEST, true).await?;
-            lags[p as usize] += end - commits.offset(topic, p);
+            let task = tasks[p as usize].as_ref();
+            lags[p as usize] += end - task.and_then(|t| t.offset(topic)).unwrap_or(0);
         }
     }
     Ok(lags)
 }
 
-/// Has to be asked before the state is opened.
-async fn commits(kafka: &Option<Client>, app: &str) -> Result<Option<Commits>> {
-    Ok(match kafka {
-        Some(client) => Some(Commits::load(client, app).await?),
-        None => None,
-    })
+/// With Kafka, everything that is committed.
+fn states(objects: Arc<dyn ObjectStore>, app: &str, kafka: &Option<Client>) -> AppReader {
+    let states = AppReader::new(objects, app);
+    match kafka {
+        Some(client) => states.with_wal(client.clone()),
+        None => states,
+    }
 }
 
 async fn load(store: &dyn ObjectStore, app: &str) -> Result<(AppInfo, Vec<u8>)> {
@@ -264,9 +266,7 @@ async fn load(store: &dyn ObjectStore, app: &str) -> Result<(AppInfo, Vec<u8>)> 
 }
 
 struct Store {
-    objects: Arc<dyn ObjectStore>,
-    app: String,
-    commits: Option<Commits>,
+    states: AppReader,
     sub: SubInfo,
     info: StoreInfo,
     /// If the values are protobuf messages, or have some in them.
@@ -311,9 +311,7 @@ impl Store {
             _ => None,
         };
         Ok(Store {
-            objects,
-            app: app.to_string(),
-            commits: commits(&kafka, app).await?,
+            states: states(objects, app, &kafka),
             sub: sub.clone(),
             info,
             message,
@@ -321,8 +319,7 @@ impl Store {
     }
 
     async fn reader(&self, partition: i32) -> Result<Option<Reader>> {
-        let (objects, commits) = (self.objects.clone(), self.commits.as_ref());
-        Reader::open(&self.app, &self.sub, partition, objects, commits).await
+        self.states.task(&self.sub, partition).await
     }
 
     fn decode(&self, value: &[u8]) -> Result<Map<String, Value>> {

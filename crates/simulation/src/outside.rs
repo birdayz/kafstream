@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Error, Result, bail, ensure};
 use kafka_client::{Client, Security};
 use kstreams::layout::{Layout, SubInfo};
-use kstreams::state::{Commits, Reader};
+use kstreams::state::AppReader;
 use slatedb::object_store::ObjectStore;
 
 use crate::network::Wire;
@@ -81,26 +81,36 @@ impl Outside {
                 }
             };
             for p in partitions {
-                self.read(&client, sub, p).await?;
+                self.read(&client, sub, p, all).await?;
             }
         }
         Ok(())
     }
 
-    async fn read(&mut self, client: &Client, sub: &SubInfo, p: i32) -> Result<()> {
+    async fn read(&mut self, client: &Client, sub: &SubInfo, p: i32, all: bool) -> Result<()> {
         let least = self.visible(sub, p);
-        let commits = Commits::load(client, "app").await?;
-        // It takes its time until it looks at the files.
-        let pause = self.sim.dice().u64(..3000);
-        tokio::time::sleep(Duration::from_millis(pause)).await;
-        let objects = self.objects.clone();
-        let Some(reader) = Reader::open("app", sub, p, objects, Some(&commits)).await? else {
+        let states = AppReader::new(self.objects.clone(), "app");
+        // Only the files, sometimes. Then it does not know how old they are.
+        let files_only = !all && self.sim.dice().u8(..4) == 0;
+        let states = match files_only {
+            true => states,
+            false => states.with_wal(client.clone()),
+        };
+        let Some(reader) = states.task(sub, p).await? else {
             ensure!(least == 0, "WRONG: {}/{p} has no state", sub.name);
             return Ok(());
         };
         let epoch = reader.epoch();
         reader.close().await?;
         let most = self.cluster.decided_checkpoint("app", &sub.name, p);
+        if files_only {
+            ensure!(
+                epoch <= most,
+                "WRONG: {}/{p} has {epoch} in files, committed is {most}",
+                sub.name
+            );
+            return Ok(());
+        }
         let seen = self.seen.entry((sub.name.clone(), p)).or_default();
         if epoch < least || epoch > most || epoch < *seen {
             bail!(

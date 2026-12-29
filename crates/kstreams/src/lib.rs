@@ -152,6 +152,9 @@ pub use window::{
 /// How to connect to Kafka with TLS and a login, see [`Config::security`].
 pub use kafka_client::security::{Login, Security, Tls};
 
+/// A connection to Kafka, for [`state::AppReader::with_wal`].
+pub use kafka_client::Client;
+
 /// Where the schemas of topics are, so that other tools can read them, see [`Config::schema_registry`].
 pub use schema_registry::{SchemaId, SchemaRegistry};
 
