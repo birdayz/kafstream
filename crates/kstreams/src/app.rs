@@ -24,6 +24,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::activity;
 use crate::assign::assign_tasks;
 use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
@@ -461,7 +462,7 @@ impl App {
             tasks_running.clone(),
             &io.handle,
         );
-        let meters = Meters::new(&meter, &stats, &world, &tasks_running);
+        let meters = Meters::new(&meter, &stats, &world, &tasks_running, &machine);
         let shared = Arc::new(Shared {
             meters,
             started: Instant::now(),
@@ -500,6 +501,7 @@ impl App {
         };
         let watch = watch_machine(machine, memory, control, limits, shared.cpus.clone());
         let _watch = Aborted(shared.io.spawn(watch));
+        let _limits = Aborted(shared.io.spawn(activity::watch(shared.stats.clone())));
         let mut running = Running {
             shared: shared.clone(),
             subs: Arc::new(subs),
@@ -796,8 +798,12 @@ async fn supervise(
             let (shared, sub) = (shared.clone(), sub.clone());
             let (id, stop, got_on) = (id.clone(), stop.clone(), got_on.clone());
             let cpus = shared.cpus.clone();
+            let spent = shared.stats.task(&id, &sub.sources).spent.clone();
             // A task of its own turns a panic in user code into an error.
-            tokio::spawn(cpus.share(async move { task::run(shared, &sub, id, stop, got_on).await }))
+            tokio::spawn(cpus.share(
+                async move { task::run(shared, &sub, id, stop, got_on).await },
+                spent,
+            ))
         };
         let error = match run.await {
             Ok(Ok(())) => return,

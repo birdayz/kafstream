@@ -17,6 +17,7 @@ use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::Result;
+use crate::activity::{Bell, Spent};
 use crate::machine::Machine;
 use crate::output::BATCH_BYTES;
 use crate::task::EARLY_REQUESTS;
@@ -406,7 +407,7 @@ impl Cpus {
     }
 
     /// `work` only gets on when it has a turn. A turn ends when it waits for something.
-    pub fn share<F: Future>(self: &Arc<Self>, work: F) -> Sharing<F> {
+    pub fn share<F: Future>(self: &Arc<Self>, work: F, spent: Arc<Spent>) -> Sharing<F> {
         let n = {
             let mut now = self.now.lock();
             now.next += 1;
@@ -420,6 +421,7 @@ impl Cpus {
             // It is dropped first, because it can take its time.
             work: Box::pin(work),
             place,
+            bell: Bell::new(spent),
         }
     }
 }
@@ -427,6 +429,7 @@ impl Cpus {
 pub(crate) struct Sharing<F> {
     work: Pin<Box<F>>,
     place: Seat,
+    bell: Bell,
 }
 
 struct Seat {
@@ -481,11 +484,17 @@ impl<F: Future> Future for Sharing<F> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         if !self.place.enter(cx.waker()) {
+            self.bell.waits_for_a_cpu();
             return Poll::Pending;
         }
         let cpus = self.place.cpus.clone();
         let _turn = Turn(&cpus);
-        self.work.as_mut().poll(cx)
+        let waker = self.bell.starts(cx.waker());
+        let result = self.work.as_mut().poll(&mut Context::from_waker(&waker));
+        if result.is_pending() {
+            self.bell.pauses();
+        }
+        result
     }
 }
 
@@ -522,28 +531,34 @@ mod tests {
         };
         for (i, count) in counts.iter().cloned().enumerate() {
             let busy = busy.clone();
-            work.handle.spawn(cpus.share(async move {
-                loop {
-                    busy();
-                    count.fetch_add(1, Relaxed);
-                    match i % 3 {
-                        0 => tokio::time::sleep(Duration::from_micros(100)).await,
-                        // Tokio has a list for these in each thread.
-                        _ => tokio::task::yield_now().await,
+            work.handle.spawn(cpus.share(
+                async move {
+                    loop {
+                        busy();
+                        count.fetch_add(1, Relaxed);
+                        match i % 3 {
+                            0 => tokio::time::sleep(Duration::from_micros(100)).await,
+                            // Tokio has a list for these in each thread.
+                            _ => tokio::task::yield_now().await,
+                        }
                     }
-                }
-            }));
+                },
+                Default::default(),
+            ));
         }
         let others = {
             let (cpus, busy) = (cpus.clone(), busy.clone());
             work.handle.spawn(async move {
                 for i in 0..u64::MAX {
                     let busy = busy.clone();
-                    let other = tokio::spawn(cpus.share(async move {
-                        busy();
-                        tokio::task::yield_now().await;
-                        assert!(i % 50 != 0, "a mistake of the user");
-                    }));
+                    let other = tokio::spawn(cpus.share(
+                        async move {
+                            busy();
+                            tokio::task::yield_now().await;
+                            assert!(i % 50 != 0, "a mistake of the user");
+                        },
+                        Default::default(),
+                    ));
                     tokio::time::sleep(Duration::from_micros(i % 7 * 100)).await;
                     other.abort();
                 }

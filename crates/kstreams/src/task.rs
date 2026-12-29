@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::activity::Activity;
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
 use crate::memory::{OLDEST, Order, Share, Starting, TURN};
@@ -503,6 +504,13 @@ impl Task {
                 && (self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT);
             // Otherwise the scan of the state goes on first.
             let may_load = self.preload.as_ref().is_none_or(|p| p.slice().is_some());
+            self.counts.waits_for(match () {
+                () if !may_process => Activity::Memory,
+                () if !room => Activity::Output,
+                () if !may_load => Activity::State,
+                () if !self.unfinished.is_empty() => Activity::Cpu,
+                () => Activity::Input,
+            });
             tokio::select! {
                 biased;
                 () = stopped(stop) => return Ok(()),
@@ -775,6 +783,7 @@ impl Task {
             false => self.output.take_full(),
         };
         if !batches.is_empty() {
+            self.counts.waits_for(Activity::Output);
             batches.send(producer).await?;
         }
         Ok(())
@@ -782,6 +791,7 @@ impl Task {
 
     /// Commits what has been processed.
     async fn finish(&mut self) -> Result<()> {
+        self.counts.waits_for(Activity::Output);
         let done = match &mut self.checkpoint {
             None => None,
             some => Some(wait(some).await),
@@ -819,12 +829,14 @@ impl Task {
         }
         let mut loading = Duration::ZERO;
         if self.processor.needs_schemas(source) {
+            self.counts.waits_for(Activity::State);
             let new = records.iter().flat_map(Clone::clone);
             let source = &mut self.sources[source];
             loading = load_schemas(&self.cx, source, fetched.next_offset, new).await?;
         }
         // A batch may start before the position, if we continue in the middle of it.
         let (mut skip, mut count) = (0, 0);
+        let mut time = 0;
         // Where the next slice starts, if there is one.
         let mut next = None;
         let mut group = SmallVec::<[RawRecord<'_>; GROUP]>::new();
@@ -837,6 +849,7 @@ impl Task {
                 break;
             } else {
                 self.check_partition(source, &r)?;
+                time = r.timestamp;
                 group.push(r);
                 if group.len() == GROUP {
                     self.processor.prefetch_all(source, &group)?;
@@ -856,6 +869,9 @@ impl Task {
         self.clock.finish(source, self.output.slice);
         self.buffers = buffers;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
+        if count > 0 {
+            self.counts.sources[source].time.store(time, Relaxed);
+        }
         self.rest = next.map(|_| (source, fetched));
         let more = self.rest.is_some();
         if let Some(preload) = &mut self.preload {
@@ -895,6 +911,7 @@ impl Task {
                 .as_ref()
                 .filter(|_| self.processor.needs_schemas(i))
             {
+                self.counts.waits_for(Activity::State);
                 let new = records.iter().flat_map(Clone::clone);
                 let source = &mut self.sources[i];
                 loading += load_schemas(&self.cx, source, chunk.next_offset, new).await?;
@@ -953,6 +970,9 @@ impl Task {
         let records = slice.iter().map(|r| Ok(*r));
         let waited = loading + self.run_slice::<_, true>(records, |r| r, wall).await?;
         let count = slice.len();
+        for (i, r) in &slice {
+            self.counts.sources[*i].time.store(r.timestamp, Relaxed);
+        }
         drop(slice);
         self.buffers = buffers;
         let parts = self.sources.iter_mut().zip(chunks).zip(positions);
@@ -1005,6 +1025,7 @@ impl Task {
                 .into_iter()
                 .for_each(|s| drop(s.take_wanted()));
         } else {
+            self.counts.waits_for(Activity::State);
             let parallel = self.cx.config.parallel_loads;
             let mut all = 0;
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
@@ -1037,6 +1058,7 @@ impl Task {
             self.processor.rewind();
             (self.output.slice, self.clock) = (slice, clock);
             let before = Instant::now();
+            self.counts.waits_for(Activity::State);
             load_missing(
                 &self.cx,
                 &self.db,
@@ -1115,6 +1137,7 @@ impl Task {
         self.count_late();
         if more {
             // Others want to run too.
+            self.counts.waits_for(Activity::Cpu);
             tokio::task::yield_now().await;
         }
         Ok(())
@@ -1182,6 +1205,7 @@ impl Task {
                 return Ok(waited);
             }
             let at = Instant::now();
+            self.counts.waits_for(Activity::State);
             load_missing(
                 &self.cx,
                 &self.db,
@@ -1237,6 +1261,7 @@ impl Task {
             tokio::time::sleep(CALLS_AFTER_STOP).await;
         });
         loop {
+            self.counts.waits_for(Activity::Calls);
             let answered = tokio::select! {
                 biased;
                 a = std::future::poll_fn(|cx| match self.processor.calls() {
@@ -1251,6 +1276,7 @@ impl Task {
             };
             let output = &mut self.output;
             while !(self.processor).try_finish(&mut answered, output, careful)? {
+                self.counts.waits_for(Activity::State);
                 load_missing(
                     &self.cx,
                     &self.db,
@@ -1288,6 +1314,7 @@ impl Task {
             if careful {
                 while !self.processor.try_process(source, &r, output, false)? {
                     let before = Instant::now();
+                    self.counts.waits_for(Activity::State);
                     load_missing(
                         &self.cx,
                         &self.db,

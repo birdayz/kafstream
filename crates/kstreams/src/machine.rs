@@ -17,6 +17,21 @@ pub trait Machine: Send + Sync {
     fn cpus(&self) -> Option<usize> {
         None
     }
+
+    /// Only to show it.
+    fn cpu_use(&self) -> Option<CpuUse> {
+        None
+    }
+}
+
+/// How much of the CPUs this process has used since it started, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuUse {
+    pub used: f64,
+    /// How long Linux has stopped it, because it wanted more than its limit.
+    pub throttled: f64,
+    /// CPUs that the container may use, or all.
+    pub limit: f64,
 }
 
 /// The real one.
@@ -126,6 +141,26 @@ impl Machine for Container {
         let limit = self.cpu_limit().unwrap_or(f64::MAX);
         Some(limit.round().clamp(1.0, 1024.0) as usize)
     }
+
+    fn cpu_use(&self) -> Option<CpuUse> {
+        let stat = std::fs::read_to_string(self.root.join("proc/self/stat")).ok()?;
+        // The name before it can have spaces.
+        let mut ticks = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+        let mut next = || ticks.next()?.parse::<f64>().ok();
+        // Linux counts in hundredths of a second here, on every machine.
+        let used = (next()? + next()?) / 100.0;
+        let of = |dir: &PathBuf| {
+            let stat = std::fs::read_to_string(dir.join("cpu.stat")).unwrap_or_default();
+            field(&stat, "throttled_usec")
+        };
+        let throttled = self.v2.iter().map(of).max().unwrap_or(0) as f64 / 1e6;
+        let limit = self.cpu_limit().unwrap_or(f64::MAX);
+        Some(CpuUse {
+            used,
+            throttled,
+            limit: limit.min(all_cpus() as f64),
+        })
+    }
 }
 
 fn number(path: &Path) -> Option<u64> {
@@ -191,6 +226,14 @@ mod tests {
                     "anon 5\nfile 1073741824\nshmem 0\n",
                 ),
                 ("sys/fs/cgroup/pod/cpu.max", "250000 100000\n"),
+                (
+                    "sys/fs/cgroup/pod/cpu.stat",
+                    "usage_usec 9\nthrottled_usec 1500000\n",
+                ),
+                (
+                    "proc/self/stat",
+                    "7 (my (app) S 1 7 7 0 -1 4194560 1 2 3 4 250 50 6 7",
+                ),
                 ("sys/fs/cgroup/pod/app/memory.max", "max\n"),
                 ("sys/fs/cgroup/pod/app/memory.current", "1\n"),
                 ("sys/fs/cgroup/pod/app/cpu.max", "max 100000\n"),
@@ -200,6 +243,8 @@ mod tests {
         let c = Container::at(&root, None);
         assert_eq!(c.memory(0), room(3 * GB, GB));
         assert_eq!(c.cpus(), Some(3));
+        let cpu = c.cpu_use().unwrap();
+        assert_eq!((cpu.used, cpu.throttled), (3.0, 1.5));
         // It changes while we run.
         std::fs::write(root.join("sys/fs/cgroup/pod/memory.max"), "4294967296").unwrap();
         std::fs::write(root.join("sys/fs/cgroup/pod/cpu.max"), "max 100000").unwrap();

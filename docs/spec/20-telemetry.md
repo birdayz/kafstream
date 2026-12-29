@@ -71,19 +71,23 @@ takes longer than processing a small record.
 | `kstreams.records.late` | counter | too late for all windows (W-7) |
 | `kstreams.records.corrections` | counter | changed a window after its result was sent |
 | `kstreams.consumer.lag` | gauge, per task and topic | records in the topic that are not processed yet |
+| `kstreams.consumer.lag.time` | gauge, per task and topic | how old the last record is that was processed, if there are more |
+| `kstreams.task.time` | counter, per task and activity | seconds, see X-9 |
 | `kstreams.task.time.lag` | gauge, per task | seconds between the clock and the time of the task, at its last checkpoint |
 | `kstreams.tasks` | gauge | tasks that run here |
 | `kstreams.task.restarts` | counter | tasks that went back to their last checkpoint after an error |
 | `kstreams.task.start.duration` | histogram | from getting a task to being ready |
 | `kstreams.checkpoint.duration` | histogram | until the checkpoint is committed |
 | `kstreams.checkpoint.log.duration` | histogram | the part of it until the changes are in the log |
-| `kstreams.processing.time` | counter | seconds in the functions of the application, of all threads |
+| `kstreams.processing.time` | counter | seconds for slices, of all tasks |
 | `kstreams.state.changes` | counter | entries that checkpoints have changed |
 | `kstreams.state.writes` | counter | entries written to the databases |
 | `kstreams.state.loads` | counter | entries loaded one by one, because they were not in memory |
 | `kstreams.state.dropped` | counter | entries dropped from memory to make room |
 | `kstreams.state.memory.usage`, `.limit` | gauge | bytes of state in memory, and how many there may be (E-2) |
 | `kstreams.memory.usage`, `.limit` | gauge | the same for the container |
+| `kstreams.cpu.time`, `kstreams.cpu.limit` | counter, gauge | seconds of CPU that the process has used, and how many CPUs it may use |
+| `kstreams.cpu.throttled` | counter | seconds that Linux has held the container back, because it wanted more |
 | `kstreams.memory.waiting` | counter | seconds without reading because the memory was almost full (E-6) |
 | `kstreams.sink.backlog` | gauge | bytes that other systems have not taken yet |
 | `kstreams.storage.request.duration` | histogram, per operation | requests to object storage. Those that failed have `error.type` |
@@ -94,6 +98,41 @@ in between. They are those of an instance, and an application is the sum of its 
 application is in `kstreams.application`, an attribute of the instrumentation scope. So a process can have
 several applications.
 Checked by `telemetry.rs::an_application_can_be_watched`.
+
+**X-9** (done) **Where the time of a task goes** is in `kstreams.task.time`. At each moment, a task does exactly
+one of these, so they add up to the time that it is here (`kstreams.activity`):
+
+| | | What helps |
+|---|---|---|
+| `busy` | runs, in functions of the application or for them | less work for each record, more partitions |
+| `cpu` | could run, but others have the CPUs | more CPUs or instances |
+| `state` | loads entries that are not in memory | more memory |
+| `calls` | waits for calls of `map_async` | more of them at once |
+| `output` | Kafka or another system has not taken what it sends | |
+| `memory` | does not read, because the memory is almost full (E-6) | more memory or instances |
+| `input` | there are records, but they are not here yet | |
+| `idle` | there are none | |
+| `start` | takes over from whoever had it before | |
+
+**The first two are what matters most.** A task uses one CPU at most. If it is always busy and records are
+waiting, more instances do not make it faster. If many tasks wait for a CPU, they do.
+Checked by `activity.rs::waiting_has_a_reason`, `activity.rs::waiting_for_a_cpu_is_seen` and
+`telemetry.rs::an_application_can_be_watched`.
+
+*What it does not see:* if other processes take the CPU away, a task is `busy` while it stands still.
+`kstreams.cpu.throttled` shows that for the limit of the container.
+
+**X-10** (done) **The log says what limits the application**, once per minute, if tasks need more than 10
+seconds for what is already there:
+
+```text
+messages/17 is 1200000 records behind. messages/17 is busy 98% of the time, and a task cannot use more than one CPU:
+more instances do not make it faster, only more partitions or less work for each record
+```
+
+If tasks wait for a CPU, it says how much faster more CPUs can make it: a task that is busy 59% of the time gets
+at most 1.7 times as fast, then its one CPU is full. Each instance only knows its own tasks.
+Checked by `activity.rs::says_what_would_help`.
 
 **X-5** (planned) The requests to Kafka, and what SlateDB measures.
 

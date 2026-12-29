@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -107,7 +108,9 @@ impl Watchdog {
                     _ => return,
                 }
             }
-            eprintln!(
+            // Not with `eprintln`: a test would keep that for itself.
+            let _ = writeln!(
+                std::io::stderr(),
                 "seed {seed}: has not ended after {SECONDS} s. Does something loop without waiting?"
             );
             std::process::exit(3);
@@ -133,7 +136,19 @@ pub fn run(seed: u64, options: &Options) -> Result<Report> {
         .start_paused(true)
         .rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_be_bytes()))
         .build()?;
-    let result = runtime.block_on(simulate(seed, options));
+    let result = runtime.block_on(async {
+        // It is a failure anyway, and the rest can take minutes.
+        let panicked = async {
+            while PANICS.with_borrow(Vec::is_empty) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = simulate(seed, options) => result,
+            () = panicked => bail!("ended early"),
+        }
+    });
     runtime.shutdown_background();
     let panics = PANICS.with_borrow_mut(std::mem::take);
     ensure!(panics.is_empty(), "something has panicked: {}", panics[0]);

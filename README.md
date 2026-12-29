@@ -141,6 +141,8 @@ echo '{"customer":"alice","cents":500,"paid":true}' | docker compose exec -T red
 It can be in any directory: the variables are all it needs. In a container, use `--network host`. Then open
 **<http://127.0.0.1:13000>** and choose the application at the top:
 
+- **What limits it:** which tasks are always busy, and which wait for a CPU, for state, for calls or for Kafka. The log of
+  the application says it in a sentence, too.
 - Records and lag, checkpoints, state and memory, object storage.
 - Its logs. Those that belong to a record have a link to its trace.
 - Its traces: a record through all steps, also after a `key_by` and in the calls of `map_async`.

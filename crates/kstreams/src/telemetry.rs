@@ -27,8 +27,10 @@ use slatedb::object_store::{
 };
 use tokio::time::Instant;
 
+use crate::activity::{Activity, Spent};
 use crate::app::{Stats, StatsSnapshot};
 use crate::graph::SourcePart;
+use crate::machine::{CpuUse, Machine};
 use crate::world::World;
 use crate::{Error, TaskId};
 
@@ -182,6 +184,7 @@ pub(crate) struct TaskStats {
     pub output: AtomicU64,
     pub running: AtomicBool,
     pub sources: Vec<SourceStats>,
+    pub spent: Arc<Spent>,
 }
 
 pub(crate) struct SourceStats {
@@ -189,6 +192,14 @@ pub(crate) struct SourceStats {
     /// Where the partition ends, and what is processed next.
     pub end: AtomicI64,
     pub position: AtomicI64,
+    /// The timestamp of the last record that was processed. 0 if there is none yet.
+    pub time: AtomicI64,
+}
+
+impl SourceStats {
+    pub fn lag(&self) -> i64 {
+        (self.end.load(Relaxed) - self.position.load(Relaxed)).max(0)
+    }
 }
 
 impl TaskStats {
@@ -197,13 +208,27 @@ impl TaskStats {
             topic: topic.clone(),
             end: AtomicI64::new(0),
             position: AtomicI64::new(0),
+            time: AtomicI64::new(0),
         };
         TaskStats {
             input: AtomicU64::new(0),
             output: AtomicU64::new(0),
             running: AtomicBool::new(false),
             sources: sources.iter().map(source).collect(),
+            spent: Arc::default(),
         }
+    }
+
+    pub fn lag(&self) -> i64 {
+        self.sources.iter().map(SourceStats::lag).sum()
+    }
+
+    /// What it waits for if it has to wait before this is called again.
+    pub fn waits_for(&self, reason: Activity) {
+        self.spent.waits_for(match reason {
+            Activity::Input if self.lag() == 0 => Activity::Idle,
+            reason => reason,
+        });
     }
 }
 
@@ -235,8 +260,15 @@ fn seconds(meter: &Meter, name: &'static str, what: &'static str) -> Histogram<f
 }
 
 impl Meters {
-    pub fn new(meter: &Meter, stats: &Arc<Stats>, world: &World, running: &Arc<AtomicU32>) -> Self {
+    pub fn new(
+        meter: &Meter,
+        stats: &Arc<Stats>,
+        world: &World,
+        running: &Arc<AtomicU32>,
+        machine: &Arc<dyn Machine>,
+    ) -> Self {
         observe(meter, stats, world, running);
+        observe_cpus(meter, machine);
         Meters {
             log: seconds(
                 meter,
@@ -435,9 +467,44 @@ fn observe(meter: &Meter, stats: &Arc<Stats>, world: &World, running: &Arc<Atomi
         .with_callback(move |to| {
             each_task(&of, |task, _, t| {
                 for s in t.sources.iter().filter(|_| t.running.load(Relaxed)) {
-                    let lag = s.end.load(Relaxed) - s.position.load(Relaxed);
+                    let lag = s.lag();
                     let topic = KeyValue::new("messaging.destination.name", s.topic.clone());
-                    to.observe(lag.max(0), &[task.clone(), topic]);
+                    to.observe(lag, &[task.clone(), topic]);
+                }
+            });
+        })
+        .build();
+    let (of, clock) = (Arc::downgrade(stats), world.clone());
+    meter
+        .f64_observable_gauge("kstreams.consumer.lag.time")
+        .with_unit("s")
+        .with_description("How old the last record is that was processed, if there are more")
+        .with_callback(move |to| {
+            let now = clock.now();
+            each_task(&of, |task, _, t| {
+                for s in t.sources.iter().filter(|_| t.running.load(Relaxed)) {
+                    let time = s.time.load(Relaxed);
+                    let behind = match s.lag() {
+                        0 => 0,
+                        _ if time == 0 => continue,
+                        _ => (now - time).max(0),
+                    };
+                    let topic = KeyValue::new("messaging.destination.name", s.topic.clone());
+                    to.observe(behind as f64 / 1000.0, &[task.clone(), topic]);
+                }
+            });
+        })
+        .build();
+    let of = Arc::downgrade(stats);
+    meter
+        .f64_observable_counter("kstreams.task.time")
+        .with_unit("s")
+        .with_description("What tasks do all the time")
+        .with_callback(move |to| {
+            each_task(&of, |task, _, t| {
+                for (activity, spent) in t.spent.all().into_iter().filter(|(_, s)| !s.is_zero()) {
+                    let activity = KeyValue::new("kstreams.activity", activity.name());
+                    to.observe(spent.as_secs_f64(), &[task.clone(), activity]);
                 }
             });
         })
@@ -460,6 +527,43 @@ fn observe(meter: &Meter, stats: &Arc<Stats>, world: &World, running: &Arc<Atomi
                     to.observe((now - time) as f64 / 1000.0, &[task]);
                 }
             });
+        })
+        .build();
+}
+
+fn observe_cpus(meter: &Meter, machine: &Arc<dyn Machine>) {
+    for (name, what, read) in [
+        (
+            "kstreams.cpu.time",
+            "What the process has used",
+            (|c| c.used) as fn(CpuUse) -> f64,
+        ),
+        (
+            "kstreams.cpu.throttled",
+            "How long it was stopped, because it wanted more than its limit",
+            |c| c.throttled,
+        ),
+    ] {
+        let machine = Arc::downgrade(machine);
+        let counter = meter.f64_observable_counter(name).with_unit("s");
+        counter
+            .with_description(what)
+            .with_callback(move |to| {
+                if let Some(cpu) = machine.upgrade().and_then(|m| m.cpu_use()) {
+                    to.observe(read(cpu), &[]);
+                }
+            })
+            .build();
+    }
+    let machine = Arc::downgrade(machine);
+    let gauge = meter.f64_observable_gauge("kstreams.cpu.limit");
+    gauge
+        .with_unit("{cpu}")
+        .with_description("CPUs that the container may use")
+        .with_callback(move |to| {
+            if let Some(cpu) = machine.upgrade().and_then(|m| m.cpu_use()) {
+                to.observe(cpu.limit, &[]);
+            }
         })
         .build();
 }

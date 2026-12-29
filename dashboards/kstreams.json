@@ -478,7 +478,323 @@
       }
     },
     {
-      "id": 7,
+      "type": "row",
+      "title": "What limits it",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "id": 7
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Busy tasks",
+      "description": "How much of its time a task runs. A task can use one CPU. If it is at 100% and behind, more instances do not help: only more partitions, or less work for each record.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "topk(8, sum by (kstreams_task) (rate(kstreams_task_time_seconds_total{job=\"$app\", instance=~\"$instance\", kstreams_activity=\"busy\"}[$__rate_interval])))",
+          "legendFormat": "{{kstreams_task}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1.5,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.9
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "What tasks do",
+      "description": "How many tasks do what, without those that have nothing to do. `cpu`: could run, but others have the CPUs, so more CPUs or more instances help. `state`: loads it from object storage. `calls`: of `map_async`. `output`: Kafka or another system has not taken it yet. `memory`: almost full. `input`: waits for records that are in Kafka. `start`: takes over.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (kstreams_activity) (rate(kstreams_task_time_seconds_total{job=\"$app\", instance=~\"$instance\", kstreams_activity!=\"idle\"}[$__rate_interval]))",
+          "legendFormat": "{{kstreams_activity}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1.5,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "busy"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cpu"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "state"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "calls"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "output"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "memory"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "dark-red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "input"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "start"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Tasks that are behind",
+      "description": "How old the last record is that a task has processed, if there are more.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "topk(8, max by (kstreams_task) (kstreams_consumer_lag_time_seconds{job=\"$app\", instance=~\"$instance\"}))",
+          "legendFormat": "{{kstreams_task}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1.5,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 11,
       "type": "row",
       "title": "Records",
       "collapsed": false,
@@ -486,12 +802,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 4
+        "y": 13
       },
       "panels": []
     },
     {
-      "id": 8,
+      "id": 12,
       "type": "timeseries",
       "title": "Records",
       "description": "Sent records are counted with the checkpoint.",
@@ -503,7 +819,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 5
+        "y": 14
       },
       "targets": [
         {
@@ -555,7 +871,7 @@
       }
     },
     {
-      "id": 9,
+      "id": 13,
       "type": "timeseries",
       "title": "Lag by topic",
       "description": "",
@@ -567,7 +883,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 5
+        "y": 14
       },
       "targets": [
         {
@@ -610,10 +926,10 @@
       }
     },
     {
-      "id": 10,
+      "id": 14,
       "type": "timeseries",
-      "title": "Task that is behind the most",
-      "description": "The clock minus the time of the task, at its last checkpoint. Large for old records.",
+      "title": "Behind the clock",
+      "description": "The clock minus the time of the slowest task, at its last checkpoint. Windows close by the time of the task. Large for old records.",
       "datasource": {
         "type": "prometheus",
         "uid": "${prometheus}"
@@ -622,7 +938,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 5
+        "y": 14
       },
       "targets": [
         {
@@ -665,7 +981,7 @@
       }
     },
     {
-      "id": 11,
+      "id": 15,
       "type": "timeseries",
       "title": "Records by instance",
       "description": "",
@@ -677,7 +993,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 13
+        "y": 22
       },
       "targets": [
         {
@@ -720,9 +1036,9 @@
       }
     },
     {
-      "id": 12,
+      "id": 16,
       "type": "timeseries",
-      "title": "Busiest tasks",
+      "title": "Records by task",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -732,7 +1048,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 13
+        "y": 22
       },
       "targets": [
         {
@@ -775,7 +1091,7 @@
       }
     },
     {
-      "id": 13,
+      "id": 17,
       "type": "timeseries",
       "title": "Out of the ordinary",
       "description": "Late: too late for all windows. Corrections: changed a window after its result was sent. Failed: skipped, or sent to the dead letters.",
@@ -787,7 +1103,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 13
+        "y": 22
       },
       "targets": [
         {
@@ -857,7 +1173,7 @@
       }
     },
     {
-      "id": 14,
+      "id": 18,
       "type": "row",
       "title": "Checkpoints",
       "collapsed": false,
@@ -865,12 +1181,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 21
+        "y": 30
       },
       "panels": []
     },
     {
-      "id": 15,
+      "id": 19,
       "type": "timeseries",
       "title": "Checkpoint",
       "description": "Until it is committed, and the part of it until the changes are in the log.",
@@ -882,7 +1198,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 22
+        "y": 31
       },
       "targets": [
         {
@@ -966,7 +1282,7 @@
       }
     },
     {
-      "id": 16,
+      "id": 20,
       "type": "timeseries",
       "title": "Start of a task",
       "description": "From getting it to being ready. Of all starts since the instances are running.",
@@ -978,7 +1294,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 22
+        "y": 31
       },
       "targets": [
         {
@@ -1030,7 +1346,7 @@
       }
     },
     {
-      "id": 17,
+      "id": 21,
       "type": "timeseries",
       "title": "Waiting",
       "description": "Bytes that other systems have not taken yet.",
@@ -1042,7 +1358,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 22
+        "y": 31
       },
       "targets": [
         {
@@ -1085,20 +1401,112 @@
       }
     },
     {
-      "id": 18,
+      "id": 22,
       "type": "row",
-      "title": "State and memory",
+      "title": "CPU, memory and state",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 30
+        "y": 39
       },
       "panels": []
     },
     {
-      "id": 19,
+      "id": 23,
+      "type": "timeseries",
+      "title": "CPU",
+      "description": "CPUs that are in use. Throttled: how much Linux has held it back, because it wanted more than the limit.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 40
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "sum by (instance) (rate(kstreams_cpu_time_seconds_total{job=\"$app\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "max(kstreams_cpu_limit{job=\"$app\", instance=~\"$instance\"})",
+          "legendFormat": "limit"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${prometheus}"
+          },
+          "expr": "max(rate(kstreams_cpu_throttled_seconds_total{job=\"$app\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "throttled"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1.5,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "limit"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    6
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 24,
       "type": "timeseries",
       "title": "Memory of the container",
       "description": "",
@@ -1109,8 +1517,8 @@
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 0,
-        "y": 31
+        "x": 8,
+        "y": 40
       },
       "targets": [
         {
@@ -1185,7 +1593,7 @@
       }
     },
     {
-      "id": 20,
+      "id": 25,
       "type": "timeseries",
       "title": "State in memory",
       "description": "",
@@ -1196,8 +1604,8 @@
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 8,
-        "y": 31
+        "x": 16,
+        "y": 40
       },
       "targets": [
         {
@@ -1272,7 +1680,7 @@
       }
     },
     {
-      "id": 21,
+      "id": 26,
       "type": "timeseries",
       "title": "Entries of the state",
       "description": "Loads: were not in memory. Dropped: to make room.",
@@ -1283,8 +1691,8 @@
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 16,
-        "y": 31
+        "x": 0,
+        "y": 48
       },
       "targets": [
         {
@@ -1345,62 +1753,7 @@
       }
     },
     {
-      "id": 22,
-      "type": "timeseries",
-      "title": "Threads in functions of the application",
-      "description": "2 means that two threads are busy all the time.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${prometheus}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 39
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${prometheus}"
-          },
-          "expr": "sum by (instance) (rate(kstreams_processing_time_seconds_total{job=\"$app\", instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "{{instance}}"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "custom": {
-            "lineWidth": 1.5,
-            "fillOpacity": 25,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 23,
+      "id": 27,
       "type": "timeseries",
       "title": "Not reading, because the memory is almost full",
       "description": "1 means all the time.",
@@ -1412,7 +1765,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 39
+        "y": 48
       },
       "targets": [
         {
@@ -1456,7 +1809,7 @@
       }
     },
     {
-      "id": 24,
+      "id": 28,
       "type": "row",
       "title": "Object storage",
       "collapsed": false,
@@ -1464,12 +1817,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 47
+        "y": 56
       },
       "panels": []
     },
     {
-      "id": 25,
+      "id": 29,
       "type": "timeseries",
       "title": "Requests",
       "description": "",
@@ -1481,7 +1834,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 48
+        "y": 57
       },
       "targets": [
         {
@@ -1524,7 +1877,7 @@
       }
     },
     {
-      "id": 26,
+      "id": 30,
       "type": "timeseries",
       "title": "Duration, p99",
       "description": "",
@@ -1536,7 +1889,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 48
+        "y": 57
       },
       "targets": [
         {
@@ -1579,7 +1932,7 @@
       }
     },
     {
-      "id": 27,
+      "id": 31,
       "type": "timeseries",
       "title": "Traffic",
       "description": "",
@@ -1591,7 +1944,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 48
+        "y": 57
       },
       "targets": [
         {
@@ -1634,7 +1987,7 @@
       }
     },
     {
-      "id": 28,
+      "id": 32,
       "type": "row",
       "title": "Logs and traces",
       "collapsed": false,
@@ -1642,12 +1995,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 56
+        "y": 65
       },
       "panels": []
     },
     {
-      "id": 29,
+      "id": 33,
       "type": "logs",
       "title": "Logs",
       "datasource": {
@@ -1658,7 +2011,7 @@
         "h": 14,
         "w": 12,
         "x": 0,
-        "y": 57
+        "y": 66
       },
       "targets": [
         {
@@ -1683,7 +2036,7 @@
       }
     },
     {
-      "id": 30,
+      "id": 34,
       "type": "table",
       "title": "Traces",
       "description": "Records that brought a trace along, and those of `Config::trace_one_in`.",
@@ -1695,7 +2048,7 @@
         "h": 14,
         "w": 12,
         "x": 12,
-        "y": 57
+        "y": 66
       },
       "targets": [
         {

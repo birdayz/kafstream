@@ -78,6 +78,7 @@
 // So that the derives work inside of this crate too.
 extern crate self as kstreams;
 
+mod activity;
 pub mod aggregate;
 mod app;
 mod assign;

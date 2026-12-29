@@ -120,6 +120,7 @@ fn the_dashboard_knows(exporter: &InMemoryMetricExporter) {
     assert!(used.len() > 20);
     // Those that belong to a metric and not to the application.
     let labels = [
+        "kstreams_activity",
         "kstreams_task",
         "kstreams_storage_operation",
         "kstreams_storage_direction",
@@ -179,7 +180,7 @@ fn an_application_can_be_watched() {
             cluster.append_with(
                 "in",
                 p,
-                0,
+                1,
                 key,
                 Some(&value.to_be_bytes()),
                 headers.as_ref(),
@@ -242,7 +243,11 @@ fn an_application_can_be_watched() {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let lag = read()["kstreams.consumer.lag"];
             assert!((1.0..=30.0).contains(&lag), "{lag}");
+            assert!(read()["kstreams.consumer.lag.time"] > 0.0);
             tokio::time::sleep(Duration::from_secs(40)).await;
+            // Two tasks for 70 seconds. Simulated time stands still while they run.
+            let all = read()["kstreams.task.time"];
+            assert!((135.0..=141.0).contains(&all), "{all}");
         };
         first.run_until(test).await.unwrap();
         // It has none of them anymore, but what was counted stays.
