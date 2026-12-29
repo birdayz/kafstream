@@ -153,7 +153,7 @@ def up():
        # A disk that is almost full is no reason to throw everybody out.
        "--kubelet-arg=eviction-hard=nodefs.available<1%,imagefs.available<1%,memory.available<100Mi",
        "--kubelet-arg=image-gc-high-threshold=100")
-    until("k3s", 120, lambda: k("get", "sa", "default", check=False))
+    until("k3s", 300, lambda: k("get", "sa", "default", check=False))
     for image in (REDPANDA, S3, APP):
         sh("sh", "-c", f"docker image inspect {image} > /dev/null 2>&1 || docker pull -q {image}; "
                        f"docker save {image} | docker exec -i {NAME} ctr -n k8s.io images import -")

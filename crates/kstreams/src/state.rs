@@ -33,7 +33,10 @@ use slatedb::config::{
 use slatedb::db_cache::DbCache;
 use slatedb::manifest::VersionedManifest;
 use slatedb::object_store::ObjectStore;
-use slatedb::{CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, WriteBatch};
+use slatedb::{
+    BlockCachePolicy, CacheTarget, CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode,
+    WriteBatch,
+};
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
 
@@ -249,6 +252,9 @@ impl TaskDb {
             min_age: files.keep,
             dry_run: false,
         };
+        // What was just written is in our own memory too, so only what helps to find something else goes into the cache.
+        let cache = [CacheTarget::Index, CacheTarget::Filters];
+        let cache = BlockCachePolicy::default().with_flush_targets(&cache);
         let bytes = files.bytes.min((options.share as usize).max(256 << 10));
         let settings = Settings {
             // Only checkpoints decide when to write.
@@ -288,6 +294,7 @@ impl TaskDb {
                 .with_compactor_builder(compactor)
                 .with_gc_runtime(background)
                 .with_db_cache(options.block_cache.clone(), options.block_cache_id)
+                .with_block_cache_policy(cache.clone())
                 .build()
         };
         let started = clock.now().timestamp_millis();

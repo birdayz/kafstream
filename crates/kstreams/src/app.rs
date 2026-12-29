@@ -195,6 +195,14 @@ impl Shared {
     pub fn part_of_target(&self, parts: u64) -> u64 {
         self.memory.target() / parts / u64::from(self.assigned.load(Relaxed).max(1))
     }
+
+    /// How large the files of a task are, at most. Larger ones are cheaper, but there are several of them in memory. So they
+    /// only get a part of what a process does not need anyway (E-6).
+    pub fn file_bytes(&self) -> u64 {
+        const NEEDED: u64 = 300 << 20;
+        let spare = self.memory.target().saturating_sub(NEEDED);
+        spare / 16 / u64::from(self.assigned.load(Relaxed).max(1))
+    }
 }
 
 const MAX_REBALANCE: Duration = Duration::from_secs(10);
@@ -504,7 +512,7 @@ async fn watch_machine(
             }
             first = false;
         }
-        if memory.on_hold() && warned.is_none_or(|w| w.elapsed() > Duration::from_secs(60)) {
+        if memory.is_full() && warned.is_none_or(|w| w.elapsed() > Duration::from_secs(60)) {
             warned = Some(Instant::now());
             tracing::warn!(
                 "the memory is almost full, so nothing new is read for now: {} of {} MiB, {} of it state",

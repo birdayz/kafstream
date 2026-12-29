@@ -58,10 +58,16 @@ Checked by `sim.rs::entries_that_are_dropped_while_others_are_loaded_are_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 **E-6** (done) **Buffers have a part of the target too**, which is the limit without the reserve: a tenth for
-blocks of files, which follows the limit, a thirty-second for each round of what is fetched from Kafka, as much
-for one file of each task that is not written yet, and there can be three of them. The size of files is what
-fits the limit when a task starts. Changes that a new owner would have to read again are at most as much, and 16
-MB for each task: after that, they are written to the database.
+blocks of files, which follows the limit, a thirty-second for each round of what is fetched from Kafka, and for
+files that are not written yet a sixteenth of what is left after the 300 MB that a process needs anyway. The
+files of a task have their part of that, at most 16 MB, and there can be three of them. Their size is what fits
+the limit when a task starts. Changes that a new owner would have to read again are at most as much: after that,
+they are written to the database.
+
+*Why not simply larger files:* they are cheaper, because there are fewer of them. But with a twenty-fourth of
+the target, a pod with 512 MB was killed. With a sixty-fourth, requests cost 55% more than necessary with 3 GB.
+
+What a task has just written is not put into the cache for blocks, because it is in memory anyway.
 No test: only seen in measurements.
 
 **E-13** (done) **Tasks start one after the other if there is little memory.** A task that starts reads the

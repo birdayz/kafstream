@@ -35,6 +35,7 @@ use crate::{Result, Timestamp};
 
 /// Changes that may be in redo records only. All of them have to be read after a crash, and are in memory several times then.
 const MAX_UNAPPLIED: u64 = 16 << 20;
+const LEAST_UNAPPLIED: u64 = 256 << 10;
 /// Output that may pile up while a checkpoint is in progress.
 const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
@@ -59,7 +60,7 @@ async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
         block_cache: cx.block_cache.clone(),
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
         world: cx.world.clone(),
-        share: cx.part_of_target(64),
+        share: cx.file_bytes(),
     };
     let path = cx.layout.task_db(&id.sub, id.partition);
     TaskDb::open(&path, cx.store.clone(), options).await
@@ -1353,7 +1354,8 @@ impl Task {
         let every = self.cx.config.apply_every.max(1);
         let apply = last
             || epoch.is_multiple_of(every)
-            || self.unapplied_bytes as u64 > self.cx.part_of_target(64).min(MAX_UNAPPLIED)
+            || self.unapplied_bytes as u64
+                > self.cx.file_bytes().clamp(LEAST_UNAPPLIED, MAX_UNAPPLIED)
             || self.cx.memory.is_tight();
         let all = apply.then(|| {
             self.unapplied_bytes = 0;
