@@ -1,6 +1,6 @@
 //! Runs the tasks of an application that are assigned to this instance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -31,8 +31,9 @@ use crate::machine::{self, Container, Machine};
 use crate::memory::{self, Control, Memory};
 use crate::schemas::{self, Marks};
 use crate::task::{self, LONGEST_DELAY, RESTART_DELAY};
-use crate::time::Poller;
+use crate::time::{Poller, places};
 use crate::topology::{SubTopology, Topology};
+use crate::wal::Wal;
 use crate::world::{Bug, Cpus, World};
 use crate::{Result, SchemaRegistry, Timestamp};
 
@@ -184,7 +185,10 @@ pub(crate) struct Shared {
     pub membership: Arc<Membership>,
     pub times: Poller,
     /// How many tasks are running.
-    pub running: AtomicU32,
+    pub running: Arc<AtomicU32>,
+    pub started: Instant,
+    /// All checkpoints go through it.
+    pub wal: Wal,
     /// How many tasks this instance has, running or not.
     pub assigned: AtomicU32,
     pub memory: Arc<Memory>,
@@ -204,6 +208,46 @@ impl Shared {
         const NEEDED: u64 = 300 << 20;
         let spare = self.memory.target().saturating_sub(NEEDED);
         spare / 16 / u64::from(self.assigned.load(Relaxed).max(1))
+    }
+
+    /// How old an object of the log is at least when it is deleted. An open transaction must not name one that is gone
+    /// before it ends.
+    pub fn keep_wal(&self) -> Duration {
+        let keep = self.world.files.keep_wal;
+        keep.max(self.transaction_timeout() * 4)
+    }
+
+    /// It is open from the first result after a checkpoint until the next one.
+    pub fn transaction_timeout(&self) -> Duration {
+        let timeout = self.config.transaction_timeout;
+        timeout.max(self.config.checkpoint_interval * 3)
+    }
+
+    /// Deletes objects of the log that nobody needs, from time to time.
+    async fn clean_wal(&self) {
+        loop {
+            tokio::time::sleep(self.world.files.delete_every).await;
+            match self.wal.clean(self.keep_wal(), || self.named()).await {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!("deleted {n} objects of the log"),
+                Err(e) => tracing::warn!("cannot clean up the log: {e:#}"),
+            }
+        }
+    }
+
+    /// The objects that the last commits name. Also those of tasks that this version does not have.
+    async fn named(&self) -> Result<BTreeSet<Arc<str>>> {
+        let mut named = BTreeSet::new();
+        if self.world.has(Bug::DeleteNamed) {
+            return Ok(named);
+        }
+        let committed = self.client.all_committed_offsets(&self.app_id).await?;
+        for ((topic, p), c) in committed {
+            let read = || format!("{topic}, partition {p}: unknown metadata {:?}", c.metadata);
+            let places = places(&c.metadata).with_context(read)?;
+            named.extend(places.into_iter().map(|p| p.object));
+        }
+        Ok(named)
     }
 }
 
@@ -393,7 +437,19 @@ impl App {
         let sources = tasks.len();
         (fetch.partition_max_bytes, fetch.max_bytes) = fetch_limits(&fetch, sources, target);
         fetch.read_committed &= !world.has(Bug::ReadUncommitted);
+        let tasks_running = Arc::new(AtomicU32::new(0));
+        let wal = Wal::start(
+            store.clone(),
+            &layout.wal(),
+            world.seed(),
+            // Tasks that are busy with a slice come a bit later.
+            (config.checkpoint_interval / 10).min(Duration::from_millis(100)),
+            tasks_running.clone(),
+            &io.handle,
+        );
         let shared = Arc::new(Shared {
+            started: Instant::now(),
+            wal,
             app_id,
             fetcher: Arc::new(Fetcher::new(client.clone(), fetch)),
             client,
@@ -413,7 +469,7 @@ impl App {
             world,
             membership: Arc::default(),
             times: Poller::new(&info),
-            running: AtomicU32::new(0),
+            running: tasks_running,
             assigned: AtomicU32::new(0),
             memory: memory.clone(),
             cpus,
@@ -445,10 +501,12 @@ impl App {
         let mut group = tokio::spawn(join_group(shared.clone(), assignor, left));
 
         let mut times = std::pin::pin!(shared.times.run(&shared, &info));
+        let mut clean = std::pin::pin!(shared.clean_wal());
         let result = loop {
             tokio::select! {
                 biased;
                 () = task::stopped(&mut stop) => break Ok(()),
+                () = &mut clean => unreachable!("goes on until the application stops"),
                 () = &mut times => unreachable!("polls until the application stops"),
                 r = &mut group => break r?.and_then(|()| bail!("left the group")),
                 Some(tasks) = assignments.recv() => {

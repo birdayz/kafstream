@@ -74,8 +74,8 @@ So old and new ones can exist at the same time and never get into each other's w
 
 **N-3** (shelved) **Prepare.** The plan has the old and the new number, and the tasks that write to the topic.
 Until it is done, no others are added, even if their source gets more partitions. The new topic is created. New
-tasks copy the state of their keys from a checkpoint of the old ones, which go on, but keep all redo records
-from that checkpoint on.
+tasks copy the state of their keys from a checkpoint of the old ones, which go on, but keep all changes in the
+log from that checkpoint on.
 
 When all copies are complete, and no old task is more than some seconds behind, an instance changes the plan to
 `switching`. If one is behind, the command says which.

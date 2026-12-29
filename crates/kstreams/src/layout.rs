@@ -137,6 +137,11 @@ impl Layout {
         format!("{}/state/{sub}/{partition}", self.app_id)
     }
 
+    /// Where the log of all tasks is.
+    pub(crate) fn wal(&self) -> String {
+        format!("{}/wal", self.app_id)
+    }
+
     fn info(&self) -> Path {
         format!("{}/app.json", self.app_id).into()
     }

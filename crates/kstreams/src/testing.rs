@@ -18,11 +18,13 @@ use slatedb::object_store::memory::InMemory;
 use crate::avro::Schemas;
 use crate::key::split_window;
 use crate::output::{Output, When};
+use crate::replay::{Committed, already};
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
 use crate::time::{Clock, Mark, Partition, quiet};
 use crate::topology::{StoreInfo, TaskProcessor};
+use crate::wal::Wal;
 use crate::window::session;
 use crate::world::World;
 use crate::{
@@ -57,8 +59,10 @@ impl TestTask {
             block_cache_id: 0,
             world: World::real(),
             share: 1 << 30,
+            wal: Wal::alone(self.objects.clone()),
         };
-        let db = TaskDb::open("task", self.objects.clone(), options).await?;
+        let nothing = already(Committed::default());
+        let (db, _) = TaskDb::open("task", self.objects.clone(), options, nothing).await?;
         Ok(SinkTask {
             application: self.application.clone(),
             sink: self.sink.clone(),

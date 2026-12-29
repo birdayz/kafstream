@@ -375,10 +375,9 @@ impl<K: Key, V: Value, S: AtLeastOnceSink<Item = SinkRecord<K, V>>> Connection f
             while !left.is_empty() {
                 self.write_some(&mut left).await?;
             }
-            // Durable at some time, and in any case before the output is deleted.
+            // Durable with the next checkpoint, and in any case before the output is deleted.
             let position = Bytes::copy_from_slice(&to.to_be_bytes());
-            let position = (Bytes::from_static(POSITION), Some(position));
-            self.task.storage.write([position]).await?;
+            self.task.storage.remember(POSITION, position).await?;
             self.done.clear();
             Ok(Written::Applied)
         })
@@ -448,7 +447,7 @@ impl<K: Key, V: Value, S: AtLeastOnceSink<Item = SinkRecord<K, V>>> LooseWriter<
                 first.error
             );
             // Another owner may have it by now.
-            self.task.storage.flush().await?;
+            ensure!(!self.task.storage.is_closed(), "{id} has another owner");
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(PAUSE.1);
             let keep = |i: usize| again.contains(&i);

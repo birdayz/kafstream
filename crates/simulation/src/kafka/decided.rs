@@ -19,8 +19,8 @@ impl State {
         let pending = group.into_iter().flat_map(|g| g.pending_offsets(producer));
         let mut at = None;
         for ((_, partition), (_, metadata)) in pending {
-            // `t1:<epoch>:<task time>:<partition time> <sub-topology>`
-            let numbers = metadata.strip_prefix("t1:").and_then(|m| m.split_once(':'));
+            // `t2:<epoch>:<task time>:… <sub-topology>`
+            let numbers = metadata.strip_prefix("t2:").and_then(|m| m.split_once(':'));
             let (epoch, _) = numbers.context("checkpoint metadata")?;
             let here: (u64, i32) = (epoch.parse()?, *partition);
             ensure!(

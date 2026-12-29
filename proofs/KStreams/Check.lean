@@ -11,6 +11,7 @@ import KStreams.Dedupe
 import KStreams.Groups
 import KStreams.Early
 import KStreams.Memory
+import KStreams.Wal
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted
@@ -285,5 +286,19 @@ namespace KStreams
 #guard_msgs in #print axioms Memory.everything_is_processed
 /-- info: 'KStreams.Memory.waiting_for_memory_is_forever' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Memory.waiting_for_memory_is_forever
+/-- info: 'KStreams.Wal.takeover' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Wal.takeover
+/-- info: 'KStreams.Wal.tables_are_committed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Wal.tables_are_committed
+/-- info: 'KStreams.Wal.works_with_the_right_state' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Wal.works_with_the_right_state
+/-- info: 'KStreams.Wal.commits_stay' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Wal.commits_stay
+/-- info: 'KStreams.Wal.way_forward' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Wal.way_forward
+/-- info: 'KStreams.Wal.forgetting_early_loses_state' does not depend on any axioms -/
+#guard_msgs in #print axioms Wal.forgetting_early_loses_state
+/-- info: 'KStreams.Wal.deleting_what_is_named_loses_state' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Wal.deleting_what_is_named_loses_state
 
 end KStreams

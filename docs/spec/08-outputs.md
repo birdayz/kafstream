@@ -239,18 +239,19 @@ trait SinkWriter {
 }
 ```
 
-The engine does the rest. Items are part of the checkpoint, and are written after its Kafka commit. Their redo
-keys stay in the task database when the rest of the checkpoint is applied. Recovery drops the items of
-uncommitted checkpoints. The engine asks for the position when it starts and after a missed comparison, error or
-timeout. It deletes only the items covered by the reported position or a successful write. Processing does not
-wait for sink requests. A batch can cover several whole committed checkpoints, and a checkpoint without items
-needs no write. The number `to` is the epoch of the last checkpoint with items in that batch. The position
-starts at zero even if there were already checkpoints before this sink was added. If the destination is ahead of
-the task when it starts, it stops with an error, because new items would count as written: the state was reset,
-but not the destination. (If the destination is away at the same time, this can go unnoticed.) Stopping a task
-does not wait for the sink to catch up. The next owner delivers what is still waiting. The progress at the
-destination must belong to this same application, task and named sink. A Postgres binding checks that its
-application, destination name and write mode match the topology at start-up.
+The engine does the rest. Items are part of the checkpoint, and are written after its Kafka commit. They are in
+the log together with its changes, and in the task database if they are still waiting when those are applied.
+Recovery only finds the items of committed checkpoints. The engine asks for the position when it starts and
+after a missed comparison, error or timeout. It deletes only the items covered by the reported position or a
+successful write. Processing does not wait for sink requests. A batch can cover several whole committed
+checkpoints, and a checkpoint without items needs no write. The number `to` is the epoch of the last checkpoint
+with items in that batch. The position starts at zero even if there were already checkpoints before this sink
+was added. If the destination is ahead of the task when it starts, it stops with an error, because new items
+would count as written: the state was reset, but not the destination. (If the destination is away at the same
+time, this can go unnoticed.) Stopping a task does not wait for the sink to catch up. The next owner delivers
+what is still waiting. The progress at the destination must belong to this same application, task and named
+sink. A Postgres binding checks that its application, destination name and write mode match the topology at
+start-up.
 Checked by `state.rs::outbox_survives_apply_and_discards_uncommitted_checkpoints`,
 `sink.rs::a_sink_that_is_ahead_is_an_error`, `sim.rs::output_is_correct_after_any_faults`, and
 `sim.rs::writing_before_kafka_commits_is_found`.
@@ -348,13 +349,14 @@ so that a slow service holds up nobody. `.direct()` leaves it out.
 
 The ID is made of the application, the sink, the task, the checkpoint and the number of the item in it, and the
 version of the last two. How far it got is saved in the state of the task (O-29), after everything before that
-has arrived. What has failed is tried again after 100 ms, and then after twice as long each time, up to 10 s,
-for as long as it takes.
+has arrived, and with the next checkpoint at the latest. What has failed is tried again after 100 ms, and then
+after twice as long each time, up to 10 s, for as long as it takes.
 
 Proven by `LooseSink.lean::at_least_once`, `LooseSink.lean::same_id_same_item`,
 `LooseSink.lean::last_value_wins`.
-Checked by `sink.rs::a_loose_sink_gets_each_key_once_in_a_batch`,
-`sinks.rs::a_loose_sink_has_a_topic_in_front_of_it`, `sim.rs::output_is_correct_after_any_faults`.
+Checked by `state.rs::what_a_sink_remembers_comes_with_the_next_checkpoint`,
+`sink.rs::a_loose_sink_gets_each_key_once_in_a_batch`, `sinks.rs::a_loose_sink_has_a_topic_in_front_of_it`,
+`sim.rs::output_is_correct_after_any_faults`.
 
 **O-25** (done) `to(..)` takes topics. `to_sink(name, sink)` takes exactly-once sinks with the key and value
 types of the stream or table. For the others there is `to_at_least_once(name, sink)` (O-24). So nobody leaves

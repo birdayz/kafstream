@@ -2,21 +2,21 @@
 //!
 //! A checkpoint has two steps:
 //!
-//! 1. `TaskDb::stage_with_output` writes all changes to the database as one redo record.
-//! 2. The Kafka transaction commits output and input offsets, and the number of the checkpoint.
+//! 1. `TaskDb::stage` hands all changes to the log of the instance, which says where they are (`wal.rs`).
+//! 2. The Kafka transaction commits output, input offsets, the number of the checkpoint, and that place.
 //!
-//! Every few checkpoints, `TaskDb::apply` writes the changes to the actual keys and removes the redo
-//! records. A key that changed in each checkpoint is written only once then.
+//! Every few checkpoints, `TaskDb::apply` gives the changes to SlateDB. A key that changed in each checkpoint is
+//! written only once then. From time to time, `TaskDb::flush` waits until they are in a file, and after that no commit names
+//! their places any more.
 //!
-//! After a crash, `TaskDb::recover` looks at what Kafka has committed. It applies the redo records of
-//! committed checkpoints and drops the others. So the actual keys only ever contain committed state.
-//! A [`Reader`] sees them together with the redo records that are known to be committed.
+//! After a crash, SlateDB gets the changes that it does not have in a file from the places that Kafka has committed
+//! (`replay.rs`). So the database only ever contains committed state, also for a [`Reader`].
 
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -25,10 +25,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
-use slatedb::admin::Admin;
 use slatedb::config::{
-    CompactorOptions, DbReaderOptions, GarbageCollectorDirectoryOptions, GarbageCollectorOptions,
-    ScanOptions, Settings,
+    CompactorOptions, DbReaderOptions, FlushOptions, FlushType, GarbageCollectorDirectoryOptions,
+    GarbageCollectorOptions, ScanOptions, Settings,
 };
 use slatedb::db_cache::DbCache;
 use slatedb::manifest::VersionedManifest;
@@ -41,9 +40,11 @@ use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
 
 use crate::registry::{OpenStores, Registry};
+use crate::replay::{Claim, Recovered, Replay};
 use crate::sink::Pending;
 use crate::store::{KeyRange, StateStore};
 use crate::topology::StoreInfo;
+use crate::wal::{Entry, Place, Wal};
 use crate::world::World;
 use crate::{Result, Value};
 
@@ -51,15 +52,13 @@ use crate::{Result, Value};
 const META: u8 = 0;
 pub(crate) const FIRST_STORE: u8 = 1;
 
-const APPLIED: &[u8] = &[META, b'a'];
-const COMMITTED: &[u8] = &[META, b'c'];
-const REDO: &[u8] = &[META, b'r'];
+/// The last checkpoint whose changes are in here.
+pub(crate) const APPLIED: &[u8] = &[META, b'a'];
 const OUTBOX: &[u8] = &[META, b'q'];
 const STORES: &[u8] = &[META, b's'];
 const SINKS: &[u8] = &[META, b'k'];
-/// Changes with each write, so the database knows when the last one was.
-const WRITTEN: &[u8] = &[META, b'w'];
-const REDO_CHUNK: usize = 1 << 20;
+/// A batch for a sink is in so many bytes per key.
+const OUTPUT_CHUNK: usize = 1 << 20;
 
 fn outbox_key(epoch: u64, name: &str, chunk: usize) -> Bytes {
     let mut key = BytesMut::from(OUTBOX);
@@ -82,11 +81,18 @@ fn outbox_parts(mut key: &[u8]) -> Result<(u64, &str, u32)> {
     Ok((epoch, str::from_utf8(name)?, chunk))
 }
 
-fn redo_key(epoch: u64, chunk: u32) -> Bytes {
-    let mut key = BytesMut::from(REDO);
-    key.put_u64(epoch);
-    key.put_u32(chunk);
-    key.freeze()
+/// Batches for sinks as they are in the database, by the names of the sinks.
+pub(crate) fn output_entries(
+    epoch: u64,
+    output: &[(Arc<str>, Bytes)],
+) -> impl Iterator<Item = (Bytes, Bytes)> {
+    output.iter().flat_map(move |(name, data)| {
+        let starts = (0..data.len()).step_by(OUTPUT_CHUNK).enumerate();
+        starts.map(move |(i, at)| {
+            let end = data.len().min(at + OUTPUT_CHUNK);
+            (outbox_key(epoch, name, i), data.slice(at..end))
+        })
+    })
 }
 
 /// Database key of an entry in a store.
@@ -157,20 +163,20 @@ impl FrozenChanges {
         self.entries.len()
     }
 
-    fn decode(buf: Bytes) -> Result<Self> {
+    pub fn decode(buf: Bytes) -> Result<Self> {
         let mut entries = Vec::new();
         let mut at = 0;
         while at < buf.len() {
             let mut header = buf
                 .get(at..at + ENTRY_HEADER)
-                .context("redo record is cut off")?;
+                .context("the changes are cut off")?;
             let key = at + ENTRY_HEADER..at + ENTRY_HEADER + header.get_u32() as usize;
             let len = header.get_u32() as usize;
             at = key.end + len.saturating_sub(1);
             entries.push((key.clone(), (len > 0).then_some(key.end..at)));
         }
         if at != buf.len() {
-            bail!("redo record is cut off");
+            bail!("the changes are cut off");
         }
         Ok(FrozenChanges { buf, entries })
     }
@@ -203,15 +209,29 @@ pub(crate) struct DbOptions {
     pub world: World,
     /// Memory for what is not in a file yet.
     pub share: u64,
+    pub wal: Wal,
 }
+
+/// By checkpoint and name of the sink.
+type Batches = BTreeMap<(u64, Arc<str>), Bytes>;
 
 /// SlateDB refuses whatever seems to be older than what it has. So the clock of a database must not be behind that of
 /// whoever has written to it before, no matter which of them is right (S-24).
 #[derive(Debug)]
-struct DbClock {
+pub(crate) struct DbClock {
     of: Arc<dyn SystemClock>,
     /// Milliseconds.
     ahead: AtomicI64,
+}
+
+impl DbClock {
+    /// Goes on from the last time in the tables, if it is behind that. Returns by how much.
+    pub fn catch_up(&self, manifest: &VersionedManifest) -> Duration {
+        let last = last_time(manifest).unwrap_or_default();
+        let behind = last.saturating_sub(self.now().timestamp_millis()).max(0);
+        self.ahead.fetch_add(behind, Relaxed);
+        Duration::from_millis(behind as u64)
+    }
 }
 
 impl SystemClock for DbClock {
@@ -238,13 +258,25 @@ fn last_time(manifest: &VersionedManifest) -> Option<i64> {
 #[derive(Clone)]
 pub(crate) struct TaskDb {
     db: Db,
-    /// Keys of the redo records that are not applied yet.
-    redo: Arc<Mutex<Vec<Bytes>>>,
+    path: Arc<str>,
+    wal: Wal,
+    /// Batches for sinks that are only in the log, and not in the database yet.
+    waiting: Arc<Mutex<Batches>>,
+    /// What sinks have remembered since the last checkpoint.
+    notes: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
+    /// The last checkpoint that was applied.
+    rolled: Arc<AtomicU64>,
 }
 
 impl TaskDb {
-    /// Opens the database and fences whoever had it open before.
-    pub async fn open(path: &str, store: Arc<dyn ObjectStore>, options: DbOptions) -> Result<Self> {
+    /// Opens the database and fences whoever had it open before. Then it calls `claim`, and brings the database to the
+    /// checkpoint that Kafka has committed.
+    pub async fn open(
+        path: &str,
+        store: Arc<dyn ObjectStore>,
+        options: DbOptions,
+        claim: Claim,
+    ) -> Result<(Self, Recovered)> {
         let world = &options.world;
         let files = &world.files;
         let delete = GarbageCollectorDirectoryOptions {
@@ -252,6 +284,15 @@ impl TaskDb {
             min_age: files.keep,
             dry_run: false,
         };
+        // The log of SlateDB itself. We never write one, but a version before this one did (C-16).
+        let log = slatedb::object_store::path::Path::from(format!("{path}/wal"));
+        if let Some(file) = store.list(Some(&log)).next().await.transpose()? {
+            bail!(
+                "the state in {path} is from a version that is older than the common log of all tasks ({}). This one \
+                 cannot read it: use another application ID or another place for the state",
+                file.location
+            );
+        }
         // What was just written is in our own memory too, so only what helps to find something else goes into the cache.
         let cache = [CacheTarget::Index, CacheTarget::Filters];
         let cache = BlockCachePolicy::default().with_flush_targets(&cache);
@@ -263,10 +304,14 @@ impl TaskDb {
             l0_sst_size_bytes: bytes,
             // Whoever writes faster has to wait. Each of them needs several times its size in memory.
             max_unflushed_bytes: bytes * 3,
+            // If somebody died while merging files, nobody merges them for 30 seconds. To open the database writes one, and
+            // must not wait for that.
+            l0_max_ssts: 64,
+            l0_max_ssts_per_key: 64,
             compactor_options: None,
             garbage_collector_options: Some(GarbageCollectorOptions {
                 manifest_options: Some(delete),
-                wal_options: Some(delete),
+                wal_options: None,
                 compacted_options: Some(delete),
                 compactions_options: Some(delete),
                 ..Default::default()
@@ -277,130 +322,78 @@ impl TaskDb {
             of: world.clock.clone(),
             ahead: AtomicI64::new(0),
         });
-        let open = || {
-            let (store, background) = (store.clone(), options.background.clone());
-            let compactor = CompactorBuilder::new(path, store.clone())
-                .with_options(CompactorOptions {
-                    poll_interval: files.compact_every,
-                    ..Default::default()
-                })
-                .with_system_clock(clock.clone())
-                .with_seed(world.seed())
-                .with_runtime(background.clone());
-            Db::builder(path, store)
-                .with_system_clock(clock.clone())
-                .with_seed(world.seed())
-                .with_settings(settings.clone())
-                .with_compactor_builder(compactor)
-                .with_gc_runtime(background)
-                .with_db_cache(options.block_cache.clone(), options.block_cache_id)
-                .with_block_cache_policy(cache.clone())
-                .build()
+        let background = options.background.clone();
+        let compactor = CompactorBuilder::new(path, store.clone())
+            .with_options(CompactorOptions {
+                poll_interval: files.compact_every,
+                ..Default::default()
+            })
+            .with_system_clock(clock.clone())
+            .with_seed(world.seed())
+            .with_runtime(background.clone());
+        let recovered = Arc::new(Mutex::new(None));
+        let path: Arc<str> = path.into();
+        let replay = Replay {
+            path: path.clone(),
+            wal: options.wal.clone(),
+            clock: clock.clone(),
+            claim,
+            recovered: recovered.clone(),
         };
-        let started = clock.now().timestamp_millis();
-        let mut db = open().await;
-        let last = match &db {
-            Ok(db) => {
-                let written = db.get_key_value(WRITTEN).await?;
-                last_time(&db.manifest()).max(written.map(|kv| kv.create_ts))
-            }
-            // Maybe because of the clock.
-            Err(_) => {
-                let admin = Admin::builder(path, store.clone()).build();
-                let manifest = admin.read_manifest(None).await?;
-                manifest.as_ref().and_then(last_time)
-            }
+        let db = Db::builder(&*path, store)
+            .with_system_clock(clock.clone())
+            .with_seed(world.seed())
+            .with_settings(settings)
+            .with_compactor_builder(compactor)
+            .with_gc_runtime(background)
+            .with_db_cache(options.block_cache.clone(), options.block_cache_id)
+            .with_block_cache_policy(cache)
+            .with_wal_writer(Box::new(replay))
+            .build()
+            .await?;
+        let recovered: Recovered = recovered
+            .lock()
+            .take()
+            .context("nobody has asked for the log")?;
+        let db = TaskDb {
+            db,
+            path,
+            wal: options.wal,
+            waiting: Arc::default(),
+            notes: Arc::default(),
+            rolled: Arc::default(),
         };
-        // Without entries, it is the lowest of all numbers.
-        if let Some(last) = last.filter(|t| *t > started) {
-            let behind = last - started;
-            if behind > 1000 {
-                let behind = Duration::from_millis(behind as u64);
-                tracing::warn!("{path}: the clock is {behind:?} behind that of the last owner");
+        db.rolled.store(recovered.epoch, Relaxed);
+        let own = async {
+            if recovered.applied == 0 {
+                // Then there is something to flush: only a new file shows that the database is still our own (C-13).
+                db.apply(recovered.epoch, &FrozenChanges::default()).await?;
             }
-            clock.ahead.store(behind, Relaxed);
-            // It may have written files with the old time already, which nobody accepts.
-            if let Ok(db) = db {
-                let _ = db.close().await;
-            }
-            db = open().await;
+            // If there was a lot in the log, SlateDB would never take another write before this.
+            db.flush().await
+        };
+        if let Err(e) = own.await {
+            // To end its background work.
+            let _ = db.close().await;
+            return Err(e);
         }
-        Ok(TaskDb {
-            db: db?,
-            redo: Arc::default(),
-        })
+        Ok((db, recovered))
     }
 
     /// Not durable before the next [`flush`](Self::flush).
-    async fn write(&self, mut batch: WriteBatch) -> Result<()> {
-        batch.put(WRITTEN, []);
-        let mut write = std::pin::pin!(self.db.write(batch));
-        // If there is too much that is not in a file yet, SlateDB lets each write wait for the oldest part of it. That does
-        // not become a file before it is flushed, and nobody else would do that (S-25).
-        let mut wait = Duration::from_millis(10);
-        loop {
-            match tokio::time::timeout(wait, &mut write).await {
-                Ok(done) => return done.map(drop).map_err(Into::into),
-                Err(_) => self.flush().await?,
-            }
-            wait = (wait * 2).min(Duration::from_secs(1));
-        }
+    async fn write(&self, batch: WriteBatch) -> Result<()> {
+        self.db.write(batch).await?;
+        Ok(())
     }
 
-    /// Brings the database to the checkpoint that Kafka has committed, 0 for none. Fails if somebody else has
-    /// opened it since: then `committed` is not about what is in here (C-13).
-    pub async fn recover(&self, committed: u64) -> Result<Recovered> {
-        let applied = number(self.db.get(APPLIED).await?)?;
-        let mut result = Recovered {
-            applied: 0,
-            dropped: 0,
-        };
-        let mut records = read_redo(self.db.scan_prefix(REDO, ..).await?).await?;
-        let uncommitted = records.split_off(&(committed + 1));
-        let mut batch = WriteBatch::new();
-        for (epoch, record) in &records {
-            if *epoch != applied + result.applied + 1 {
-                break;
-            }
-            FrozenChanges::decode(record.data.clone())?.write(&mut batch);
-            result.applied += 1;
-        }
-        if applied + result.applied != committed || result.applied < records.len() as u64 {
-            bail!(
-                "the state is at checkpoint {} but Kafka has committed {committed}: one of them was \
-                 changed or deleted from outside",
-                applied + result.applied
-            );
-        }
-        result.dropped = uncommitted.len() as u64;
-        batch.put(APPLIED, committed.to_be_bytes());
-        batch.put(COMMITTED, committed.to_be_bytes());
-        for key in (records.values().chain(uncommitted.values())).flat_map(|r| &r.keys) {
-            batch.delete(key);
-        }
-        // Also if there is nothing to change: only this write shows that the database is still our own.
-        self.write(batch).await?;
-        self.flush().await?;
-        Ok(result)
-    }
-
-    /// Keeps the outbox records of committed checkpoints, independent of applying ordinary state. After
-    /// `recover`, which makes sure that they are what was committed (O-39).
-    pub(crate) async fn recover_output(
-        &self,
-        committed: u64,
-    ) -> Result<BTreeMap<String, Vec<Pending>>> {
+    /// The batches of committed checkpoints that no sink has written yet.
+    pub(crate) async fn recover_output(&self) -> Result<BTreeMap<String, Vec<Pending>>> {
         let mut scan = self.db.scan_prefix(OUTBOX, ..).await?;
-        let mut drop = WriteBatch::new();
         let mut by_sink = BTreeMap::<String, Vec<Pending>>::new();
         let mut chunks = BytesMut::new();
         let mut current: Option<(u64, String, u32)> = None;
         while let Some(kv) = scan.next().await? {
             let (epoch, name, part) = outbox_parts(&kv.key)?;
-            if epoch > committed {
-                drop.delete(kv.key);
-                continue;
-            }
             if let Some((e, n, _)) = &current
                 && (*e != epoch || n != name)
             {
@@ -424,79 +417,68 @@ impl TaskDb {
                 data: chunks.freeze(),
             });
         }
-        if !drop.is_empty() {
-            self.write(drop).await?;
-        }
         Ok(by_sink)
     }
 
     pub(crate) async fn forget_output(&self, name: &str, batch: &Pending) -> Result<()> {
+        let key = (batch.epoch, name.into());
+        if self.waiting.lock().remove(&key).is_some() {
+            return Ok(());
+        }
         let mut deletes = WriteBatch::new();
-        for i in 0..batch.data.len().div_ceil(REDO_CHUNK) {
+        for i in 0..batch.data.len().div_ceil(OUTPUT_CHUNK) {
             deletes.delete(outbox_key(batch.epoch, name, i));
         }
         // If this is not durable yet and the task crashes, the position suppresses a replay.
-        self.write(deletes).await
+        match deletes.is_empty() {
+            true => Ok(()),
+            false => self.write(deletes).await,
+        }
     }
 
-    /// Makes the changes of a checkpoint durable. All checkpoints before it have to be committed.
-    #[cfg(test)]
-    pub async fn stage(&self, epoch: u64, changes: &FrozenChanges) -> Result<()> {
-        self.stage_with_output(epoch, changes, &[]).await
-    }
-
-    pub(crate) async fn stage_with_output(
+    /// Makes the changes of a checkpoint durable. They count as soon as a commit names the place.
+    pub(crate) async fn stage(
         &self,
         epoch: u64,
         changes: &FrozenChanges,
         output: &[(Arc<str>, Bytes)],
-    ) -> Result<()> {
-        let mut batch = WriteBatch::new();
-        for (name, data) in output {
-            for i in 0..data.len().div_ceil(REDO_CHUNK) {
-                let at = i * REDO_CHUNK;
-                batch.put_bytes(
-                    outbox_key(epoch, name, i),
-                    data.slice(at..data.len().min(at + REDO_CHUNK)),
-                );
-            }
+    ) -> Result<Place> {
+        let mut notes = BytesMut::new();
+        for (key, value) in std::mem::take(&mut *self.notes.lock()) {
+            notes.put_u32(key.len() as u32);
+            notes.put_u32(value.len() as u32 + 1);
+            notes.put_slice(&key);
+            notes.put_slice(&value);
         }
-        let mut keys = Vec::new();
-        // Without changes there is still an empty record: recovery has to find each checkpoint.
-        for i in 0..changes.buf.len().div_ceil(REDO_CHUNK).max(1) {
-            let at = i * REDO_CHUNK;
-            let end = changes.buf.len().min(at + REDO_CHUNK);
-            let key = redo_key(epoch, i as u32);
-            batch.put_bytes(key.clone(), changes.buf.slice(at..end));
-            keys.push(key);
-        }
-        batch.put(COMMITTED, (epoch - 1).to_be_bytes());
-        self.write(batch).await?;
-        self.flush().await?;
-        self.redo.lock().extend(keys);
-        Ok(())
+        let entry = Entry {
+            task: self.path.to_string(),
+            notes: notes.freeze(),
+            epoch,
+            output: output.to_vec(),
+            changes: changes.buf.clone(),
+        };
+        let place = self.wal.save(entry).await?;
+        let output = output.iter().filter(|(_, data)| !data.is_empty());
+        let output = output.map(|(name, data)| ((epoch, name.clone()), data.clone()));
+        self.waiting.lock().extend(output);
+        Ok(place)
     }
 
-    /// Writes the changes of all checkpoints up to `epoch` to the actual keys. The checkpoints have to
-    /// be committed. This becomes durable with the next [`stage`](Self::stage); until then the redo
-    /// records cover it.
+    /// Gives the changes of all checkpoints up to `epoch` to SlateDB. They have to be committed. The log has them until they
+    /// are in a file.
     pub async fn apply(&self, epoch: u64, changes: &FrozenChanges) -> Result<()> {
         let mut batch = WriteBatch::new();
         changes.write(&mut batch);
-        batch.put(APPLIED, epoch.to_be_bytes());
-        batch.put(COMMITTED, epoch.to_be_bytes());
-        for key in std::mem::take(&mut *self.redo.lock()) {
-            batch.delete(key);
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        for ((epoch, name), data) in waiting {
+            for (key, value) in output_entries(epoch, &[(name, data)]) {
+                batch.put_bytes(key, value);
+            }
         }
-        self.write(batch).await
-    }
-
-    /// Lets readers know that the last checkpoint is committed. Otherwise the next one does that.
-    pub async fn publish(&self, epoch: u64) -> Result<()> {
-        let mut batch = WriteBatch::new();
-        batch.put(COMMITTED, epoch.to_be_bytes());
+        batch.put(APPLIED, epoch.to_be_bytes());
         self.write(batch).await?;
-        self.flush().await
+        self.rolled.store(epoch, Relaxed);
+        Ok(())
     }
 
     /// Finds the IDs of these stores, and gives new ones to those that are not in the database yet. Fails if
@@ -505,10 +487,11 @@ impl TaskDb {
         let before = registry(self.get(STORES).await?)?;
         let (now, opened) = before.open(epoch, stores)?;
         if now != before {
-            // Becomes durable before anything that is written under a new ID.
             let mut batch = WriteBatch::new();
             batch.put(STORES, serde_json::to_vec(&now)?);
             self.write(batch).await?;
+            // Before anything is written under a new ID.
+            self.flush().await?;
         }
         Ok(opened)
     }
@@ -587,8 +570,14 @@ impl TaskDb {
             .await?)
     }
 
-    pub async fn flush(&self) -> Result<()> {
-        Ok(self.db.flush().await?)
+    /// Waits until everything that was written is in a file. Returns the last checkpoint whose changes are. Only then a
+    /// commit may forget its place (C-17). What SlateDB says about its files is ahead of what is saved.
+    pub async fn flush(&self) -> Result<u64> {
+        let rolled = self.rolled.load(Relaxed);
+        let flush_type = FlushType::MemTable;
+        let options = FlushOptions { flush_type };
+        self.db.flush_with_options(options).await?;
+        Ok(rolled)
     }
 
     /// Another owner has taken over, or it was closed.
@@ -653,9 +642,23 @@ impl SinkStorage {
         Ok(())
     }
 
-    /// Waits until everything that was written is durable. Fails if the task has another owner.
+    /// Like `write`, and the next checkpoint saves it too. After a crash there can be an older value, but only one from before
+    /// the last checkpoint.
+    pub(crate) async fn remember(&self, key: &'static [u8], value: Bytes) -> Result<()> {
+        let of = (self.key(key), value.clone());
+        self.write([(Bytes::from_static(key), Some(value))]).await?;
+        self.db.notes.lock().extend([of]);
+        Ok(())
+    }
+
+    /// Waits until everything that was written is durable, which writes a file. Fails if the task has another owner.
     pub async fn flush(&self) -> Result<()> {
-        self.db.flush().await
+        self.db.flush().await.map(drop)
+    }
+
+    /// The task has another owner by now, as far as we know.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.db.is_closed()
     }
 }
 
@@ -670,14 +673,6 @@ impl SinkEntries {
         let next = self.entries.next().await?;
         Ok(next.map(|kv| (kv.key.slice(self.prefix..), kv.value)))
     }
-}
-
-/// Checkpoints that were found at the start.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Recovered {
-    pub applied: u64,
-    /// Checkpoints that Kafka had not committed.
-    pub dropped: u64,
 }
 
 fn registry(value: Option<Bytes>) -> Result<Registry> {
@@ -695,33 +690,10 @@ fn number(value: Option<Bytes>) -> Result<u64> {
     }
 }
 
-#[derive(Default)]
-struct RedoRecord {
-    keys: Vec<Bytes>,
-    data: Bytes,
-}
-
-/// Redo records by checkpoint.
-async fn read_redo(mut it: DbIterator) -> Result<BTreeMap<u64, RedoRecord>> {
-    let mut records: BTreeMap<u64, RedoRecord> = BTreeMap::new();
-    while let Some(kv) = it.next().await? {
-        let epoch = kv.key.slice(REDO.len()..).get_u64();
-        let record = records.entry(epoch).or_default();
-        record.data = match record.data.is_empty() {
-            true => kv.value,
-            false => [&record.data[..], &kv.value].concat().into(),
-        };
-        record.keys.push(kv.key);
-    }
-    Ok(records)
-}
-
-/// Committed state of a task, as of when it was opened. Reading writes nothing to object storage and
-/// does not disturb the owner.
+/// Committed state of a task, as of when its changes were last written to a file. Reading writes nothing to object storage
+/// and does not disturb the owner.
 pub struct Reader {
     db: DbReader,
-    /// Changes that are not in the actual keys yet.
-    recent: BTreeMap<Bytes, Option<Bytes>>,
     epoch: u64,
     stores: Registry,
 }
@@ -739,21 +711,9 @@ impl Reader {
             .with_options(options)
             .build()
             .await?;
-        let epoch = number(db.get(COMMITTED).await?)?;
-        let mut recent = BTreeMap::new();
-        for (_, record) in read_redo(db.scan_prefix(REDO, ..).await?)
-            .await?
-            .range(..=epoch)
-        {
-            recent.extend(FrozenChanges::decode(record.data.clone())?.iter());
-        }
+        let epoch = number(db.get(APPLIED).await?)?;
         let stores = registry(db.get(STORES).await?)?;
-        Ok(Reader {
-            db,
-            recent,
-            epoch,
-            stores,
-        })
+        Ok(Reader { db, epoch, stores })
     }
 
     /// The checkpoint that this state belongs to.
@@ -767,68 +727,22 @@ impl Reader {
     }
 
     pub async fn get(&self, store: u8, key: &[u8]) -> Result<Option<Bytes>> {
-        let key = store_key(store, key);
-        match self.recent.get(&key) {
-            Some(value) => Ok(value.clone()),
-            None => Ok(self.db.get(key).await?),
-        }
+        Ok(self.db.get(store_key(store, key)).await?)
     }
 
     /// All entries of a store whose key starts with `prefix`, in the order of the keys.
-    pub async fn scan(&self, store: u8, prefix: &[u8]) -> Result<Scan<'_>> {
+    pub async fn scan(&self, store: u8, prefix: &[u8]) -> Result<Scan> {
         let prefix = store_key(store, prefix);
-        let recent = self.recent.range(prefix.clone()..);
-        let mut db = self.db.scan_prefix(prefix.clone(), ..).await?;
-        let next = db.next().await?.map(|kv| (kv.key, kv.value));
-        Ok(Scan {
-            db,
-            next,
-            recent: recent.peekable(),
-            prefix,
-        })
+        Ok(Scan(self.db.scan_prefix(prefix, ..).await?))
     }
 }
 
-pub struct Scan<'a> {
-    db: DbIterator,
-    next: Option<(Bytes, Bytes)>,
-    recent: std::iter::Peekable<std::collections::btree_map::Range<'a, Bytes, Option<Bytes>>>,
-    prefix: Bytes,
-}
+pub struct Scan(DbIterator);
 
-impl Scan<'_> {
+impl Scan {
     pub async fn next(&mut self) -> Result<Option<(Bytes, Bytes)>> {
-        loop {
-            let recent = self
-                .recent
-                .peek()
-                .filter(|(k, _)| k.starts_with(&self.prefix));
-            let (key, value) = match (&self.next, recent) {
-                (None, None) => return Ok(None),
-                (Some((k, _)), Some((r, _))) if k < r => self.advance().await?,
-                (Some(_), None) => self.advance().await?,
-                (next, Some((r, value))) => {
-                    let (same, entry) = (
-                        next.as_ref().is_some_and(|(k, _)| k == *r),
-                        ((*r).clone(), (*value).clone()),
-                    );
-                    self.recent.next();
-                    if same {
-                        self.advance().await?;
-                    }
-                    entry
-                }
-            };
-            if let Some(value) = value {
-                return Ok(Some((key.slice(1..), value)));
-            }
-        }
-    }
-
-    async fn advance(&mut self) -> Result<(Bytes, Option<Bytes>)> {
-        let next = self.db.next().await?.map(|kv| (kv.key, kv.value));
-        let (key, value) = std::mem::replace(&mut self.next, next).context("at the end")?;
-        Ok((key, Some(value)))
+        let next = self.0.next().await?;
+        Ok(next.map(|kv| (kv.key.slice(1..), kv.value)))
     }
 }
 
@@ -839,20 +753,58 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
+    use crate::replay::{Committed, already};
+
+    /// Where the last try of each checkpoint is. A commit names those up to its own.
+    type Places = Mutex<BTreeMap<u64, Place>>;
 
     async fn open(store: &Arc<dyn ObjectStore>) -> TaskDb {
-        open_in(store, World::real()).await
+        open_at(store, &Places::default(), 0).await.unwrap().0
     }
 
-    async fn open_in(store: &Arc<dyn ObjectStore>, world: World) -> TaskDb {
+    async fn open_at(
+        store: &Arc<dyn ObjectStore>,
+        at: &Places,
+        committed: u64,
+    ) -> Result<(TaskDb, Recovered)> {
+        open_in(store, World::real(), already(up_to(at, committed))).await
+    }
+
+    fn up_to(at: &Places, epoch: u64) -> Committed {
+        let places = at.lock().range(..=epoch).map(|(_, p)| p.clone()).collect();
+        Committed { epoch, places }
+    }
+
+    async fn open_in(
+        store: &Arc<dyn ObjectStore>,
+        world: World,
+        claim: Claim,
+    ) -> Result<(TaskDb, Recovered)> {
         let options = DbOptions {
             background: Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world,
             share: 1 << 30,
+            wal: Wal::alone(store.clone()),
         };
-        TaskDb::open("db", store.clone(), options).await.unwrap()
+        TaskDb::open("db", store.clone(), options, claim).await
+    }
+
+    async fn stage(db: &TaskDb, at: &Places, epoch: u64, changes: &FrozenChanges) -> Result<()> {
+        stage_with(db, at, epoch, changes, &[]).await
+    }
+
+    async fn stage_with(
+        db: &TaskDb,
+        at: &Places,
+        epoch: u64,
+        changes: &FrozenChanges,
+        output: &[(Arc<str>, Bytes)],
+    ) -> Result<()> {
+        let place = db.stage(epoch, changes, output).await?;
+        at.lock().insert(epoch, place);
+        Ok(())
     }
 
     fn changes(values: &[(&str, Option<u64>)]) -> FrozenChanges {
@@ -871,11 +823,12 @@ mod tests {
         Some(crate::Value::read(&v).unwrap())
     }
 
-    fn recovered(applied: u64, dropped: u64) -> Recovered {
-        Recovered { applied, dropped }
+    fn recovered(epoch: u64, applied: u64) -> Recovered {
+        Recovered { epoch, applied }
     }
 
-    /// SlateDB lets writes wait if too much is not in a file yet, and nobody else would flush it.
+    /// SlateDB lets writes wait if too much is not in a file yet, and nobody else would flush it. Also when it is opened, and
+    /// there is a lot in the log (S-25).
     #[tokio::test(start_paused = true)]
     async fn nobody_waits_forever_for_a_flush() {
         for seed in 0..40 {
@@ -883,23 +836,30 @@ mod tests {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let mut world = World::real();
             world.files.bytes = random.usize(100..3000);
-            let db = open_in(&store, world).await;
-            db.recover(0).await.unwrap();
-            for epoch in 1..=60 {
-                let names: Vec<_> = (0..random.usize(..60))
-                    .map(|i| format!("key {i}"))
-                    .collect();
-                let all = names.iter().map(|k| (&k[..], Some(epoch)));
-                let all = changes(&all.collect::<Vec<_>>());
-                let some = async {
-                    // Without a checkpoint that would flush.
-                    for _ in 0..random.usize(1..4) {
-                        db.apply(epoch - 1, &all).await.unwrap();
-                    }
-                    db.stage(epoch, &all).await.unwrap();
-                };
+            let at = Places::default();
+            let mut epoch = 0;
+            for _ in 0..4 {
                 let limit = Duration::from_secs(60);
-                tokio::time::timeout(limit, some).await.expect("it waits");
+                let claim = already(up_to(&at, epoch));
+                let open = tokio::time::timeout(limit, open_in(&store, world.clone(), claim));
+                let (db, _) = open.await.expect("it waits").unwrap();
+                for _ in 0..random.usize(1..30) {
+                    epoch += 1;
+                    let names: Vec<_> = (0..random.usize(..60))
+                        .map(|i| format!("key {i}"))
+                        .collect();
+                    let all = names.iter().map(|k| (&k[..], Some(epoch)));
+                    let all = changes(&all.collect::<Vec<_>>());
+                    let some = async {
+                        // Without a checkpoint that would flush.
+                        for _ in 0..random.usize(..4) {
+                            db.apply(epoch - 1, &all).await.unwrap();
+                        }
+                        stage(&db, &at, epoch, &all).await.unwrap();
+                    };
+                    let some = tokio::time::timeout(limit, some);
+                    some.await.expect("it waits");
+                }
             }
         }
     }
@@ -908,115 +868,173 @@ mod tests {
     #[tokio::test]
     async fn recovers_from_a_crash_at_any_point() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = open(&store).await;
-        assert_eq!(db.recover(0).await.unwrap(), recovered(0, 0));
+        let at = Places::default();
+        let (db, r) = open_at(&store, &at, 0).await.unwrap();
+        assert_eq!(r, recovered(0, 0));
         let one = changes(&[("a", Some(1)), ("b", Some(1))]);
-        db.stage(1, &one).await.unwrap();
+        stage(&db, &at, 1, &one).await.unwrap();
 
         // Crash before Kafka committed.
-        let db = open(&store).await;
-        assert_eq!(db.recover(0).await.unwrap(), recovered(0, 1));
+        let (db, r) = open_at(&store, &at, 0).await.unwrap();
+        assert_eq!(r, recovered(0, 0));
         assert_eq!(value(&db, "a").await, None);
-        db.stage(1, &one).await.unwrap();
+        stage(&db, &at, 1, &one).await.unwrap();
 
         // Crash after Kafka committed.
-        let db = open(&store).await;
-        assert_eq!(db.recover(1).await.unwrap(), recovered(1, 0));
+        let (db, r) = open_at(&store, &at, 1).await.unwrap();
+        assert_eq!(r, recovered(1, 1));
         assert_eq!(value(&db, "a").await, Some(1));
 
         // Several checkpoints that are not applied, the last one not committed.
-        db.stage(2, &changes(&[("a", Some(2)), ("b", None)]))
-            .await
-            .unwrap();
-        db.stage(3, &changes(&[("a", Some(3))])).await.unwrap();
-        db.stage(4, &changes(&[])).await.unwrap();
-        db.stage(5, &changes(&[("a", Some(5))])).await.unwrap();
-        let db = open(&store).await;
-        assert_eq!(db.recover(4).await.unwrap(), recovered(3, 1));
+        let some = [
+            changes(&[("a", Some(2)), ("b", None)]),
+            changes(&[("a", Some(3))]),
+            changes(&[]),
+            changes(&[("a", Some(5))]),
+        ];
+        for (epoch, c) in (2..).zip(&some) {
+            stage(&db, &at, epoch, c).await.unwrap();
+        }
+        let (db, r) = open_at(&store, &at, 4).await.unwrap();
+        assert_eq!(r, recovered(4, 3));
         assert_eq!(
             (value(&db, "a").await, value(&db, "b").await),
             (Some(3), None)
         );
 
         // Crash after changes were applied, but before that was durable.
-        db.stage(5, &changes(&[("a", Some(6))])).await.unwrap();
-        db.stage(6, &changes(&[("b", Some(6))])).await.unwrap();
-        db.apply(6, &changes(&[("a", Some(6)), ("b", Some(6))]))
-            .await
-            .unwrap();
-        let db = open(&store).await;
-        assert_eq!(db.recover(6).await.unwrap(), recovered(2, 0));
+        let (five, six) = (changes(&[("a", Some(6))]), changes(&[("b", Some(6))]));
+        let both = changes(&[("a", Some(6)), ("b", Some(6))]);
+        stage(&db, &at, 5, &five).await.unwrap();
+        stage(&db, &at, 6, &six).await.unwrap();
+        db.apply(6, &both).await.unwrap();
+        let (db, r) = open_at(&store, &at, 6).await.unwrap();
+        assert_eq!(r, recovered(6, 2));
         assert_eq!(
             (value(&db, "a").await, value(&db, "b").await),
             (Some(6), Some(6))
         );
 
-        // A clean end.
+        // It is durable, but no commit says so.
+        stage(&db, &at, 7, &five).await.unwrap();
+        db.apply(7, &five).await.unwrap();
+        assert_eq!(db.flush().await.unwrap(), 7);
+        let (db, r) = open_at(&store, &at, 7).await.unwrap();
+        assert_eq!(r, recovered(7, 0));
+        // Now one does.
         db.close().await.unwrap();
-        let db = open(&store).await;
-        assert_eq!(db.recover(6).await.unwrap(), recovered(0, 0));
+        let nothing = |epoch| {
+            let places = Vec::new();
+            already(Committed { epoch, places })
+        };
+        let (_, r) = open_in(&store, World::real(), nothing(7)).await.unwrap();
+        assert_eq!(r, recovered(7, 0));
         // Offsets that were deleted or moved from outside.
-        assert!(db.recover(5).await.is_err());
-        assert!(db.recover(0).await.is_err());
-        assert!(db.recover(7).await.is_err());
+        assert!(open_at(&store, &at, 6).await.is_err());
+        assert!(open_at(&store, &at, 0).await.is_err());
+        assert!(open_in(&store, World::real(), nothing(8)).await.is_err());
+        assert!(open_at(&store, &at, 7).await.is_ok());
     }
 
     #[tokio::test]
     async fn outbox_survives_apply_and_discards_uncommitted_checkpoints() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let db = open(&store).await;
+        let at = Places::default();
+        let (db, _) = open_at(&store, &at, 0).await.unwrap();
         let empty = FrozenChanges::default();
-        db.stage(1, &empty).await.unwrap();
-        db.apply(1, &empty).await.unwrap();
-        let output = [(
-            Arc::from("destination"),
-            Bytes::from(vec![4; REDO_CHUNK + 1]),
-        )];
-        db.stage_with_output(2, &empty, &output).await.unwrap();
-        db.apply(2, &empty).await.unwrap();
-        db.stage_with_output(3, &empty, &output).await.unwrap();
-        db.close().await.unwrap();
-        let db = open(&store).await;
-        db.recover(2).await.unwrap();
-        let saved = db.recover_output(2).await.unwrap();
+        let batch = |b| {
+            let data = Bytes::from(vec![b; OUTPUT_CHUNK + 1]);
+            [(Arc::from("destination"), data)]
+        };
+        // The first one is in a file, the second one in the log, and the third one is not committed.
+        for epoch in 1..=3 {
+            let output = batch(epoch as u8);
+            stage_with(&db, &at, epoch, &empty, &output).await.unwrap();
+            if epoch == 1 {
+                db.apply(1, &empty).await.unwrap();
+                db.flush().await.unwrap();
+            }
+        }
+        let (db, _) = open_at(&store, &at, 2).await.unwrap();
+        let saved = db.recover_output().await.unwrap();
         let items = &saved["destination"];
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].epoch, 2);
-        assert_eq!(items[0].data, output[0].1);
-        db.forget_output("destination", &items[0]).await.unwrap();
+        assert_eq!(items.len(), 2);
+        for (epoch, item) in (1..).zip(items) {
+            assert_eq!((item.epoch, &item.data), (epoch, &batch(epoch as u8)[0].1));
+            db.forget_output("destination", item).await.unwrap();
+        }
+        // Written before it had to be in the database.
+        stage_with(&db, &at, 3, &empty, &batch(4)).await.unwrap();
+        let third = Pending {
+            epoch: 3,
+            data: batch(4)[0].1.clone(),
+        };
+        db.forget_output("destination", &third).await.unwrap();
+        db.apply(3, &empty).await.unwrap();
         db.flush().await.unwrap();
-        db.close().await.unwrap();
+        let (db, _) = open_at(&store, &at, 3).await.unwrap();
+        assert!(db.recover_output().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_sink_remembers_comes_with_the_next_checkpoint() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         let db = open(&store).await;
-        assert!(db.recover_output(2).await.unwrap().is_empty());
-        db.close().await.unwrap();
+        let sink = SinkStorage::new(db.clone(), "a");
+        let set = |n: &'static str| sink.remember(b"position", Bytes::from(n));
+        set("1").await.unwrap();
+        stage(&db, &at, 1, &changes(&[("a", Some(1))]))
+            .await
+            .unwrap();
+        set("2").await.unwrap();
+        for (epoch, want) in [(0, None), (1, Some("1"))] {
+            let (db, _) = open_at(&store, &at, epoch).await.unwrap();
+            let got = SinkStorage::new(db.clone(), "a").get(b"position").await;
+            assert_eq!(got.unwrap(), want.map(Bytes::from));
+            assert_eq!(value(&db, "a").await, want.map(|_| 1));
+        }
     }
 
     /// Like `Outbox.lean::unchecked_sends_what_has_failed`.
     #[tokio::test]
     async fn an_owner_that_was_away_does_not_start() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let empty = FrozenChanges::default();
+        let at = Arc::new(Places::default());
         let output = |b: u8| [(Arc::from("destination"), Bytes::from(vec![b]))];
+        let empty = FrozenChanges::default();
         let first = open(&store).await;
-        first
-            .stage_with_output(1, &empty, &output(1))
-            .await
-            .unwrap();
-        // The second one opens the database, but then it takes long until it reaches Kafka.
-        let second = open(&store).await;
-        let third = open(&store).await;
-        third.recover(0).await.unwrap();
-        assert!(third.recover_output(0).await.unwrap().is_empty());
-        third
-            .stage_with_output(1, &empty, &output(3))
-            .await
-            .unwrap();
-        // Now Kafka says that checkpoint 1 is committed. The second one has only seen the first attempt.
-        assert!(second.recover(1).await.is_err());
-        let fourth = open(&store).await;
-        fourth.recover(1).await.unwrap();
-        let found = fourth.recover_output(1).await.unwrap();
+        let staged = stage_with(&first, &at, 1, &empty, &output(1)).await;
+        staged.unwrap();
+        // The second one opens the database, but then it takes long until it reaches Kafka. A third one commits meanwhile.
+        let world = (store.clone(), at.clone());
+        let late: Claim = Arc::new(move || {
+            let (store, at) = world.clone();
+            Box::pin(async move {
+                let third = open_at(&store, &at, 0).await?.0;
+                assert!(third.recover_output().await?.is_empty());
+                stage_with(&third, &at, 1, &FrozenChanges::default(), &output(3)).await?;
+                Ok(up_to(&at, 1))
+            })
+        });
+        assert!(open_in(&store, World::real(), late).await.is_err());
+        let (fourth, _) = open_at(&store, &at, 1).await.unwrap();
+        let found = fourth.recover_output().await.unwrap();
         assert_eq!(found["destination"][0].data, output(3)[0].1);
+    }
+
+    /// The log of SlateDB itself is not ours (C-16).
+    #[tokio::test]
+    async fn state_of_an_older_version_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let old = Db::open("db", store.clone()).await.unwrap();
+        old.put(b"a", b"1").await.unwrap();
+        old.close().await.unwrap();
+        let at = Places::default();
+        let Err(e) = open_at(&store, &at, 0).await else {
+            panic!("it was opened");
+        };
+        assert!(e.to_string().contains("older"), "{e}");
     }
 
     #[tokio::test]
@@ -1059,6 +1077,7 @@ mod tests {
     #[tokio::test]
     async fn an_owner_whose_clock_is_behind_goes_on() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         let value = "x".repeat(1 << 20);
         for epoch in 1..10 {
             let year = 365 * 24 * 3600 * 1000;
@@ -1067,21 +1086,21 @@ mod tests {
                 of: world.clock,
                 ahead: AtomicI64::new(if epoch % 3 == 1 { year } else { 0 }),
             });
-            let db = open_in(&store, world).await;
             let start = tokio::time::Instant::now();
-            assert_eq!(db.recover(epoch - 1).await.unwrap().dropped, 0);
+            let claim = already(up_to(&at, epoch - 1));
+            let (db, _) = open_in(&store, world, claim).await.unwrap();
             // More than fits into one file, so there are some, and there is also something in the log.
             let mut changes = Changes::default();
             for i in 0..20 {
                 changes.push(FIRST_STORE, format!("{i}").as_bytes(), Some(&value));
             }
-            db.stage(epoch, &changes.freeze()).await.unwrap();
+            stage(&db, &at, epoch, &changes.freeze()).await.unwrap();
             db.apply(epoch, &FrozenChanges::default()).await.unwrap();
-            assert!(start.elapsed() < Duration::from_secs(5), "it has waited");
-            match epoch % 2 {
-                0 => db.close().await.unwrap(),
-                _ => db.publish(epoch).await.unwrap(),
+            if epoch % 2 == 0 {
+                db.flush().await.unwrap();
+                db.close().await.unwrap();
             }
+            assert!(start.elapsed() < Duration::from_secs(5), "it has waited");
         }
     }
 
@@ -1089,16 +1108,18 @@ mod tests {
     #[tokio::test]
     async fn deleted_keys_stay_deleted() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         let db = open(&store).await;
-        db.stage(1, &changes(&[("a", Some(1)), ("b", None), ("c", Some(1))]))
-            .await
-            .unwrap();
-        db.stage(2, &changes(&[("a", None), ("b", Some(2)), ("c", None)]))
-            .await
-            .unwrap();
-        db.stage(3, &changes(&[("c", Some(3))])).await.unwrap();
-        let db = open(&store).await;
-        assert_eq!(db.recover(3).await.unwrap(), recovered(3, 0));
+        let all = [
+            changes(&[("a", Some(1)), ("b", None), ("c", Some(1))]),
+            changes(&[("a", None), ("b", Some(2)), ("c", None)]),
+            changes(&[("c", Some(3))]),
+        ];
+        for (epoch, c) in (1..).zip(&all) {
+            stage(&db, &at, epoch, c).await.unwrap();
+        }
+        let (db, r) = open_at(&store, &at, 3).await.unwrap();
+        assert_eq!(r, recovered(3, 3));
         assert_eq!(value(&db, "a").await, None);
         assert_eq!(
             (value(&db, "b").await, value(&db, "c").await),
@@ -1109,28 +1130,38 @@ mod tests {
     #[tokio::test]
     async fn a_new_owner_fences_the_old_one() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         let old = open(&store).await;
-        old.stage(1, &changes(&[("a", Some(1))])).await.unwrap();
-        let new = open(&store).await;
-        assert!(old.stage(2, &changes(&[("a", Some(2))])).await.is_err());
-        assert_eq!(new.recover(1).await.unwrap(), recovered(1, 0));
+        stage(&old, &at, 1, &changes(&[("a", Some(1))]))
+            .await
+            .unwrap();
+        let (new, r) = open_at(&store, &at, 1).await.unwrap();
+        // It can still write to the log, but nobody will name that. No file of the database has it.
+        let more = changes(&[("a", Some(2))]);
+        stage(&old, &Places::default(), 2, &more).await.unwrap();
+        let late = async {
+            old.apply(2, &more).await?;
+            old.flush().await
+        };
+        assert!(late.await.is_err());
+        assert_eq!(r, recovered(1, 1));
         assert_eq!(value(&new, "a").await, Some(1));
+        assert_eq!(read(&store).await, (1, vec![("a".into(), 1)]));
     }
 
     #[tokio::test]
-    async fn large_checkpoints_are_split() {
+    async fn large_checkpoints_come_back() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         let db = open(&store).await;
         let keys: Vec<String> = (0..60_000).map(|i| format!("key-{i:030}")).collect();
         let all: Vec<_> = keys
             .iter()
             .map(|k| (k.as_str(), Some(k.len() as u64)))
             .collect();
-        let c = changes(&all);
-        assert!(c.buf.len() > 2 * REDO_CHUNK);
-        db.stage(1, &c).await.unwrap();
-        let db = open(&store).await;
-        assert_eq!(db.recover(1).await.unwrap(), recovered(1, 0));
+        stage(&db, &at, 1, &changes(&all)).await.unwrap();
+        let (db, r) = open_at(&store, &at, 1).await.unwrap();
+        assert_eq!(r, recovered(1, 1));
         assert_eq!(value(&db, &keys[59_999]).await, Some(34));
     }
 
@@ -1154,6 +1185,7 @@ mod tests {
     #[tokio::test]
     async fn readers_see_committed_state_only() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         let db = open(&store).await;
         let rows = |r: &[(&str, u64)]| {
             r.iter()
@@ -1161,9 +1193,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let one = changes(&[("a", Some(1)), ("c", Some(1)), ("d", Some(1))]);
-        db.stage(1, &one).await.unwrap();
+        stage(&db, &at, 1, &one).await.unwrap();
         assert_eq!(read(&store).await, (0, vec![]));
         db.apply(1, &one).await.unwrap();
+        db.flush().await.unwrap();
         // Checkpoint 2 has rows before, between and after the others, replaces one and deletes one.
         let two = [
             ("0", Some(2)),
@@ -1172,18 +1205,15 @@ mod tests {
             ("d", Some(2)),
             ("e", Some(2)),
         ];
-        db.stage(2, &changes(&two)).await.unwrap();
-        assert_eq!(
-            read(&store).await,
-            (1, rows(&[("a", 1), ("c", 1), ("d", 1)]))
-        );
-        // The next checkpoint tells that this one is committed.
-        db.stage(3, &changes(&[("a", Some(3))])).await.unwrap();
+        stage(&db, &at, 2, &changes(&two)).await.unwrap();
+        let before = rows(&[("a", 1), ("c", 1), ("d", 1)]);
+        assert_eq!(read(&store).await, (1, before.clone()));
+        // They see it when it is in a file.
+        db.apply(2, &changes(&two)).await.unwrap();
+        assert_eq!(read(&store).await, (1, before));
+        db.flush().await.unwrap();
         let want = rows(&[("0", 2), ("a", 1), ("b", 2), ("d", 2), ("e", 2)]);
         assert_eq!(read(&store).await, (2, want));
-        db.publish(3).await.unwrap();
-        let want = rows(&[("0", 2), ("a", 3), ("b", 2), ("d", 2), ("e", 2)]);
-        assert_eq!(read(&store).await, (3, want));
     }
 
     /// Versions with different stores take over a task in any order, and end at any point. Each store counts
@@ -1201,6 +1231,7 @@ mod tests {
         const NAMES: [&str; 4] = ["a", "b", "c", "d"];
         let mut random = fastrand::Rng::with_seed(seed);
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
         // What Kafka has committed.
         let (mut epoch, mut records) = (0, 0u64);
         // For each store: records when it was added, and what it should have counted by now.
@@ -1210,8 +1241,7 @@ mod tests {
             let infos: Vec<_> = (names.iter())
                 .map(|n| StoreInfo::new(*n, crate::KeySchema::Text, crate::ValueSchema::Text))
                 .collect();
-            let db = open(&store).await;
-            db.recover(epoch).await?;
+            let (db, _) = open_at(&store, &at, epoch).await?;
             let gap = |n: &&&str| want.get(**n).is_some_and(|(at, n)| at + n < records);
             // A store that had everything must not come back with a gap.
             let lost = names
@@ -1260,7 +1290,7 @@ mod tests {
                 if random.u8(..8) == 0 {
                     break; // before the stage
                 }
-                db.stage(epoch + 1, &changes).await?;
+                stage(&db, &at, epoch + 1, &changes).await?;
                 if random.u8(..8) == 0 {
                     break; // before the commit
                 }
@@ -1274,6 +1304,7 @@ mod tests {
                 db.apply(epoch, &changes).await?;
             }
             if random.bool() {
+                db.flush().await?;
                 db.close().await?;
             }
         }

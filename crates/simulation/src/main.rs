@@ -23,7 +23,7 @@ struct Cli {
     /// Write to Iceberg tables instead of the simulated sink.
     #[arg(long)]
     iceberg: bool,
-    /// Put this known bug into the library: ProducerFirst, CommitBeforeStage, ReadUncommitted, EvictEarly,
+    /// Put this known bug into the library: ForgetPlaces, DeleteNamed, CommitBeforeStage, ReadUncommitted, EvictEarly,
     /// IgnoreMissing, SinkBeforeCommit, EndFirst, OwnClock, ForgetIdleTick, OpenCalls, CloseLate, IgnoreGates, DeleteEarly, ForgetPairs, KeepOld, ForgetUnsent, ForgetRepair,
     /// MissingAtOnce, AwayIsMissing, KeepSchemaId.
     #[arg(long)]

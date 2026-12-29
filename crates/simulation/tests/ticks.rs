@@ -122,7 +122,7 @@ fn a_foreign_key_stops_only_the_offending_partition() {
 }
 
 #[test]
-fn idle_ticks_only_need_a_redo_number_for_state_or_output() {
+fn idle_ticks_only_need_a_number_for_state_or_output() {
     for mode in [Idle::Nothing, Idle::Change, Idle::Send] {
         let (cluster, snap, start) = run(mode, 1);
         assert_eq!(snap.input, 0);

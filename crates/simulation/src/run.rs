@@ -30,7 +30,7 @@ pub use kstreams_iceberg::simulation::Bug as IcebergBug;
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-pub const BUGS: [Bug; 23] = [
+pub const BUGS: [Bug; 24] = [
     Bug::MissingAtOnce,
     Bug::AwayIsMissing,
     Bug::KeepSchemaId,
@@ -45,7 +45,8 @@ pub const BUGS: [Bug; 23] = [
     Bug::OpenCalls,
     Bug::EndFirst,
     Bug::OwnClock,
-    Bug::ProducerFirst,
+    Bug::ForgetPlaces,
+    Bug::DeleteNamed,
     Bug::CommitBeforeStage,
     Bug::ReadUncommitted,
     Bug::EvictEarly,
@@ -203,12 +204,11 @@ pub(crate) fn time_went_back(old: &str, new: &str) -> bool {
 /// What readers of the output may use.
 pub(crate) fn sent_time(meta: &str) -> i64 {
     let numbers = meta.split_once(' ').unwrap().0;
-    let sent = numbers.split(':').nth(4);
-    sent.map_or_else(|| committed_time(meta), |t| t.parse().unwrap())
+    numbers.split(':').nth(4).unwrap().parse().unwrap()
 }
 
 pub(crate) fn committed_time(meta: &str) -> i64 {
-    meta.strip_prefix("t1:")
+    meta.strip_prefix("t2:")
         .unwrap()
         .split(':')
         .nth(1)
@@ -842,6 +842,9 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             compact_every: Duration::from_millis(dice.u64(100..5000)),
             delete_every: Duration::from_millis(dice.u64(1000..20_000)),
             keep: Duration::from_millis(dice.u64(5000..60_000)),
+            // It is not less than the timeout of transactions allows.
+            keep_wal: Duration::ZERO,
+            flush_every: Duration::from_millis(dice.u64(500..60_000)),
         }
     };
     let scan_pause = {

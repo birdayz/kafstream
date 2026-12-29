@@ -158,7 +158,7 @@ def up():
         sh("sh", "-c", f"docker image inspect {image} > /dev/null 2>&1 || docker pull -q {image}; "
                        f"docker save {image} | docker exec -i {NAME} ctr -n k8s.io images import -")
     k("apply", "-f", "-", text=SERVICES + "\n---\n" + TOOLS)
-    k("wait", "--for=condition=Ready", "pod/kafka", "pod/s3", "pod/tools", "--timeout=120s")
+    k("wait", "--for=condition=Ready", "pod/kafka", "pod/s3", "pod/tools", "--timeout=300s")
     k("exec", "s3", "--", "sh", "-c", "mc alias set s http://127.0.0.1:9000 kstreams kstreams-secret && mc mb s/state")
     say("Kubernetes, Kafka and S3 are there")
 

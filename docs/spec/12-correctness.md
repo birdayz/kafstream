@@ -71,7 +71,7 @@ proof.
 | Early results | O-41 to O-46 | With the markers, a reader has exactly what is committed and what is still open; without them, the last value of each key of a table is right after every commit | done |
 | Early through `key_by` | O-49 to O-52 | No checkpoint has input that is aborted later; nobody goes back further than to its own last checkpoint; no dead ends | missing |
 | Owners that were away | C-13, O-39 | An owner that works has for each checkpoint what was committed with it, also if it was away while others took over | done |
-| One redo object per instance | C-8 to C-10 | As C-1 to C-7; no object is deleted that somebody needs | shelved |
+| Write-ahead log | C-8 to C-10, C-14, C-17 | As C-1 to C-7; nothing is deleted or forgotten that somebody needs | done |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
 | Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | done |
@@ -165,18 +165,19 @@ This connects the proofs to the code.
 **V-19** (building) Topologies, data and settings are random too, within what is supported. So combinations come
 up that nobody has thought of, such as a session window behind a join with a cache of three entries.
 
-**V-20** (done) Tests of the tests: known bugs are put back in, such as the old order of the takeover (C-6), and
-using the clock too late (T-3), asking for the end too early (T-4), a checkpoint that does not wait for calls
-(A-52), a late record that gets into the result of a window that was due before it (W-7), windows that are
-deleted before their last change was written (W-9), steps behind `closed()` with the time of the task (W-15), or
-a join that forgets records too early (J-10). The simulation has to find each of them.
-Checked by `sim.rs::a_commit_before_the_redo_record_is_found`, `sim.rs::reading_aborted_records_is_found`,
+**V-20** (done) Tests of the tests: known bugs are put back in, such as a commit that forgets where changes are
+(C-17), an object that is deleted although a commit names it (C-9), using the clock too late (T-3), asking for
+the end too early (T-4), a checkpoint that does not wait for calls (A-52), a late record that gets into the
+result of a window that was due before it (W-7), windows that are deleted before their last change was written
+(W-9), steps behind `closed()` with the time of the task (W-15), or a join that forgets records too early
+(J-10). The simulation has to find each of them.
+Checked by `sim.rs::a_commit_before_the_changes_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
-`sim.rs::taking_over_in_the_wrong_order_is_found`, `sim.rs::advancing_by_the_own_clock_is_found`,
-`sim.rs::asking_for_the_end_first_is_found`, `sim.rs::a_forgotten_idle_tick_is_found`,
-`sim.rs::a_checkpoint_with_open_calls_is_found`, `sim.rs::a_late_record_in_a_result_is_found`,
-`sim.rs::deleting_a_window_too_early_is_found`, `sim.rs::forgetting_the_time_of_a_gate_is_found`,
-`sim.rs::forgetting_partners_too_early_is_found`.
+`sim.rs::forgetting_where_changes_are_is_found`, `sim.rs::deleting_what_is_named_is_found`,
+`sim.rs::advancing_by_the_own_clock_is_found`, `sim.rs::asking_for_the_end_first_is_found`,
+`sim.rs::a_forgotten_idle_tick_is_found`, `sim.rs::a_checkpoint_with_open_calls_is_found`,
+`sim.rs::a_late_record_in_a_result_is_found`, `sim.rs::deleting_a_window_too_early_is_found`,
+`sim.rs::forgetting_the_time_of_a_gate_is_found`, `sim.rs::forgetting_partners_too_early_is_found`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.

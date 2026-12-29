@@ -19,20 +19,24 @@ happen, including crashes.
 | Step | Code |
 |---|---|
 | `openDb` | `TaskDb::open` |
-| `initProducer`, `readOffset` | `run_with` in `task.rs`, before the state is recovered |
-| `recover` | `TaskDb::recover` |
+| `initProducer`, `readOffset` | `claim` in `task.rs`, while the database is opened |
+| `recover` | `Replay::init` in `replay.rs` |
 | `process` | `Task::process`, one record at a time |
 | `start` | `Task::start_checkpoint` |
 | `stage` | `TaskDb::stage` |
 | `commit` | the Kafka transaction with the offsets |
 | `finish` | `TaskDb::apply` and `Task::checkpoint_done` |
-| `publish` | `TaskDb::publish` |
 | `flush` | SlateDB makes writes durable whenever it wants |
 | `crash` | also errors and clean ends |
 
 **A topology** (`Network.lean`) has any number of tasks, each with the whole protocol. They read and write
 partitions of topics, and their steps are mixed in any order while new input arrives. There must not be a
 cycle, which the library checks at startup (`check_order` in `app.rs`).
+
+**The log** (`Wal.lean`) is a model of its own, for how the changes of a checkpoint get into the database. In
+`Protocol.lean` they are written there before the commit, and are dropped if it does not come. The code did that before
+there was a log. Now `stage` writes to the log, `publish` does not exist any more, and what `recover` does happens
+in `TaskDb::open`.
 
 ## What is proven
 
@@ -47,6 +51,17 @@ For a task, in every state that can be reached (`Task.lean`):
 | `evicted_entries_come_back` | Dropping an unchanged entry from memory is safe |
 | `way_forward` | There is no dead end: a new owner can always process the rest |
 | `other_order_loses_state` | Taking the producer before opening the database loses state. We had this bug |
+
+For the log that all tasks of an instance share (`Wal.lean`), with any number of owners, and objects that are deleted:
+
+| Theorem | Meaning |
+|---|---|
+| `takeover` | A new owner finds exactly what was committed last, and no object that it needs is missing |
+| `tables_are_committed` | The files of the database only ever have committed state |
+| `works_with_the_right_state`, `commits_stay` | Whoever can commit has the state of the last commit, and no commit is ever taken back |
+| `way_forward` | There is no dead end: anybody can take over at any time |
+| `forgetting_early_loses_state` | A commit must not leave out what SlateDB only has in memory |
+| `deleting_what_is_named_loses_state` | An object that a commit names must stay, however old it is |
 
 For a task that chooses what comes next, such as one with several sources (`Events.lean`):
 

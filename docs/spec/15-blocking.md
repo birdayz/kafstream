@@ -72,8 +72,8 @@ partition, so there are tasks x partitions x checkpoints of them, here more than
 
 What could help:
 
-- **One transaction for all tasks of an instance**, together with their common redo object (C-8). With 4
-  instances, that is 8 times fewer markers. But today the transactional ID of a task is what locks out its old
-  owner (C-6), so this needs another way to do that, and a proof.
+- **One transaction for all tasks of an instance**, as they have a common log already (C-11). With 4 instances,
+  that is 8 times fewer markers. But today the transactional ID of a task is what locks out its old owner (C-6),
+  so this needs another way to do that, and a proof.
 - Longer intervals for tasks that write to many partitions, at the cost of latency.
 - Adding up before the topic (A-32), which makes the records fewer, but not the markers.

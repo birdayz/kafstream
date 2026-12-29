@@ -32,4 +32,5 @@ import KStreams.Parking
 import KStreams.Ownership
 import KStreams.Resend
 import KStreams.Memory
+import KStreams.Wal
 import KStreams.Check

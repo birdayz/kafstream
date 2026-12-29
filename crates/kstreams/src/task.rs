@@ -12,6 +12,7 @@ use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, PartitionStream};
 use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::{Batch, Record as RawRecord};
+use parking_lot::Mutex;
 use schema_registry::wire::{self, VALUE_HEADER};
 use slatedb::IterationOrder;
 use smallvec::SmallVec;
@@ -25,17 +26,27 @@ use crate::memory::{OLDEST, Order, Share, Starting, TURN};
 use crate::output::{Output, When, partition_for};
 use crate::preload::{self, Loaded, Preload};
 use crate::repair;
+use crate::replay::{Claim, Committed, Recovered};
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
 use crate::tick::Ticked;
-use crate::time::{Clock, Partition, metadata, parse};
+use crate::time::{Clock, Partition, Saved, metadata, parse};
 use crate::topology::{SubTopology, TaskProcessor};
+use crate::wal::Place;
 use crate::world::Bug;
 use crate::{Result, Timestamp};
 
-/// Changes that may be in redo records only. All of them have to be read after a crash, and are in memory several times then.
+/// Changes that are not applied yet. All of them have to be read after a crash, and are in memory several times then.
 const MAX_UNAPPLIED: u64 = 16 << 20;
 const LEAST_UNAPPLIED: u64 = 256 << 10;
+/// So many bytes may be in the log since the last flush, because all of them could have to be read again. Less if the files
+/// are small, so that there is something to write each time, but not much more than one of them.
+const MAX_LOGGED: u64 = 64 << 20;
+const LEAST_LOGGED: u64 = 4 << 20;
+/// Kafka takes 4 KB with a commit. From the first of these on, places have to be dropped, and with the second there are no
+/// more checkpoints until that is done.
+const MANY_PLACES: usize = 80;
+const MAX_PLACES: usize = 120;
 /// Output that may pile up while a checkpoint is in progress.
 const MAX_WAITING_OUTPUT: usize = 32 << 20;
 /// How long a slice should take, and how many records the first one has.
@@ -54,16 +65,38 @@ const CALL_ROUNDS: Duration = Duration::from_secs(1);
 /// How long open calls may hold up a task that is asked to stop.
 const CALLS_AFTER_STOP: Duration = Duration::from_secs(5);
 
-async fn open_db(cx: &Shared, id: &TaskId) -> Result<TaskDb> {
+/// Opens the database, and takes over the right to commit at the moment when nobody else can write to it any more.
+async fn open_db(
+    cx: &Arc<Shared>,
+    sub: &SubTopology,
+    id: &TaskId,
+) -> Result<(TaskDb, Recovered, Claimed)> {
     let options = DbOptions {
         background: cx.background.clone(),
         block_cache: cx.block_cache.clone(),
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
         world: cx.world.clone(),
         share: cx.file_bytes(),
+        wal: cx.wal.clone(),
     };
     let path = cx.layout.task_db(&id.sub, id.partition);
-    TaskDb::open(&path, cx.store.clone(), options).await
+    let claimed = Arc::new(Mutex::new(None));
+    let of = (cx.clone(), sub.sources.clone(), id.clone(), claimed.clone());
+    let claim: Claim = Arc::new(move || {
+        let (cx, sources, id, claimed) = of.clone();
+        Box::pin(async move {
+            let (producer, committed) = claim(&cx, &sources, &id).await?;
+            let Checkpoint { epoch, places, .. } = last_checkpoint(&id.sub, &committed)?;
+            *claimed.lock() = Some((producer, committed));
+            Ok(Committed { epoch, places })
+        })
+    });
+    let (db, recovered) = TaskDb::open(&path, cx.store.clone(), options, claim).await?;
+    let claimed = claimed
+        .lock()
+        .take()
+        .context("nobody has claimed the task")?;
+    Ok((db, recovered, claimed))
 }
 
 struct Source {
@@ -106,12 +139,18 @@ struct Task {
     advances: crate::world::Advances,
     /// Records or tick effects that no checkpoint covers yet.
     progressed: bool,
-    /// Readers do not know yet that the last checkpoint is committed.
-    unpublished: bool,
     /// Number of the last checkpoint that is in the actual keys of the database.
     applied: u64,
-    /// Bytes in redo records since then.
+    /// Bytes in the log since then.
     unapplied_bytes: usize,
+    /// Of the last checkpoints: those that are not in a file of the database yet, as far as we know.
+    places: Vec<(u64, Place)>,
+    /// Bytes in the log since the last flush was started.
+    logged: usize,
+    /// When it is time again.
+    next_flush: Instant,
+    /// Waits until what was applied is in a file.
+    flush: Option<JoinHandle<Result<u64>>>,
     /// Everything in the database is also in memory, so a missing key does not exist.
     complete: bool,
     /// As long as the state is still being loaded.
@@ -167,25 +206,15 @@ pub(crate) async fn run(
         turn = cx.memory.start() => turn,
         () = stopped(&mut asked) => return Ok(()),
     };
-    // The order matters. First the database: from here on, nobody else writes state. Then the producer:
-    // from here on, nobody commits what was written before. Only then the offsets are final. In another
-    // order, an owner that hangs in between can wake up with old offsets, lock out its successor, and
-    // drop state that the successor has committed. There is a proof in `proofs/`.
-    let early = match cx.world.has(Bug::ProducerFirst) {
-        true => Some(claim(&cx, sub, &id).await?),
-        false => None,
-    };
-    let db = open_db(&cx, &id).await?;
-    let claimed = match early {
-        Some(claimed) => Ok(claimed),
-        None => claim(&cx, sub, &id).await,
-    };
-    let result = match claimed {
-        Ok(claimed) => {
-            let run = (stop, got_on, turn);
-            run_with(cx, sub, id, run, db.clone(), claimed, started).await
-        }
-        Err(e) => Err(e),
+    // The order matters. First nobody else can write state, then nobody else can commit, and only then the offsets are
+    // final. `TaskDb::open` does it. There is a proof in `proofs/`.
+    let (db, recovered, claimed) = open_db(&cx, sub, &id).await?;
+    let run = (stop, got_on, turn);
+    let result = run_with(cx, sub, id, run, (db.clone(), recovered), claimed, started).await;
+    let result = match result {
+        // Then the next start has nothing to do. Sinks may have written something at last.
+        Ok(()) => db.flush().await.map(drop),
+        e => e,
     };
     // Also after an error, to end its background work.
     let closed = db.close().await;
@@ -195,17 +224,15 @@ pub(crate) async fn run(
 type Claimed = (Producer, BTreeMap<(String, i32), CommittedOffset>);
 
 /// Takes over the right to commit, and then finds out what is committed.
-async fn claim(cx: &Shared, sub: &SubTopology, id: &TaskId) -> Result<Claimed> {
+async fn claim(cx: &Shared, sources: &[String], id: &TaskId) -> Result<Claimed> {
     let app = &cx.app_id;
     let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
-    // It is open from the first result after a checkpoint until the next one.
-    let timeout = cx.config.transaction_timeout;
-    let timeout = timeout.max(cx.config.checkpoint_interval * 3);
+    let timeout = cx.transaction_timeout();
     let codec = KafkaCompression::Lz4;
     let mut producer =
         Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
     producer.clear_offsets(app).await?;
-    let parts: Vec<_> = (sub.sources.iter())
+    let parts: Vec<_> = (sources.iter())
         .map(|t| (t.as_str(), id.partition))
         .collect();
     let committed = cx.client.committed_offsets(app, &parts).await?;
@@ -217,14 +244,13 @@ async fn run_with(
     sub: &SubTopology,
     id: TaskId,
     (mut stop, got_on, turn): (watch::Receiver<bool>, Arc<AtomicBool>, Starting),
-    db: TaskDb,
+    (db, recovered): (TaskDb, Recovered),
     (producer, committed): Claimed,
     started: Instant,
 ) -> Result<()> {
     let saved_time = last_checkpoint(&id.sub, &committed)?;
     let epoch = saved_time.epoch;
-    let recovered = db.recover(epoch).await?;
-    let saved = db.recover_output(epoch).await?;
+    let saved = db.recover_output().await?;
     let stores = db.open_stores(epoch, &sub.stores).await?;
     drop(turn);
     if epoch > 0 {
@@ -345,9 +371,15 @@ async fn run_with(
         #[cfg(feature = "simulation")]
         advances: Vec::new(),
         progressed: false,
-        unpublished: false,
         applied: epoch,
         unapplied_bytes: 0,
+        // Now the database has everything.
+        places: Vec::new(),
+        logged: 0,
+        // Not all tasks at the same time, because each of them writes files of its own.
+        next_flush: Instant::now()
+            + (cx.world.files.flush_every).mul_f64((id.partition as f64 * 0.618).fract()),
+        flush: None,
         complete: preload.is_none(),
         preload,
         has_room: true,
@@ -382,6 +414,9 @@ async fn run_with(
     };
     if let Some(checkpoint) = &task.checkpoint {
         checkpoint.abort();
+    }
+    if let Some(flush) = &task.flush {
+        flush.abort();
     }
     if let Some(writer) = &mut task.writer {
         writer.stop().await;
@@ -420,13 +455,14 @@ impl Drop for Running<'_> {
 
 impl Task {
     async fn run(&mut self, stop: &mut watch::Receiver<bool>) -> Result<()> {
-        // Spread the checkpoints of the tasks over the interval.
+        // All of them at the same time, because they share an object.
         let interval = self.cx.config.checkpoint_interval;
         let idle = self.cx.config.idle_after.unwrap_or(interval).max(interval);
         let mut times = self.cx.times.subscribe(&self.id);
-        let offset = interval.mul_f64((self.id.partition as f64 * 0.618).fract());
-        let mut timer = tokio::time::interval_at(Instant::now() + offset, interval);
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let since = self.cx.started.elapsed().as_nanos() / interval.as_nanos();
+        let first = self.cx.started + interval * (since as u32 + 1);
+        let mut timer = tokio::time::interval_at(first, interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let merged = self.sources.len() > 1 && !self.cx.world.has(Bug::AnySource);
         // What was left undone, before anything new.
         if self.processor.has_ticks() {
@@ -462,6 +498,7 @@ impl Task {
                 biased;
                 () = stopped(stop) => return Ok(()),
                 done = wait(&mut self.checkpoint) => self.checkpoint_done(done)?,
+                flushed = wait(&mut self.flush) => self.flushed(flushed?),
                 result = writer_done(&mut self.writer) => {
                     return result.and_then(|()| bail!("{}: sink writer stopped", self.id));
                 },
@@ -472,17 +509,20 @@ impl Task {
                 }
                 // Only what is in the database can be dropped.
                 () = tokio::time::sleep_until(self.last_commit + SOONEST),
-                    if hold && written && self.checkpoint.is_none() => self.start_checkpoint(false)?,
+                    if hold && written && self.may_checkpoint() => self.start_checkpoint(false)?,
                 () = self.cx.memory.changes(), if !may_process => {}
-                _ = timer.tick(), if self.checkpoint.is_none() => {
+                _ = timer.tick(), if self.may_checkpoint() => {
                     if self.progressed {
                         self.start_checkpoint(false)?;
                     } else if self.unapplied_bytes > 0 && self.cx.memory.is_tight() {
                         // A quiet task cannot drop them otherwise.
                         self.start_checkpoint(false)?;
-                    } else if self.unpublished {
-                        self.db.publish(self.epoch).await?;
-                        self.unpublished = false;
+                    } else if self.should_flush() {
+                        // Nothing else will come that does it.
+                        match self.applied == self.epoch {
+                            true => self.start_flush(),
+                            false => self.start_checkpoint(false)?,
+                        }
                     } else if self.last_commit.elapsed() >= idle
                         && (self.clock.now > self.committed_time
                             || self.processor.sent_time(self.clock.now) > self.sent_time)
@@ -739,8 +779,8 @@ impl Task {
         if let Some(done) = done {
             self.checkpoint_done(done)?;
         }
-        // Without unapplied changes the next start has less to do.
-        if self.progressed || self.unapplied_bytes > 0 {
+        // Without changes that are only in the log, the next start has less to do.
+        if self.progressed || self.applied < self.epoch {
             self.start_checkpoint(true)?;
             let done = wait(&mut self.checkpoint).await;
             self.checkpoint_done(done)?;
@@ -1305,22 +1345,25 @@ impl Task {
             .iter()
             .zip(&self.clock.sources)
             .map(|(s, at)| {
-                (
-                    s.topic.clone(),
-                    s.position,
-                    metadata(self.epoch, &self.id.sub, time, at.time, sent),
-                )
+                let saved = Saved {
+                    epoch: self.epoch,
+                    time,
+                    source: at.time,
+                    sent,
+                    places: Vec::new(),
+                };
+                (s.topic.clone(), s.position, saved)
             })
             .collect();
         Offsets {
             positions,
             time,
-            partition: self.id.partition,
+            id: self.id.clone(),
             group: self.cx.app_id.clone(),
         }
     }
 
-    /// The same checkpoint number: no changes need a redo record (T-5).
+    /// The same checkpoint number: no changes have to be saved (T-5).
     fn commit_time(&mut self) -> Result<()> {
         anyhow::ensure!(
             !self.progressed,
@@ -1329,11 +1372,43 @@ impl Task {
         let offsets = self.offsets();
         let mut producer = self.producer.take().context("checkpoint already running")?;
         self.last_commit = Instant::now();
+        let places = self.named();
         self.checkpoint = Some(self.cx.io.spawn(async move {
-            offsets.commit(&mut producer).await?;
+            offsets.commit(&mut producer, &places).await?;
             Ok((producer, offsets.time, None))
         }));
         Ok(())
+    }
+
+    /// The places that the next commit still has to name.
+    fn named(&self) -> Vec<Place> {
+        self.places.iter().map(|(_, p)| p.clone()).collect()
+    }
+
+    fn may_checkpoint(&self) -> bool {
+        self.checkpoint.is_none() && self.places.len() < MAX_PLACES
+    }
+
+    /// Whether it is time to get what is in the log into the files of the database.
+    fn should_flush(&self) -> bool {
+        let is_due = self.next_flush <= Instant::now()
+            || self.places.len() >= MANY_PLACES
+            || self.logged as u64 > (self.cx.file_bytes() * 8).clamp(LEAST_LOGGED, MAX_LOGGED);
+        is_due && !self.places.is_empty() && self.flush.is_none()
+    }
+
+    /// Checkpoints go on in the meantime.
+    fn start_flush(&mut self) {
+        self.next_flush = Instant::now() + self.cx.world.files.flush_every;
+        self.logged = 0;
+        let db = self.db.clone();
+        self.flush = Some(self.cx.io.spawn(async move { db.flush().await }));
+    }
+
+    /// Everything up to this checkpoint is in files (C-17).
+    fn flushed(&mut self, epoch: u64) {
+        self.flush = None;
+        self.places.retain(|(e, _)| *e > epoch);
     }
 
     /// `last` also brings the actual keys of the database up to date.
@@ -1350,12 +1425,14 @@ impl Task {
             store.collect_changes(epoch, *id, &mut changes);
         }
         self.unapplied_bytes += changes.bytes();
+        self.logged += changes.bytes();
         self.saving = changes.bytes() as u64;
         let every = self.cx.config.apply_every.max(1);
         let apply = last
             || epoch.is_multiple_of(every)
             || self.unapplied_bytes as u64
                 > self.cx.file_bytes().clamp(LEAST_UNAPPLIED, MAX_UNAPPLIED)
+            || self.should_flush()
             || self.cx.memory.is_tight();
         let all = apply.then(|| {
             self.unapplied_bytes = 0;
@@ -1400,6 +1477,9 @@ impl Task {
         let mut producer = self.producer.take().context("checkpoint already running")?;
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
+        let mut places = self.named();
+        // Later, somebody could have deleted the object already.
+        let latest = started + self.cx.keep_wal() / 2;
         // The snapshot includes every tick up to this point. Later effects belong to the next
         // snapshot, even while this one is in flight. Any failure discards the entire task.
         self.progressed = false;
@@ -1423,23 +1503,23 @@ impl Task {
                 Ok(producer.flush().await?)
             };
             let stage = async {
-                let r = db.stage_with_output(epoch, &changes, &outbox).await;
+                let r = db.stage(epoch, &changes, &outbox).await;
                 stats.stage.record(started.elapsed());
                 r
             };
-            match commit_first {
-                true => send.await?,
-                false => drop(tokio::try_join!(send, stage)?),
-            }
+            let ((), place) = tokio::try_join!(send, stage)?;
+            places.push(place.clone());
             if sink_first {
                 dispatch()?;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             failpoint("staged");
-            offsets.commit(&mut producer).await?;
+            anyhow::ensure!(Instant::now() < latest, "the checkpoint has taken too long");
             if commit_first {
-                db.stage_with_output(epoch, &changes, &outbox).await?;
+                // As if nobody had waited for the object.
+                places = vec!["0-0.0.0".parse()?];
             }
+            offsets.commit(&mut producer, &places).await?;
             if !sink_first {
                 dispatch()?;
             }
@@ -1449,13 +1529,13 @@ impl Task {
                 db.apply(epoch, all).await?;
                 failpoint("applied");
             }
-            Ok((producer, offsets.time, Some(all.is_some())))
+            Ok((producer, offsets.time, Some((place, all.is_some()))))
         }));
         Ok(())
     }
 
     fn checkpoint_done(&mut self, done: CheckpointDone) -> Result<()> {
-        let (producer, time, applied) = done?;
+        let (producer, time, done) = done?;
         self.committed_time = time;
         self.cx
             .stats
@@ -1466,13 +1546,19 @@ impl Task {
         self.checkpoint = None;
         self.saving = 0;
         self.count_memory();
-        let Some(applied) = applied else {
+        let Some((place, applied)) = done else {
             return Ok(());
         };
-        self.unpublished = true;
+        self.places.push((self.epoch, place));
         self.got_on.store(true, Relaxed);
         if applied {
             self.applied = self.epoch;
+            if self.should_flush() {
+                self.start_flush();
+            }
+            if self.cx.world.has(Bug::ForgetPlaces) {
+                self.places.clear();
+            }
             // More can be dropped than before.
             self.make_room();
         }
@@ -1570,23 +1656,27 @@ async fn step(producer: &mut Option<Producer>) -> Result<()> {
 
 struct Offsets {
     group: String,
-    partition: i32,
+    id: TaskId,
     time: i64,
-    positions: Vec<(String, i64, String)>,
+    positions: Vec<(String, i64, Saved)>,
 }
 
 impl Offsets {
-    async fn commit(&self, producer: &mut Producer) -> Result<()> {
-        let offsets: Vec<_> = self
-            .positions
-            .iter()
-            .map(|(topic, offset, metadata)| OffsetCommit {
-                topic,
-                partition: self.partition,
-                offset: *offset,
-                metadata,
-            })
-            .collect();
+    async fn commit(&self, producer: &mut Producer, places: &[Place]) -> Result<()> {
+        let positions = self.positions.iter().map(|(topic, offset, saved)| {
+            let places = places.to_vec();
+            let saved = Saved { places, ..*saved };
+            (topic, *offset, metadata(&saved, &self.id.sub))
+        });
+        let positions: Vec<_> = positions.collect();
+        let offsets = positions.iter();
+        let offsets = offsets.map(|(topic, offset, metadata)| OffsetCommit {
+            topic,
+            partition: self.id.partition,
+            offset: *offset,
+            metadata,
+        });
+        let offsets: Vec<_> = offsets.collect();
         Ok(producer.commit(&self.group, &offsets).await?)
     }
 }
@@ -1597,6 +1687,7 @@ struct Checkpoint {
     time: i64,
     sent: i64,
     sources: BTreeMap<String, i64>,
+    places: Vec<Place>,
 }
 
 /// A source that was absent for a while may have an older checkpoint or none.
@@ -1607,7 +1698,9 @@ fn last_checkpoint(
     let mut last = Checkpoint::default();
     for ((topic, p), c) in committed {
         let saved = parse(sub, topic, *p, &c.metadata)?;
-        last.epoch = last.epoch.max(saved.epoch);
+        if saved.epoch >= last.epoch {
+            (last.epoch, last.places) = (saved.epoch, saved.places);
+        }
         last.time = last.time.max(saved.time);
         last.sent = last.sent.max(saved.sent);
         last.sources.insert(topic.clone(), saved.source);
@@ -1615,8 +1708,8 @@ fn last_checkpoint(
     Ok(last)
 }
 
-/// For an ordinary checkpoint also report whether the database was applied.
-type CheckpointDone = Result<(Producer, i64, Option<bool>)>;
+/// For an ordinary checkpoint also where its changes are, and whether the database has them too.
+type CheckpointDone = Result<(Producer, i64, Option<(Place, bool)>)>;
 
 async fn writer_done(writer: &mut Option<Writer>) -> Result<()> {
     match writer {
@@ -1678,8 +1771,8 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-async fn wait(checkpoint: &mut Option<JoinHandle<CheckpointDone>>) -> CheckpointDone {
-    match checkpoint {
+async fn wait<T>(job: &mut Option<JoinHandle<Result<T>>>) -> Result<T> {
+    match job {
         None => std::future::pending().await,
         Some(handle) => match handle.await {
             Ok(r) => r,
@@ -1731,7 +1824,7 @@ mod tests {
         assert_eq!(last_checkpoint("in", &offsets(&[])).unwrap().epoch, 0);
         // More than one topic, so that a hash map has many orders.
         let old: Vec<_> = (0..20)
-            .map(|i| (format!("t{i}"), format!("{i} in")))
+            .map(|i| (format!("t{i}"), format!("t2:{i}:0:0:0 in")))
             .collect();
         let old: Vec<_> = old.iter().map(|(t, m)| (&t[..], &m[..])).collect();
         for _ in 0..20 {
@@ -1741,27 +1834,44 @@ mod tests {
             let saved = parse("in", "in", 0, metadata).unwrap();
             (saved.epoch, saved.time, saved.source, saved.sent)
         };
-        assert_eq!(read("19 in"), (19, 0, 0, 0));
-        assert_eq!(metadata(19, "in", 4, 7, 4), "t1:19:4:7 in");
-        assert_eq!(read("t1:19:4:7 in"), (19, 4, 7, 4));
-        assert_eq!(read(&metadata(19, "in", 4, 7, 3)), (19, 4, 7, 3));
+        let saved = Saved {
+            epoch: 19,
+            time: 4,
+            source: 7,
+            sent: 3,
+            places: Vec::new(),
+        };
+        assert_eq!(metadata(&saved, "in"), "t2:19:4:7:3 in");
+        assert_eq!(read("t2:19:4:7:3 in"), (19, 4, 7, 3));
+        let places = ["00ab-3.0.1f", "00ab-4.10.5"].map(|p| p.parse().unwrap());
+        let places = places.to_vec();
+        let with = metadata(&Saved { places, ..saved }, "the sub");
+        assert_eq!(with, "t2:19:4:7:3:00ab,3.0.1f,4.10.5 the sub");
+        let c = last_checkpoint("the sub", &offsets(&[("a", &with)])).unwrap();
+        assert_eq!(c.places.len(), 2);
+        assert_eq!(c.places[1].to_string(), "00ab-4.10.5");
     }
 
     #[test]
     fn restores_time_with_the_position_of_each_source() {
-        let saved = offsets(&[("a", "t1:5:90:120 a"), ("b", "t1:4:60:60 a"), ("c", "2 a")]);
+        let saved = offsets(&[
+            ("a", "t2:5:90:120:90 a"),
+            ("b", "t2:4:60:60:60 a"),
+            ("c", "t2:2:0:0:0 a"),
+        ]);
         let c = last_checkpoint("a", &saved).unwrap();
         assert_eq!((c.epoch, c.time), (5, 90));
         assert_eq!(c.sources["a"], 120);
         assert_eq!(c.sources["b"], 60);
         assert_eq!(c.sources["c"], 0);
         for wrong in [
-            "t1:1:0:-1 a",
-            "t1:4:3 a",
-            "t1:4:3:3:4 a",
-            "t1:4:3:3:3:3 a",
+            "t2:1:0:-1:0 a",
+            "t2:4:3:3 a",
+            "t2:4:3:3:4 a",
+            "t2:4:3:3:3:3 a",
+            "t1:4:3:3:3 a",
             "t2:1:2:3 a",
-            "t1:0:1:1 b",
+            "t2:0:1:1:1 b",
         ] {
             assert!(last_checkpoint("a", &offsets(&[("a", wrong)])).is_err());
         }

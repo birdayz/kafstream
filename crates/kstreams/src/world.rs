@@ -74,6 +74,10 @@ pub struct Files {
     pub delete_every: Duration,
     /// Nothing is deleted that is younger.
     pub keep: Duration,
+    /// The same for the objects of our own log. Whoever has not committed after half of it gives up.
+    pub keep_wal: Duration,
+    /// How long changes are only in the log and in memory, at most. Until then, others do not see them.
+    pub flush_every: Duration,
 }
 
 impl Default for Files {
@@ -84,6 +88,8 @@ impl Default for Files {
             compact_every: Duration::from_secs(5),
             delete_every: Duration::from_secs(600),
             keep: Duration::from_secs(300),
+            keep_wal: Duration::from_secs(3600),
+            flush_every: Duration::from_secs(60),
         }
     }
 }
@@ -91,8 +97,10 @@ impl Default for Files {
 /// Bugs that the simulation has to find (V-20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bug {
-    /// A new owner takes the producer before it opens the database.
-    ProducerFirst,
+    /// A commit does not name a place any more, although its changes are not in a file yet.
+    ForgetPlaces,
+    /// Objects of the log are deleted without asking which ones the commits name.
+    DeleteNamed,
     /// The transaction is committed before the changes are durable.
     CommitBeforeStage,
     /// Input of transactions that were aborted is processed too.

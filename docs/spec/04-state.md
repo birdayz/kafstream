@@ -53,8 +53,8 @@ Checked by `state.rs::nobody_waits_forever_for_a_flush`.
 
 *Why:* a task with more than 128 MB of changes that were not flushed stood still forever.
 
-**S-13** (done) SlateDB has write buffers for each database, so memory grows with the number of tasks. So
-that they do not add up, a file has less than 16 MB if there is little memory for each task (E-6).
+**S-13** (done) SlateDB has write buffers for each database, so memory grows with the number of tasks. So that
+they do not add up, a file has less than 16 MB if there is little memory for each task (E-6).
 No test: only seen in measurements.
 
 **S-19** (planned) If the state of a key is not in memory, and the aggregation can be merged (A-28), the change
@@ -158,8 +158,9 @@ No test: it is only a warning.
 ## Reading from outside
 
 **S-10** (done) Anybody can read the state of a running application from object storage, without asking it. They
-see the state of the last committed checkpoint, or of the one before.
-Checked by `state.rs::readers_see_committed_state_only`, `Task.lean::reader`.
+see the state of a committed checkpoint, as of when it was last written to files. While there is input, that is
+a minute ago at most.
+Checked by `state.rs::readers_see_committed_state_only`, `Wal.lean::tables_are_committed`.
 
 **S-11** (done) The application saves what is needed to understand its state: key and value types, and protobuf
 descriptors if `Topology::descriptors` has them.

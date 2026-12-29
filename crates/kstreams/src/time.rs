@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 use crate::app::Shared;
 use crate::layout::AppInfo;
+use crate::wal::Place;
 use crate::world::Bug;
 use crate::{Result, TaskId};
 
@@ -122,48 +123,74 @@ impl Slice {
     }
 }
 
-/// `sent` is what tasks that read the output may use as its time. It is only written if it is lower.
-pub(crate) fn metadata(epoch: u64, sub: &str, time: i64, source: i64, sent: i64) -> String {
-    match sent < time {
-        true => format!("t1:{epoch}:{time}:{source}:{sent} {sub}"),
-        false => format!("t1:{epoch}:{time}:{source} {sub}"),
+/// `sent` is what tasks that read the output may use as its time, and `places` where the changes of the last checkpoints
+/// are, up to this one.
+pub(crate) fn metadata(saved: &Saved, sub: &str) -> String {
+    let Saved {
+        epoch,
+        time,
+        source,
+        sent,
+        places,
+    } = saved;
+    let mut out = format!("t2:{epoch}:{time}:{source}:{sent}");
+    // Since a task has started, all of them are from the same instance.
+    let instance = |p: &Place| p.object.split_once('-').map(|(i, _)| i.to_string());
+    if let Some(instance) = places.first().and_then(instance) {
+        out.push(':');
+        out.push_str(&instance);
+        for place in places {
+            let place = place.to_string();
+            let rest = place.strip_prefix(&instance);
+            let rest = rest.and_then(|p| p.strip_prefix('-'));
+            out.push(',');
+            out.push_str(rest.expect("the same instance"));
+        }
     }
+    out.push(' ');
+    out.push_str(sub);
+    out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Saved {
     pub epoch: u64,
     pub time: i64,
     /// Of the source itself.
     pub source: i64,
     pub sent: i64,
+    /// Of the last checkpoints up to this one: those that may not be in the files of the database yet.
+    pub places: Vec<Place>,
+}
+
+/// The places in the metadata of any task.
+pub(crate) fn places(metadata: &str) -> Result<Vec<Place>> {
+    let (numbers, _) = metadata.split_once(' ').context("no task")?;
+    let Some(list) = numbers.split(':').nth(5) else {
+        return Ok(Vec::new());
+    };
+    let (instance, list) = list.split_once(',').context("no place")?;
+    let list = list.split(',');
+    list.map(|p| format!("{instance}-{p}").parse()).collect()
 }
 
 pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<Saved> {
     let read = || {
         let (numbers, by) = metadata.split_once(' ')?;
-        let Some(numbers) = numbers.strip_prefix("t1:") else {
-            let saved = Saved {
-                epoch: numbers.parse().ok()?,
-                time: 0,
-                source: 0,
-                sent: 0,
-            };
-            return Some((saved, by));
-        };
-        let (epoch, rest) = numbers.split_once(':')?;
-        let times: Vec<i64> = (rest.split(':').map(str::parse).collect::<Result<_, _>>()).ok()?;
-        let (time, source, sent) = match times[..] {
-            [time, source] => (time, source, time),
-            [time, source, sent] => (time, source, sent),
-            _ => return None,
-        };
+        let mut parts = numbers.split(':');
+        let version = parts.next();
+        let mut next = || parts.next()?.parse::<i64>().ok();
+        let (epoch, time, source, sent) = (next()?, next()?, next()?, next()?);
         let saved = Saved {
-            epoch: epoch.parse().ok()?,
+            epoch: epoch.try_into().ok()?,
             time,
             source,
             sent,
+            places: places(metadata).ok()?,
         };
+        if version != Some("t2") {
+            return None;
+        }
         (time >= 0 && source >= 0 && (0..=time).contains(&sent)).then_some((saved, by))
     };
     let (saved, by) = read().with_context(|| {

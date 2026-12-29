@@ -356,6 +356,7 @@ async fn pending_offsets_are_not_visible(env: &Env) {
             .unwrap(),
         after
     );
+    assert_eq!(c.all_committed_offsets(&group).await.unwrap(), after);
 }
 
 /// The poller needs the high watermark, not the last stable offset (T-4).

@@ -453,7 +453,7 @@ impl Client {
         group: &str,
         partitions: &[(&str, i32)],
     ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
-        self.fetch_offsets(group, partitions, true).await
+        self.fetch_offsets(group, Some(partitions), true).await
     }
 
     /// For time polling, not takeover: returns the last committed offsets and metadata
@@ -463,30 +463,38 @@ impl Client {
         group: &str,
         partitions: &[(&str, i32)],
     ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
-        self.fetch_offsets(group, partitions, false).await
+        self.fetch_offsets(group, Some(partitions), false).await
+    }
+
+    /// The same for all partitions that the group has ever committed something for.
+    pub async fn all_committed_offsets(
+        &self,
+        group: &str,
+    ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
+        self.fetch_offsets(group, None, false).await
     }
 
     async fn fetch_offsets(
         &self,
         group: &str,
-        partitions: &[(&str, i32)],
+        partitions: Option<&[(&str, i32)]>,
         require_stable: bool,
     ) -> Result<BTreeMap<(String, i32), CommittedOffset>> {
-        let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
-        for (t, p) in partitions {
-            by_topic.entry(t).or_default().push(*p);
-        }
-        let topics = by_topic
-            .into_iter()
-            .map(|(t, ps)| {
+        let topics = partitions.map(|partitions| {
+            let mut by_topic: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+            for (t, p) in partitions {
+                by_topic.entry(t).or_default().push(*p);
+            }
+            let topics = by_topic.into_iter().map(|(t, ps)| {
                 OffsetFetchRequestTopic::default()
                     .with_name(topic_name(t))
                     .with_partition_indexes(ps)
-            })
-            .collect();
+            });
+            topics.collect()
+        });
         let req = OffsetFetchRequest::default()
             .with_group_id(GroupId(str_bytes(group)))
-            .with_topics(Some(topics))
+            .with_topics(topics)
             .with_require_stable(require_stable);
         let resp = self
             .coordinator_request((Coordinator::Group, group), "OffsetFetch", &req, 7, |r| {

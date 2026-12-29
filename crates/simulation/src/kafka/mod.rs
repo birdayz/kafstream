@@ -28,6 +28,7 @@ use kafka_protocol::messages::list_offsets_response::{
 use kafka_protocol::messages::metadata_response::{
     MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
 };
+use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::offset_fetch_response::{
     OffsetFetchResponsePartition, OffsetFetchResponseTopic,
 };
@@ -384,7 +385,7 @@ impl Cluster {
             .filter(|((_, p), _)| *p == partition)
             .filter_map(|(_, (_, meta))| {
                 let (fields, by) = meta.split_once(' ')?;
-                let epoch = fields.strip_prefix("t1:")?.split_once(':')?.0;
+                let epoch = fields.strip_prefix("t2:")?.split_once(':')?.0;
                 (by == sub).then(|| epoch.parse().expect("checkpoint metadata"))
             })
             .max()
@@ -830,7 +831,20 @@ impl Cluster {
         }
         let group = state.group(&name);
         let mut topics = Vec::new();
-        for t in req.topics.unwrap_or_default() {
+        let asked = req.topics.unwrap_or_else(|| {
+            // Without topics, it is about everything that the group has.
+            let mut all = BTreeMap::<String, Vec<i32>>::new();
+            for (topic, p) in group.offsets.keys() {
+                all.entry(topic.clone()).or_default().push(*p);
+            }
+            let all = all.into_iter().map(|(topic, parts)| {
+                OffsetFetchRequestTopic::default()
+                    .with_name(TopicName(text(&topic)))
+                    .with_partition_indexes(parts)
+            });
+            all.collect()
+        });
+        for t in asked {
             let mut parts = Vec::new();
             for p in &t.partition_indexes {
                 let of = (t.name.0.to_string(), *p);

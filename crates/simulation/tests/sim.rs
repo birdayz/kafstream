@@ -100,7 +100,7 @@ fn a_function_that_panics_leaves_no_database_behind() {
 }
 
 #[test]
-fn a_commit_before_the_redo_record_is_found() {
+fn a_commit_before_the_changes_is_found() {
     is_found(Bug::CommitBeforeStage, 500);
 }
 
@@ -275,7 +275,7 @@ fn an_empty_partition_commits_its_first_position_and_releases_all_readers() {
         }
         let (offset, metadata) = cluster.progress("app", "in", 31).0.unwrap();
         assert_eq!(offset, 0);
-        assert!(metadata.starts_with("t1:0:"), "{metadata}");
+        assert!(metadata.starts_with("t2:0:"), "{metadata}");
         assert_eq!(stats.snapshot().input, 62);
         assert!(sim.failures().is_empty());
     });
@@ -296,8 +296,14 @@ fn writing_before_kafka_commits_is_found() {
 
 #[test]
 #[ignore = "takes many seeds, see dev/simulate.sh"]
-fn taking_over_in_the_wrong_order_is_found() {
-    is_found(Bug::ProducerFirst, 10_000);
+fn forgetting_where_changes_are_is_found() {
+    is_found(Bug::ForgetPlaces, 1000);
+}
+
+#[test]
+#[ignore = "takes many seeds, see dev/simulate.sh"]
+fn deleting_what_is_named_is_found() {
+    is_found(Bug::DeleteNamed, 1000);
 }
 
 /// The longest time between two commits, if the functions of the user need a second for each of 200 records.

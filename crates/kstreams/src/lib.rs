@@ -103,6 +103,7 @@ mod protocol;
 mod record;
 mod registry;
 mod repair;
+mod replay;
 pub mod row;
 mod schemas;
 mod segments;
@@ -119,6 +120,7 @@ mod time;
 mod topic;
 mod topology;
 mod value;
+mod wal;
 mod window;
 mod world;
 

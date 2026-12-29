@@ -19,7 +19,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [13 Simulation](13-simulation.md) | The simulated world: Kafka, storage, faults | building |
 | [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | shelved, proven |
 | [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | shelved, proven |
-| [16 Shared redo objects](16-shared-redo.md) | One object per checkpoint for all tasks of an instance | shelved, a draft |
+| [16 Write-ahead log](16-wal.md) | Our own log of changes, one for all tasks of an instance | done |
 | [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `key_by` planned |
 | [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf, JSON and Avro | done |
 | [19 Elasticity](19-elasticity.md) | Uses the memory and CPU that the container has, and more if it gets more while it runs | done |
@@ -45,9 +45,6 @@ Next: early results ([17](17-early-results.md)).
 the types that keep state movable for that (A-42 to A-44), alarms per key (T-9 to T-12), and batches and lookups
 (A-45 to A-50). *Why:* most applications do without, and it makes everything else harder to build. Until
 somebody needs it, a partition is the unit, as in Kafka Streams.
-
-Also shelved is one redo object for all tasks of an instance ([16](16-shared-redo.md)). *Why:* it saves
-requests, but ties tasks together that are independent today.
 
 ## Rules
 

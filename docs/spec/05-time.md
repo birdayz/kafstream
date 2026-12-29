@@ -85,8 +85,8 @@ If nothing but time has changed, commit only if task time or sent time has advan
 never had a record commits its first position with its time. Otherwise the tasks after it could wait forever.
 Check every `idle_after`, but no faster than the checkpoint interval. For `None`, check every checkpoint
 interval for progress from T-4. Use the same producer and one commit at a time. Commit just the input offsets
-and metadata, **without increasing the checkpoint number**. Otherwise recovery would look for a missing redo
-record. No object write, no output and therefore no markers for the next task. Markers alone never trigger a
+and metadata, **without increasing the checkpoint number**. Otherwise recovery would look for changes that do
+not exist. No object write, no output and therefore no markers for the next task. Markers alone never trigger a
 commit. At the defaults, 32 quiet tasks cost at most 32 such transactions per 30 s.
 Checked by `sim.rs::an_empty_partition_commits_its_first_position_and_releases_all_readers`,
 `sim.rs::output_is_correct_after_any_faults`.
@@ -209,8 +209,8 @@ Checked by `ticks.rs::a_tick_precedes_the_boundary_record_and_a_jump_ticks_once`
 `ticks.rs::upstream_ticks_run_first_even_when_a_filter_keeps_nothing`,
 `ticks.rs::a_tick_error_is_not_a_bad_record`, `ticks.rs::invalid_periods_are_rejected_at_startup`,
 `ticks.rs::a_foreign_key_stops_only_the_offending_partition`,
-`ticks.rs::idle_ticks_only_need_a_redo_number_for_state_or_output`, `sim.rs::output_is_correct_after_any_faults`
-and `sim.rs::a_forgotten_idle_tick_is_found`.
+`ticks.rs::idle_ticks_only_need_a_number_for_state_or_output`, `sim.rs::output_is_correct_after_any_faults` and
+`sim.rs::a_forgotten_idle_tick_is_found`.
 
 ### State without a current key
 
