@@ -170,7 +170,7 @@ fn output_waits_where_others_would_have_to() {
 #[test]
 fn output_with_other_keys_waits_too() {
     let build = |t: &Topology| {
-        t.stream(IN).to_with_key(OUT, |v| format!("other {v}"));
+        t.stream(IN).to(OUT.with_key(|v| format!("other {v}")));
     };
     run(
         build,

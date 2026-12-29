@@ -96,7 +96,7 @@ An operator changes only what the table says. Everything else of the record stay
 | `values` | | the value of each `Record` | same | those of the `Record` |
 | `process(store)` | `Fn(&mut State<S>, Record<K, V>, &mut Context<W>) -> Result<()>` | any number | same | same |
 | `to(topic)` | | ends the stream | | |
-| `to_with_key(topic)` | `Fn(&V) -> K2` | ends the stream | **new**, in the topic | |
+| `to(topic.with_key(f))` | `Fn(&V) -> K2` | the same | **new**, in the topic | |
 | `for_each` | `Fn(V)` | ends the stream | | |
 
 **A-11** (done) The table above. `merge` keeps the order within each stream, and there is no order between the
@@ -109,11 +109,11 @@ Checked by `topology.rs::merged_streams_share_their_state`, `Events.lean::exactl
 sub-topology. The topic is created with as many partitions as the source.
 Checked by `api.rs::key_by_moves_records_to_a_new_key`, `crash.rs::at_random_with_repartitioning`.
 
-**A-53** (done) **`to_with_key` writes to a topic with another key than that of the stream**, without a topic in
-between. The stream ends there, so no task needs all records of the new key. Records of a key are in order if
-they come from the same key of the stream, and mixed with those of others. A table in the topic would need all
-of them, so there is no such thing for tables. Several tasks write to each partition, so the output waits for
-the checkpoint (O-47).
+**A-53** (done) **`to` can write another key than that of the stream**: `to(TOPIC.with_key(|v| ..))`. It is the
+same `to`, without a topic in between. The stream ends there, so no task needs all records of the new key. Two
+things follow from the new keys. Several tasks write to each partition, so the output waits for the checkpoint,
+as it always does then (O-47). And records of a key are in order if they come from the same key of the stream,
+and mixed with those of others. Tables do not have it: after a crash they would need all records of a key.
 Checked by `api.rs::a_topic_can_have_another_key_than_the_stream`, `early.rs::output_with_other_keys_waits_too`,
 `sim.rs::output_is_correct_after_any_faults`.
 

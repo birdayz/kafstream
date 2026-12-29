@@ -286,8 +286,8 @@ impl Shape {
             s = s.map(|v| v % 200).dedupe_by("seen", FOREVER, |v| *v);
         }
         if self.other_keys {
-            s.clone()
-                .to_with_key(In::new(OTHER_KEYS), |v| format!("o{}", v % 5));
+            let other = In::new(OTHER_KEYS).with_key(|v| format!("o{}", v % 5));
+            s.clone().to(other);
         }
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];

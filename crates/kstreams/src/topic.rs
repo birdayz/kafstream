@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 ///
 /// This does not compile, because the values of the topic are numbers:
 ///
-/// ```compile_fail,E0308
+/// ```compile_fail,E0277
 /// # use kstreams::{Topic, Topology};
 /// # const LINES: Topic<String, String> = Topic::new("lines");
 /// # const COUNTS: Topic<String, u64> = Topic::new("counts");
@@ -45,6 +45,39 @@ impl<K, V> Topic<K, V> {
     pub const fn name(&self) -> &'static str {
         self.name
     }
+
+    /// The records get this key in the topic, instead of that of the stream. Only for [`Stream::to`](crate::Stream::to).
+    ///
+    /// The stream ends there, so the records do not have to go through a topic first, as with
+    /// [`key_by`](crate::Stream::key_by). Records with the same new key are in order if they had the same key before, and
+    /// otherwise mixed.
+    ///
+    /// Several tasks write to each partition of such a topic. So the records are sent with the next checkpoint, and not at
+    /// once: an open transaction would hold up the readers of all others.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology, testing::TestDriver};
+    /// // The key is the page, the value is the user.
+    /// const VISITS: Topic<String, String> = Topic::new("visits");
+    /// const BY_USER: Topic<String, String> = Topic::new("visits-by-user");
+    /// # let t = Topology::new("app");
+    /// t.stream(VISITS).to(BY_USER.with_key(|user| user.clone()));
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(VISITS, "/cart", "ann");
+    /// # assert_eq!(app.received(BY_USER), [("ann".into(), "ann".into())]);
+    /// ```
+    pub fn with_key<F>(self, key: F) -> Keyed<K, V, F>
+    where
+        F: Fn(&V) -> K + Send + Sync + 'static,
+    {
+        Keyed { topic: self, key }
+    }
+}
+
+/// A topic, and which key each value gets in it, see [`Topic::with_key`].
+pub struct Keyed<K, V, F> {
+    pub(crate) topic: Topic<K, V>,
+    pub(crate) key: F,
 }
 
 // Not derived, because that would need `K: Copy` and `V: Copy`.

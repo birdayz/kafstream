@@ -69,7 +69,7 @@
 //!   outlive the process. You can change everything else at any time.
 //! - **Only [`key_by`](Stream::key_by) moves records.** It is the only operator that goes on with other keys, and it
 //!   sends the records through a topic, so that all records of a key end up in the same task. If the records only leave
-//!   with another key, [`to_with_key`](Stream::to_with_key) does it without that topic.
+//!   with another key, [`with_key`](Topic::with_key) does it without that topic.
 //! - **Topics have types.** Reading or writing a topic with other types does not compile.
 
 // The order of a hash map is different in each run, so nothing may depend on it (V-10).
@@ -141,9 +141,9 @@ pub use sink::{
 };
 pub use split::Split;
 pub use state::SinkStorage;
-pub use stream::{Context, State, Stream};
+pub use stream::{Context, IntoTopic, State, Stream};
 pub use table::Table;
-pub use topic::{Store, Topic};
+pub use topic::{Keyed, Store, Topic};
 pub use topology::{OnError, Topology};
 pub use value::{Value, ValueSchema};
 pub use window::{

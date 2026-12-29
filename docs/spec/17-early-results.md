@@ -109,12 +109,12 @@ crashed right before its commit.
 
 **O-47** (done) **Where somebody else would have to wait, output waits for the checkpoint.** An open transaction
 holds up all `read_committed` readers of a partition, also for the records of others (B-9). Behind the operators
-only `key_by` and `to_with_key` change a key. So if a topic has as many partitions as the task's input, each
+only `key_by` and `with_key` (A-53) change a key. So if a topic has as many partitions as the task's input, each
 task writes to one partition that is its own, and nobody has to wait. Records without a key go there too. These
 wait, because many tasks write to the same partitions:
 
 - the topics of `key_by` and `group_by`, until the [second step](#second-step-early-through-key_by),
-- topics that are written with `to_with_key`,
+- topics that are written with `with_key`,
 - topics with another number of partitions than the input,
 - topics that several parts of the application write to, and dead letters.
 

@@ -83,7 +83,7 @@ fn a_topic_can_have_another_key_than_the_stream() {
     let counts = t.stream(WORDS).count("counts").changes();
     counts
         .clone()
-        .to_with_key(LETTERS, |n| Letter(if n % 2 == 0 { 0 } else { 1 }));
+        .to(LETTERS.with_key(|n| Letter(if n % 2 == 0 { 0 } else { 1 })));
     counts.to(NUMBERS);
     let mut app = TestDriver::new(t);
     for key in ["a", "b", "a"] {
