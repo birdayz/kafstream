@@ -14,7 +14,7 @@ use kstreams::layout::{AppInfo, Layout, SubInfo, open_store};
 use kstreams::runtime::{
     COUNTERS, NOTES, StoreInfo, list_of, partition_for, sessions_of, show_bounds,
 };
-use kstreams::state::Reader;
+use kstreams::state::{Commits, Reader};
 use kstreams::{KeySchema, ValueSchema};
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
 use serde_json::{Map, Value};
@@ -35,6 +35,11 @@ struct Cli {
         default_value = "s3://state"
     )]
     state: String,
+    /// With Kafka, `get` and `scan` have everything that is committed, and `show` says how far each task is behind.
+    /// Without, the state can be a minute old. For TLS and a login, set KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_MECHANISM,
+    /// KAFKA_SASL_USERNAME, KAFKA_SASL_PASSWORD and KAFKA_SSL_CA_LOCATION
+    #[arg(long, env = "KAFKA_BROKERS", global = true)]
+    brokers: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -44,13 +49,7 @@ enum Command {
     /// List applications
     Apps,
     /// Show the topology, tasks and stores of an application
-    Show {
-        app: String,
-        /// Also show how far each task is behind. For TLS and a login, set KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_MECHANISM,
-        /// KAFKA_SASL_USERNAME, KAFKA_SASL_PASSWORD and KAFKA_SSL_CA_LOCATION
-        #[arg(long, env = "KAFKA_BROKERS")]
-        brokers: Option<String>,
-    },
+    Show { app: String },
     /// Look up one key
     Get {
         app: String,
@@ -91,19 +90,27 @@ async fn main() -> Result<()> {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let cli = Cli::parse();
     let store = open_store(&cli.state)?;
+    let kafka = match &cli.brokers {
+        Some(b) => Some(Client::connect_with(b, "kstreams-cli", Security::from_env()?).await?),
+        None => None,
+    };
+    if kafka.is_none() && matches!(cli.command, Command::Get { .. } | Command::Scan { .. }) {
+        eprintln!("This state can be a minute old. With --brokers, it is the newest one.");
+    }
     match cli.command {
         Command::Apps => apps(&*store).await,
-        Command::Show { app, brokers } => show(store, &app, brokers).await,
+        Command::Show { app } => show(store, &app, kafka).await,
         Command::Get {
             app,
             store: name,
             key,
         } => {
-            let s = Store::open(store, &app, &name).await?;
+            let s = Store::open(store, &app, &name, kafka).await?;
             let (bytes, of) = (s.info.key.find(&key))
                 .with_context(|| format!("{key:?} is not a key of {name}: {:?}", s.info.key))?;
             let partition = partition_for(&of, s.sub.partitions as usize) as i32;
             let db = s.reader(partition).await?;
+            let db = db.with_context(|| format!("no state for partition {partition} yet"))?;
             let (id, _) =
                 (db.store(&name)).context("the task has not started with this store yet")?;
             let value = db.get(id, &bytes).await?;
@@ -121,7 +128,7 @@ async fn main() -> Result<()> {
             top,
             output,
         } => {
-            let s = Store::open(store, &app, &name).await?;
+            let s = Store::open(store, &app, &name, kafka).await?;
             let mut rows = s.scan(&prefix, partition, limit, top.as_deref()).await?;
             if let Some(field) = &top {
                 rows.sort_by(|a, b| number(&b.2, field).total_cmp(&number(&a.2, field)));
@@ -160,8 +167,9 @@ async fn apps(store: &dyn ObjectStore) -> Result<()> {
     Ok(())
 }
 
-async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -> Result<()> {
+async fn show(store: Arc<dyn ObjectStore>, app: &str, kafka: Option<Client>) -> Result<()> {
     let (info, _) = load(&*store, app).await?;
+    let commits = commits(&kafka, app).await?;
     for sub in &info.subs {
         println!(
             "{}: {} -> {}",
@@ -177,19 +185,16 @@ async fn show(store: Arc<dyn ObjectStore>, app: &str, brokers: Option<String>) -
         for s in sub.stores.iter().filter(|s| notes(s).is_none()) {
             println!("  store {}: {}", s.name, s.value);
         }
-        let lags = match &brokers {
-            Some(b) => Some(lags(b, app, sub).await?),
+        let lags = match kafka.iter().zip(&commits).next() {
+            Some((client, commits)) => Some(lags(client, commits, sub).await?),
             None => None,
         };
         let mut table = new_table(&["PARTITION", "CHECKPOINT", "LAG"]);
         let readers: Vec<Option<Reader>> = futures::stream::iter(0..sub.partitions)
-            .map(|p| {
-                let (store, path) = (store.clone(), Layout::new(app).task_db(&sub.name, p));
-                async move { Reader::open(&path, store).await.ok() }
-            })
+            .map(|p| Reader::open(app, sub, p, store.clone(), commits.as_ref()))
             .buffered(16)
-            .collect()
-            .await;
+            .try_collect()
+            .await?;
         for (of, name) in (sub.stores.iter()).filter_map(|s| Some((notes(s)?, &s.name))) {
             let [late, corrections] = counters(&readers, name).await?;
             if late + corrections > 0 {
@@ -234,19 +239,23 @@ async fn counters(tasks: &[Option<Reader>], notes: &str) -> Result<[u64; 2]> {
 }
 
 /// Records per partition that are not covered by a checkpoint yet.
-async fn lags(brokers: &str, app: &str, sub: &SubInfo) -> Result<Vec<i64>> {
-    let client = Client::connect_with(brokers, "kstreams-cli", Security::from_env()?).await?;
+async fn lags(client: &Client, commits: &Commits, sub: &SubInfo) -> Result<Vec<i64>> {
     let mut lags = vec![0; sub.partitions as usize];
     for topic in &sub.sources {
-        let parts: Vec<_> = (0..sub.partitions).map(|p| (topic.as_str(), p)).collect();
-        let committed = client.committed_offsets(app, &parts).await?;
         for p in 0..sub.partitions {
             let end = client.list_offset(topic, p, LATEST, true).await?;
-            let at = committed.get(&(topic.clone(), p)).map_or(0, |c| c.offset);
-            lags[p as usize] += end - at;
+            lags[p as usize] += end - commits.offset(topic, p);
         }
     }
     Ok(lags)
+}
+
+/// Has to be asked before the state is opened.
+async fn commits(kafka: &Option<Client>, app: &str) -> Result<Option<Commits>> {
+    Ok(match kafka {
+        Some(client) => Some(Commits::load(client, app).await?),
+        None => None,
+    })
 }
 
 async fn load(store: &dyn ObjectStore, app: &str) -> Result<(AppInfo, Vec<u8>)> {
@@ -256,7 +265,8 @@ async fn load(store: &dyn ObjectStore, app: &str) -> Result<(AppInfo, Vec<u8>)> 
 
 struct Store {
     objects: Arc<dyn ObjectStore>,
-    layout: Layout,
+    app: String,
+    commits: Option<Commits>,
     sub: SubInfo,
     info: StoreInfo,
     /// If the values are protobuf messages, or have some in them.
@@ -266,7 +276,12 @@ struct Store {
 type Row = (i32, String, Map<String, Value>);
 
 impl Store {
-    async fn open(objects: Arc<dyn ObjectStore>, app: &str, name: &str) -> Result<Self> {
+    async fn open(
+        objects: Arc<dyn ObjectStore>,
+        app: &str,
+        name: &str,
+        kafka: Option<Client>,
+    ) -> Result<Self> {
         let (info, descriptors) = load(&*objects, app).await?;
         let find = |s: &SubInfo| s.stores.iter().position(|s| s.name == name);
         let Some((sub, index)) = info.subs.iter().find_map(|s| Some((s, find(s)?))) else {
@@ -297,17 +312,17 @@ impl Store {
         };
         Ok(Store {
             objects,
-            layout: Layout::new(app),
+            app: app.to_string(),
+            commits: commits(&kafka, app).await?,
             sub: sub.clone(),
             info,
             message,
         })
     }
 
-    async fn reader(&self, partition: i32) -> Result<Reader> {
-        let path = self.layout.task_db(&self.sub.name, partition);
-        let reader = Reader::open(&path, self.objects.clone()).await;
-        reader.with_context(|| format!("no state for partition {partition} yet"))
+    async fn reader(&self, partition: i32) -> Result<Option<Reader>> {
+        let (objects, commits) = (self.objects.clone(), self.commits.as_ref());
+        Reader::open(&self.app, &self.sub, partition, objects, commits).await
     }
 
     fn decode(&self, value: &[u8]) -> Result<Map<String, Value>> {
@@ -412,7 +427,7 @@ impl Store {
         limit: usize,
         top: Option<&str>,
     ) -> Result<Vec<Row>> {
-        let Ok(db) = self.reader(partition).await else {
+        let Some(db) = self.reader(partition).await? else {
             return Ok(Vec::new());
         };
         let Some((id, _)) = db.store(&self.info.name) else {

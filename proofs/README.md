@@ -60,6 +60,7 @@ For the log that all tasks of an instance share (`Wal.lean`), with any number of
 | `tables_are_committed` | The files of the database only ever have committed state |
 | `works_with_the_right_state`, `commits_stay` | Whoever can commit has the state of the last commit, and no commit is ever taken back |
 | `way_forward` | There is no dead end: anybody can take over at any time |
+| `reader`, `tables_first_has_a_gap` | Who only reads finds each committed checkpoint up to what Kafka has said, if it asks Kafka before it opens the files |
 | `forgetting_early_loses_state` | A commit must not leave out what SlateDB only has in memory |
 | `deleting_what_is_named_loses_state` | An object that a commit names must stay, however old it is |
 

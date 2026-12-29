@@ -472,6 +472,61 @@ theorem commits_stay {s : S} {w v : World S} (h : Reachable s w) (step : Step w 
   | recovers i n names s hi hd hr => exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
   | _ => exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
 
+/-- What happens while somebody reads. -/
+inductive Later : World S → World S → Prop
+  | now (w : World S) : Later w w
+  | next {w v u : World S} : Later w v → Step v u → Later w u
+
+theorem later_grows {s : S} {w v : World S} (h : Reachable s w) (l : Later w v) :
+    Reachable s v ∧ w.upto ≤ v.upto ∧ w.n ≤ v.n ∧ ∀ k, k ≤ w.n → v.hist k = w.hist k := by
+  induction l with
+  | now => exact ⟨h, Nat.le_refl _, Nat.le_refl _, fun _ _ => rfl⟩
+  | next _ step ih =>
+    obtain ⟨h1, h2, h3, h4⟩ := ih
+    obtain ⟨c1, c2⟩ := commits_stay h1 step
+    refine ⟨.next h1 step, ?_, Nat.le_trans h3 c1, fun k hk => by rw [c2 k (Nat.le_trans hk h3)]; exact h4 k hk⟩
+    have g := good h1
+    cases step with
+    | recovers i n names s hi hd hr =>
+      have := (g.read i n names hi hd).1
+      have := g.le
+      simp only; omega
+    | flushes i r k s rest hi hr hd =>
+      have := (g.order i r hi hd).1 (k, s) (by rw [hr]; simp)
+      simp only at this ⊢; omega
+    | _ => exact h2
+
+/-- **Whoever only reads sees what was committed** (C-19). It asks Kafka first, and gets the commit of `w`. The tables that it
+opens are those of `v`, which is later. Objects that it needs are not deleted that fast. Then it finds each checkpoint from
+the tables up to that commit. If the tables are newer than the commit, there is nothing left to do. -/
+theorem reader {s : S} {w v : World S} (h : Reachable s w) (l : Later w v)
+    (kept : ∀ k id, w.names k = some id → v.log id = w.log id) :
+    v.table = v.hist v.upto ∧ v.upto ≤ v.n ∧
+    ∀ d, v.upto + d ≤ w.n → replay v.log w.names v.upto v.table d = some (v.hist (v.upto + d)) := by
+  obtain ⟨hv, hu, hn, hh⟩ := later_grows h l
+  have g := good h
+  refine ⟨(good hv).tab, (good hv).le, fun d => ?_⟩
+  induction d with
+  | zero => intro _; simp [replay, (good hv).tab]
+  | succ d ih =>
+    intro hd
+    have before := ih (by omega)
+    cases e : w.names (v.upto + d + 1) with
+    | none => exact absurd e (g.all _ (by omega) (by omega))
+    | some id =>
+      obtain ⟨-, -, -, f, hf, hs⟩ := g.named _ _ e
+      have e' : v.upto + (d + 1) = v.upto + d + 1 := by omega
+      have h1 := hh (v.upto + d + 1) (by omega)
+      have h2 := hh (v.upto + d) (by omega)
+      simp only [replay, before, e, kept _ _ e, hf, Option.bind_some, Option.map_some, e', h1, hs, h2]
+      simp
+
+/-- Why it has to ask Kafka first. It has opened the tables when they had nothing. Then they got checkpoint 1, and the commit of
+checkpoint 2 does not name that any more. -/
+theorem tables_first_has_a_gap :
+    let log : Nat → Option (Nat → Nat) := fun id => if id = 1 ∨ id = 2 then some (· + 1) else none
+    replay log (fun k => if k = 2 then some 2 else none) 0 0 2 = none := rfl
+
 /-- There is no dead end: anybody can take over at any time, and then works with what was committed. -/
 theorem way_forward {s : S} {w : World S} (h : Reachable s w) (i : Nat) :
     ∃ v r, Reachable s v ∧ v.own i = .running r ∧ v.db = i ∧ v.prod = i ∧ v.n = w.n ∧ r.st = w.hist w.n := by

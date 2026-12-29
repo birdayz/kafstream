@@ -153,12 +153,18 @@ enum Fault {
     ForgetPlaces,
     /// It deletes objects that a commit names.
     DeleteNamed,
+    /// Somebody who reads from outside is told what is not committed yet.
+    ReadStaged,
 }
 
 struct World {
     kafka: Kafka,
     store: Arc<dyn ObjectStore>,
     fault: Fault,
+    /// What a reader has been told some time ago.
+    before: Committed,
+    /// What the last owner wanted to commit.
+    staged: Committed,
     /// What happened so far, to explain a failure.
     trace: Vec<String>,
 }
@@ -229,6 +235,8 @@ impl World {
                 let (epoch, at) = (owner.epoch, owner.position);
                 self.log(format!("{id}: stage {epoch} at {at}: {place}"));
                 owner.places.push((epoch, place));
+                let places = owner.places.iter().map(|(_, p)| p.clone()).collect();
+                self.staged = Committed { epoch, places };
                 Phase::Staged
             }
             Phase::Staged => {
@@ -274,7 +282,12 @@ impl World {
         let about_to = |o: &&Owner| o.producer == self.kafka.producer;
         let about_to = owners.iter().filter(about_to).flat_map(|o| &o.places);
         let about_to = about_to.map(|(_, p)| p);
-        let named = self.kafka.committed.places.iter();
+        let named = self
+            .kafka
+            .committed
+            .places
+            .iter()
+            .chain(&self.before.places);
         let mut named: BTreeSet<_> = named.chain(about_to).map(|p| p.object.clone()).collect();
         if self.fault == Fault::DeleteNamed {
             named.clear();
@@ -313,7 +326,10 @@ impl World {
                 kafka.offset, kafka.output
             ));
         }
-        let Ok(reader) = Reader::open("db", self.store.clone()).await else {
+        let wal = || Wal::outside(self.store.clone(), "wal");
+        let open = |c| Reader::open_at("db", self.store.clone(), wal(), c);
+        let error = |e: anyhow::Error| format!("READER: {e:#}");
+        let Some(reader) = open(None).await.map_err(error)? else {
             return Ok(()); // no database yet
         };
         let epoch = reader.epoch();
@@ -327,10 +343,31 @@ impl World {
                 "READER at checkpoint {epoch}, committed is {committed}, with {places:?}"
             ));
         }
-        let offset = if epoch == 0 {
-            0
-        } else {
-            kafka.bounds[epoch as usize - 1]
+        self.check_reader(&reader).await?;
+        // With what Kafka says, now or some time ago.
+        let last = match self.fault {
+            Fault::ReadStaged => &self.staged,
+            _ => &kafka.committed,
+        };
+        for says in [last, &self.before] {
+            let reader = open(Some(says.clone())).await.map_err(error)?;
+            let reader = reader.ok_or("READER: the database is gone")?;
+            let got = reader.epoch();
+            if got > *committed || got < says.epoch {
+                return Err(format!(
+                    "READER at checkpoint {got}, committed is {committed}, and it was told {says:?}"
+                ));
+            }
+            self.check_reader(&reader).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether it has the state of its checkpoint.
+    async fn check_reader(&self, reader: &Reader) -> Result<(), String> {
+        let offset = match reader.epoch() {
+            0 => 0,
+            epoch => self.kafka.bounds[epoch as usize - 1],
         };
         let mut got = State::new();
         let mut scan = reader
@@ -358,6 +395,8 @@ async fn simulate(seed: u64, fault: Fault) -> (Result<(), String>, u64) {
         kafka: Kafka::default(),
         store: Arc::new(InMemory::new()),
         fault,
+        before: Committed::default(),
+        staged: Committed::default(),
         trace: Vec::new(),
     };
     let result = all_steps(&mut world, &mut random).await;
@@ -397,6 +436,9 @@ async fn all_steps(world: &mut World, random: &mut fastrand::Rng) -> Result<(), 
         if random.u8(..4) == 0 {
             world.check().await?;
         }
+        if random.u8(..8) == 0 {
+            world.before = world.kafka.committed.clone();
+        }
     }
     world.check().await?;
     world.check_takeover().await
@@ -431,10 +473,10 @@ async fn taking_the_producer_first_does_no_harm_any_more() {
     }
 }
 
-/// The simulation is able to find the problems that the places are about.
+/// The simulation is able to find the problems that the places are about, and readers that are told too much.
 #[tokio::test(flavor = "multi_thread")]
-async fn forgetting_or_deleting_too_early_loses_state() {
-    for fault in [Fault::ForgetPlaces, Fault::DeleteNamed] {
+async fn forgetting_deleting_or_reading_too_early_is_found() {
+    for fault in [Fault::ForgetPlaces, Fault::DeleteNamed, Fault::ReadStaged] {
         let mut found = 0;
         for seed in 0..runs() / 4 {
             if let (Err(e), _) = simulate(seed, fault).await {

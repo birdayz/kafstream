@@ -300,5 +300,9 @@ namespace KStreams
 #guard_msgs in #print axioms Wal.forgetting_early_loses_state
 /-- info: 'KStreams.Wal.deleting_what_is_named_loses_state' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Wal.deleting_what_is_named_loses_state
+/-- info: 'KStreams.Wal.reader' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Wal.reader
+/-- info: 'KStreams.Wal.tables_first_has_a_gap' does not depend on any axioms -/
+#guard_msgs in #print axioms Wal.tables_first_has_a_gap
 
 end KStreams

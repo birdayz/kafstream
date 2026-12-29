@@ -21,6 +21,7 @@ use crate::joins;
 use crate::kafka::BROKERS;
 use crate::network::Wire;
 use crate::objects::{Objects, Storage};
+use crate::outside::Outside;
 use crate::registry::{Link, Registry};
 use crate::sales::{self, Writers};
 use crate::sink::{LooseSink, SimSink, Sinks};
@@ -950,9 +951,11 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
             runner.fault(&mut running).await?;
         }
     };
+    let mut outside = Outside::new(sim.clone(), cluster.clone(), runner.objects.clone());
     tokio::select! {
         () = write => {}
         fault = chaos => { fault?; }
+        wrong = outside.watch() => return Err(wrong.context(about.clone())),
     }
 
     sim.log(format_args!("no more faults"));
@@ -1032,6 +1035,12 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     }
     // Nothing more may come.
     tokio::time::sleep(Duration::from_secs(3)).await;
+    while let Err(e) = outside.look_at_all().await {
+        if calm.elapsed() > PATIENCE {
+            return Err(e.context(about));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let failures = sim.failures();
     ensure!(failures.is_empty(), "{}; {about}", failures.join("; "));
     let read = |topic: &str| {

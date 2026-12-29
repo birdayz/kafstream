@@ -109,7 +109,7 @@ export PATH=$PWD/target/release:$PATH
 orders gen --records 3000000 --rate 100000 &
 orders run --iceberg shop.totals --upsert --progress &
 
-kstreams show order-totals --brokers $KAFKA_BROKERS
+kstreams show order-totals   # with KAFKA_BROKERS, everything that is committed
 kstreams get order-totals customers c00000042
 kstreams scan order-totals customers --top amount_cents
 uv run --with duckdb dev/iceberg-check.py shop.totals --upsert

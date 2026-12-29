@@ -16,9 +16,10 @@ use kafka_client::fetcher::{FetchConfig, Fetcher};
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Security};
-use kstreams::layout::open_store;
+use kstreams::layout::{Layout, open_store};
 use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{Machine, RawRecord, Room, World, partition_for};
+use kstreams::state::{Commits, Reader};
 use kstreams::{App, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
 use prost::Message;
 
@@ -80,6 +81,16 @@ enum Command {
         orders: Orders,
         #[command(flatten)]
         iceberg: Iceberg,
+    },
+    /// Compare the state, as somebody sees it who only reads it, with what is committed. All orders have to be paid, as
+    /// those of `gen`, and it must not be with `--rekey`.
+    State {
+        #[arg(long)]
+        app: String,
+        #[arg(long)]
+        topic: String,
+        #[arg(long, env = "KSTREAMS_STATE", default_value = "s3://state")]
+        state: String,
     },
     /// Compare the output with what it should be.
     Check {
@@ -302,6 +313,9 @@ fn main() -> Result<()> {
                     .await
             }
             Command::CheckTable { orders, iceberg } => check_table(orders, iceberg).await,
+            Command::State { app, topic, state } => {
+                check_state(&cli.brokers, &app, &topic, &state).await
+            }
             Command::Check {
                 orders,
                 output,
@@ -676,6 +690,42 @@ fn room(s: &StatsSnapshot) -> String {
         s.state_age.as_secs_f64(),
         s.held_up.as_secs_f64()
     )
+}
+
+async fn check_state(brokers: &str, app: &str, topic: &str, state: &str) -> Result<()> {
+    let client = Client::connect_with(brokers, "orders-state", Security::from_env()?).await?;
+    let store = open_store(state)?;
+    let Ok((info, _)) = Layout::new(app).load(&*store).await else {
+        println!("no state yet");
+        return Ok(());
+    };
+    let sub = info.subs.first().context("no tasks")?;
+    let before = Commits::load(&client, app).await?;
+    let (mut seen, mut newer) = (0, 0);
+    for p in 0..sub.partitions {
+        let reader = Reader::open(app, sub, p, store.clone(), Some(&before)).await?;
+        let Some(reader) = reader else {
+            continue;
+        };
+        let mut orders = 0;
+        if let Some((id, _)) = reader.store("customers") {
+            let mut all = reader.scan(id, b"").await?;
+            while let Some((_, value)) = all.next().await? {
+                orders += Totals::decode(value)?.orders as i64;
+            }
+        }
+        // Meanwhile there may have been another commit.
+        let after = Commits::load(&client, app).await?;
+        let (least, most) = (before.offset(topic, p), after.offset(topic, p));
+        ensure!(
+            (least..=most).contains(&orders),
+            "partition {p}: the state has {orders} orders, and {least} to {most} are committed"
+        );
+        seen += orders;
+        newer += i32::from(orders > least);
+    }
+    println!("the state has all {seen} orders that are committed, {newer} partitions were newer");
+    Ok(())
 }
 
 /// Waits until the group has committed everything that is in the topic now.

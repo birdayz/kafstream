@@ -71,7 +71,7 @@ proof.
 | Early results | O-41 to O-46 | With the markers, a reader has exactly what is committed and what is still open; without them, the last value of each key of a table is right after every commit | done |
 | Early through `key_by` | O-49 to O-52 | No checkpoint has input that is aborted later; nobody goes back further than to its own last checkpoint; no dead ends | missing |
 | Owners that were away | C-13, O-39 | An owner that works has for each checkpoint what was committed with it, also if it was away while others took over | done |
-| Write-ahead log | C-8 to C-10, C-14, C-17 | As C-1 to C-7; nothing is deleted or forgotten that somebody needs | done |
+| Write-ahead log | C-8 to C-10, C-14, C-17, C-19 | As C-1 to C-7; nothing is deleted or forgotten that somebody needs; readers see what is committed | done |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
 | Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | done |

@@ -111,8 +111,9 @@ checkpoint ([03](03-checkpoints.md)).
 
 ## Command line
 
-The `kstreams` command only needs access to the object storage, and to Kafka for the lag. It can be used while
-the application runs.
+The `kstreams` command only reads, and can be used while the application runs. It needs access to the object
+storage. With Kafka (`--brokers`) it has everything that is committed (C-19), and knows the lag. Without, the
+state can be a minute old, and it says so.
 
 | Command | What it does | |
 |---|---|---|

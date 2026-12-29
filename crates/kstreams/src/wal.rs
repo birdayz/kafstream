@@ -163,6 +163,16 @@ impl Wal {
         wal
     }
 
+    /// Only to read.
+    pub fn outside(store: Arc<dyn ObjectStore>, folder: &str) -> Self {
+        let (requests, _) = mpsc::unbounded_channel();
+        Wal {
+            store,
+            folder: folder.into(),
+            requests,
+        }
+    }
+
     /// For a single task, in tests.
     pub fn alone(store: Arc<dyn ObjectStore>) -> Self {
         let one = Arc::new(AtomicU32::new(1));

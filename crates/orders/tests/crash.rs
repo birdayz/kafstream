@@ -85,6 +85,15 @@ impl Test {
         (self.random >> 33) % below
     }
 
+    /// Somebody who only reads the state sees each committed order once, also while tasks run, crash and move.
+    fn check_state(&self) {
+        if self.rekey {
+            return;
+        }
+        let args = ["state", "--app", &self.name, "--topic", &self.topic()];
+        assert!(self.orders(&args).status().unwrap().success());
+    }
+
     fn finish_and_check(&self) {
         let out = self
             .run(&["--until-end"])
@@ -135,6 +144,7 @@ fn at_every_step_of_a_checkpoint() {
                 .status()
                 .unwrap();
             crashes += i32::from(!status.success());
+            t.check_state();
         }
     }
     println!("{crashes} crashes");
@@ -172,6 +182,7 @@ fn kill_at_random(mut t: Test) {
             instances[i].wait().unwrap();
             kills += 1;
         }
+        t.check_state();
         // Sometimes as a new member, so that tasks move between the instances.
         let id = if t.random(2) == 0 {
             ["a", "b"][i].to_string()

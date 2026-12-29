@@ -158,9 +158,9 @@ No test: it is only a warning.
 ## Reading from outside
 
 **S-10** (done) Anybody can read the state of a running application from object storage, without asking it. They
-see the state of a committed checkpoint, as of when it was last written to files. While there is input, that is
-a minute ago at most.
-Checked by `state.rs::readers_see_committed_state_only`, `Wal.lean::tables_are_committed`.
+see the state of the last commit, if they may ask Kafka (C-19). Without Kafka, it is as of when it was last
+written to files, which is a minute ago at most while there is input.
+Checked by `state.rs::readers_see_committed_state_only`, `Wal.lean::tables_are_committed`, `Wal.lean::reader`.
 
 **S-11** (done) The application saves what is needed to understand its state: key and value types, and protobuf
 descriptors if `Topology::descriptors` has them.

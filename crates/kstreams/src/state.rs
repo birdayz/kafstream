@@ -23,6 +23,8 @@ use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
+use kafka_client::Client;
+use kafka_client::client::CommittedOffset;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
 use slatedb::config::{
@@ -39,10 +41,12 @@ use slatedb::{
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
 
+use crate::layout::{Layout, SubInfo};
 use crate::registry::{OpenStores, Registry};
-use crate::replay::{Claim, Recovered, Replay};
+use crate::replay::{Claim, Committed, Outside, Recovered, Replay};
 use crate::sink::Pending;
 use crate::store::{KeyRange, StateStore};
+use crate::task::{Checkpoint, last_checkpoint};
 use crate::topology::StoreInfo;
 use crate::wal::{Entry, Place, Wal};
 use crate::world::World;
@@ -690,7 +694,30 @@ fn number(value: Option<Bytes>) -> Result<u64> {
     }
 }
 
-/// Committed state of a task, as of when its changes were last written to a file. Reading writes nothing to object storage
+/// What the tasks of an application have committed. Kafka knows that.
+pub struct Commits(BTreeMap<(String, i32), CommittedOffset>);
+
+impl Commits {
+    pub async fn load(client: &Client, app: &str) -> Result<Self> {
+        Ok(Commits(client.all_committed_offsets(app).await?))
+    }
+
+    /// How many records of a source count as processed.
+    pub fn offset(&self, topic: &str, partition: i32) -> i64 {
+        let of = (topic.to_string(), partition);
+        self.0.get(&of).map_or(0, |c| c.offset)
+    }
+
+    fn of(&self, sub: &SubInfo, partition: i32) -> Result<Committed> {
+        let own = self.0.iter();
+        let own = own.filter(|((topic, p), _)| *p == partition && sub.sources.contains(topic));
+        let own = own.map(|(of, c)| (of.clone(), c.clone())).collect();
+        let Checkpoint { epoch, places, .. } = last_checkpoint(&sub.name, &own)?;
+        Ok(Committed { epoch, places })
+    }
+}
+
+/// Committed state of a task, which does not change for as long as this lives. Reading writes nothing to object storage
 /// and does not disturb the owner.
 pub struct Reader {
     db: DbReader,
@@ -699,21 +726,59 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub async fn open(path: &str, store: Arc<dyn ObjectStore>) -> Result<Self> {
+    /// With `commits`, it is the state of these commits, or a newer one. Without, it is as of when it was last written to a
+    /// file, which can be a minute ago. `None` if the task has never started.
+    pub async fn open(
+        app: &str,
+        sub: &SubInfo,
+        partition: i32,
+        store: Arc<dyn ObjectStore>,
+        commits: Option<&Commits>,
+    ) -> Result<Option<Self>> {
+        let layout = Layout::new(app);
+        let committed = commits.map(|c| c.of(sub, partition)).transpose()?;
+        let wal = Wal::outside(store.clone(), &layout.wal());
+        let path = layout.task_db(&sub.name, partition);
+        let reader = Self::open_at(&path, store, wal, committed).await;
+        reader.with_context(|| format!("cannot read the state of {}/{partition}", sub.name))
+    }
+
+    pub(crate) async fn open_at(
+        path: &str,
+        store: Arc<dyn ObjectStore>,
+        wal: Wal,
+        committed: Option<Committed>,
+    ) -> Result<Option<Self>> {
+        let manifests = slatedb::object_store::path::Path::from(format!("{path}/manifest"));
+        let found = store.list(Some(&manifests)).next().await.transpose()?;
+        if found.is_none() {
+            return Ok(None);
+        }
         let options = DbReaderOptions {
             // One state for as long as the reader lives.
-            manifest_poll_interval: Duration::from_secs(24 * 3600),
-            checkpoint_lifetime: Duration::from_secs(72 * 3600),
+            manifest_poll_interval: Duration::from_secs(365 * 24 * 3600),
+            checkpoint_lifetime: Duration::from_secs(3 * 365 * 24 * 3600),
             ..Default::default()
+        };
+        let outside = Outside {
+            path: path.into(),
+            wal,
+            committed: committed.unwrap_or_default(),
         };
         let db = DbReader::builder(path, store)
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(options)
+            .with_wal_reader(Arc::new(outside))
             .build()
             .await?;
         let epoch = number(db.get(APPLIED).await?)?;
         let stores = registry(db.get(STORES).await?)?;
-        Ok(Reader { db, epoch, stores })
+        Ok(Some(Reader { db, epoch, stores }))
+    }
+
+    /// Ends its background work.
+    pub async fn close(self) -> Result<()> {
+        Ok(self.db.close().await?)
     }
 
     /// The checkpoint that this state belongs to.
@@ -753,7 +818,7 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
-    use crate::replay::{Committed, already};
+    use crate::replay::already;
 
     /// Where the last try of each checkpoint is. A commit names those up to its own.
     type Places = Mutex<BTreeMap<u64, Place>>;
@@ -1166,7 +1231,17 @@ mod tests {
     }
 
     async fn read(store: &Arc<dyn ObjectStore>) -> (u64, Vec<(String, u64)>) {
-        let reader = Reader::open("db", store.clone()).await.unwrap();
+        read_at(store, None).await.unwrap()
+    }
+
+    /// With what Kafka has said some time ago.
+    async fn read_at(
+        store: &Arc<dyn ObjectStore>,
+        committed: Option<Committed>,
+    ) -> Result<(u64, Vec<(String, u64)>)> {
+        let wal = Wal::outside(store.clone(), "wal");
+        let reader = Reader::open_at("db", store.clone(), wal, committed).await?;
+        let reader = reader.context("no database")?;
         let mut scan = reader.scan(FIRST_STORE, b"").await.unwrap();
         let mut out = Vec::new();
         while let Some((k, v)) = scan.next().await.unwrap() {
@@ -1179,7 +1254,7 @@ mod tests {
                 crate::Value::read(&v).unwrap(),
             ));
         }
-        (reader.epoch(), out)
+        Ok((reader.epoch(), out))
     }
 
     #[tokio::test]
@@ -1214,6 +1289,59 @@ mod tests {
         db.flush().await.unwrap();
         let want = rows(&[("0", 2), ("a", 1), ("b", 2), ("d", 2), ("e", 2)]);
         assert_eq!(read(&store).await, (2, want));
+    }
+
+    /// Whoever asks Kafka first sees everything that is committed, and nothing else (C-19).
+    #[tokio::test]
+    async fn readers_that_ask_kafka_see_the_last_commit() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
+        let told = |epoch| read_at(&store, Some(up_to(&at, epoch)));
+        assert!(told(0).await.is_err(), "there is no database");
+        let db = open(&store).await;
+        assert_eq!(told(0).await.unwrap(), (0, vec![]));
+        let row = |k: &str, v| (k.to_string(), v);
+        let changes = [
+            changes(&[("a", Some(1)), ("b", Some(1))]),
+            changes(&[("a", Some(2)), ("b", None)]),
+            changes(&[("b", Some(3))]),
+            changes(&[("a", None)]),
+        ];
+        let want = [
+            vec![],
+            vec![row("a", 1), row("b", 1)],
+            vec![row("a", 2)],
+            vec![row("a", 2), row("b", 3)],
+            vec![row("b", 3)],
+        ];
+        for (epoch, c) in (1..).zip(&changes) {
+            stage(&db, &at, epoch, c).await.unwrap();
+        }
+        for (epoch, want) in (0..).zip(&want) {
+            assert_eq!(told(epoch).await.unwrap(), (epoch, want.clone()));
+        }
+        // Many small writes, so that the numbers of rows in the files are far ahead of those of the checkpoints.
+        for _ in 0..50 {
+            db.write(WriteBatch::new()).await.ok();
+            db.apply(1, &changes[0]).await.unwrap();
+        }
+        db.apply(2, &changes[1]).await.unwrap();
+        db.flush().await.unwrap();
+        for (epoch, want) in (0..).zip(&want).skip(2) {
+            assert_eq!(told(epoch).await.unwrap(), (epoch, want.clone()));
+        }
+        // What Kafka has said is older than the files.
+        assert_eq!(told(1).await.unwrap(), (2, want[2].clone()));
+        // There is a gap.
+        let mut gap = up_to(&at, 4);
+        gap.places.drain(..3);
+        assert!(read_at(&store, Some(gap)).await.is_err());
+        let mut rest = up_to(&at, 4);
+        rest.places.drain(..2);
+        assert_eq!(
+            read_at(&store, Some(rest)).await.unwrap(),
+            (4, want[4].clone())
+        );
     }
 
     /// Versions with different stores take over a task in any order, and end at any point. Each store counts

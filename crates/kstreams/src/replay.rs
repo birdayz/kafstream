@@ -6,6 +6,7 @@
 //!
 //! The number of a file of the log is the number of a checkpoint. SlateDB saves with its tables up to which one they are.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use anyhow::ensure;
@@ -16,8 +17,8 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use slatedb::wal::{
-    WalError, WalEvent, WalFlushResult, WalIterator, WalObserver, WalRows, WalStatus,
-    WalStatusListener, WalWriter, WriterInit, WriterInitResult, WriterManifest,
+    WalError, WalEvent, WalFileRange, WalFlushResult, WalIterator, WalObserver, WalReader, WalRows,
+    WalStatus, WalStatusListener, WalWriter, WriterInit, WriterInitResult, WriterManifest,
 };
 use slatedb::{RowEntry, ValueDeletable};
 use slatedb_common::clock::SystemClock;
@@ -185,18 +186,7 @@ impl Replay {
         let start = tables.last_l0_seq();
         let missing: Vec<_> = (start + 1..).zip(missing).collect();
         let applied = missing.len() as u64;
-        // Many small ones at once, but not much memory.
-        let bytes: u64 = missing.iter().map(|(_, (_, place))| place.len()).sum();
-        let ahead = (READ_AHEAD * applied / bytes.max(1)).clamp(1, 8) as usize;
-        let (wal, path) = (self.wal.clone(), self.path.clone());
-        let rows = futures::stream::iter(missing)
-            .map(move |(seq, (epoch, place))| {
-                let (wal, path) = (wal.clone(), path.clone());
-                async move { Ok((wal.read(&place, &path, epoch).await?, seq)) }
-            })
-            .buffered(ahead)
-            .map(move |read| read.and_then(|(entry, seq)| rows(entry, seq, time)))
-            .boxed();
+        let rows = read(&self.wal, &self.path, missing, time);
         *self.recovered.lock() = Some(Recovered { epoch, applied });
         Ok(WriterInitResult {
             replay_iterator: Box::new(Rows(rows)),
@@ -212,6 +202,74 @@ impl WriterInit for Replay {
         manifest: &mut WriterManifest,
     ) -> Result<WriterInitResult, WalError> {
         self.init(manifest).await.map_err(wal_error)
+    }
+}
+
+/// Reads what is missing, one checkpoint after the other. Each has the number of its rows, its own, and the place.
+fn read(
+    wal: &Wal,
+    path: &Arc<str>,
+    missing: Vec<(u64, (u64, Place))>,
+    time: i64,
+) -> BoxStream<'static, Result<WalRows>> {
+    // Many small ones at once, but not much memory.
+    let bytes: u64 = missing.iter().map(|(_, (_, place))| place.len()).sum();
+    let ahead = (READ_AHEAD * missing.len() as u64 / bytes.max(1)).clamp(1, 8) as usize;
+    let (wal, path) = (wal.clone(), path.clone());
+    futures::stream::iter(missing)
+        .map(move |(seq, (epoch, place))| {
+            let (wal, path) = (wal.clone(), path.clone());
+            async move { Ok((wal.read(&place, &path, epoch).await?, seq)) }
+        })
+        .buffered(ahead)
+        .map(move |read| read.and_then(|(entry, seq)| rows(entry, seq, time)))
+        .boxed()
+}
+
+/// For somebody who only reads, and has asked Kafka *before* looking at the tables. The tables can have more by now, but
+/// nothing can be missing between them and what Kafka has said (C-19).
+pub(crate) struct Outside {
+    pub path: Arc<str>,
+    pub wal: Wal,
+    pub committed: Committed,
+}
+
+/// SlateDB leaves out rows that are not newer than its tables, and does not say here how new those are. No table ever gets
+/// that far.
+const NEWER: u64 = 1 << 62;
+
+#[async_trait]
+impl WalReader for Outside {
+    async fn iterator(&self, range: WalFileRange) -> Result<Box<dyn WalIterator>, WalError> {
+        let Committed { epoch, places } = &self.committed;
+        let from = match range.0 {
+            Bound::Included(from) => from,
+            Bound::Excluded(before) => before + 1,
+            Bound::Unbounded => 0,
+        };
+        let to = match range.1 {
+            Bound::Included(to) => to,
+            Bound::Excluded(end) => end.saturating_sub(1),
+            Bound::Unbounded => *epoch,
+        };
+        let first = (epoch + 1).saturating_sub(places.len() as u64);
+        if from < first && from <= to {
+            return Err(wal_error(anyhow::anyhow!(
+                "the state is at checkpoint {}, and Kafka has committed {epoch}, with the changes from {first} on: one \
+                 of them was changed or deleted from outside",
+                from.saturating_sub(1)
+            )));
+        }
+        let missing = (first..).zip(places.iter().cloned());
+        let missing = missing.filter(|(epoch, _)| (from..=to).contains(epoch));
+        let missing = missing.map(|(epoch, place)| (NEWER + epoch, (epoch, place)));
+        // Nothing of ours expires.
+        let rows = read(&self.wal, &self.path, missing.collect(), 0);
+        Ok(Box::new(Rows(rows)))
+    }
+
+    async fn last_wal_file_id(&self, have: u64) -> Result<u64, WalError> {
+        Ok(self.committed.epoch.max(have))
     }
 }
 

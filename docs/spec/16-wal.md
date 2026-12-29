@@ -32,7 +32,7 @@ Kafka is the table of contents, so the log has none. Nobody has to look for anyt
 
 | | Written | Who reads it |
 |---|---|---|
-| Log | once per checkpoint, for all tasks together | a new owner after a crash |
+| Log | once per checkpoint, for all tasks together | a new owner after a crash, and others from outside |
 | Tables | once per task and minute, or when there is a lot | the owner, and others from outside |
 | Kafka metadata | with each commit | a new owner, and whoever cleans up |
 
@@ -47,7 +47,7 @@ file.** SlateDB has new keys only in memory until it writes such a file. Until t
 After a crash in between, they are written once more, which changes nothing, because they are whole values. What
 SlateDB says about its files is not enough: it can be ahead of what is saved. Proven by
 `Wal.lean::forgetting_early_loses_state`.
-Checked by `protocol.rs::forgetting_or_deleting_too_early_loses_state`,
+Checked by `protocol.rs::forgetting_deleting_or_reading_too_early_is_found`,
 `sim.rs::forgetting_where_changes_are_is_found`.
 
 **C-14** (done) **A new owner reads exactly what the last commit names**, without what the files have already.
@@ -66,7 +66,7 @@ takes longer than half an hour from its start to its commit fails, so that nobod
 to be deleted. The hour is longer if a transaction may take longer than 15 minutes. All commits of the
 application count, also those of tasks that the current version does not have. Proven by
 `Wal.lean::deleting_what_is_named_loses_state`.
-Checked by `protocol.rs::forgetting_or_deleting_too_early_loses_state`,
+Checked by `protocol.rs::forgetting_deleting_or_reading_too_early_is_found`,
 `sim.rs::deleting_what_is_named_is_found`.
 
 **C-11** (done) **An object is written as soon as all running tasks have handed over their changes**, or after a
@@ -96,6 +96,16 @@ since the last one, or 4 MB in a small container, also if a minute is not over y
 changes one after the other, and not all at once.
 No test: only in the simulation, with small numbers.
 
+**C-19** (done) **Whoever only reads asks Kafka first, and then opens the files.** Kafka says where the last
+changes are, and SlateDB reads them from our log, as for a new owner (`with_wal_reader`). So a reader sees
+everything that is committed, and never anything else. If the files are newer than what Kafka has said, they are
+enough. The other way round there could be a gap: files from before a flush, and a commit from after it, which
+does not name those changes any more. It writes nothing, and the state does not change for as long as it is
+open. Proven by `Wal.lean::reader`, `Wal.lean::tables_first_has_a_gap`.
+Checked by `state.rs::readers_that_ask_kafka_see_the_last_commit`,
+`protocol.rs::exactly_once_in_every_interleaving`, `sim.rs::output_is_correct_after_any_faults`,
+`crash.rs::at_random`.
+
 ## What it brings
 
 Measured on one machine, with 20 ms added to each read from object storage and 60 ms to each write:
@@ -114,7 +124,8 @@ Measured on one machine, with 20 ms added to each read from object storage and 6
 
 - **One object has the changes of many tasks.** If it cannot be written, all of them go back to their last
   checkpoint. The results stay right.
-- **Who reads the state from outside (S-10) sees it later:** up to a minute, and not a second.
+- **Reading from outside (S-10) needs Kafka to be up to date.** With only the files, the state can be a minute
+  old.
 - **All tasks commit at the same moment.**
 
 ## Open questions

@@ -1682,16 +1682,16 @@ impl Offsets {
 }
 
 #[derive(Default)]
-struct Checkpoint {
-    epoch: u64,
+pub(crate) struct Checkpoint {
+    pub epoch: u64,
     time: i64,
     sent: i64,
     sources: BTreeMap<String, i64>,
-    places: Vec<Place>,
+    pub places: Vec<Place>,
 }
 
 /// A source that was absent for a while may have an older checkpoint or none.
-fn last_checkpoint(
+pub(crate) fn last_checkpoint(
     sub: &str,
     committed: &BTreeMap<(String, i32), CommittedOffset>,
 ) -> Result<Checkpoint> {

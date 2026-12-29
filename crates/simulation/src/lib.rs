@@ -9,6 +9,7 @@ mod joins;
 pub mod kafka;
 pub mod network;
 pub mod objects;
+mod outside;
 pub mod registry;
 pub mod run;
 mod sales;
