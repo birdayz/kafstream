@@ -1,14 +1,18 @@
 //! Everything that comes from outside of the process, so that a simulation can replace it (V-10 in
 //! `docs/spec/12-correctness.md`). Object storage is separate, as it is replaceable anyway.
 
+use std::collections::{BTreeSet, VecDeque};
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(feature = "simulation")]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use chrono::Utc;
 use kafka_client::network::{Network, Tcp};
+use parking_lot::Mutex;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::{Handle, Runtime};
 
@@ -330,56 +334,150 @@ pub(crate) struct Background {
     runtime: Option<Runtime>,
 }
 
-/// Stops some of the threads of a runtime, so that not more of them run than there are CPUs (E-12). A thread that sleeps in a
-/// task cannot do anything else, and costs nothing.
-pub(crate) struct Threads {
-    handle: Handle,
+/// How many tasks may process at the same time, so that they do not need more CPUs than there are (E-12).
+///
+/// It is not the threads that wait, but the tasks: tokio has things that only one thread knows, and they would be stuck
+/// together with it.
+pub(crate) struct Cpus {
+    /// As many as there are threads.
     all: usize,
-    stopped: Arc<(parking_lot::Mutex<usize>, parking_lot::Condvar)>,
-    /// How many of them have been told to sleep.
-    sleeping: usize,
+    now: Mutex<Turns>,
 }
 
-impl Threads {
-    pub fn new(handle: Handle, all: usize) -> Self {
-        Threads {
-            handle,
-            all,
-            stopped: Arc::default(),
-            sleeping: 0,
-        }
-    }
+struct Turns {
+    limit: usize,
+    running: usize,
+    /// Those who came first are first. Each of them has a number.
+    waiting: VecDeque<(u64, Waker)>,
+    /// It is their turn, and they count as running already.
+    called: BTreeSet<u64>,
+    next: u64,
+}
 
-    /// Returns how many run from now on, if that is another number than before.
-    pub fn run(&mut self, threads: usize) -> Option<usize> {
-        let wanted = self.all - threads.clamp(1, self.all);
-        if wanted == self.sleeping {
-            return None;
+impl Turns {
+    /// Whoever is called has to be woken without the lock.
+    fn call(&mut self) -> Vec<Waker> {
+        let mut wake = Vec::new();
+        while self.running < self.limit
+            && let Some((n, waker)) = self.waiting.pop_front()
+        {
+            self.running += 1;
+            self.called.insert(n);
+            wake.push(waker);
         }
-        *self.stopped.0.lock() = wanted;
-        self.stopped.1.notify_all();
-        for n in self.sleeping..wanted {
-            let stopped = self.stopped.clone();
-            self.handle.spawn(async move {
-                // One task of a thread cannot be taken over by others: the one that it would run next. This takes its place,
-                // so that nobody is left behind here.
-                tokio::spawn(async {});
-                let mut wanted = stopped.0.lock();
-                while *wanted > n {
-                    stopped.1.wait(&mut wanted);
-                }
-            });
-        }
-        self.sleeping = wanted;
-        Some(self.all - wanted)
+        wake
     }
 }
 
-impl Drop for Threads {
+impl Cpus {
+    pub fn new(all: usize) -> Arc<Self> {
+        let now = Turns {
+            limit: all,
+            running: 0,
+            waiting: VecDeque::new(),
+            called: BTreeSet::new(),
+            next: 0,
+        };
+        let now = Mutex::new(now);
+        Arc::new(Cpus { all, now })
+    }
+
+    /// Returns how many it are from now on, if that is another number than before.
+    pub fn limit(&self, cpus: usize) -> Option<usize> {
+        let limit = cpus.clamp(1, self.all);
+        self.change(|now| (std::mem::replace(&mut now.limit, limit) != limit).then_some(limit))
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Turns) -> T) -> T {
+        let mut now = self.now.lock();
+        let result = change(&mut now);
+        let wake = now.call();
+        drop(now);
+        wake.into_iter().for_each(Waker::wake);
+        result
+    }
+
+    /// `work` only gets on when it has a turn. A turn ends when it waits for something.
+    pub fn share<F: Future>(self: &Arc<Self>, work: F) -> Sharing<F> {
+        let n = {
+            let mut now = self.now.lock();
+            now.next += 1;
+            now.next
+        };
+        let place = Seat {
+            cpus: self.clone(),
+            n,
+        };
+        Sharing {
+            // It is dropped first, because it can take its time.
+            work: Box::pin(work),
+            place,
+        }
+    }
+}
+
+pub(crate) struct Sharing<F> {
+    work: Pin<Box<F>>,
+    place: Seat,
+}
+
+struct Seat {
+    cpus: Arc<Cpus>,
+    n: u64,
+}
+
+impl Seat {
+    /// Whether it may run now. Otherwise it is woken when it may.
+    fn enter(&self, waker: &Waker) -> bool {
+        let mut now = self.cpus.now.lock();
+        if now.called.remove(&self.n) {
+            return true;
+        }
+        if let Some(at) = now.waiting.iter().position(|(n, _)| *n == self.n) {
+            // Something else has woken it.
+            now.waiting[at].1.clone_from(waker);
+            return false;
+        }
+        // Nobody waits if there is room.
+        if now.running < now.limit {
+            now.running += 1;
+            return true;
+        }
+        now.waiting.push_back((self.n, waker.clone()));
+        false
+    }
+}
+
+impl Drop for Seat {
     fn drop(&mut self) {
-        // Otherwise the runtime could not end.
-        *self.stopped.0.lock() = 0;
-        self.stopped.1.notify_all();
+        self.cpus.change(|now| {
+            now.waiting.retain(|(n, _)| *n != self.n);
+            if now.called.remove(&self.n) {
+                now.running -= 1;
+            }
+        });
+    }
+}
+
+/// Also if there is a panic.
+struct Turn<'a>(&'a Cpus);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.change(|now| now.running -= 1);
+    }
+}
+
+impl<F: Future> Future for Sharing<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        if !self.place.enter(cx.waker()) {
+            return Poll::Pending;
+        }
+        let cpus = self.place.cpus.clone();
+        let _turn = Turn(&cpus);
+        self.work.as_mut().poll(cx)
     }
 }
 
@@ -396,36 +494,64 @@ impl Drop for Background {
 mod tests {
     use super::*;
 
-    /// Only so many threads work at the same time, also if that changes, and no task is left behind.
+    /// Only so many work at the same time, also if that changes. Everybody gets on, whatever they wait for, and also if
+    /// others give up while they wait, or panic.
     #[test]
     #[expect(clippy::disallowed_methods, reason = "this is about threads")]
-    fn threads_come_and_go() {
+    fn cpus_come_and_go() {
         use std::sync::atomic::AtomicUsize;
         let work = World::real().threads("test", 8).unwrap();
-        let mut threads = Threads::new(work.handle.clone(), 8);
-        for n in [3, 1, 8, 2, 100, 1, 5] {
-            threads.run(n);
-            // Whoever has something to do ends that first.
-            std::thread::sleep(Duration::from_millis(50));
-            let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-            let (tx, rx) = std::sync::mpsc::channel();
-            for _ in 0..40 {
-                let (now, most, tx) = (now.clone(), most.clone(), tx.clone());
-                work.handle.spawn(async move {
-                    for _ in 0..5 {
-                        most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
-                        std::thread::sleep(Duration::from_millis(1));
-                        now.fetch_sub(1, Relaxed);
-                        // Wakes up on whatever thread is free.
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+        let cpus = Cpus::new(8);
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counts: Vec<_> = (0..12).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let busy = {
+            let (now, most) = (now.clone(), most.clone());
+            move || {
+                most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                std::thread::sleep(Duration::from_micros(200));
+                now.fetch_sub(1, Relaxed);
+            }
+        };
+        for (i, count) in counts.iter().cloned().enumerate() {
+            let busy = busy.clone();
+            work.handle.spawn(cpus.share(async move {
+                loop {
+                    busy();
+                    count.fetch_add(1, Relaxed);
+                    match i % 3 {
+                        0 => tokio::time::sleep(Duration::from_micros(100)).await,
+                        // Tokio has a list for these in each thread.
+                        _ => tokio::task::yield_now().await,
                     }
-                    tx.send(()).unwrap();
-                });
-            }
-            for _ in 0..40 {
-                rx.recv_timeout(Duration::from_secs(20)).unwrap();
-            }
-            assert_eq!(most.load(Relaxed), n.min(8));
+                }
+            }));
         }
+        let others = {
+            let (cpus, busy) = (cpus.clone(), busy.clone());
+            work.handle.spawn(async move {
+                for i in 0..u64::MAX {
+                    let busy = busy.clone();
+                    let other = tokio::spawn(cpus.share(async move {
+                        busy();
+                        tokio::task::yield_now().await;
+                        assert!(i % 50 != 0, "a mistake of the user");
+                    }));
+                    tokio::time::sleep(Duration::from_micros(i % 7 * 100)).await;
+                    other.abort();
+                }
+            })
+        };
+        for n in [3, 1, 2, 8, 1, 3, 1, 5, 100] {
+            cpus.limit(n);
+            // Whoever has a turn ends it first.
+            std::thread::sleep(Duration::from_millis(50));
+            most.store(0, Relaxed);
+            let before: Vec<_> = counts.iter().map(|c| c.load(Relaxed)).collect();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(most.load(Relaxed) <= n.min(8), "too many for {n}");
+            let left = (0..12).filter(|i| counts[*i].load(Relaxed) == before[*i]);
+            assert_eq!(left.count(), 0, "left behind with {n}");
+        }
+        others.abort();
     }
 }

@@ -33,7 +33,7 @@ use crate::schemas::{self, Marks};
 use crate::task::{self, LONGEST_DELAY, RESTART_DELAY};
 use crate::time::Poller;
 use crate::topology::{SubTopology, Topology};
-use crate::world::{Bug, Threads, World};
+use crate::world::{Bug, Cpus, World};
 use crate::{Result, SchemaRegistry, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
@@ -188,6 +188,8 @@ pub(crate) struct Shared {
     /// How many tasks this instance has, running or not.
     pub assigned: AtomicU32,
     pub memory: Arc<Memory>,
+    /// Tasks have a turn there before they process something.
+    pub cpus: Arc<Cpus>,
 }
 
 impl Shared {
@@ -289,9 +291,9 @@ impl App {
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
         let count = self.config.threads.max(1);
         let threads = self.world.threads("kstreams-work", count)?;
-        let work = Threads::new(threads.handle.clone(), count);
+        let cpus = Cpus::new(count);
         let (stopping, asked) = watch::channel(false);
-        let mut run = Aborted(threads.handle.spawn(self.run_here(asked, work)));
+        let mut run = Aborted(threads.handle.spawn(self.run_here(asked, cpus)));
         let mut stop = std::pin::pin!(stop);
         let result = tokio::select! {
             biased;
@@ -310,7 +312,7 @@ impl App {
         }
     }
 
-    async fn run_here(self, mut stop: watch::Receiver<bool>, work: Threads) -> Result<()> {
+    async fn run_here(self, mut stop: watch::Receiver<bool>, cpus: Arc<Cpus>) -> Result<()> {
         let App {
             topology,
             config,
@@ -414,6 +416,7 @@ impl App {
             running: AtomicU32::new(0),
             assigned: AtomicU32::new(0),
             memory: memory.clone(),
+            cpus,
         });
         // On threads that never wait for the functions of the user.
         let fetch = (shared.config.fetch.clone(), sources);
@@ -423,7 +426,7 @@ impl App {
             fetcher.limit(partition, all);
             blocks.resize(self::blocks(target)).map_err(Into::into)
         };
-        let watch = watch_machine(machine, memory, control, limits, work);
+        let watch = watch_machine(machine, memory, control, limits, shared.cpus.clone());
         let _watch = Aborted(shared.io.spawn(watch));
         let mut running = Running {
             shared: shared.clone(),
@@ -486,16 +489,16 @@ async fn watch_machine(
     memory: Arc<Memory>,
     mut control: Control,
     buffers: impl Fn(u64) -> Result<()>,
-    mut work: Threads,
+    cpus: Arc<Cpus>,
 ) -> Result<()> {
     let mut timer = tokio::time::interval(memory::EVERY);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut warned, mut first) = (None::<Instant>, true);
     let mib = |bytes: u64| bytes >> 20;
     loop {
-        if let Some(threads) = machine.cpus().and_then(|n| work.run(n)) {
+        if let Some(threads) = machine.cpus().and_then(|n| cpus.limit(n)) {
             tracing::info!(
-                "processes with {threads} threads from now on, as many as there are CPUs"
+                "processes with {threads} tasks at a time from now on, as many as there are CPUs"
             );
         }
         let changed = memory.step(&mut control, &*machine);
@@ -718,8 +721,9 @@ async fn supervise(
         let run = {
             let (shared, sub) = (shared.clone(), sub.clone());
             let (id, stop, got_on) = (id.clone(), stop.clone(), got_on.clone());
+            let cpus = shared.cpus.clone();
             // A task of its own turns a panic in user code into an error.
-            tokio::spawn(async move { task::run(shared, &sub, id, stop, got_on).await })
+            tokio::spawn(cpus.share(async move { task::run(shared, &sub, id, stop, got_on).await }))
         };
         let error = match run.await {
             Ok(Ok(())) => return,

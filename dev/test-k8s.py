@@ -263,7 +263,7 @@ def chaos():
 def main():
     up()
     write(200_000, 60)  # So that there is more state than memory.
-    time.sleep(5)
+    until("the topic", 60, lambda: "\nin " in k("exec", "kafka", "--", "rpk", "topic", "list", check=False))
     k("apply", "-f", "-", text=APPLICATION)
     k("wait", "--for=condition=Available", "deployment/app", "--timeout=60s")
     write(args.rate, args.seconds + 90)

@@ -171,12 +171,16 @@ No test: only numbers.
 ## CPU
 
 **E-12** (done) **Not more threads process at the same time than the container has CPUs** (`cpu.max`), which is
-looked at together with the memory. There are as many threads as the machine has CPUs, or `Config::threads`, and
-those that are too many sleep.
-Checked by `world.rs::threads_come_and_go`.
+looked at together with the memory. There are as many threads as the machine has CPUs, or `Config::threads`. If
+that are too many, tasks wait for their turn, in the order in which they came.
+Checked by `world.rs::cpus_come_and_go`.
 
 *Why:* with more CPU later, nothing would get faster if the number was fixed. With less, Linux stops all threads
 for parts of each 100 ms, also those for the heartbeats.
+
+*Why threads do not sleep:* they did at first. But tokio has a list for each thread, with tasks that have let
+others go first. When a thread went to sleep, those in its list were stuck, and their partitions stood still for
+good.
 
 ## More instances or larger ones
 
