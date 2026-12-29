@@ -75,6 +75,27 @@ fn key_by_moves_records_to_a_new_key() {
     assert_eq!(app.state(COUNTS, Letter(99)), None);
 }
 
+/// Without a topic in between. The step before has its state by the old key.
+#[test]
+fn a_topic_can_have_another_key_than_the_stream() {
+    const LETTERS: Topic<Letter, u64> = Topic::new("letters");
+    let t = Topology::new("app");
+    let counts = t.stream(WORDS).count("counts").changes();
+    counts
+        .clone()
+        .to_with_key(LETTERS, |n| Letter(if n % 2 == 0 { 0 } else { 1 }));
+    counts.to(NUMBERS);
+    let mut app = TestDriver::new(t);
+    for key in ["a", "b", "a"] {
+        app.send(WORDS, key, "x");
+    }
+    let letters = [(Letter(1), 1), (Letter(1), 1), (Letter(0), 2)];
+    assert_eq!(app.received(LETTERS), letters);
+    // The others still have the old one.
+    let numbers = [("a", 1), ("b", 1), ("a", 2)].map(|(k, n)| (k.to_string(), n));
+    assert_eq!(app.received(NUMBERS), numbers);
+}
+
 #[test]
 fn a_table_sends_once_per_checkpoint_or_every_change() {
     const EVERY: Topic<String, u64> = Topic::new("every");

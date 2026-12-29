@@ -109,17 +109,18 @@ crashed right before its commit.
 
 **O-47** (done) **Where somebody else would have to wait, output waits for the checkpoint.** An open transaction
 holds up all `read_committed` readers of a partition, also for the records of others (B-9). Behind the operators
-only `key_by` changes a key. So if a topic has as many partitions as the task's input, each task writes to one
-partition that is its own, and nobody has to wait. Records without a key go there too. These wait, because many
-tasks write to the same partitions:
+only `key_by` and `to_with_key` change a key. So if a topic has as many partitions as the task's input, each
+task writes to one partition that is its own, and nobody has to wait. Records without a key go there too. These
+wait, because many tasks write to the same partitions:
 
 - the topics of `key_by` and `group_by`, until the [second step](#second-step-early-through-key_by),
+- topics that are written with `to_with_key`,
 - topics with another number of partitions than the input,
 - topics that several parts of the application write to, and dead letters.
 
 The tables of sessions wait too: a session gets another key with each record, so there would be a lot to delete
 again. The results of `closed()` do not wait. The application finds all this out itself.
-Checked by `early.rs::output_waits_where_others_would_have_to`,
+Checked by `early.rs::output_waits_where_others_would_have_to`, `early.rs::output_with_other_keys_waits_too`,
 `early.rs::records_without_a_key_stay_in_their_partition`, `sim.rs::output_is_correct_after_any_faults`.
 
 *Why the reader decides, and not we:* whoever reads committed records gets everything exactly once. Whoever does

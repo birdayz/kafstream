@@ -131,6 +131,8 @@ struct SinkDef {
     partitions: Option<i32>,
     /// It moves records to other tasks.
     moves: bool,
+    /// Its keys are others than those of the task, so each task writes to all partitions.
+    other_keys: bool,
     /// It is only written with the checkpoint for another reason.
     waits: bool,
     value: ValueSchema,
@@ -304,6 +306,7 @@ impl Topology {
         let sink = self.sink::<K, Vec<u8>>(&topic, from);
         let mut b = self.build.borrow_mut();
         b.sinks[sink].moves = true;
+        b.sinks[sink].other_keys = true;
         if let Some(SourceDef {
             at: Some(other), ..
         }) = b.sources.iter().find(|s| s.topic == topic)
@@ -329,6 +332,7 @@ impl Topology {
             tail: K::TAIL,
             partitions: None,
             moves: false,
+            other_keys: false,
             waits: false,
             value: V::schema(),
             json: V::json_schema(),
@@ -336,6 +340,11 @@ impl Topology {
             schema_id: None,
         });
         b.sinks.len() - 1
+    }
+
+    /// For a topic whose keys are not those of the stream.
+    pub(crate) fn sink_other_keys(&self, sink: usize) {
+        self.build.borrow_mut().sinks[sink].other_keys = true;
     }
 
     /// `repair` writes the value that a key has now. If several steps write to a topic, nobody knows whose it is.
@@ -730,7 +739,7 @@ impl Build {
         };
         let is_own = |topic: &String| {
             let mut all = self.sinks.iter().filter(|s| s.topic == *topic);
-            dead_letters != Some(topic) && all.all(|s| !s.moves && member(self, s.source))
+            dead_letters != Some(topic) && all.all(|s| !s.other_keys && member(self, s.source))
         };
         let is_early = |topic: &String| {
             let mut all = self.sinks.iter().filter(|s| s.topic == *topic);
@@ -967,7 +976,7 @@ pub struct SubTopology {
     pub tails: Vec<usize>,
     /// How many partitions they get if they are created, if not as many as the sources.
     pub sink_partitions: Vec<Option<i32>>,
-    /// Those to which no other part of the application writes, and that do not move records to other tasks. If they have as
+    /// Those to which no other part of the application writes, and that have the keys of the task. If they have as
     /// many partitions as the sources, each task has one of its own.
     pub own_sinks: Vec<bool>,
     /// Those of them that are written before the checkpoint.

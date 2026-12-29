@@ -21,6 +21,8 @@ pub type In = Topic<String, u64>;
 
 pub const INPUTS: [&str; 2] = ["in", "more"];
 const DEAD: &str = "dead";
+/// Everything that the ends get too, with keys that are not those of the tasks.
+pub(crate) const OTHER_KEYS: &str = "other-keys";
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -158,6 +160,7 @@ pub struct Shape {
     pub(crate) joins: Option<Joins>,
     /// Only if there is a schema registry.
     pub(crate) sales: Option<Sales>,
+    other_keys: bool,
 }
 
 fn steps(random: &mut Rng) -> Vec<Step> {
@@ -239,6 +242,7 @@ impl Shape {
             windows: random.bool().then(|| Windows::random(random)),
             joins: random.bool().then(|| Joins::random(random)),
             sales: (random.u8(..3) == 0).then(|| Sales::random(random)),
+            other_keys: random.bool(),
         }
     }
 
@@ -280,6 +284,10 @@ impl Shape {
         if self.dedupes {
             // Many come more than once, and which of them is the first one makes no difference.
             s = s.map(|v| v % 200).dedupe_by("seen", FOREVER, |v| *v);
+        }
+        if self.other_keys {
+            s.clone()
+                .to_with_key(In::new(OTHER_KEYS), |v| format!("o{}", v % 5));
         }
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
@@ -483,6 +491,11 @@ impl Shape {
             if !matches!(end, End::Stream | End::Sum | End::Buckets) {
                 in_order(&topic, &got, end.is_table())?;
             }
+        }
+        if self.other_keys {
+            let got = read(OTHER_KEYS)?.into_iter().map(entry);
+            let got = got.collect::<Result<_>>()?;
+            same(OTHER_KEYS, got, reference.received(In::new(OTHER_KEYS)))?;
         }
         let got = read(DEAD)?
             .into_iter()

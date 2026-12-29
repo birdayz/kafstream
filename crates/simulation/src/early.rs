@@ -12,7 +12,8 @@ pub(crate) fn check(cluster: &Cluster, input: &str, is_table: impl Fn(&str) -> b
     let partitions = cluster.partitions(input);
     for topic in cluster.topics() {
         // Each task writes to one partition of the others.
-        let moves = topic.ends_with("-repartition") || topic == "dead";
+        let moves = topic.ends_with("-repartition")
+            || ["dead", crate::app::OTHER_KEYS].contains(&&topic[..]);
         if moves || cluster.partitions(&topic) != partitions {
             continue;
         }

@@ -166,6 +166,30 @@ fn output_waits_where_others_would_have_to() {
     });
 }
 
+/// The same if there are as many partitions, but the keys are not those of the tasks.
+#[test]
+fn output_with_other_keys_waits_too() {
+    let build = |t: &Topology| {
+        t.stream(IN).to_with_key(OUT, |v| format!("other {v}"));
+    };
+    run(
+        build,
+        |_| {},
+        async |c| {
+            started(&c).await;
+            let before = early(&c).len();
+            // Some of the new keys are in the partition of the task.
+            for i in 1..=10 {
+                send(&c, "k", i);
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(early(&c).len(), before);
+            tokio::time::sleep(CHECKPOINT).await;
+            assert_eq!(early(&c).len(), before + 10);
+        },
+    );
+}
+
 /// So nobody else writes to the partition of a task.
 #[test]
 fn records_without_a_key_stay_in_their_partition() {

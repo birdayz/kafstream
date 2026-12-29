@@ -575,6 +575,43 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         crate::ToTopic::new(topology, sink)
     }
 
+    /// Writes the records to a topic with another key than that of the stream.
+    ///
+    /// The stream ends here, so the records do not have to go through a topic first, as with [`key_by`](Self::key_by).
+    /// Records with the same new key are in order if they had the same key before, and otherwise mixed.
+    ///
+    /// Several tasks write to each partition of this topic. So the records are sent with the next checkpoint, and not at once
+    /// as with [`to`](Self::to): an open transaction would hold up the readers of all others.
+    ///
+    /// ```
+    /// # use kstreams::{Topic, Topology, testing::TestDriver};
+    /// // The key is the page, the value is the user.
+    /// const VISITS: Topic<String, String> = Topic::new("visits");
+    /// const BY_USER: Topic<String, String> = Topic::new("visits-by-user");
+    /// # let t = Topology::new("app");
+    /// t.stream(VISITS).to_with_key(BY_USER, |user| user.clone());
+    /// # let mut app = TestDriver::new(t);
+    /// # app.send(VISITS, "/cart", "ann");
+    /// # assert_eq!(app.received(BY_USER), [("ann".into(), "ann".into())]);
+    /// ```
+    pub fn to_with_key<K2: Key>(
+        self,
+        topic: Topic<K2, V>,
+        key: impl Fn(&V) -> K2 + Send + Sync + 'static,
+    ) -> crate::ToTopic<'t>
+    where
+        V: Value,
+    {
+        let topology = self.topology;
+        let sink = topology.sink::<K2, V>(topic.name(), &self.flow);
+        topology.sink_other_keys(sink);
+        self.attach(Arc::new(move |cx, item| {
+            cx.send_to(sink, &key(&item.value), item);
+            Ok(())
+        }));
+        crate::ToTopic::new(topology, sink)
+    }
+
     /// Writes each record once to a named destination after its checkpoint commits.
     /// A sink has to take items with the same key and value types.
     ///
