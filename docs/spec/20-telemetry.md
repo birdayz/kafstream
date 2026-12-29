@@ -124,17 +124,15 @@ Checked by `activity.rs::waiting_has_a_reason`, `activity.rs::waiting_for_a_cpu_
 *What it does not see:* if other processes take the CPU away, a task is `busy` while it stands still.
 `kstreams.cpu.throttled` shows that for the limit of the container.
 
-**X-10** (done) **The log says what limits the application**, once per minute, if tasks need more than 10
-seconds for what is already there:
+**X-10** (done) **The dashboard says what limits the application.** Its first table has the tasks that have been
+behind for a minute, those with the most records first, with how much of their time they are busy or wait for a
+CPU or for state, and what helps. The task at the top decides when all of it is done.
 
-```text
-messages/17 is 1200000 records behind. messages/17 is busy 98% of the time, and a task cannot use more than one CPU:
-more instances do not make it faster, only more partitions or less work for each record
-```
+More CPUs do not help without limit: a task that is busy 59% of the time gets at most 1.7 times as fast, then
+its one CPU is full.
+Checked by `telemetry.rs::the_dashboard_knows`, for the names of the metrics.
 
-If tasks wait for a CPU, it says how much faster more CPUs can make it: a task that is busy 59% of the time gets
-at most 1.7 times as fast, then its one CPU is full. Each instance only knows its own tasks.
-Checked by `activity.rs::says_what_would_help`.
+*Why not in the log:* an instance only knows its own tasks, and most of the time there is nothing to say.
 
 **X-5** (planned) The requests to Kafka, and what SlateDB measures.
 
