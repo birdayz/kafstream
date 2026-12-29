@@ -704,6 +704,7 @@ impl Build {
             sources: sources
                 .iter()
                 .map(|&s| SourcePart {
+                    name: self.sources[s].name.clone(),
                     topic: self.sources[s].topic.clone(),
                     internal: self.sources[s].at.is_some(),
                     extracts_time: self.sources[s].timestamp_by.is_some(),

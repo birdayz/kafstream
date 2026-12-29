@@ -81,7 +81,7 @@ fn each_step_is_the_child_of_the_one_before() {
     assert_eq!(spans.len(), 4);
     let (first, of) = named("process in");
     assert_eq!(of, CALLER);
-    let (second, of) = named("process app-by-number-repartition");
+    let (second, of) = named("process by-number");
     assert_eq!(of, first);
     assert_eq!(named("lookup").1, second);
     assert_eq!(named("after").1, second);

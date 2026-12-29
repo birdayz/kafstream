@@ -118,7 +118,7 @@ impl Tracing {
             None => Context::new(),
         };
         let tracer = global::tracer(SCOPE);
-        let span = tracer.span_builder(format!("process {}", topic.topic));
+        let span = tracer.span_builder(format!("process {}", topic.name));
         let span = span.with_kind(SpanKind::Consumer).with_attributes([
             KeyValue::new("messaging.system", "kafka"),
             KeyValue::new("messaging.operation.name", "process"),

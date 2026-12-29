@@ -29,10 +29,12 @@ record has this span as its parent:
 checkout                              whoever wrote the record
 └─ process orders                     our first step
    ├─ GET /fraud                      in a function of `map_async`, by its HTTP client
-   └─ process app-by-customer-repartition   after a `key_by`, maybe on another instance
+   └─ process by-customer            after a `key_by`, maybe on another instance
       └─ process totals               somebody who reads our output
 ```
 
+- The name of the span is the topic, or the name of the `key_by`. The topic, partition and offset are in its
+  attributes.
 - The span ends when the last call of `map_async` for the record is done. An error is in it as its status.
 - While a function runs, the span is the current one. So logs and spans that a function writes belong to it.
 - Records in topics get the span as their `traceparent`, also results of aggregations, which have no other

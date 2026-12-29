@@ -529,6 +529,8 @@ pub(crate) struct Parts {
 }
 
 pub(crate) struct SourcePart {
+    /// The topic, or the name of a `key_by`.
+    pub name: String,
     pub topic: String,
     /// Another part of this application writes it.
     pub internal: bool,

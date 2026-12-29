@@ -218,8 +218,8 @@ fn limit(tasks: &[Minute]) -> Option<String> {
         // Then its one CPU is full.
         let faster = 1.0 / busy.max(0.01);
         return Some(format!(
-            "{who}. {id} waits for a CPU {}% of the time: more CPUs or more instances make it up to {faster:.1} times \
-             as fast",
+            "{who}. {id} waits for a CPU {}% of the time: more CPUs or more instances make this task up to \
+             {faster:.1} times as fast",
             percent(cpu)
         ));
     }
