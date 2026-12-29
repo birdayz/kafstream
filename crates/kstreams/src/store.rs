@@ -24,6 +24,12 @@ impl Slot {
     pub(crate) const UNUSED: Slot = Slot(u32::MAX);
 }
 
+/// Each run has other hashes, and how much memory the index needs depends on them. In a simulation, all runs are the same.
+#[cfg(not(feature = "simulation"))]
+type Hasher = foldhash::fast::RandomState;
+#[cfg(feature = "simulation")]
+type Hasher = foldhash::fast::FixedState;
+
 /// Short keys are stored inline, which saves a cache miss per lookup.
 type ShortKey = SmallVec<[u8; 16]>;
 
@@ -57,7 +63,7 @@ pub struct Sample {
 /// Reading from object storage is asynchronous and processing is not. So a processor first says which
 /// keys it needs with [`want`](Self::want), and finds them loaded when it processes the records.
 pub struct Cache<V> {
-    hasher: foldhash::fast::RandomState,
+    hasher: Hasher,
     index: Index,
     entries: Segments<Entry<V>>,
     free: Vec<u32>,
