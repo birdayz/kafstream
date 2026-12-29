@@ -77,6 +77,7 @@ async fn open_db(
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
         world: cx.world.clone(),
         share: cx.file_bytes(),
+        codec: cx.config.compression.state,
         wal: cx.wal.clone(),
     };
     let path = cx.layout.task_db(&id.sub, id.partition);

@@ -26,7 +26,8 @@ use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::Result;
+use crate::compression::unpack;
+use crate::{Codec, Result};
 
 /// Objects do not have to be in order, so a slow one does not hold up those after it.
 const AT_ONCE: usize = 4;
@@ -129,6 +130,30 @@ impl Entry {
     }
 }
 
+/// What is at a place, as it was written.
+pub(crate) struct Packed {
+    place: Place,
+    data: Bytes,
+}
+
+impl Packed {
+    /// Fails if it is not what this task has saved with this checkpoint.
+    pub fn open(self, task: &str, epoch: u64) -> Result<Entry> {
+        let place = self.place;
+        let why = || format!("cannot read checkpoint {epoch} of {task} at {place}");
+        let entry = unpack(self.data).and_then(Entry::decode);
+        let entry = entry.with_context(why)?;
+        ensure!(
+            entry.task == task && entry.epoch == epoch,
+            "{}: there is checkpoint {} of {}",
+            why(),
+            entry.epoch,
+            entry.task
+        );
+        Ok(entry)
+    }
+}
+
 struct Request {
     data: Vec<Bytes>,
     done: oneshot::Sender<Result<Place, String>>,
@@ -139,6 +164,8 @@ pub(crate) struct Wal {
     store: Arc<dyn ObjectStore>,
     /// Where the objects are.
     folder: Arc<str>,
+    /// For what is written. Each entry says how it was, so it can be another one than before.
+    codec: Codec,
     requests: mpsc::UnboundedSender<Request>,
 }
 
@@ -148,6 +175,7 @@ impl Wal {
     pub fn start(
         store: Arc<dyn ObjectStore>,
         folder: &str,
+        codec: Codec,
         name: u64,
         wait: Duration,
         tasks: Arc<AtomicU32>,
@@ -157,6 +185,7 @@ impl Wal {
         let wal = Wal {
             store: store.clone(),
             folder: folder.into(),
+            codec,
             requests,
         };
         on.spawn(collect(store, folder.into(), name, wait, tasks, waiting));
@@ -169,6 +198,7 @@ impl Wal {
         Wal {
             store,
             folder: folder.into(),
+            codec: Codec::None,
             requests,
         }
     }
@@ -177,7 +207,10 @@ impl Wal {
     pub fn alone(store: Arc<dyn ObjectStore>) -> Self {
         let one = Arc::new(AtomicU32::new(1));
         let on = Handle::current();
-        Self::start(store, "wal", fastrand::u64(..), Duration::ZERO, one, &on)
+        let name = fastrand::u64(..);
+        // One after the other, so that all of them are tried.
+        let codec = [Codec::None, Codec::Lz4, Codec::Zstd][name as usize % 3];
+        Self::start(store, "wal", codec, name, Duration::ZERO, one, &on)
     }
 
     fn path(folder: &str, object: &str) -> Path {
@@ -187,28 +220,21 @@ impl Wal {
     /// Returns when it is durable.
     pub async fn save(&self, entry: Entry) -> Result<Place> {
         let (done, saved) = oneshot::channel();
-        let data = entry.encode();
+        let data = self.codec.pack(entry.encode())?;
         let gone = "the log has ended";
         let request = Request { data, done };
         self.requests.send(request).ok().context(gone)?;
         saved.await.context(gone)?.map_err(crate::Error::msg)
     }
 
-    /// Fails if it is not what this task has saved with this checkpoint.
-    pub async fn read(&self, place: &Place, task: &str, epoch: u64) -> Result<Entry> {
-        let why = || format!("cannot read checkpoint {epoch} of {task} at {place}");
+    /// Not unpacked yet.
+    pub async fn fetch(&self, place: &Place) -> Result<Packed> {
         let path = Self::path(&self.folder, &place.object);
         let range = place.at..place.at + place.len;
         let data = self.store.get_range(&path, range).await;
-        let entry = Entry::decode(data.with_context(why)?).with_context(why)?;
-        ensure!(
-            entry.task == task && entry.epoch == epoch,
-            "{}: there is checkpoint {} of {}",
-            why(),
-            entry.epoch,
-            entry.task
-        );
-        Ok(entry)
+        let data = data.with_context(|| format!("cannot read the log at {place}"))?;
+        let place = place.clone();
+        Ok(Packed { place, data })
     }
 
     /// Deletes what is older than `keep` and not `named` by any commit. Returns how many there were.
@@ -337,15 +363,27 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let tasks = Arc::new(AtomicU32::new(3));
         let wait = Duration::from_secs(60);
-        let wal = Wal::start(store.clone(), "app/wal", 7, wait, tasks, &Handle::current());
+        let wal = Wal::start(
+            store.clone(),
+            "app/wal",
+            Codec::Lz4,
+            7,
+            wait,
+            tasks,
+            &Handle::current(),
+        );
         let save = |task| wal.save(entry(task, 5));
         let (x, y, z) = tokio::try_join!(save("x"), save("y"), save("z")).unwrap();
         assert!(x.object == y.object && y.object == z.object);
+        let read = async |place: &Place, task: &str, epoch| {
+            let saved = wal.fetch(place).await?;
+            saved.open(task, epoch)
+        };
         for (task, place) in [("x", &x), ("y", &y), ("z", &z)] {
             let place: Place = place.to_string().parse().unwrap();
-            assert_eq!(wal.read(&place, task, 5).await.unwrap(), entry(task, 5));
+            assert_eq!(read(&place, task, 5).await.unwrap(), entry(task, 5));
         }
-        assert!(wal.read(&x, "y", 5).await.is_err());
-        assert!(wal.read(&x, "x", 4).await.is_err());
+        assert!(read(&x, "y", 5).await.is_err());
+        assert!(read(&x, "x", 4).await.is_err());
     }
 }

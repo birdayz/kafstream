@@ -96,6 +96,13 @@ since the last one, or 4 MB in a small container, also if a minute is not over y
 changes one after the other, and not all at once.
 No test: only in the simulation, with small numbers.
 
+**C-20** (done) **The entries of the log are compressed** (S-26). Each task does it for its own entry, before
+the entries come together in an object. So a new owner only reads and unpacks its own. The first byte of an
+entry says how it was done. Entries of less than 256 bytes stay as they are, and those that would not get
+smaller.
+Checked by `compression.rs::what_is_packed_comes_back`, `wal.rs::tasks_share_an_object_and_find_their_part`,
+`protocol.rs::exactly_once_in_every_interleaving`.
+
 **C-19** (done) **Whoever only reads asks Kafka first, and then opens the files.** Kafka says where the last
 changes are, and SlateDB reads them from our log, as for a new owner (`with_wal_reader`). So a reader sees
 everything that is committed, and never anything else. If the files are newer than what Kafka has said, they are

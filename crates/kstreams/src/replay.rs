@@ -9,7 +9,7 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
@@ -215,14 +215,22 @@ fn read(
     // Many small ones at once, but not much memory.
     let bytes: u64 = missing.iter().map(|(_, (_, place))| place.len()).sum();
     let ahead = (READ_AHEAD * missing.len() as u64 / bytes.max(1)).clamp(1, 8) as usize;
-    let (wal, path) = (wal.clone(), path.clone());
+    let (wal, path, task) = (wal.clone(), path.clone(), path.clone());
     futures::stream::iter(missing)
         .map(move |(seq, (epoch, place))| {
             let (wal, path) = (wal.clone(), path.clone());
-            async move { Ok((wal.read(&place, &path, epoch).await?, seq)) }
+            async move {
+                let saved = wal.fetch(&place).await;
+                let saved = saved.with_context(|| format!("checkpoint {epoch} of {path}"))?;
+                Ok::<_, crate::Error>((saved, epoch, seq))
+            }
         })
         .buffered(ahead)
-        .map(move |read| read.and_then(|(entry, seq)| rows(entry, seq, time)))
+        // Only one of them is unpacked at a time.
+        .map(move |read| {
+            let (saved, epoch, seq) = read?;
+            rows(saved.open(&task, epoch)?, seq, time)
+        })
         .boxed()
 }
 

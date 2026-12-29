@@ -20,7 +20,7 @@ use kstreams::layout::{Layout, open_store};
 use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{Machine, RawRecord, Room, World, partition_for};
 use kstreams::state::AppReader;
-use kstreams::{App, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
+use kstreams::{App, Codec, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
 use prost::Message;
 
 mod postgres_latency;
@@ -194,6 +194,12 @@ struct Run {
     /// Checkpoints between two times that the changes are written to the actual keys.
     #[arg(long, default_value_t = 10)]
     apply_every: u64,
+    /// `none`, `lz4` or `zstd`, for the files of the state.
+    #[arg(long)]
+    compress_state: Option<Codec>,
+    /// The same for the write-ahead log.
+    #[arg(long)]
+    compress_wal: Option<Codec>,
     /// MiB of memory to use, instead of what the container has.
     #[arg(long)]
     memory: Option<u64>,
@@ -550,6 +556,9 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.threads = threads;
     config.apply_every = args.apply_every;
+    let compression = &mut config.compression;
+    compression.state = args.compress_state.unwrap_or(compression.state);
+    compression.wal = args.compress_wal.unwrap_or(compression.wal);
     config.memory = args.memory.map(|mib| mib << 20);
     config.instance_id = args.instance.clone();
     // So that the tests that kill instances do not take long.

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use kstreams::runtime::{Bug, Files, Machine, World, partition_for};
-use kstreams::{App, Config, SchemaRegistry};
+use kstreams::{App, Codec, Compression, Config, SchemaRegistry};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -419,6 +419,15 @@ impl Runner {
             shared: self.objects.clone(),
         };
         let mut config = self.config.clone();
+        // Others can have another one, and so could this one before.
+        config.compression = {
+            let mut dice = self.sim.dice();
+            let mut codec = || [Codec::None, Codec::Lz4, Codec::Zstd][dice.usize(..3)];
+            Compression {
+                state: codec(),
+                wal: codec(),
+            }
+        };
         config.schema_registry =
             self.writers
                 .as_ref()

@@ -49,7 +49,7 @@ use crate::task::{Checkpoint, last_checkpoint};
 use crate::topology::StoreInfo;
 use crate::wal::{Entry, Place, Wal};
 use crate::world::World;
-use crate::{Result, Value};
+use crate::{Codec, Result, Value};
 
 /// First byte of every key: 0 for the runtime, then one number per store.
 const META: u8 = 0;
@@ -212,6 +212,8 @@ pub(crate) struct DbOptions {
     pub world: World,
     /// Memory for what is not in a file yet.
     pub share: u64,
+    /// Of new files. Each says how it was written, so it can be another one than before.
+    pub codec: Codec,
     pub wal: Wal,
 }
 
@@ -305,6 +307,7 @@ impl TaskDb {
             flush_interval: None,
             manifest_poll_interval: Duration::from_secs(5),
             l0_sst_size_bytes: bytes,
+            compression_codec: options.codec.of_files(),
             // Whoever writes faster has to wait. Each of them needs several times its size in memory.
             max_unflushed_bytes: bytes * 3,
             // If somebody died while merging files, nobody merges them for 30 seconds. To open the database writes one, and
@@ -888,12 +891,23 @@ mod tests {
         world: World,
         claim: Claim,
     ) -> Result<(TaskDb, Recovered)> {
+        let codec = fastrand::choice([Codec::None, Codec::Lz4, Codec::Zstd]).expect("some");
+        open_with(store, world, claim, codec).await
+    }
+
+    async fn open_with(
+        store: &Arc<dyn ObjectStore>,
+        world: World,
+        claim: Claim,
+        codec: Codec,
+    ) -> Result<(TaskDb, Recovered)> {
         let options = DbOptions {
             background: Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world,
             share: 1 << 30,
+            codec,
             wal: Wal::alone(store.clone()),
         };
         TaskDb::open("db", store.clone(), options, claim).await
@@ -1101,6 +1115,75 @@ mod tests {
             let got = SinkStorage::new(db.clone(), "a").get(b"position").await;
             assert_eq!(got.unwrap(), want.map(Bytes::from));
             assert_eq!(value(&db, "a").await, want.map(|_| 1));
+        }
+    }
+
+    /// Whatever the owners before have used, for files that were merged too (S-26).
+    #[tokio::test]
+    async fn compression_can_change_at_any_time() {
+        const VALUE: usize = 100_000;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let at = Places::default();
+        let mut epoch = 0;
+        let mut world = World::real();
+        world.files.compact_every = Duration::from_millis(20);
+        // Everything is written again at the end, so what is left is from the last one.
+        for codec in [
+            Codec::None,
+            Codec::Zstd,
+            Codec::Lz4,
+            Codec::None,
+            Codec::Zstd,
+        ] {
+            let claim = already(up_to(&at, epoch));
+            let opened = open_with(&store, world.clone(), claim, codec).await;
+            let (db, _) = opened.unwrap();
+            for round in 0..12 {
+                let key = |i| store_key(FIRST_STORE, format!("{i}").as_bytes());
+                for i in 0..if epoch == 0 { 0 } else { 3 } {
+                    let value = db.get(&key(i)).await.unwrap().unwrap();
+                    let want = format!("{epoch} ").repeat(VALUE);
+                    assert!(String::read(&value).unwrap() == want, "{codec:?} {round}");
+                }
+                epoch += 1;
+                let mut changes = Changes::default();
+                for i in 0..3 {
+                    let value = format!("{epoch} ").repeat(VALUE);
+                    changes.push(FIRST_STORE, format!("{i}").as_bytes(), Some(&value));
+                }
+                let changes = changes.freeze();
+                stage(&db, &at, epoch, &changes).await.unwrap();
+                db.apply(epoch, &changes).await.unwrap();
+                db.flush().await.unwrap();
+            }
+            // Somebody from outside does not need to know.
+            let wal = Wal::outside(store.clone(), "wal");
+            let reader = Reader::open_at("db", store.clone(), wal, Some(up_to(&at, epoch))).await;
+            let value = reader
+                .unwrap()
+                .unwrap()
+                .get(FIRST_STORE, b"0")
+                .await
+                .unwrap();
+            let want = format!("{epoch} ").repeat(VALUE);
+            assert!(String::read(&value.unwrap()).unwrap() == want);
+            let merged = async {
+                loop {
+                    let manifest = db.db.manifest();
+                    if let Some(run) = manifest.compacted().first() {
+                        let used =
+                            |v: &slatedb::manifest::SsTableView| v.sst.info.compression_codec;
+                        let all: Vec<_> = run.sst_views().iter().map(used).collect();
+                        if all.iter().all(|c| *c == codec.of_files()) {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let limit = Duration::from_secs(20);
+            let merged = tokio::time::timeout(limit, merged).await;
+            merged.unwrap_or_else(|_| panic!("no merged files with {codec:?}"));
         }
     }
 

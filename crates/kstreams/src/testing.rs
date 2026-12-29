@@ -59,6 +59,7 @@ impl TestTask {
             block_cache_id: 0,
             world: World::real(),
             share: 1 << 30,
+            codec: crate::Codec::Zstd,
             wal: Wal::alone(self.objects.clone()),
         };
         let nothing = already(Committed::default());

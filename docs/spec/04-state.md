@@ -53,6 +53,26 @@ Checked by `state.rs::nobody_waits_forever_for_a_flush`.
 
 *Why:* a task with more than 128 MB of changes that were not flushed stood still forever.
 
+**S-26** (done) **State is compressed**, with `Config::compression`. There are `none`, `lz4` and `zstd`, one
+setting for the files of the databases and one for the log (C-20). The default is `zstd` for both. SlateDB
+compresses each block of 4 KB on its own, so one key can still be read without the rest of the file. Each file
+says how it was written. So the setting can change at any time, instances can have different ones, and readers
+from outside do not need to know. Files that were written before are changed when they are merged.
+Checked by `state.rs::compression_can_change_at_any_time`, `sim.rs::output_is_correct_after_any_faults`.
+
+*What it brings:* 30 million orders of 1 million customers, as fast as possible, on 16 tasks. CPU is in
+instructions, because the time depends on what else the machine does.
+
+| Files, log | Written | CPU | Checkpoint, p50 |
+|---|---|---|---|
+| `none`, `none` | 419 MiB | 100% | 385 ms |
+| `lz4`, `lz4` | 229 MiB | 105% | 328 ms |
+| `zstd`, `lz4` | 211 MiB | 104% | 320 ms |
+| `zstd`, `zstd` | 155 MiB | 106% | 287 ms |
+
+The speed was the same for all of them. The state of these customers was 2.5 times smaller with `zstd`, and 2
+times with `lz4`. It depends on the data.
+
 **S-13** (done) SlateDB has write buffers for each database, so memory grows with the number of tasks. So that
 they do not add up, a file has less than 16 MB if there is little memory for each task (E-6).
 No test: only seen in measurements.

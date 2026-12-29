@@ -35,7 +35,7 @@ use crate::time::{Poller, places};
 use crate::topology::{SubTopology, Topology};
 use crate::wal::Wal;
 use crate::world::{Bug, Cpus, World};
-use crate::{Result, SchemaRegistry, Timestamp};
+use crate::{Compression, Result, SchemaRegistry, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
 ///
@@ -73,6 +73,9 @@ pub struct Config {
     /// Where the state is: `s3://bucket/path`, or `file:///path` for experiments. Credentials and other
     /// options come from the environment, such as `AWS_ACCESS_KEY_ID` and `AWS_ENDPOINT_URL`.
     pub state: String,
+    /// How state is compressed in object storage, or [`Compression::NONE`]. It can be changed at any time, also while other
+    /// instances have another one.
+    pub compression: Compression,
     /// Output becomes visible and input counts as processed once per interval.
     pub checkpoint_interval: Duration,
     /// Allow this much delay before advancing time on a quiet outside topic. None disables this.
@@ -115,6 +118,7 @@ impl Config {
             security: Security::default(),
             schema_registry: None,
             state: state.into(),
+            compression: Compression::default(),
             checkpoint_interval: Duration::from_secs(1),
             idle_after: Some(Duration::from_secs(30)),
             apply_every: 10,
@@ -441,6 +445,7 @@ impl App {
         let wal = Wal::start(
             store.clone(),
             &layout.wal(),
+            config.compression.wal,
             world.seed(),
             // Tasks that are busy with a slice come a bit later.
             (config.checkpoint_interval / 10).min(Duration::from_millis(100)),

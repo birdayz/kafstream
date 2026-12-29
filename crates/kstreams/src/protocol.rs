@@ -69,6 +69,7 @@ impl Opening {
             block_cache_id: 0,
             world: crate::world::World::real(),
             share: 1 << 30,
+            codec: crate::Codec::Zstd,
             wal: Wal::alone(store.clone()),
         };
         let (asks, mut asked) = mpsc::unbounded_channel();

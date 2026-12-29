@@ -83,6 +83,7 @@ mod app;
 mod assign;
 mod avro;
 mod calls;
+mod compression;
 mod dedupe;
 mod every;
 mod gate;
@@ -127,6 +128,7 @@ mod world;
 
 pub use aggregate::{Aggregate, Reversible};
 pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
+pub use compression::{Codec, Compression};
 pub use every::{Sending, ToTopic};
 pub use groups::Groups;
 pub use key::{Key, KeySchema};
