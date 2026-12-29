@@ -96,8 +96,8 @@ struct Watchdog(std::sync::mpsc::Sender<()>);
 
 impl Watchdog {
     fn new(seed: u64) -> Self {
-        /// Even in a debug build, a run takes only some seconds.
-        const SECONDS: u32 = 300;
+        /// Most runs take some seconds. With a planted bug that stops everything, it can be some minutes on a busy machine.
+        const SECONDS: u32 = 1200;
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // One by one: if somebody stops the process for an hour, that is not our time.

@@ -798,6 +798,8 @@ impl Reader {
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(options)
             .with_wal_reader(Arc::new(outside))
+            // In a simulation, this is always the same (V-23).
+            .with_seed(fastrand::u64(..))
             .build()
             .await?;
         let epoch = number(db.get(APPLIED).await?)?;
