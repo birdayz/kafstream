@@ -87,6 +87,14 @@ that tools such as [kaf](https://github.com/birdayz/kaf) can show it. Protobuf n
 `#[derive(schemars::JsonSchema)]`. Avro needs `#[derive(kstreams::Avro, apache_avro::AvroSchema)]`, and values are read with the schema of whoever has
 written them. For old consumers, `.to(topic).schema_id(SchemaId::Prefix)` writes it before the value.
 
+## Where state is
+
+![How the log works: each second, an instance writes the changes of all its tasks into one object. The Kafka commit names it. Later, each task writes its own SlateDB files.](docs/wal.svg)
+
+All tasks of an instance share a write-ahead log, and each task has a SlateDB of its own. Both are in object storage, so an
+instance needs no disk, and any other one can take over its tasks. More in the
+[specification](docs/spec/16-wal.md).
+
 | Crate | What it is |
 |---|---|
 | `kafka-client` | Our own Kafka client on `kafka-protocol`: fetch, transactional producer, consumer groups |
