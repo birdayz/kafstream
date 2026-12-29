@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use kafka_client::partitioner::murmur2_kafka;
@@ -10,6 +11,7 @@ use kafka_client::records::{BatchBuilder, HeadersRef};
 
 use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
+use crate::telemetry::Traced;
 use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
@@ -32,6 +34,10 @@ pub struct Output {
     /// Records that came too late for all windows, and those that came after the result of theirs was sent.
     pub(crate) late: u64,
     pub(crate) corrections: u64,
+    /// Those that were skipped or put aside.
+    pub(crate) failed: u64,
+    /// Of the record that is being processed.
+    pub(crate) trace: Option<Arc<Traced>>,
     /// What a record sends, until it is certain that this counts.
     held: Held,
     /// If set, only the newest value of each key is sent, with the next checkpoint. It says whether the key had a value.
@@ -53,8 +59,8 @@ struct Newest {
 #[derive(Default)]
 struct Held {
     on: bool,
-    /// `late` and `corrections` before.
-    counts: (u64, u64),
+    /// `late`, `corrections` and `failed` before.
+    counts: [u64; 3],
     records: Vec<HeldRecord>,
     buf: Vec<u8>,
 }
@@ -83,7 +89,7 @@ struct Sink {
     /// long time, and results are sent before the checkpoint (O-47).
     early: bool,
     /// Says which schema the values have.
-    mark: Option<std::sync::Arc<Mark>>,
+    mark: Option<Arc<Mark>>,
 }
 
 /// Which outputs of a table.
@@ -162,6 +168,12 @@ impl Output {
         value: Option<&[u8]>,
         headers: HeadersRef<'_>,
     ) {
+        // Results of an aggregation, for example.
+        if let Some(trace) = &self.trace
+            && let Some(with) = trace.headers_with(headers)
+        {
+            return self.send(sink, timestamp, key, value, with.as_ref());
+        }
         if self.held.on || self.keep.is_some() {
             self.send_later(sink, timestamp, key, value, headers);
             return;
@@ -362,12 +374,12 @@ impl Output {
     /// Keeps what is sent from here on until `release` or `discard`.
     pub(crate) fn hold(&mut self) {
         self.held.on = true;
-        self.held.counts = (self.late, self.corrections);
+        self.held.counts = [self.late, self.corrections, self.failed];
     }
 
     pub(crate) fn discard(&mut self) {
         self.held.on = false;
-        (self.late, self.corrections) = self.held.counts;
+        [self.late, self.corrections, self.failed] = self.held.counts;
         self.held.records.clear();
         self.held.buf.clear();
     }
@@ -385,7 +397,7 @@ impl Output {
         }
         self.keep = None;
         self.held = held;
-        self.held.counts = (self.late, self.corrections);
+        self.held.counts = [self.late, self.corrections, self.failed];
         self.discard();
     }
 

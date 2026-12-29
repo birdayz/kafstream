@@ -15,6 +15,7 @@ use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
 use crate::table::{Table, View};
+use crate::telemetry;
 use crate::topology::Topology;
 use crate::{ExactlyOnceSink, SinkRecord};
 use crate::{Key, Record, Result, Store, Timestamp, Topic, Value, Windowed};
@@ -392,7 +393,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                     };
                     Ok(Box::new(finish) as Finish)
                 });
-                cx.call(step, rest.with(()), work);
+                cx.call(step, rest.with(()), telemetry::follow(work));
                 Ok(())
             })
         })

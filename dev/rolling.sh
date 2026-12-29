@@ -18,7 +18,7 @@ stop() {
 trap stop EXIT
 stop
 
-docker compose -f dev/compose.yaml up -d s3 buckets >/dev/null 2>&1
+docker compose up -d s3 buckets >/dev/null 2>&1
 for i in 1 2 3; do
     docker run -d --name kstreams-roll-$i --network host \
         -e CLUSTER_ID=5L6g3nShT-eMCtK--X86sw \

@@ -59,8 +59,9 @@ same as code that hangs.
 *Why it needs a rule:* the membership in the consumer group does not depend on the processing, so nobody else
 notices.
 
-**R-6** (planned) Statistics are available as Prometheus metrics: records, lag, checkpoint times, late records,
-state sizes and requests to object storage.
+**R-6** (done) Records, lag, checkpoint times, late records, state sizes and requests to object storage are
+available as metrics, through OpenTelemetry. See [20 Telemetry](20-telemetry.md).
+Checked by `telemetry.rs::an_application_can_be_watched`.
 
 ## Changing the number of partitions
 

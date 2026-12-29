@@ -31,6 +31,7 @@ use crate::machine::{self, Container, Machine};
 use crate::memory::{self, Control, Memory};
 use crate::schemas::{self, Marks};
 use crate::task::{self, LONGEST_DELAY, RESTART_DELAY};
+use crate::telemetry::{self, Meters, Observed, TaskStats};
 use crate::time::{Poller, places};
 use crate::topology::{SubTopology, Topology};
 use crate::wal::Wal;
@@ -105,6 +106,9 @@ pub struct Config {
     /// How long the functions of `map_async` are tried again before it is an error of the record. It should be
     /// less than `transaction_timeout`.
     pub call_timeout: Duration,
+    /// A record that comes with a trace is always followed. This starts a trace for every so many of those that have none,
+    /// or for no others if it is 0. That costs some microseconds for each of them.
+    pub trace_one_in: u64,
     /// For the functions of the topology, at most. Tasks share them. By default there is one for each CPU of the machine, but
     /// not more run at the same time than the container has CPUs, also if that changes. There are a few more for
     /// checkpoints, sinks and work in the background.
@@ -131,6 +135,7 @@ impl Config {
             replication: 1,
             fetch: FetchConfig::default(),
             call_timeout: Duration::from_secs(30),
+            trace_one_in: 0,
             threads: machine::all_cpus(),
         }
     }
@@ -186,6 +191,7 @@ pub(crate) struct Shared {
     pub schemas: Arc<Schemas>,
     pub world: World,
     pub stats: Arc<Stats>,
+    pub meters: Meters,
     pub membership: Arc<Membership>,
     pub times: Poller,
     /// How many tasks are running.
@@ -389,8 +395,11 @@ impl App {
             None => open_store(&config.state)
                 .with_context(|| format!("cannot use {:?} for the state", config.state))?,
         };
-        let store: Arc<dyn ObjectStore> =
-            Arc::new(LimitStore::new(store, config.storage_requests.max(1)));
+        let meter = telemetry::meter(&app_id);
+        let store: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(
+            Observed::new(store, &meter),
+            config.storage_requests.max(1),
+        ));
         let connect = async |on: Handle| {
             let network = world.network.clone();
             let security = config.security.clone();
@@ -452,7 +461,9 @@ impl App {
             tasks_running.clone(),
             &io.handle,
         );
+        let meters = Meters::new(&meter, &stats, &world, &tasks_running);
         let shared = Arc::new(Shared {
+            meters,
             started: Instant::now(),
             wal,
             app_id,
@@ -862,6 +873,8 @@ pub struct Stats {
     pub(crate) ticks: AtomicU64,
     pub(crate) late: AtomicU64,
     pub(crate) corrections: AtomicU64,
+    pub(crate) failed: AtomicU64,
+    pub(crate) tasks: Mutex<BTreeMap<TaskId, Arc<TaskStats>>>,
     /// Until the changes of a checkpoint are durable.
     pub stage: Histogram,
     /// Until the checkpoint is committed in Kafka.
@@ -878,6 +891,8 @@ pub struct StatsSnapshot {
     pub late: u64,
     /// Records that changed a window after its result was sent by [`WindowTable::closed`](crate::WindowTable::closed).
     pub corrections: u64,
+    /// Records that could not be processed, and were skipped or went to the dead letters.
+    pub failed: u64,
     pub input: u64,
     pub output: u64,
     pub processing: Duration,
@@ -910,6 +925,13 @@ impl Stats {
         self.times.lock().clone()
     }
 
+    /// Goes on with the same numbers if the task was here before.
+    pub(crate) fn task(&self, id: &TaskId, sources: &[String]) -> Arc<TaskStats> {
+        let mut tasks = self.tasks.lock();
+        let new = || Arc::new(TaskStats::new(sources));
+        tasks.entry(id.clone()).or_insert_with(new).clone()
+    }
+
     pub(crate) fn processed(&self, records: u64, took: Duration) {
         self.input.fetch_add(records, Relaxed);
         self.processing_nanos
@@ -926,6 +948,7 @@ impl Stats {
             ticks: self.ticks.load(Relaxed),
             late: self.late.load(Relaxed),
             corrections: self.corrections.load(Relaxed),
+            failed: self.failed.load(Relaxed),
             output: self.output.load(Relaxed),
             processing: Duration::from_nanos(self.processing_nanos.load(Relaxed)),
             changed_keys: self.changed_keys.load(Relaxed),

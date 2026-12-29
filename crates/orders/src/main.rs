@@ -21,6 +21,7 @@ use kstreams::meter::{Latency, Metered};
 use kstreams::runtime::{Machine, RawRecord, Room, World, partition_for};
 use kstreams::state::AppReader;
 use kstreams::{App, Codec, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
+use kstreams_otel::Telemetry;
 use prost::Message;
 
 mod postgres_latency;
@@ -235,6 +236,9 @@ struct Run {
     /// How many requests with early results are sent per second, to measure what they cost.
     #[arg(long)]
     early_requests: Option<u32>,
+    /// Start a trace for every so many orders that have none.
+    #[arg(long, default_value_t = 0)]
+    trace_one_in: u64,
 }
 
 /// Only the crash test asks the application to abort at an Iceberg event.
@@ -272,7 +276,12 @@ fn main() -> Result<()> {
         .with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or("warn".into()),
         );
-    tracing_subscriber::registry().with(log).with(crash).init();
+    let telemetry = Telemetry::from_env("orders")?;
+    tracing_subscriber::registry()
+        .with(log)
+        .with(telemetry.logs())
+        .with(crash)
+        .init();
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cli.threads)
@@ -556,6 +565,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
     config.checkpoint_interval = Duration::from_millis(args.interval);
     config.threads = threads;
     config.apply_every = args.apply_every;
+    config.trace_one_in = args.trace_one_in;
     let compression = &mut config.compression;
     compression.state = args.compress_state.unwrap_or(compression.state);
     compression.wal = args.compress_wal.unwrap_or(compression.wal);

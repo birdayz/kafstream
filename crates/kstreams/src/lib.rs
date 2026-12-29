@@ -116,6 +116,7 @@ mod store;
 mod stream;
 mod table;
 mod task;
+mod telemetry;
 pub mod testing;
 mod tick;
 mod time;
@@ -163,6 +164,9 @@ pub use schema_registry::{SchemaId, SchemaRegistry};
 
 /// For keys and values that are encoded by hand.
 pub use bytes;
+
+/// For spans and metrics of your own. Two versions of it do not know each other, so take this one.
+pub use opentelemetry;
 
 pub type Error = anyhow::Error;
 pub type Result<T, E = Error> = std::result::Result<T, E>;

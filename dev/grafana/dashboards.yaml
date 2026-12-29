@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: kstreams
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /kstreams

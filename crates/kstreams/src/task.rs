@@ -29,6 +29,7 @@ use crate::repair;
 use crate::replay::{Claim, Committed, Recovered};
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
+use crate::telemetry::TaskStats;
 use crate::tick::Ticked;
 use crate::time::{Clock, Partition, Saved, metadata, parse};
 use crate::topology::{SubTopology, TaskProcessor};
@@ -192,6 +193,7 @@ struct Task {
     stop: watch::Receiver<bool>,
     /// There was a checkpoint since the start.
     got_on: Arc<AtomicBool>,
+    counts: Arc<TaskStats>,
 }
 
 pub(crate) async fn run(
@@ -286,6 +288,7 @@ async fn run_with(
     }
     let mut processor = (sub.processor)(id.partition);
     processor.set_round(cx.world.round, cx.world.bug);
+    processor.trace_one_in(cx.config.trace_one_in);
     processor.set_schemas(&cx.schemas);
     // Each task has a partition of its own in these topics (O-47).
     let partitions = cx.partitions[&sub.sources[0]];
@@ -320,6 +323,7 @@ async fn run_with(
         started.elapsed()
     );
     cx.stats.started(started.elapsed());
+    cx.meters.start.record(started.elapsed().as_secs_f64(), &[]);
     let bindings = processor.external_sinks().to_vec();
     let external_count = bindings.len();
     let writer = if bindings.is_empty() && saved.is_empty() {
@@ -403,11 +407,13 @@ async fn run_with(
         warned: false,
         stop: stop.clone(),
         got_on,
+        counts: cx.stats.task(&id, &sub.sources),
         cx,
         id,
     };
-    let shared = task.cx.clone();
-    let _running = Running::new(&shared);
+    task.count_positions();
+    let (shared, counts) = (task.cx.clone(), task.counts.clone());
+    let _running = Running::new(&shared, &counts);
     task.repair(&sub.own_sinks).await?;
     let result = match task.run(&mut stop).await {
         Ok(()) => task.finish().await,
@@ -439,18 +445,20 @@ pub(crate) const EARLY_REQUESTS: u32 = 400;
 const EARLY_IN_FLIGHT: usize = 2;
 
 /// Counts the tasks that are running.
-struct Running<'a>(&'a Shared);
+struct Running<'a>(&'a Shared, &'a TaskStats);
 
 impl<'a> Running<'a> {
-    fn new(cx: &'a Shared) -> Self {
+    fn new(cx: &'a Shared, task: &'a TaskStats) -> Self {
         cx.running.fetch_add(1, Relaxed);
-        Running(cx)
+        task.running.store(true, Relaxed);
+        Running(cx, task)
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.running.fetch_sub(1, Relaxed);
+        self.1.running.store(false, Relaxed);
     }
 }
 
@@ -536,6 +544,7 @@ impl Task {
                     let before = self.clock.now;
                     for (i, mark) in times.borrow_and_update().iter().enumerate() {
                         self.clock.offer(i, self.sources[i].position, *mark);
+                        self.counts.sources[i].end.fetch_max(mark.end, Relaxed);
                     }
                     self.idle_advance(before).await?;
                 }
@@ -800,6 +809,8 @@ impl Task {
         let limit = self.limit();
         let batches = fetched.batches()?;
         let position = self.sources[source].position;
+        let end_offset = &self.counts.sources[source].end;
+        end_offset.fetch_max(fetched.end_offset, Relaxed);
         let mut buffers = std::mem::take(&mut self.buffers);
         buffers.resize_with(batches.len().max(buffers.len()), Vec::new);
         let mut records = Vec::with_capacity(batches.len());
@@ -871,6 +882,10 @@ impl Task {
         let mut heads = Vec::with_capacity(batches.len());
         let mut loading = Duration::ZERO;
         for (i, batches) in batches.iter().enumerate() {
+            if let Some(chunk) = &chunks[i] {
+                let end = &self.counts.sources[i].end;
+                end.fetch_max(chunk.end_offset, Relaxed);
+            }
             let mut records = Vec::with_capacity(batches.len());
             for batch in batches {
                 records.push(batch.records(buffer.next().expect("one for each batch"))?);
@@ -1079,6 +1094,8 @@ impl Task {
         // would keep each other busy forever.
         self.progressed |= count > 0;
         self.cx.stats.processed(count as u64, started.elapsed());
+        self.counts.input.fetch_add(count as u64, Relaxed);
+        self.count_positions();
         let before = self.share.how_much_is_unsaved();
         self.count_memory();
         let grown = self.share.how_much_is_unsaved().saturating_sub(before);
@@ -1306,7 +1323,17 @@ impl Task {
         Ok(waited)
     }
 
+    fn count_positions(&self) {
+        for (s, counts) in self.sources.iter().zip(&self.counts.sources) {
+            counts.position.store(s.position, Relaxed);
+        }
+    }
+
     fn count_late(&mut self) {
+        let failed = std::mem::take(&mut self.output.failed);
+        if failed > 0 {
+            self.cx.stats.failed.fetch_add(failed, Relaxed);
+        }
         let late = std::mem::take(&mut self.output.late);
         let corrections = std::mem::take(&mut self.output.corrections);
         if late + corrections > 0 {
@@ -1468,6 +1495,7 @@ impl Task {
         let stats = self.cx.stats.clone();
         let output = std::mem::take(&mut self.output.records);
         stats.output.fetch_add(output, Relaxed);
+        self.counts.output.fetch_add(output, Relaxed);
         stats.changed_keys.fetch_add(changes.len() as u64, Relaxed);
         let applied = all.as_ref().map_or(0, |a| a.len());
         stats.applied_keys.fetch_add(applied as u64, Relaxed);
@@ -1484,6 +1512,7 @@ impl Task {
         // The snapshot includes every tick up to this point. Later effects belong to the next
         // snapshot, even while this one is in flight. Any failure discards the entire task.
         self.progressed = false;
+        let meters = self.cx.meters.clone();
         // Processing continues in the meantime.
         self.checkpoint = Some(self.cx.io.spawn(async move {
             let dispatch = || -> Result<()> {
@@ -1506,6 +1535,7 @@ impl Task {
             let stage = async {
                 let r = db.stage(epoch, &changes, &outbox).await;
                 stats.stage.record(started.elapsed());
+                meters.log.record(started.elapsed().as_secs_f64(), &[]);
                 r
             };
             let ((), place) = tokio::try_join!(send, stage)?;
@@ -1526,6 +1556,9 @@ impl Task {
             }
             failpoint("committed");
             stats.checkpoint.record(started.elapsed());
+            meters
+                .checkpoint
+                .record(started.elapsed().as_secs_f64(), &[]);
             if let Some(all) = &all {
                 db.apply(epoch, all).await?;
                 failpoint("applied");

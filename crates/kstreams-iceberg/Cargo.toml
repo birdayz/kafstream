@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 # IDs come from the generator of the thread, so that a simulation can repeat them.
 simulation = []
-# The conformance test uses the Lakekeeper in dev/compose.yaml.
+# The conformance test uses the Lakekeeper in compose.yaml.
 containers = []
 
 [dependencies]

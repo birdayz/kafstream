@@ -23,6 +23,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `key_by` planned |
 | [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf, JSON and Avro | done |
 | [19 Elasticity](19-elasticity.md) | Uses the memory and CPU that the container has, and more if it gets more while it runs | done |
+| [20 Telemetry](20-telemetry.md) | Logs, metrics and traces, with OpenTelemetry | done |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
 ## Priorities

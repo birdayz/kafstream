@@ -100,6 +100,7 @@ instance needs no disk, and any other one can take over its tasks. More in the
 | `kafka-client` | Our own Kafka client on `kafka-protocol`: fetch, transactional producer, consumer groups |
 | `kstreams` | The library |
 | `kstreams-iceberg` | Iceberg sink: appends every change, or keeps one row per key |
+| `kstreams-otel` | Sends logs, metrics and traces to an OpenTelemetry collector |
 | `kstreams-cli` | The `kstreams` command, which looks into applications and their state |
 | `schema-registry` | Client for the schema registries of Confluent and Redpanda |
 | `orders` | Example application, load generator and checker |
@@ -109,17 +110,57 @@ instance needs no disk, and any other one can take over its tasks. More in the
 ## Try it
 
 ```sh
-docker compose -f dev/compose.yaml up -d   # Redpanda, S3, Lakekeeper
-. dev/env.sh
+docker compose up -d   # Kafka (Redpanda), object storage, an Iceberg catalog, and Grafana
+. dev/env.sh           # tells applications where they are
+```
+
+**Your own application** sees them with two variables, and one line sends its logs, metrics and traces:
+
+```toml
+kstreams = { git = "https://github.com/birdayz/kafstream" }
+kstreams-otel = { git = "https://github.com/birdayz/kafstream" }
+```
+
+```rust,ignore
+#[tokio::main]
+async fn main() -> kstreams::Result<()> {
+    let _telemetry = kstreams_otel::init("my-app")?;
+    let (brokers, state) = (std::env::var("KAFKA_BROKERS")?, std::env::var("KSTREAMS_STATE")?);
+    // Traces every record that comes without a trace. That is for trying it only.
+    let config = Config { trace_one_in: 1, ..Config::new(brokers, state) };
+    App::new(topology(), config).run().await
+}
+```
+
+```sh
+docker compose exec redpanda rpk topic create orders -p 4   # has to exist before the application starts
+cargo run
+echo '{"customer":"alice","cents":500,"paid":true}' | docker compose exec -T redpanda rpk topic produce orders
+```
+
+It can be in any directory: the variables are all it needs. In a container, use `--network host`. Then open
+**<http://127.0.0.1:13000>** and choose the application at the top:
+
+- Records and lag, checkpoints, state and memory, object storage.
+- Its logs. Those that belong to a record have a link to its trace.
+- Its traces: a record through all steps, also after a `key_by` and in the calls of `map_async`.
+
+The dashboard is [`dashboards/kstreams.json`](dashboards/README.md), and works in your own Grafana too. What the application
+sends, and where to, is in the [specification](docs/spec/20-telemetry.md).
+
+**The example** makes orders and writes the totals to an Iceberg table:
+
+```sh
 cargo build --release
 export PATH=$PWD/target/release:$PATH
 
-orders gen --records 3000000 --rate 100000 &
-orders run --iceberg shop.totals --upsert --progress &
+orders gen --topic shop-orders --records 3000000 --rate 10000 &
+orders run --app shop --topic shop-orders --output shop-totals --rekey --trace-one-in 10000 \
+    --iceberg shop.totals --upsert --progress &
 
-kstreams show order-totals   # with KAFKA_BROKERS, everything that is committed
-kstreams get order-totals customers c00000042
-kstreams scan order-totals customers --top amount_cents
+kstreams show shop   # everything that is committed
+kstreams get shop customers c00000042
+kstreams scan shop customers --top amount_cents
 uv run --with duckdb dev/iceberg-check.py shop.totals --upsert
 ```
 

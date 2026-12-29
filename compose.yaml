@@ -1,11 +1,30 @@
-# Local stack for development and tests. Everything listens on 127.0.0.1 only.
-#   Kafka API 19092 (or KAFKA_PORT), S3 19000 (console 19001), Lakekeeper 18181
+# Everything that an application needs, for development and tests: `docker compose up -d`, then `. dev/env.sh`.
+# It listens on 127.0.0.1 only.
+#
+#   Grafana      http://127.0.0.1:13000   dashboard, logs (Loki), traces (Tempo), metrics (Prometheus)
+#   OTLP         http://127.0.0.1:14318   where applications send them
+#   Kafka        127.0.0.1:19092          Redpanda. Another port with KAFKA_PORT
+#   S3           http://127.0.0.1:19000   MinIO, with a console on 19001: kstreams, kstreams-secret
+#   Iceberg      http://127.0.0.1:18181   Lakekeeper
 name: kstreams-dev
 
 x-host: &host
   network_mode: host
 
 services:
+  # OpenTelemetry collector, Prometheus, Loki, Tempo and Grafana in one container.
+  grafana:
+    image: grafana/otel-lgtm:0.44.0
+    ports: ["127.0.0.1:13000:3000", "127.0.0.1:14318:4318"]
+    environment:
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /kstreams/kstreams.json
+      # Otherwise it takes no logs when the disk is 90% full, and does not say so.
+      LOKI_EXTRA_ARGS: -ingester.wal-disk-full-threshold=0
+    volumes:
+      - ./dashboards:/kstreams:ro
+      - ./dev/grafana/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/grafana-dashboards.yaml:ro
+      - ./dev/grafana/datasources.yaml:/otel-lgtm/grafana/conf/provisioning/datasources/kstreams.yaml:ro
+
   redpanda:
     image: redpandadata/redpanda:v26.3.2
     command:

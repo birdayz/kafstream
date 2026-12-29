@@ -705,6 +705,7 @@ impl Build {
                 .iter()
                 .map(|&s| SourcePart {
                     topic: self.sources[s].topic.clone(),
+                    internal: self.sources[s].at.is_some(),
                     extracts_time: self.sources[s].timestamp_by.is_some(),
                     table: self.sources[s].tables > 0,
                     needs_schemas: self.sources[s].needs_schemas.is_some(),
@@ -900,6 +901,10 @@ pub trait TaskProcessor: Send {
     fn try_repair(&mut self, _sink: usize, _key: &[u8], _output: &mut Output) -> Result<bool> {
         unreachable!()
     }
+
+    /// Starts a trace for every so many records that have none. Not for 0.
+    #[doc(hidden)]
+    fn trace_one_in(&mut self, _records: u64) {}
 
     /// How many windows a tick closes at once.
     #[doc(hidden)]

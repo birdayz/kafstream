@@ -24,6 +24,7 @@ jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundl
 kafka-client = { path = "../kafka-client" }
 kstreams-derive = { path = "../kstreams-derive" }
 lz4_flex = "0.13"
+opentelemetry = "0.33"
 schema-registry = { path = "../schema-registry" }
 rmp-serde = "1"
 schemars = "1"
@@ -39,4 +40,5 @@ tracing = "0.1"
 zstd = "0.13"
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 apache-avro = { version = "0.23", features = ["derive"] }
