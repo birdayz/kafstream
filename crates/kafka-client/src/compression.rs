@@ -190,7 +190,7 @@ pub fn decompress_record_batch_with_limit(
     }
 }
 
-fn read_bounded<R: Read>(
+pub(crate) fn read_bounded<R: Read>(
     reader: R,
     max_bytes: usize,
     out: &mut Vec<u8>,
@@ -209,6 +209,10 @@ fn read_bounded<R: Read>(
 }
 
 fn decompress_lz4(src: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+    read_bounded(FrameDecoder::new(lz4_frame(src)?), max_bytes, out, "lz4")
+}
+
+pub(crate) fn lz4_frame(src: &[u8]) -> Result<&[u8]> {
     // Kafka uses one frame, with independent blocks and no external dictionary. FrameDecoder alone
     // accepts a missing end mark, so locate it before decoding.
     let [0x04, 0x22, 0x4d, 0x18, flg, bd, ..] = *src else {
@@ -244,10 +248,8 @@ fn decompress_lz4(src: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> Result<()>
             .checked_add(len as usize + block_checksum_len)
             .ok_or_else(|| anyhow::anyhow!("invalid LZ4 block size"))?;
     }
-    let frame = src
-        .get(..pos)
-        .ok_or_else(|| anyhow::anyhow!("truncated LZ4 frame"))?;
-    read_bounded(FrameDecoder::new(frame), max_bytes, out, "lz4")
+    src.get(..pos)
+        .ok_or_else(|| anyhow::anyhow!("truncated LZ4 frame"))
 }
 
 thread_local! {

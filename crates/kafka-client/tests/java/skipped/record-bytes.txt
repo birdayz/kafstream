@@ -1,4 +1,6 @@
 # Client formats; broker compaction, Java-specific API and utilities are outside the Rust surface.
+AbstractLegacyRecordBatchTest.testSet*NotAllowed* | The Rust client reads legacy messages; it has no legacy batch writer or metadata setters.
+LegacyRecordTest.testEquality | The Rust client has no public Java LegacyRecord value or wrapper identity.
 SerializationTest.* | The Kafka client takes and returns bytes, not Java application serializers.
 ErrorsTest.testExceptionName | Rust does not expose Java exception class names.
 ErrorsTest.testExceptionsAreNotGeneric | Rust has wire error variants, not a hierarchy of Java exception classes.

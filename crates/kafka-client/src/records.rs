@@ -1,6 +1,8 @@
-//! Record batches (message format v2).
+//! Kafka record batches. Producers write v2; consumers also read v0 and v1.
 //!
 //! Reading borrows keys and values from the decompressed batch instead of allocating per record.
+
+mod legacy;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -112,7 +114,11 @@ pub fn next_offset(data: &[u8]) -> Option<i64> {
 pub(crate) fn checked_next_offset(mut data: &[u8]) -> Result<Option<i64>> {
     let mut next = None;
     while let Some(len) = complete_batch_len(data)? {
-        let delta = i64::from((&data[23..]).get_i32());
+        let delta = if data[16] == 2 {
+            i64::from((&data[23..]).get_i32())
+        } else {
+            0
+        };
         let offset = (&data[..8])
             .get_i64()
             .checked_add(delta + 1)
@@ -128,19 +134,24 @@ fn complete_batch_len(data: &[u8]) -> Result<Option<usize>> {
         return Ok(None);
     }
     let len = (&data[8..]).get_i32();
-    if len < 14 {
+    if len < legacy::MIN_RECORD_SIZE as i32 {
         return Err(Error::protocol("record batch too short"));
     }
     let Some(&magic) = data.get(16) else {
         return Ok(None);
     };
-    if magic != 2 {
-        return Err(Error::protocol(format!(
-            "unsupported message format {magic}"
-        )));
-    }
+    let min_size = match magic {
+        2 => HEADER,
+        0 => PREFIX + legacy::MIN_RECORD_SIZE,
+        1 => PREFIX + legacy::MIN_RECORD_SIZE + 8,
+        _ => {
+            return Err(Error::protocol(format!(
+                "unsupported message format {magic}"
+            )));
+        }
+    };
     let len = len as usize + PREFIX;
-    if len < HEADER {
+    if len < min_size {
         return Err(Error::protocol("record batch too short"));
     }
     Ok((len <= data.len()).then_some(len))
@@ -152,6 +163,10 @@ pub fn batches(mut data: Bytes) -> Result<Vec<Batch>> {
     let mut out = Vec::new();
     while let Some(len) = complete_batch_len(&data)? {
         let batch = data.split_to(len);
+        if batch[16] != 2 {
+            legacy::read_batch(&batch, &mut out)?;
+            continue;
+        }
         if crc32c::crc32c(&batch[CRC_END..]) != (&batch[17..]).get_u32() {
             return Err(Error::protocol("record batch has a bad CRC"));
         }
@@ -419,10 +434,10 @@ impl<'a> Iterator for Records<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
-        if let Some(record) = self.read() {
-            if self.left != 0 || self.data.is_empty() {
-                return Some(Ok(record));
-            }
+        if let Some(record) = self.read()
+            && (self.left != 0 || self.data.is_empty())
+        {
+            return Some(Ok(record));
         }
         self.left = 0;
         Some(Err(Error::protocol(
@@ -635,6 +650,18 @@ impl BatchBuilder {
         value: Option<&[u8]>,
         headers: HeadersRef<'_>,
     ) {
+        self.push_at(i64::from(self.count), timestamp, key, value, headers);
+    }
+
+    #[inline]
+    fn push_at(
+        &mut self,
+        offset: i64,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
         if self.count == 0 {
             self.base_timestamp = timestamp;
             self.max_timestamp = timestamp;
@@ -642,7 +669,6 @@ impl BatchBuilder {
         self.max_timestamp = self.max_timestamp.max(timestamp);
         // Like in Java, where the reader gets the same time back even if this is too large.
         let ts = timestamp.wrapping_sub(self.base_timestamp);
-        let offset = i64::from(self.count);
         let field = |f: Option<&[u8]>| f.map_or(1, |b| varint_len(b.len() as i64) + b.len());
         // The attributes take one byte.
         let count = (headers.count != UNREAD).then_some(headers.count);

@@ -2956,6 +2956,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32c",
+ "crc32fast",
  "flate2",
  "futures",
  "hmac 0.12.1",
@@ -2974,6 +2975,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "twox-hash",
  "zstd 0.13.6",
 ]
 
