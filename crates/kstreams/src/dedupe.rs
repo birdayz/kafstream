@@ -63,7 +63,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         let step = (keep / 4).clamp(1, 1000);
         let tick = Tick {
             due: Arc::new(move |_, before, now| before / step < now / step),
-            counts: false,
+            id: None,
             gate: None,
             name: format!("the IDs of {store}"),
             scope: flow.scopes[0],

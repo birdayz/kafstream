@@ -391,6 +391,9 @@ impl Shape {
 
     /// Checks what depends on the order in which the topics were read, and so has no reference.
     pub(crate) fn check_branches(&self, cluster: &Cluster, now: i64) -> Result<()> {
+        if let Some(period) = self.period {
+            crate::ticks::check_portions(cluster, period)?;
+        }
         if let Some(windows) = &self.windows {
             windows.check(cluster, self.inputs, now)?;
         }

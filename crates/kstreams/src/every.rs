@@ -277,7 +277,7 @@ impl<O: 'static> LaterOut<O> {
         };
         let tick = Tick {
             due: Arc::new(move |_, before, now| before / every < now / every),
-            counts: false,
+            id: None,
             gate: None,
             name: format!("what has changed for {}", self.name),
             scope: flow.scopes[0],

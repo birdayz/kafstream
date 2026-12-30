@@ -220,6 +220,10 @@ impl Topology {
         b.calls.len() - 1
     }
 
+    pub(crate) fn store_name(&self, store: usize) -> String {
+        self.build.borrow().stores[store].info.name.clone()
+    }
+
     pub(crate) fn tick_order(&self) -> usize {
         let mut b = self.build.borrow_mut();
         let i = b.ticks.len();
@@ -874,6 +878,12 @@ pub trait TaskProcessor: Send {
     #[doc(hidden)]
     fn has_ticks(&self) -> bool {
         false
+    }
+
+    /// For each of them, see `Tick::id`.
+    #[doc(hidden)]
+    fn tick_ids(&self) -> Vec<Option<u32>> {
+        Vec::new()
     }
 
     #[doc(hidden)]

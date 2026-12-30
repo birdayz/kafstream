@@ -167,3 +167,70 @@ fn a_tick_error_is_not_a_bad_record() {
         assert!(error.contains(part), "{error}");
     }
 }
+
+/// Sends the values that are due, three per call.
+struct Portions;
+
+#[derive(Stores)]
+struct Later {
+    #[store(per_partition)]
+    due: Map<i64, String>,
+}
+
+impl Processor for Portions {
+    type State = Later;
+    type Key = String;
+    type In = i64;
+    type Out = i64;
+
+    fn process(
+        &self,
+        later: &mut Later,
+        r: Record<String, i64>,
+        _: &mut Context<'_, i64>,
+    ) -> Result<()> {
+        later.due.put(&r.value, r.key().clone());
+        Ok(())
+    }
+
+    fn tick_every(&self) -> Option<Duration> {
+        Some(TEN)
+    }
+
+    fn on_tick(
+        &self,
+        later: &mut PartitionOf<Later>,
+        cx: &mut TickContext<'_, String, i64>,
+    ) -> Result<()> {
+        let now = cx.time().as_millis();
+        let due: Vec<_> = (later.due.first(..=now, 3)?)
+            .map(|(time, key)| (time, key.clone()))
+            .collect();
+        if due.len() == 3 {
+            cx.again();
+        }
+        for (time, key) in due {
+            later.due.remove(&time);
+            cx.send(key, time);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_tick_can_be_done_in_portions() {
+    let t = Topology::new("app");
+    t.stream(IN).process_with(Portions).to(OUT);
+    let mut d = TestDriver::at(t, Timestamp::from_millis(0)).idle_after(Some(Duration::ZERO));
+    for value in [3, 8, 1, 4, 15, 5, 9, 2, 6] {
+        d.send(IN, "input", value);
+    }
+    let mut sent = |ms| {
+        d.advance(Duration::from_millis(ms));
+        d.received(OUT).into_iter().map(|r| r.1).collect::<Vec<_>>()
+    };
+    // Each `send` has taken a millisecond.
+    assert_eq!(sent(1), [1, 2, 3, 4, 5, 6, 8, 9]);
+    assert!(sent(9).is_empty());
+    assert_eq!(sent(1), [15]);
+}

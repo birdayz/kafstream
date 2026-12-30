@@ -13,8 +13,10 @@ use kstreams::{
 use crate::{Cluster, app::INPUTS};
 
 const OUT: Topic<String, u64> = Topic::new("ticks");
+const IN_PORTIONS: Topic<String, u64> = Topic::new("ticks-in-portions");
 
 pub(crate) fn branch(s: Stream<'_, String, u64>, period: i64) {
+    s.clone().process_with(Portions(period)).to(IN_PORTIONS);
     s.process_with(Pulse(period))
         .process("last-pulse", |state: &mut State<u64>, r, cx| {
             ensure!(state.unwrap_or_default() < r.value, "duplicate tick");
@@ -77,6 +79,58 @@ impl Processor for Pulse {
     }
 }
 
+/// Numbers the records, and sends some of them at each tick until none is left.
+struct Portions(i64);
+
+#[derive(Stores)]
+struct Waiting {
+    #[store(per_partition)]
+    count: State<u64>,
+    #[store(per_partition)]
+    keys: Map<u64, String>,
+}
+
+impl Processor for Portions {
+    type State = Waiting;
+    type Key = String;
+    type In = u64;
+    type Out = u64;
+
+    fn tick_every(&self) -> Option<Duration> {
+        Some(Duration::from_millis(self.0 as u64))
+    }
+
+    fn on_tick(
+        &self,
+        waiting: &mut PartitionOf<Waiting>,
+        cx: &mut TickContext<'_, String, u64>,
+    ) -> Result<()> {
+        const SOME: usize = 3;
+        let some = waiting.keys.first(.., SOME)?;
+        let some: Vec<_> = some.map(|(n, key)| (n, key.clone())).collect();
+        if some.len() == SOME {
+            cx.again();
+        }
+        for (n, key) in some {
+            waiting.keys.remove(&n);
+            cx.send(key, n);
+        }
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        waiting: &mut Waiting,
+        r: Record<String, u64>,
+        _: &mut Context<'_, u64>,
+    ) -> Result<()> {
+        let count = waiting.count.get_or_insert_default();
+        *count += 1;
+        waiting.keys.put(count, r.key().clone());
+        Ok(())
+    }
+}
+
 type Producer = (i64, i16);
 type Steps = Vec<(i64, Option<Vec<u8>>)>;
 
@@ -113,6 +167,29 @@ impl Histories {
                 .extend(steps);
         }
     }
+}
+
+/// Everything from before the last tick was sent, once and in order. It can need a moment, until all portions are done.
+pub(crate) fn check_portions(cluster: &Cluster, period: i64) -> Result<()> {
+    let history = cluster.histories.committed.lock().unwrap();
+    for p in 0..cluster.partitions(INPUTS[0]) {
+        let (mut previous, mut count, mut due) = (0, 0u64, 0);
+        for (now, record) in &history[&p] {
+            if now / period > previous / period {
+                due = count;
+            }
+            count += u64::from(record.is_some());
+            previous = *now;
+        }
+        let read = |r: kstreams::runtime::RawRecord<'_>| u64::read(r.value.unwrap()).unwrap();
+        let got = cluster.records(IN_PORTIONS.name(), p, read)?;
+        ensure!(
+            got.iter().copied().eq(1..=got.len() as u64)
+                && (due..=count).contains(&(got.len() as u64)),
+            "partition {p}: {due} of {count} records had to be sent in portions, and these were: {got:?}"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn check(cluster: &Cluster, period: i64) -> Result<()> {

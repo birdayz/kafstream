@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, ensure};
 use bytes::BytesMut;
+use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::records::HeadersRef;
 
 use crate::gate::{Gate, Gates};
@@ -54,8 +55,9 @@ type Due = dyn Fn(&Gates, i64, i64) -> bool + Send + Sync;
 pub(crate) struct Tick {
     /// Whether there is something to do when the time of the task goes from the first to the second one.
     pub due: Arc<Due>,
-    /// It is `on_tick` of a processor.
-    pub counts: bool,
+    /// If it is `on_tick` of a processor: which one, also after a restart with another version of the application. The others
+    /// know from their state what is left to do.
+    pub id: Option<u32>,
     /// If it sends what was held back.
     pub gate: Option<Arc<Gate>>,
     pub name: String,
@@ -83,6 +85,7 @@ pub struct Ticked {
 
 pub(crate) struct Schedule {
     pub order: usize,
+    id: u32,
     name: String,
     every: i64,
 }
@@ -91,17 +94,23 @@ impl Schedule {
     pub fn new<P: Processor>(
         t: &Topology,
         p: &P,
+        stores: &[usize],
         name: Option<&str>,
         at: &'static Location<'static>,
     ) -> Option<Self> {
         let d = p.tick_every()?;
-        let name = format!("{} at {at}", name.unwrap_or(std::any::type_name::<P>()));
+        let short = name.unwrap_or(std::any::type_name::<P>());
+        // Stores keep their names, but types and places in the code do not.
+        let store = stores.first().map(|s| t.store_name(*s));
+        let id = murmur2_kafka(store.as_deref().unwrap_or(short).as_bytes());
+        let name = format!("{short} at {at}");
         let every = i64::try_from(d.as_millis()).unwrap_or(0);
         if every == 0 || !d.subsec_nanos().is_multiple_of(1_000_000) {
             t.problem(format!("tick_every of {name}: expected positive whole milliseconds fitting in i64, got {d:?}"));
             return None;
         }
         Some(Self {
+            id,
             name,
             every,
             order: t.tick_order(),
@@ -135,25 +144,25 @@ impl Schedule {
                     });
                 }
             };
-            let result = p.on_tick(
-                &mut state,
-                &mut TickContext {
-                    time,
-                    send: &mut send,
-                },
-            );
+            let mut tick = TickContext {
+                time,
+                again: false,
+                send: &mut send,
+            };
+            let result = p.on_tick(&mut state, &mut tick);
+            let again = tick.again;
             P::State::return_partition(state, &mut Access::new(cx, &stores, &[]));
             let sent = result.and(sent)?;
             Ok(Fired {
                 sent,
-                again: false,
+                again,
                 open: None,
             })
         };
         let every = self.every;
         Tick {
+            id: Some(self.id),
             due: Arc::new(move |_, before, now| before / every < now / every),
-            counts: true,
             gate: None,
             name: self.name,
             scope,

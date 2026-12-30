@@ -64,10 +64,11 @@ fn check_partition(
         committed.len()
     );
     // Tables are repaired after a crash. For streams, only those keep the same keys that do not depend on the order.
-    const STREAMS: [&str; 7] = [
+    const STREAMS: [&str; 8] = [
         "sales-copy",
         "sales-cents",
         "ticks",
+        "ticks-in-portions",
         "windows",
         "windows-large",
         "looked-up",

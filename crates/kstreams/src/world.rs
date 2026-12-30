@@ -122,6 +122,8 @@ pub enum Bug {
     OwnClock,
     /// Time advances without input but no tick runs.
     ForgetIdleTick,
+    /// A tick that has more to do does not go on after a restart.
+    ForgetUnfinished,
     /// A checkpoint covers records whose calls are still open.
     OpenCalls,
     /// A late record changes the result of a window that has not been sent yet, although it is due.

@@ -187,6 +187,29 @@ processing and commits along the whole path in addition to `idle_after`.
 
 ## Ticks
 
+**T-16** (done) **A tick can be done in portions.** `cx.again()` says that there is more to do. Then `on_tick`
+is called again soon, without waiting for the next multiple, until it does not say so any more.
+
+- Each call is complete: its changes and what it sends count, and can be in a checkpoint. In between, records
+  are processed and the time can go on, so `cx.time()` can be later in the next call.
+- A checkpoint also saves which ticks are not through yet. So after a crash the next owner goes on with them.
+  They are found again by the name of their first store, also with a new version of the application.
+- Ticks of other processors do not wait for it.
+- Ticks wait for memory like records do (E-7), whoever has caused them.
+
+```rust
+let due: Vec<_> = state.due.first(..end, 1000)?.map(|(due, text)| (due, text.clone())).collect();
+if due.len() == 1000 {
+    cx.again();
+}
+```
+
+*Why:* with a lot of input that was waiting, the time of a task jumps, and everything is due at once, in all
+tasks. A tick that did all of it needed more memory than there was, and so it did after each restart.
+
+Checked by `ticks.rs::a_tick_can_be_done_in_portions`, `ticks.rs::a_tick_in_portions_goes_on_after_a_crash` and
+`sim.rs::output_is_correct_after_any_faults`.
+
 **T-14** (done) A tick is a call to a `Processor` for the whole partition, for example to send the current
 ranking every ten seconds. It follows task time, not a timer on the instance. These two methods are optional:
 

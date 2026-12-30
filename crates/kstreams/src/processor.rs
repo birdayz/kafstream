@@ -94,6 +94,55 @@ pub trait Processor: Send + Sync + 'static {
 
     /// Called once per jump before the triggering record, also when a quiet task advances.
     /// Like `process`, this may be retried and must have no outside effects.
+    ///
+    /// If there can be a lot to do, do a part of it and say [`again`](TickContext::again). So neither the memory nor the
+    /// records have to wait for all of it:
+    ///
+    /// ```
+    /// # use kstreams::{Context, Key, Map, PartitionOf, Processor, Record, Result, Stores, TickContext};
+    /// # use std::time::Duration;
+    /// /// Sends each reminder when its time has come.
+    /// struct Remind;
+    ///
+    /// #[derive(Key)]
+    /// struct Due {
+    ///     time: i64,
+    ///     user: String,
+    /// }
+    ///
+    /// #[derive(Stores)]
+    /// struct Reminders {
+    ///     #[store(per_partition)]
+    ///     due: Map<Due, String>,
+    /// }
+    ///
+    /// impl Processor for Remind {
+    /// #   type Key = String;
+    /// #   type In = String;
+    /// #   type Out = String;
+    /// #   type State = Reminders;
+    /// #   fn process(&self, _: &mut Reminders, _: Record<String, String>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
+    /// #   fn tick_every(&self) -> Option<Duration> { Some(Duration::from_secs(1)) }
+    ///     // ...
+    ///     fn on_tick(
+    ///         &self,
+    ///         state: &mut PartitionOf<Reminders>,
+    ///         cx: &mut TickContext<'_, String, String>,
+    ///     ) -> Result<()> {
+    ///         const SOME: usize = 1000;
+    ///         let end = Due { time: cx.time().as_millis() + 1, user: String::new() };
+    ///         let due: Vec<_> = state.due.first(..end, SOME)?.map(|(due, text)| (due, text.clone())).collect();
+    ///         if due.len() == SOME {
+    ///             cx.again();
+    ///         }
+    ///         for (due, text) in due {
+    ///             state.due.remove(&due);
+    ///             cx.send(due.user, text);
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    /// ```
     fn on_tick(
         &self,
         _state: &mut PartitionOf<Self::State>,
@@ -162,6 +211,7 @@ pub type PartitionOf<S> = <S as Stores>::Partition;
 /// The time of a tick and its output. There is no current key.
 pub struct TickContext<'a, K, V> {
     pub(crate) time: crate::Timestamp,
+    pub(crate) again: bool,
     pub(crate) send: &'a mut dyn FnMut(K, V),
 }
 
@@ -169,6 +219,13 @@ impl<K, V> TickContext<'_, K, V> {
     /// The new task time, not the last multiple crossed.
     pub fn time(&self) -> crate::Timestamp {
         self.time
+    }
+
+    /// There is more to do: `on_tick` is called again soon, without waiting for the next multiple. What it has done until
+    /// then counts. In between there can be records and checkpoints, and the time can go on. After a crash, it goes on where
+    /// the last checkpoint was.
+    pub fn again(&mut self) {
+        self.again = true;
     }
 
     /// Forwards a value at the new time, without headers. A key outside this partition fails the task.
@@ -205,7 +262,7 @@ impl<K: Key, V: Value> Map<K, V> {
     }
 
     /// The entries with keys in this range, in their order. All of them are loaded, so use a range that is not too
-    /// large.
+    /// large, or [`first`](Self::first).
     ///
     /// ```
     /// # use kstreams::{Map, Result};
@@ -220,6 +277,46 @@ impl<K: Key, V: Value> Map<K, V> {
         &self,
         range: impl RangeBounds<K>,
     ) -> Result<impl DoubleEndedIterator<Item = (K, &V)>> {
+        let (from, to) = self.bounds(range);
+        let entries = self.cache.read_range(KeyRange {
+            from,
+            to,
+            limit: None,
+        })?;
+        self.read(entries)
+    }
+
+    /// The same for the first `most` entries of a range. The others are not loaded, however many there are.
+    ///
+    /// ```
+    /// # use kstreams::{Map, Result};
+    /// # fn example(events: &Map<u64, String>, now: u64) -> Result<()> {
+    /// let next = events.first(now.., 1)?.next();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn first(
+        &self,
+        range: impl RangeBounds<K>,
+        most: usize,
+    ) -> Result<impl DoubleEndedIterator<Item = (K, &V)>> {
+        let (from, to) = self.bounds(range);
+        self.read(self.cache.first(&from, to.as_ref(), most)?.into_iter())
+    }
+
+    fn read<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a [u8], &'a V)>,
+    ) -> Result<impl DoubleEndedIterator<Item = (K, &'a V)>> {
+        let read = |(key, value): (&[u8], _)| {
+            let mut key = &key[self.prefix.len()..];
+            Ok((K::read_part(&mut key)?, value))
+        };
+        Ok(entries.map(read).collect::<Result<Vec<_>>>()?.into_iter())
+    }
+
+    /// As keys of the store. The end is not part of it.
+    fn bounds(&self, range: impl RangeBounds<K>) -> (Bytes, Option<Bytes>) {
         let bytes = |key: &K| self.with_key(key, Bytes::copy_from_slice);
         // The key that comes right after another one.
         let after = |key: &K| self.with_key(key, |key| Bytes::from([key, &[0]].concat()));
@@ -233,16 +330,7 @@ impl<K: Key, V: Value> Map<K, V> {
             Bound::Excluded(key) => Some(bytes(key)),
             Bound::Unbounded => end_of(&self.prefix),
         };
-        let entries = self.cache.read_range(KeyRange {
-            from,
-            to,
-            limit: None,
-        })?;
-        let read = |(key, value): (&[u8], _)| {
-            let mut key = &key[self.prefix.len()..];
-            Ok((K::read_part(&mut key)?, value))
-        };
-        Ok(entries.map(read).collect::<Result<Vec<_>>>()?.into_iter())
+        (from, to)
     }
 
     fn set(&mut self, key: &K, value: Option<V>) {

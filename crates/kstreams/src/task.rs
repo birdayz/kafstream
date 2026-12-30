@@ -369,7 +369,11 @@ async fn run_with(
             .with_outbox(external_count),
         writer,
         db,
-        unfinished: BTreeSet::new(),
+        // Those that this version does not have any more have nothing left to do.
+        unfinished: (processor.tick_ids().iter().enumerate())
+            .filter(|(_, id)| id.is_some_and(|id| saved_time.unfinished.contains(&id)))
+            .map(|(i, _)| i)
+            .collect(),
         processor,
         store_ids,
         sources,
@@ -549,7 +553,8 @@ impl Task {
                         self.commit_time()?;
                     }
                 }
-                result = times.changed() => {
+                // The time can make a lot of work, for all tasks at once.
+                result = times.changed(), if room => {
                     result.context("time poller stopped")?;
                     let before = self.clock.now;
                     for (i, mark) in times.borrow_and_update().iter().enumerate() {
@@ -557,6 +562,9 @@ impl Task {
                         self.counts.sources[i].end.fetch_max(mark.end, Relaxed);
                     }
                     self.idle_advance(before).await?;
+                    if self.clock.now > before {
+                        self.ticked();
+                    }
                 }
                 loaded = preload::next(&mut self.preload) => self.preloaded(loaded?)?,
                 // If something has to be sent again, then now and not with the next batch.
@@ -575,6 +583,7 @@ impl Task {
                 // There are no records right now.
                 () = tokio::task::yield_now(), if room && !self.unfinished.is_empty() => {
                     self.finish_ticks().await?;
+                    self.ticked();
                 }
             }
             self.send_early().await?;
@@ -1198,11 +1207,12 @@ impl Task {
                 counts,
             }) = ticked
             {
-                self.progressed |= changed;
-                match again {
-                    true => self.unfinished.insert(i),
+                let was_open = match again {
+                    true => !self.unfinished.insert(i),
                     false => self.unfinished.remove(&i),
                 };
+                // Otherwise it would be called once more after a restart.
+                self.progressed |= changed || counts && was_open && !again;
                 self.cx.stats.ticks.fetch_add(counts.into(), Relaxed);
                 return Ok(waited);
             }
@@ -1234,6 +1244,15 @@ impl Task {
             waited += self.ticks(self.clock.now).await?;
         }
         Ok(waited)
+    }
+
+    /// After ticks without records.
+    fn ticked(&mut self) {
+        self.count_memory();
+        if self.cx.memory.on_hold() {
+            // That was its turn.
+            self.next_turn = Instant::now() + self.cx.memory.pause();
+        }
     }
 
     /// Calls that begin from here on may take so long.
@@ -1397,6 +1416,12 @@ impl Task {
         let time = self.clock.now;
         let sent = self.processor.sent_time(time).max(0);
         self.sent_time = sent;
+        let ids = self.processor.tick_ids();
+        let unfinished = self.unfinished.iter().filter_map(|i| ids[*i]);
+        let unfinished: Vec<_> = match self.cx.world.has(Bug::ForgetUnfinished) {
+            true => Vec::new(),
+            false => unfinished.collect(),
+        };
         let positions = self
             .sources
             .iter()
@@ -1408,6 +1433,7 @@ impl Task {
                     source: at.time,
                     sent,
                     places: Vec::new(),
+                    unfinished: unfinished.clone(),
                 };
                 (s.topic.clone(), s.position, saved)
             })
@@ -1730,7 +1756,12 @@ impl Offsets {
     async fn commit(&self, producer: &mut Producer, places: &[Place]) -> Result<()> {
         let positions = self.positions.iter().map(|(topic, offset, saved)| {
             let places = places.to_vec();
-            let saved = Saved { places, ..*saved };
+            let unfinished = saved.unfinished.clone();
+            let saved = Saved {
+                places,
+                unfinished,
+                ..*saved
+            };
             (topic, *offset, metadata(&saved, &self.id.sub))
         });
         let positions: Vec<_> = positions.collect();
@@ -1753,6 +1784,8 @@ pub(crate) struct Checkpoint {
     sent: i64,
     sources: BTreeMap<String, i64>,
     pub places: Vec<Place>,
+    /// Ticks that have more to do.
+    unfinished: Vec<u32>,
 }
 
 /// A source that was absent for a while may have an older checkpoint or none.
@@ -1761,10 +1794,13 @@ pub(crate) fn last_checkpoint(
     committed: &BTreeMap<(String, i32), CommittedOffset>,
 ) -> Result<Checkpoint> {
     let mut last = Checkpoint::default();
+    let mut newest = (0, 0);
     for ((topic, p), c) in committed {
         let saved = parse(sub, topic, *p, &c.metadata)?;
-        if saved.epoch >= last.epoch {
-            (last.epoch, last.places) = (saved.epoch, saved.places);
+        if (saved.epoch, saved.time) >= newest {
+            newest = (saved.epoch, saved.time);
+            (last.epoch, last.places, last.unfinished) =
+                (saved.epoch, saved.places, saved.unfinished);
         }
         last.time = last.time.max(saved.time);
         last.sent = last.sent.max(saved.sent);
@@ -1905,15 +1941,39 @@ mod tests {
             source: 7,
             sent: 3,
             places: Vec::new(),
+            unfinished: Vec::new(),
         };
         assert_eq!(metadata(&saved, "in"), "t2:19:4:7:3 in");
+        let open = Saved {
+            unfinished: vec![0xab, 1],
+            ..saved.clone()
+        };
+        let open = metadata(&open, "in");
+        assert_eq!(open, "t2:19:4:7:3::ab,1 in");
+        assert_eq!(parse("in", "in", 0, &open).unwrap().unfinished, [0xab, 1]);
         assert_eq!(read("t2:19:4:7:3 in"), (19, 4, 7, 3));
         let places = ["00ab-3.0.1f", "00ab-4.10.5"].map(|p| p.parse().unwrap());
         let places = places.to_vec();
-        let with = metadata(&Saved { places, ..saved }, "the sub");
+        let unfinished = vec![2];
+        let with = metadata(
+            &Saved {
+                places,
+                ..saved.clone()
+            },
+            "the sub",
+        );
         assert_eq!(with, "t2:19:4:7:3:00ab,3.0.1f,4.10.5 the sub");
         let c = last_checkpoint("the sub", &offsets(&[("a", &with)])).unwrap();
-        assert_eq!(c.places.len(), 2);
+        assert_eq!((c.places.len(), c.unfinished.len()), (2, 0));
+        let both = Saved {
+            places: c.places,
+            unfinished,
+            ..saved
+        };
+        let both = metadata(&both, "the sub");
+        assert_eq!(both, "t2:19:4:7:3:00ab,3.0.1f,4.10.5:2 the sub");
+        let c = last_checkpoint("the sub", &offsets(&[("a", &both)])).unwrap();
+        assert_eq!((c.places.len(), c.unfinished), (2, vec![2]));
         assert_eq!(c.places[1].to_string(), "00ab-4.10.5");
     }
 

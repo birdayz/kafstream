@@ -883,7 +883,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         let stores = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
         let (topology, source) = (self.topology, self.flow.source());
         let scope = self.flow.scopes[0];
-        let schedule = crate::tick::Schedule::new(topology, &processor, name, at);
+        let schedule = crate::tick::Schedule::new(topology, &processor, &stores, name, at);
         let processor = Arc::new(processor);
         self.then(move |next| {
             if let Some(schedule) = schedule {

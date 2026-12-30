@@ -1,13 +1,14 @@
-//! No input at all: only a tick can cause a normal checkpoint.
+//! Ticks without any input, and those that need several calls.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::World;
+use kstreams::runtime::{Bug, World};
 use kstreams::{
-    App, Config, Context, PartitionOf, Processor, Record, Result, State, Stores, TickContext,
+    App, Config, Context, Map, PartitionOf, Processor, Record, Result, State, Stores, TickContext,
     Topic, Topology,
 };
+use simulation::host::Health;
 use simulation::network::Wire;
 use simulation::{Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
@@ -145,4 +146,123 @@ fn idle_ticks_only_need_a_number_for_state_or_output() {
             }
         );
     }
+}
+
+/// Each reminder is an entry, and one of them goes out per call.
+struct Remind;
+
+#[derive(Stores)]
+struct Reminders {
+    #[store(per_partition)]
+    due: Map<u64, String>,
+}
+
+impl Processor for Remind {
+    type State = Reminders;
+    type Key = String;
+    type In = u64;
+    type Out = u64;
+
+    fn process(
+        &self,
+        state: &mut Reminders,
+        r: Record<String, u64>,
+        _: &mut Context<'_, u64>,
+    ) -> Result<()> {
+        state.due.put(&r.value, r.key().clone());
+        Ok(())
+    }
+
+    fn tick_every(&self) -> Option<Duration> {
+        Some(Duration::from_hours(1000))
+    }
+
+    fn on_tick(
+        &self,
+        state: &mut PartitionOf<Reminders>,
+        cx: &mut TickContext<'_, String, u64>,
+    ) -> Result<()> {
+        let next = state.due.first(.., 1)?.next();
+        if let Some((n, key)) = next.map(|(n, key)| (n, key.clone())) {
+            state.due.remove(&n);
+            cx.send(key, n);
+            cx.again();
+        }
+        Ok(())
+    }
+}
+
+/// The process is killed while it sends reminders. Nothing else would call `on_tick` again for a long time.
+fn reminders(bug: Option<Bug>) -> Vec<u64> {
+    const COUNT: u64 = 100;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let answer = runtime.block_on(async {
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 1);
+        cluster.create_topic("out", 1);
+        let store = Arc::new(InMemory::new());
+        let start = |name: &str| {
+            let host = Arc::new(Host::new(name.into()));
+            let wire = Wire {
+                sim: sim.clone(),
+                host: host.clone(),
+                cluster: cluster.clone(),
+            };
+            let t = Topology::new("app");
+            t.stream(IN)
+                .process_with(Remind)
+                .map_async(1, (), async |(), n| {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(n)
+                })
+                .to(OUT);
+            let mut config = Config::new(Cluster::address(), "unused");
+            config.checkpoint_interval = Duration::from_millis(200);
+            config.session_timeout = Duration::from_secs(6);
+            let world = World::simulated(Arc::new(wire), sim.clock(), 1).with_bug(bug);
+            let app = App::new(t, config).world(world).object_store(store.clone());
+            (host, tokio::spawn(app.run_until(std::future::pending())))
+        };
+        // The first one is the only one that crosses a multiple.
+        let now = sim.now_ms();
+        for n in 0..COUNT {
+            cluster.append("in", 0, 1, Some(b"ann"), Some(&n.to_be_bytes()));
+        }
+        cluster.append("in", 0, now, Some(b"ann"), Some(&COUNT.to_be_bytes()));
+        let (host, first) = start("first");
+        let sent = || cluster.read("out", 0).unwrap().len();
+        while sent() < 20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.set(Health::Killed);
+        first.abort();
+        assert!(sent() < 50);
+        let (_, second) = start("second");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        second.abort();
+        assert!(sim.failures().is_empty());
+        let value =
+            |r: simulation::kafka::Seen| u64::from_be_bytes(r.value.unwrap().try_into().unwrap());
+        cluster
+            .read("out", 0)
+            .unwrap()
+            .into_iter()
+            .map(value)
+            .collect()
+    });
+    runtime.shutdown_background();
+    answer
+}
+
+#[test]
+fn a_tick_in_portions_goes_on_after_a_crash() {
+    assert_eq!(reminders(None), (0..=100).collect::<Vec<_>>());
+    let left = reminders(Some(Bug::ForgetUnfinished)).len();
+    assert!(left < 50, "nobody has noticed the bug");
 }

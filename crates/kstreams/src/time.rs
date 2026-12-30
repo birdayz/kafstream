@@ -123,8 +123,8 @@ impl Slice {
     }
 }
 
-/// `sent` is what tasks that read the output may use as its time, and `places` where the changes of the last checkpoints
-/// are, up to this one.
+/// `sent` is what tasks that read the output may use as its time, `places` where the changes of the last checkpoints
+/// are, up to this one, and `unfinished` which ticks have more to do.
 pub(crate) fn metadata(saved: &Saved, sub: &str) -> String {
     let Saved {
         epoch,
@@ -132,6 +132,7 @@ pub(crate) fn metadata(saved: &Saved, sub: &str) -> String {
         source,
         sent,
         places,
+        unfinished,
     } = saved;
     let mut out = format!("t2:{epoch}:{time}:{source}:{sent}");
     // Since a task has started, all of them are from the same instance.
@@ -147,6 +148,14 @@ pub(crate) fn metadata(saved: &Saved, sub: &str) -> String {
             out.push_str(rest.expect("the same instance"));
         }
     }
+    if !unfinished.is_empty() {
+        if places.is_empty() {
+            out.push(':');
+        }
+        let ids: Vec<_> = unfinished.iter().map(|id| format!("{id:x}")).collect();
+        out.push(':');
+        out.push_str(&ids.join(","));
+    }
     out.push(' ');
     out.push_str(sub);
     out
@@ -161,12 +170,14 @@ pub(crate) struct Saved {
     pub sent: i64,
     /// Of the last checkpoints up to this one: those that may not be in the files of the database yet.
     pub places: Vec<Place>,
+    /// `on_tick` of these processors has said that there is more to do (T-16).
+    pub unfinished: Vec<u32>,
 }
 
 /// The places in the metadata of any task.
 pub(crate) fn places(metadata: &str) -> Result<Vec<Place>> {
     let (numbers, _) = metadata.split_once(' ').context("no task")?;
-    let Some(list) = numbers.split(':').nth(5) else {
+    let Some(list) = numbers.split(':').nth(5).filter(|l| !l.is_empty()) else {
         return Ok(Vec::new());
     };
     let (instance, list) = list.split_once(',').context("no place")?;
@@ -181,12 +192,15 @@ pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<Sa
         let version = parts.next();
         let mut next = || parts.next()?.parse::<i64>().ok();
         let (epoch, time, source, sent) = (next()?, next()?, next()?, next()?);
+        let ids = parts.nth(1).into_iter().flat_map(|ids| ids.split(','));
+        let unfinished = ids.map(|id| u32::from_str_radix(id, 16));
         let saved = Saved {
             epoch: epoch.try_into().ok()?,
             time,
             source,
             sent,
             places: places(metadata).ok()?,
+            unfinished: unfinished.collect::<Result<_, _>>().ok()?,
         };
         if version != Some("t2") {
             return None;

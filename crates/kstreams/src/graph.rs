@@ -1066,6 +1066,10 @@ impl TaskProcessor for Graph {
         !self.parts.ticks.is_empty()
     }
 
+    fn tick_ids(&self) -> Vec<Option<u32>> {
+        self.parts.ticks.iter().map(|t| t.id).collect()
+    }
+
     fn advance_record(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
         let from = &self.parts.sources[source];
         // Most records do not cause a tick, and then their time is known soon enough when they are processed.
@@ -1170,7 +1174,7 @@ impl TaskProcessor for Graph {
         Ok(Some(Ticked {
             changed,
             again,
-            counts: tick.counts,
+            counts: tick.id.is_some(),
         }))
     }
 

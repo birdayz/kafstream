@@ -319,10 +319,25 @@ impl<V: Value> Cache<V> {
 
     /// The keys of the first `n` entries in a range. Not more than those are loaded.
     pub(crate) fn first_keys(&self, from: &[u8], to: &[u8], n: usize) -> Result<Vec<Bytes>> {
-        let mut end = Bytes::copy_from_slice(from);
+        let to = Bytes::copy_from_slice(to);
+        let first = self.first(&Bytes::copy_from_slice(from), Some(&to), n)?;
+        Ok((first.iter())
+            .map(|(k, _)| Bytes::copy_from_slice(k))
+            .collect())
+    }
+
+    /// The first `n` entries in a range. Not more than those are loaded.
+    pub(crate) fn first(
+        &self,
+        from: &Bytes,
+        to: Option<&Bytes>,
+        n: usize,
+    ) -> Result<Vec<(&[u8], &V)>> {
+        let mut end = from.clone();
+        let is_over = |end: &Bytes| to.is_some_and(|to| end >= to);
         let mut all = self.complete;
         // Pieces that were loaded one after the other.
-        while !all && end < to {
+        while !all && !is_over(&end) {
             let upto = Bound::Included(&end[..]);
             let before = self
                 .known
@@ -334,20 +349,20 @@ impl<V: Value> Cache<V> {
                 _ => break,
             }
         }
-        all |= end >= to;
+        all |= is_over(&end);
         let known = match all {
             true => to,
-            false => &end[..],
+            false => Some(&end),
         };
-        let keys = self.entries_of(from, Some(known)).take(n);
-        let keys: Vec<_> = keys.map(|(k, _)| Bytes::copy_from_slice(k)).collect();
-        if all || keys.len() == n {
-            return Ok(keys);
+        let known = known.map(|k| &k[..]);
+        let entries: Vec<_> = self.entries_of(from, known).take(n).collect();
+        if all || entries.len() == n {
+            return Ok(entries);
         }
         self.missing.borrow_mut().ranges.push(KeyRange {
             from: end,
-            to: Some(Bytes::copy_from_slice(to)),
-            limit: Some(n - keys.len()),
+            to: to.cloned(),
+            limit: Some(n - entries.len()),
         });
         Err(not_loaded())
     }
