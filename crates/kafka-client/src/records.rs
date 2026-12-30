@@ -262,8 +262,8 @@ impl<'a> HeadersRef<'a> {
             count = varint::<5>(&mut data).unwrap_or(0);
         }
         (0..count).map_while(move |_| {
-            let name = str::from_utf8(nullable(&mut data)??).ok()?;
-            Some((name, nullable(&mut data)?))
+            let (name, value) = read_header(&mut data)?;
+            Some((str::from_utf8(name).ok()?, value))
         })
     }
 
@@ -277,7 +277,17 @@ impl<'a> HeadersRef<'a> {
 
     /// The first header with that name.
     pub fn get(&self, name: &str) -> Option<&'a [u8]> {
-        self.iter().find(|h| h.0 == name).map(|h| h.1)
+        let (mut count, mut data) = (self.count, self.data);
+        if count == UNREAD {
+            count = varint::<5>(&mut data)?;
+        }
+        for _ in 0..count {
+            let (key, value) = read_header(&mut data)?;
+            if key == name.as_bytes() {
+                return Some(value.unwrap_or_default());
+            }
+        }
+        None
     }
 }
 
@@ -437,7 +447,11 @@ impl<'a> Records<'a> {
         let headers = if r == [0] {
             HeadersRef::default()
         } else {
-            read_headers(r)?
+            let count = varint::<5>(&mut r)?;
+            if !valid_headers(r, count) {
+                return None;
+            }
+            HeadersRef { count, data: r }
         };
         Some(Record {
             offset,
@@ -465,19 +479,68 @@ fn nullable<'a>(b: &mut &'a [u8]) -> Option<Option<&'a [u8]>> {
     }
 }
 
-#[cold]
-fn read_headers(mut data: &[u8]) -> Option<HeadersRef<'_>> {
-    let count = varint::<5>(&mut data)?;
-    if !(0..=i64::try_from(data.len() / 2).ok()?).contains(&count) {
-        return None;
+#[inline(never)]
+fn valid_headers(data: &[u8], count: i64) -> bool {
+    if count as u64 > (data.len() / 2) as u64 {
+        return false;
     }
-    let headers = HeadersRef { count, data };
+    let mut pos = 0;
     for _ in 0..count {
-        let len = varint::<5>(&mut data)?;
-        take(&mut data, len)?;
-        nullable(&mut data)?;
+        let Some(&key) = data.get(pos) else {
+            return false;
+        };
+        if key & 0x81 == 0 {
+            let val_pos = pos + 1 + usize::from(key >> 1);
+            let Some(&val) = data.get(val_pos) else {
+                return false;
+            };
+            if val < 0x80 {
+                // A negative ZigZag length is null and takes no bytes beyond the length.
+                let size = usize::from(if val & 1 == 0 { val >> 1 } else { 0 });
+                pos = val_pos + 1 + size;
+                continue;
+            }
+        }
+        let mut tail = &data[pos..];
+        if read_header_long(&mut tail).is_none() {
+            return false;
+        }
+        pos = data.len() - tail.len();
     }
-    data.is_empty().then_some(headers)
+    pos == data.len()
+}
+
+#[inline(always)]
+fn read_header<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    // Usually both ZigZag lengths fit in one byte. Skip each field with one bounds check.
+    let key = *data.first()?;
+    if key & 0x81 == 0 {
+        let key_end = 1 + usize::from(key >> 1);
+        let value = *data.get(key_end)?;
+        if value < 0x80 {
+            let value_start = key_end + 1;
+            let value_len = if value & 1 == 0 {
+                usize::from(value >> 1)
+            } else {
+                0
+            };
+            let (header, tail) = data.split_at_checked(value_start + value_len)?;
+            *data = tail;
+            return Some((
+                &header[1..key_end],
+                (value & 1 == 0).then_some(&header[value_start..]),
+            ));
+        }
+    }
+    read_header_long(data)
+}
+
+#[cold]
+fn read_header_long<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    let length = varint::<5>(data)?;
+    let key = take(data, length)?;
+    let value = nullable(data)?;
+    Some((key, value))
 }
 
 #[inline]
@@ -1064,6 +1127,25 @@ mod tests {
         let mut owned = Headers::from(record.headers);
         owned.remove("x");
         assert!(owned.is_empty());
+    }
+
+    #[test]
+    fn headers_with_multibyte_lengths() {
+        let name = "n".repeat(128);
+        let value = b"v".repeat(128);
+        let mut headers = Headers::new();
+        headers.append(&name, b"value");
+        headers.append("name", &value);
+        headers.append_nullable("null", None);
+        let mut b = BatchBuilder::default();
+        b.push_with(50, None, None, headers.as_ref());
+        let batch = batches(b.finish(KafkaCompression::None, Stamp::NONE).unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut buf = Vec::new();
+        let record = batch.records(&mut buf).unwrap().next().unwrap().unwrap();
+        assert_eq!(Headers::from(record.headers), headers);
     }
 
     /// Java: MemoryRecordsBuilderTest.testRecordTimestampsWithDeleteHorizon
