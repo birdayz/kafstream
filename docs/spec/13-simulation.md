@@ -59,10 +59,57 @@ Checked by `conformance.rs::simulated_kafka`.
 guess.
 No test: `Cluster::fail` ends the run.
 
+**D-19** (done) A cluster picks its Kafka protocol era at startup: 2.1.1, 2.8.2, 3.9.1, or 4.1.1
+(the default). It advertises only simulated APIs. Their ranges are the intersection of the release
+ranges and the message versions the simulation handles. In particular, it does not serve the old wire
+schemas removed from the protocol codec. One table is used both to advertise and to accept versions.
+An unsupported request closes just its connection, without applying it. An unsupported `ApiVersions`
+request instead gets `UNSUPPORTED_VERSION` encoded as v0; since Kafka 2.4 (KIP-511) this includes the
+range for `ApiVersions` itself. The same connection can then retry.
+Proven by `KafkaVersions.lean::unsupported_never_dispatches`.
+Checked by `conformance.rs::api_versions_and_unknown_requests`, `conformance.rs::every_era_has_its_own_range`.
+
 **D-7** (done) The test suite for V-13 is in `crates/kafka-sim/src/conformance.rs`. It runs in the simulation
 with every `cargo test`, and with `--features containers` against Redpanda and Apache Kafka, in containers of
 its own.
 Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
+
+**D-20** (done) Tests can set a fixed throttle duration; the default is zero. When an answer carries a
+throttle, it is sent immediately and the broker waits that long from when the answer was ready before
+reading another request on that connection (KIP-219). Old wire versions without the field still wait
+before reading again. Other connections are not held up. Stopping the broker still closes the connection.
+Proven by `KafkaVersions.lean::muted_never_dispatches`.
+Checked by `conformance.rs::quota_throttles_the_connection`, `conformance.rs::throttled_requests_do_not_run_early`.
+
+**D-21** (done) Tests can require SASL. On such a connection, only version negotiation and the SASL
+exchange are allowed before a successful login. `SaslHandshake` chooses PLAIN, SCRAM-SHA-256,
+SCRAM-SHA-512, or OAUTHBEARER from those configured. PLAIN checks the password; SCRAM checks the client
+proof and returns the server signature, with a reproducible salt and nonce. OAUTHBEARER checks a fixed test
+token, not a token issuer. A bad login gets `SASL_AUTHENTICATION_FAILED` and closes the connection. The
+successful `SaslAuthenticate` reply gives the configured lifetime (KIP-368); requests made on that connection
+after expiry close it instead of running. A test can instead connect again. The default has no login or expiry.
+Proven by `KafkaVersions.lean::no_application_before_login`, `KafkaVersions.lean::login_expires`.
+Checked by `conformance.rs::sasl_logins`, `conformance.rs::the_sasl_session_ends`, `conformance.rs::simulated_sasl`.
+
+**D-22** (done) A partition starts at leader epoch zero and advances it when its leader changes.
+Metadata shows the current epoch; new batches carry the epoch in which they were appended. Fetch,
+ListOffsets and OffsetForLeaderEpoch fence older epochs and report unknown newer epochs. Without a current
+epoch they behave as before. OffsetForLeaderEpoch returns the epoch found and its exclusive end offset.
+Fetch v12 and later can report a diverging epoch and exclusive end, before allowing a reader to fetch again.
+A test can turn that off to get Redpanda’s behavior: ignore the last-fetched epoch and report
+`OFFSET_OUT_OF_RANGE` beyond the end.
+Only an explicit unclean election can shorten the log: it drops the suffix at a batch boundary, keeps the
+prior epoch history of the retained prefix, and then elects the requested leader with a new epoch.
+Proven by `KafkaVersions.lean::clean_election_keeps_log`, `KafkaVersions.lean::election_advances_epoch`.
+Checked by `conformance.rs::leaders_fence_epochs`, `conformance.rs::an_unclean_election_diverges`.
+
+**D-23** (done) Creating a topic gives it a new, nonzero topic ID, including when a name is reused after
+`DeleteTopics`. Leadership moves do not change the ID. Metadata v10 and up returns it, and from v12 it can
+look topics up by ID. Fetch and Produce use IDs instead of names from v13. An unknown ID gets
+`UNKNOWN_TOPIC_ID`, not the partition of a newly created topic with the same name. An in-flight transaction
+marker also belongs to the old identity, and must not go into a new incarnation of that partition.
+Proven by `KafkaVersions.lean::recreated_topic_rejects_old_id`.
+Checked by `conformance.rs::topic_ids_survive_no_name_reuse`, `conformance.rs::an_old_marker_skips_a_recreated_topic`.
 
 ## Object storage
 

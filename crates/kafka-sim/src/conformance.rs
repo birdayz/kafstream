@@ -8,18 +8,24 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
+use kafka_client::conn::Conn;
 use kafka_client::fetcher::{FetchConfig, Fetcher, PartitionStream};
 use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::network::{Network, ReadHalf, WriteHalf};
 use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::BatchBuilder;
+use kafka_client::security::Login;
 use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
-use tokio::io::{AsyncRead, ReadBuf};
+use kafka_protocol::messages::{
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, MetadataRequest, RequestHeader, ResponseHeader,
+};
+use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -47,6 +53,7 @@ impl Env {
 }
 
 pub async fn all(env: Env) {
+    api_versions_and_unknown_requests(&env).await;
     transactions(&env).await;
     aborts_take_back_early_records(&env).await;
     batches_that_come_again_are_recognized(&env).await;
@@ -60,6 +67,698 @@ pub async fn all(env: Env) {
     membership(&env).await;
     static_members_come_back_without_a_rebalance(&env).await;
     a_group_can_refuse_a_member(&env).await;
+}
+
+// These probes intentionally send a version which Conn::send would reject before writing it.
+async fn raw_connection(env: &Env) -> (ReadHalf, WriteHalf) {
+    env.network
+        .connect(env.brokers.split(',').next().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn write_header(w: &mut WriteHalf, api: ApiKey, version: i16, id: i32) {
+    let mut frame = BytesMut::new();
+    RequestHeader::default()
+        .with_request_api_key(api as i16)
+        .with_request_api_version(version)
+        .with_correlation_id(id)
+        .with_client_id(Some(StrBytes::from_static_str("conformance")))
+        .encode(&mut frame, api.request_header_version(version))
+        .unwrap();
+    if api == ApiKey::ApiVersions && version >= 3 {
+        ApiVersionsRequest::default()
+            .with_client_software_name(StrBytes::from_static_str("conformance"))
+            .with_client_software_version(StrBytes::from_static_str("1"))
+            .encode(&mut frame, 3)
+            .unwrap();
+    }
+    let mut out = BytesMut::new();
+    out.put_i32(frame.len() as i32);
+    out.extend_from_slice(&frame);
+    w.write_all(&out).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+async fn api_versions(r: &mut ReadHalf, w: &mut WriteHalf, version: i16) -> ApiVersionsResponse {
+    write_header(w, ApiKey::ApiVersions, version, 71).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let len = r.read_i32().await.unwrap();
+        assert!((4..1_000_000).contains(&len));
+        let mut frame = vec![0; len as usize];
+        r.read_exact(&mut frame).await.unwrap();
+        let mut body = Bytes::from(frame);
+        assert_eq!(
+            ResponseHeader::decode(&mut body, 0).unwrap().correlation_id,
+            71
+        );
+        let response = ApiVersionsResponse::decode(&mut body, 0).unwrap();
+        assert!(body.is_empty(), "the fallback response must be exactly v0");
+        response
+    })
+    .await
+    .expect("ApiVersions response")
+}
+
+fn version_range(response: &ApiVersionsResponse, api: ApiKey) -> (i16, i16) {
+    let mut versions = response.api_keys.iter().filter(|v| v.api_key == api as i16);
+    let version = versions.next().expect("advertised API range");
+    assert!(versions.next().is_none(), "duplicate API range");
+    (version.min_version, version.max_version)
+}
+
+pub async fn api_versions_and_unknown_requests(env: &Env) {
+    let (mut r, mut w) = raw_connection(env).await;
+    let too_new = api_versions(&mut r, &mut w, 1000).await;
+    assert_eq!(too_new.error_code, ResponseError::UnsupportedVersion.code());
+    let supported = api_versions(&mut r, &mut w, 0).await;
+    assert_eq!(supported.error_code, 0);
+    assert_eq!(
+        version_range(&too_new, ApiKey::ApiVersions),
+        version_range(&supported, ApiKey::ApiVersions),
+    );
+    // Redpanda returns its whole table, Apache just the ApiVersions entry.
+
+    let (_, hi) = version_range(&supported, ApiKey::Metadata);
+    write_header(&mut w, ApiKey::Metadata, hi + 1, 72).await;
+    match tokio::time::timeout(Duration::from_secs(10), r.read_i32()).await {
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            ()
+        }
+        got => panic!("the broker should disconnect on an unsupported Metadata version: {got:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_era_has_its_own_range() {
+    use crate::{Cluster, Era, Host, Sim, network::Wire};
+
+    for (era, api, metadata, produce, fetch) in [
+        (Era::Kafka2_1, 2, 7, 7, 10),
+        (Era::Kafka2_8, 3, 11, 9, 12),
+        (Era::Kafka3_9, 4, 12, 11, 17),
+        (Era::Kafka4_1, 4, 13, 13, 18),
+    ] {
+        let sim = Sim::new(1);
+        sim.calm();
+        let env = Env {
+            network: Arc::new(Wire {
+                cluster: Cluster::start_in(sim.clone(), era),
+                host: Arc::new(Host::new("test".into())),
+                sim: sim.clone(),
+            }),
+            brokers: Cluster::address(),
+            run: "era".into(),
+        };
+        let (mut r, mut w) = raw_connection(&env).await;
+        let got = api_versions(&mut r, &mut w, api + 1).await;
+        assert_eq!(got.error_code, ResponseError::UnsupportedVersion.code());
+        if era == Era::Kafka2_1 {
+            assert!(got.api_keys.is_empty());
+        } else {
+            assert_eq!(version_range(&got, ApiKey::ApiVersions), (0, api));
+            assert_eq!(got.api_keys.len(), 1);
+        }
+        let got = api_versions(&mut r, &mut w, 0).await;
+        assert_eq!(got.error_code, 0);
+        assert_eq!(version_range(&got, ApiKey::ApiVersions), (0, api));
+        assert_eq!(version_range(&got, ApiKey::Metadata), (0, metadata));
+        assert_eq!(version_range(&got, ApiKey::Produce), (3, produce));
+        assert_eq!(version_range(&got, ApiKey::Fetch), (4, fetch));
+        assert_eq!(sim.failures(), Vec::<String>::new());
+    }
+}
+
+async fn raw_client(env: &Env, client_id: &str) -> Conn {
+    Conn::connect(
+        env.network.as_ref(),
+        env.brokers.split(',').next().unwrap(),
+        client_id,
+        &Security::default(),
+    )
+    .await
+    .unwrap()
+}
+
+/// The two requests are pipelined, so client-side throttling cannot make this check pass.
+pub async fn quota_throttles_the_connection(env: &Env, client_id: &str) {
+    let conn = raw_client(env, client_id).await;
+    let req = MetadataRequest::default()
+        .with_topics(Some(vec![]))
+        .with_allow_auto_topic_creation(false);
+    let (a, b) = (conn.send(&req, 9).unwrap(), conn.send(&req, 9).unwrap());
+    let time = Duration::from_secs(10);
+    let first = tokio::time::timeout(time, a.recv()).await.unwrap().unwrap();
+    let received = Instant::now();
+    assert!(first.throttle_time_ms > 0);
+    tokio::time::timeout(time, b.recv()).await.unwrap().unwrap();
+    let advertised = Duration::from_millis(first.throttle_time_ms as u64);
+    // The timer starts at the broker before the first answer crosses the wire.
+    assert!(received.elapsed() + Duration::from_millis(50) >= advertised);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_requests_do_not_run_early() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+    use kafka_protocol::messages::{CreateTopicsRequest, create_topics_request::CreatableTopic};
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: cluster.clone(),
+            host: Arc::new(Host::new("test".into())),
+            sim: sim.clone(),
+        }),
+        brokers: Cluster::address(),
+        run: "throttle".into(),
+    };
+    let conn = raw_client(&env, "blocked").await;
+    let other = raw_client(&env, "other").await;
+    cluster.set_throttle(Duration::from_secs(2));
+    quota_throttles_the_connection(&env, "pipeline").await;
+
+    let meta = MetadataRequest::default().with_topics(Some(vec![]));
+    let first = conn.send(&meta, 9).unwrap();
+    let create = CreateTopicsRequest::default().with_topics(vec![
+        CreatableTopic::default()
+            .with_name(StrBytes::from_static_str("not-yet").into())
+            .with_num_partitions(1)
+            .with_replication_factor(1),
+    ]);
+    let queued = conn.send(&create, 6).unwrap();
+    assert_eq!(first.recv().await.unwrap().throttle_time_ms, 2000);
+    cluster.set_throttle(Duration::ZERO);
+    let unaffected = tokio::time::timeout(
+        Duration::from_millis(200),
+        other.send(&meta, 9).unwrap().recv(),
+    )
+    .await;
+    assert_eq!(unaffected.unwrap().unwrap().throttle_time_ms, 0);
+    assert_eq!(cluster.partitions("not-yet"), 0);
+    let res = tokio::time::timeout(Duration::from_secs(3), queued.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.topics[0].error_code, 0);
+    assert_eq!(cluster.partitions("not-yet"), 1);
+    assert_eq!(sim.failures(), Vec::<String>::new());
+}
+
+async fn sasl_connection(env: &Env, login: Option<Login>) -> Result<Conn> {
+    Conn::connect(
+        env.network.as_ref(),
+        env.brokers.split(',').next().unwrap(),
+        "conformance-sasl",
+        &Security { tls: None, login },
+    )
+    .await
+}
+
+/// Both the successful and the rejected credentials reach the broker.
+pub async fn sasl_logins(env: &Env, right: Login, wrong: Login) {
+    let conn = sasl_connection(env, Some(right)).await.unwrap();
+    let metadata = MetadataRequest::default().with_topics(Some(vec![]));
+    let response = conn.send(&metadata, 9).unwrap().recv().await.unwrap();
+    assert!(!response.brokers.is_empty());
+    let wrong = sasl_connection(env, Some(wrong)).await;
+    assert!(
+        matches!(wrong, Err(kafka_client::Error::Login(_))),
+        "wrong credentials must be rejected during login"
+    );
+}
+
+pub async fn the_sasl_session_ends(env: &Env, login: Login, lifetime: Duration) {
+    let metadata = MetadataRequest::default().with_topics(Some(vec![]));
+    let conn = sasl_connection(env, Some(login.clone())).await.unwrap();
+    conn.send(&metadata, 9).unwrap().recv().await.unwrap();
+    tokio::time::sleep(lifetime).await;
+    let old = async { conn.send(&metadata, 9)?.recv().await };
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), old)
+            .await
+            .unwrap(),
+        Err(kafka_client::Error::Closed),
+    ));
+    let conn = sasl_connection(env, Some(login)).await.unwrap();
+    conn.send(&metadata, 9).unwrap().recv().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulated_sasl() {
+    use crate::{Cluster, Era, Host, SaslConfig, Sim, network::Wire};
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let lifetime = Duration::from_secs(2);
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: Cluster::start_secured(
+                sim.clone(),
+                Era::default(),
+                SaslConfig {
+                    passwords: [("user".into(), "test-password".into())].into(),
+                    oauth_token: Some("fixture-token".into()),
+                    session_lifetime: lifetime,
+                },
+            ),
+            host: Arc::new(Host::new("test".into())),
+            sim: sim.clone(),
+        }),
+        brokers: Cluster::address(),
+        run: "sasl".into(),
+    };
+    for login in [Login::plain, Login::scram_sha256, Login::scram_sha512] {
+        sasl_logins(&env, login("user", "test-password"), login("user", "wrong")).await;
+    }
+    let bearer =
+        |token: &'static str| Login::oauth_bearer(move || async move { Ok(token.to_owned()) });
+    sasl_logins(&env, bearer("fixture-token"), bearer("wrong")).await;
+    the_sasl_session_ends(&env, Login::plain("user", "test-password"), lifetime).await;
+    let unauthenticated = sasl_connection(&env, None).await.unwrap();
+    let metadata = MetadataRequest::default().with_topics(Some(vec![]));
+    assert!(matches!(
+        unauthenticated.send(&metadata, 9).unwrap().recv().await,
+        Err(kafka_client::Error::Closed)
+    ));
+    assert_eq!(sim.failures(), Vec::<String>::new());
+}
+
+async fn named_topic(
+    conn: &Conn,
+    name: &str,
+    version: i16,
+) -> kafka_protocol::messages::metadata_response::MetadataResponseTopic {
+    use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
+
+    let req = MetadataRequest::default().with_topics(Some(vec![
+        MetadataRequestTopic::default().with_name(Some(StrBytes::from_string(name.into()).into())),
+    ]));
+    let mut res = conn.send(&req, version).unwrap().recv().await.unwrap();
+    assert_eq!(res.topics.len(), 1);
+    res.topics.remove(0)
+}
+
+async fn epoch_end(
+    conn: &Conn,
+    name: &str,
+    current: i32,
+    epoch: i32,
+) -> kafka_protocol::messages::offset_for_leader_epoch_response::EpochEndOffset {
+    use kafka_protocol::messages::{
+        OffsetForLeaderEpochRequest,
+        offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
+    };
+    let req = OffsetForLeaderEpochRequest::default().with_topics(vec![
+        OffsetForLeaderTopic::default()
+            .with_topic(StrBytes::from_string(name.into()).into())
+            .with_partitions(vec![
+                OffsetForLeaderPartition::default()
+                    .with_partition(0)
+                    .with_current_leader_epoch(current)
+                    .with_leader_epoch(epoch),
+            ]),
+    ]);
+    let mut res = conn.send(&req, 4).unwrap().recv().await.unwrap();
+    res.topics.remove(0).partitions.remove(0)
+}
+
+async fn fetch_epoch(
+    conn: &Conn,
+    name: &str,
+    current: i32,
+    last: i32,
+    offset: i64,
+) -> kafka_protocol::messages::fetch_response::PartitionData {
+    use kafka_protocol::messages::{
+        FetchRequest,
+        fetch_request::{FetchPartition, FetchTopic},
+    };
+    let req = FetchRequest::default()
+        .with_replica_id((-1).into())
+        .with_session_epoch(-1)
+        .with_max_bytes(1 << 20)
+        .with_topics(vec![
+            FetchTopic::default()
+                .with_topic(StrBytes::from_string(name.into()).into())
+                .with_partitions(vec![
+                    FetchPartition::default()
+                        .with_partition(0)
+                        .with_current_leader_epoch(current)
+                        .with_last_fetched_epoch(last)
+                        .with_fetch_offset(offset)
+                        .with_partition_max_bytes(1 << 20),
+                ]),
+        ]);
+    let mut res = conn.send(&req, 12).unwrap().recv().await.unwrap();
+    assert_eq!(res.error_code, 0);
+    res.responses.remove(0).partitions.remove(0)
+}
+
+pub async fn leaders_fence_epochs(env: &Env, diverging_fetch: bool) {
+    use kafka_client::client::Lane;
+
+    let topic: Arc<str> = env.unique("leader-epoch").into();
+    let client = env.client().await;
+    client.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let mut p = Producer::idempotent(client.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    send(&mut p, &topic, 0, &["one"]).await.unwrap();
+    p.flush().await.unwrap();
+    let meta = client.any_conn().await.unwrap();
+    let meta = named_topic(&meta, &topic, 9).await;
+    assert_eq!(meta.error_code, 0);
+    let first = &meta.partitions[0];
+    let epoch = first.leader_epoch;
+    assert!(epoch >= 0);
+    let conn = client.conn(first.leader_id.0, Lane::Control).await.unwrap();
+    let known = epoch_end(&conn, &topic, epoch, epoch).await;
+    assert_eq!(
+        (known.error_code, known.leader_epoch, known.end_offset),
+        (0, epoch, 1)
+    );
+    let future = epoch_end(&conn, &topic, epoch + 1, epoch).await;
+    assert_eq!(future.error_code, ResponseError::UnknownLeaderEpoch.code());
+    use kafka_protocol::messages::{
+        ListOffsetsRequest,
+        list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
+    };
+    for (current, error) in [
+        (epoch, 0),
+        (epoch + 1, ResponseError::UnknownLeaderEpoch.code()),
+    ] {
+        let req = ListOffsetsRequest::default()
+            .with_replica_id((-1).into())
+            .with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(StrBytes::from_string(topic.to_string()).into())
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(0)
+                            .with_current_leader_epoch(current)
+                            .with_timestamp(LATEST),
+                    ]),
+            ]);
+        let res = conn.send(&req, 5).unwrap().recv().await.unwrap();
+        let part = &res.topics[0].partitions[0];
+        assert_eq!(part.error_code, error);
+        if error == 0 {
+            assert_eq!((part.leader_epoch, part.offset), (epoch, 1));
+        }
+    }
+    let future = fetch_epoch(&conn, &topic, epoch + 1, -1, 0).await;
+    assert_eq!(future.error_code, ResponseError::UnknownLeaderEpoch.code());
+    let data = fetch_epoch(&conn, &topic, epoch, -1, 0).await;
+    assert_eq!(data.error_code, 0);
+    let bytes = data.records.unwrap();
+    assert_eq!(&bytes[12..16], &epoch.to_be_bytes());
+    let divergent = fetch_epoch(&conn, &topic, epoch, epoch, 2).await;
+    if !diverging_fetch {
+        // Redpanda rejects the offset instead of returning Apache Kafka’s diverging_epoch tag.
+        assert_eq!(divergent.error_code, ResponseError::OffsetOutOfRange.code());
+        return;
+    }
+    assert_eq!(divergent.error_code, 0);
+    assert_eq!(
+        (
+            divergent.diverging_epoch.epoch,
+            divergent.diverging_epoch.end_offset
+        ),
+        (epoch, 1)
+    );
+    assert!(divergent.records.is_none_or(|b| b.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unclean_election_diverges() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    let wire: Arc<dyn Network> = Arc::new(Wire {
+        cluster: cluster.clone(),
+        host: Arc::new(Host::new("test".into())),
+        sim,
+    });
+    let topic = "epoch-cut";
+    cluster.create_topic(topic, 1);
+    cluster.append(topic, 0, 0, None, Some(b"first"));
+    cluster.append(topic, 0, 0, None, Some(b"second"));
+    assert!(cluster.elect_leader(topic, 0, 1));
+    assert_eq!(cluster.read(topic, 0).unwrap().len(), 2);
+    cluster.append(topic, 0, 0, None, Some(b"third"));
+    assert!(cluster.elect_unclean(topic, 0, 2, 1));
+    assert_eq!(cluster.read(topic, 0).unwrap().len(), 1);
+    let conn = Conn::connect(
+        wire.as_ref(),
+        "kafka-2:9092",
+        "epochs",
+        &Security::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        named_topic(&conn, topic, 9).await.partitions[0].leader_epoch,
+        2
+    );
+    let fenced = epoch_end(&conn, topic, 1, 0).await;
+    assert_eq!(fenced.error_code, ResponseError::FencedLeaderEpoch.code());
+    let fenced = fetch_epoch(&conn, topic, 1, 1, 3).await;
+    assert_eq!(fenced.error_code, ResponseError::FencedLeaderEpoch.code());
+    let divergent = fetch_epoch(&conn, topic, 2, 1, 3).await;
+    assert_eq!(divergent.error_code, 0);
+    assert_eq!(
+        (
+            divergent.diverging_epoch.epoch,
+            divergent.diverging_epoch.end_offset
+        ),
+        (0, 1)
+    );
+    cluster.set_diverging_fetch(false);
+    let redpanda = fetch_epoch(&conn, topic, 2, 1, 3).await;
+    assert_eq!(redpanda.error_code, ResponseError::OffsetOutOfRange.code());
+    cluster.append(topic, 0, 0, None, Some(b"replacement"));
+    let new = fetch_epoch(&conn, topic, 2, 2, 1).await;
+    assert_eq!(new.error_code, 0);
+    assert_eq!(&new.records.unwrap()[12..16], &2i32.to_be_bytes());
+}
+
+pub async fn topic_ids_survive_no_name_reuse(env: &Env, require_all: bool) {
+    use kafka_client::{client::Lane, records::Stamp};
+    use kafka_protocol::messages::{
+        CreateTopicsRequest, DeleteTopicsRequest, FetchRequest, ProduceRequest,
+        create_topics_request::CreatableTopic,
+        delete_topics_request::DeleteTopicState,
+        fetch_request::{FetchPartition, FetchTopic},
+        metadata_request::MetadataRequestTopic,
+        produce_request::{PartitionProduceData, TopicProduceData},
+    };
+    use uuid::Uuid;
+
+    let c = env.client().await;
+    let conn = c.any_conn().await.unwrap();
+    let has = |api: ApiKey, version: i16| {
+        conn.broker_versions(api as i16)
+            .is_some_and(|(_, max)| max >= version)
+    };
+    if !has(ApiKey::Metadata, 10) {
+        assert!(
+            !require_all,
+            "the broker must support topic IDs in Metadata"
+        );
+        return;
+    }
+    let topic = env.unique("topic-id");
+    let name = StrBytes::from_string(topic.clone()).into();
+    let create = CreateTopicsRequest::default()
+        .with_timeout_ms(5000)
+        .with_topics(vec![
+            CreatableTopic::default()
+                .with_name(name)
+                .with_num_partitions(1)
+                .with_replication_factor(1),
+        ]);
+    let create_topic = async || {
+        let response = conn.send(&create, 7).unwrap().recv().await.unwrap();
+        assert_eq!(response.topics[0].error_code, 0);
+        c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+        let meta = named_topic(&conn, &topic, 10).await;
+        assert_eq!(meta.error_code, 0);
+        assert!(!meta.topic_id.is_nil());
+        if has(ApiKey::CreateTopics, 7) {
+            assert_eq!(response.topics[0].topic_id, meta.topic_id);
+        }
+        meta
+    };
+    let old = create_topic().await;
+    let remove = async |id: Uuid| {
+        let del = if has(ApiKey::DeleteTopics, 6) {
+            DeleteTopicsRequest::default()
+                .with_topics(vec![DeleteTopicState::default().with_topic_id(id)])
+        } else {
+            DeleteTopicsRequest::default()
+                .with_topic_names(vec![StrBytes::from_string(topic.clone()).into()])
+        };
+        conn.send(&del.with_timeout_ms(5000), 6)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .responses
+            .remove(0)
+    };
+    assert_eq!(remove(old.topic_id).await.error_code, 0);
+    let new = create_topic().await;
+    assert_ne!(old.topic_id, new.topic_id);
+    if has(ApiKey::DeleteTopics, 6) {
+        // A late duplicate of the first request must not delete the replacement.
+        assert_eq!(
+            remove(old.topic_id).await.error_code,
+            ResponseError::UnknownTopicId.code()
+        );
+    }
+
+    if has(ApiKey::Metadata, 12) {
+        let metadata = MetadataRequest::default().with_topics(Some(
+            vec![old.topic_id, new.topic_id]
+                .into_iter()
+                .map(|id| MetadataRequestTopic::default().with_topic_id(id))
+                .collect(),
+        ));
+        let response = conn.send(&metadata, 12).unwrap().recv().await.unwrap();
+        let gone = response
+            .topics
+            .iter()
+            .find(|t| t.topic_id == old.topic_id)
+            .unwrap();
+        assert!(gone.name.is_none());
+        assert_eq!(gone.error_code, ResponseError::UnknownTopicId.code());
+        let replacement = response
+            .topics
+            .iter()
+            .find(|t| t.topic_id == new.topic_id)
+            .unwrap();
+        assert_eq!(replacement.error_code, 0);
+        assert_eq!(replacement.name.as_ref().unwrap().0.as_str(), topic);
+    } else {
+        assert!(!require_all);
+    }
+
+    let leader = c
+        .conn(new.partitions[0].leader_id.0, Lane::Control)
+        .await
+        .unwrap();
+    if has(ApiKey::Produce, 13) {
+        let mut b = BatchBuilder::default();
+        b.push(1_700_000_000_000, None, Some(b"new incarnation"));
+        let bytes = b.finish(KafkaCompression::None, Stamp::NONE).unwrap();
+        for (id, error) in [
+            (old.topic_id, ResponseError::UnknownTopicId.code()),
+            (new.topic_id, 0),
+        ] {
+            let produce = ProduceRequest::default()
+                .with_acks(1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_topic_id(id)
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(bytes.clone())),
+                        ]),
+                ]);
+            let res = leader.send(&produce, 13).unwrap().recv().await.unwrap();
+            assert_eq!(res.responses[0].topic_id, id);
+            let part = &res.responses[0].partition_responses[0];
+            assert_eq!(part.error_code, error);
+            if error == 0 {
+                assert_eq!(part.base_offset, 0);
+            }
+        }
+    } else {
+        // Redpanda has not always advertised topic ID-based Produce.
+        assert!(!require_all);
+    }
+    if has(ApiKey::Fetch, 13) {
+        for (id, error) in [
+            (old.topic_id, ResponseError::UnknownTopicId.code()),
+            (new.topic_id, 0),
+        ] {
+            let fetch = FetchRequest::default()
+                .with_session_epoch(-1)
+                .with_max_bytes(1 << 20)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic_id(id)
+                        .with_partitions(vec![
+                            FetchPartition::default().with_partition_max_bytes(1 << 20),
+                        ]),
+                ]);
+            let res = leader.send(&fetch, 13).unwrap().recv().await.unwrap();
+            assert_eq!(res.error_code, 0);
+            assert_eq!(res.responses[0].topic_id, id);
+            assert_eq!(res.responses[0].partitions[0].error_code, error);
+        }
+    } else {
+        assert!(!require_all);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_marker_skips_a_recreated_topic() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+    use kafka_protocol::messages::DeleteTopicsRequest;
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: cluster.clone(),
+            host: Arc::new(Host::new("test".into())),
+            sim,
+        }),
+        brokers: Cluster::address(),
+        run: "old-marker".into(),
+    };
+    let topic = Arc::<str>::from("reused");
+    cluster.create_topic(&topic, 1);
+    let client = env.client().await;
+    let mut old = producer(&client, "old-log", 60).await.unwrap();
+    send(&mut old, &topic, 0, &["old"]).await.unwrap();
+    old.flush().await.unwrap();
+    let remove = DeleteTopicsRequest::default()
+        .with_topic_names(vec![StrBytes::from_string(topic.to_string()).into()]);
+    let conn = client.any_conn().await.unwrap();
+    assert_eq!(
+        conn.send(&remove, 5)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .responses[0]
+            .error_code,
+        0
+    );
+    cluster.create_topic(&topic, 1);
+    old.commit("unused", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cluster.is_settled() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cluster.raw(&topic, 0).unwrap().is_empty());
 }
 
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {

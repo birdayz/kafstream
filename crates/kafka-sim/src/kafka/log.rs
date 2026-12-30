@@ -23,9 +23,11 @@ pub struct Header {
 impl Header {
     pub fn read(batch: &[u8]) -> Option<Header> {
         let i32_at = |at: usize| Some(i32::from_be_bytes(*batch.get(at..)?.first_chunk()?));
-        (i32_at(8)? as usize + 12 == batch.len()).then_some(())?;
+        (usize::try_from(i32_at(8)?).ok()?.checked_add(12)? == batch.len()).then_some(())?;
+        let last_offset_delta = i32_at(23)?;
+        (last_offset_delta >= 0).then_some(())?;
         Some(Header {
-            last_offset_delta: i32_at(23)?,
+            last_offset_delta,
             producer_id: i64::from_be_bytes(*batch.get(43..)?.first_chunk()?),
             epoch: i16::from_be_bytes(*batch.get(51..)?.first_chunk()?),
             sequence: i32_at(53)?,
@@ -35,8 +37,10 @@ impl Header {
 }
 
 pub struct Stored {
+    pub base: i64,
     pub last: i64,
     pub data: Bytes,
+    marker: Option<bool>,
 }
 
 #[derive(Default)]
@@ -48,12 +52,38 @@ struct ProducerState {
     last: VecDeque<(i32, i64)>,
 }
 
+impl ProducerState {
+    fn bump(&mut self, epoch: i16) {
+        if epoch > self.epoch {
+            *self = Self {
+                epoch,
+                ..Default::default()
+            };
+        }
+    }
+
+    fn track(&mut self, header: &Header, offset: i64) {
+        let following = header
+            .sequence
+            .wrapping_add(header.last_offset_delta)
+            .wrapping_add(1);
+        self.next = Some(following & i32::MAX);
+        self.last.push_back((header.sequence, offset));
+        if self.last.len() > REMEMBERED {
+            self.last.pop_front();
+        }
+    }
+}
+
 /// So many batches of a producer does a broker recognize when they come again.
 const REMEMBERED: usize = 5;
 
 #[derive(Default)]
 pub struct Partition {
     pub leader: i32,
+    pub epoch: i32,
+    /// A leader epoch and the offset it started at, oldest first.
+    epochs: Vec<(i32, i64)>,
     /// The leader refuses everything until then.
     pub ready_at: Option<Instant>,
     pub batches: Vec<Stored>,
@@ -70,7 +100,97 @@ impl Partition {
     pub fn new(leader: i32) -> Self {
         Partition {
             leader,
+            epochs: vec![(0, 0)],
             ..Default::default()
+        }
+    }
+
+    pub fn elect(&mut self, leader: i32) {
+        if self.leader != leader {
+            self.leader = leader;
+            self.epoch += 1;
+            if self
+                .epochs
+                .last()
+                .is_some_and(|(_, start)| *start == self.end)
+            {
+                self.epochs.pop();
+            }
+            self.epochs.push((self.epoch, self.end));
+        }
+    }
+
+    pub fn check_epoch(&self, current: i32) -> Result<(), E> {
+        use std::cmp::Ordering;
+        match current.cmp(&self.epoch) {
+            _ if current == -1 => Ok(()),
+            Ordering::Less => Err(E::FencedLeaderEpoch),
+            Ordering::Greater => Err(E::UnknownLeaderEpoch),
+            Ordering::Equal => Ok(()),
+        }
+    }
+
+    pub fn check_leader(&self, broker: i32, current: i32) -> Result<(), E> {
+        self.check_epoch(current)?;
+        if self.is_led_by(broker) {
+            Ok(())
+        } else {
+            Err(E::NotLeaderOrFollower)
+        }
+    }
+
+    pub fn epoch_at(&self, offset: i64) -> i32 {
+        self.epochs
+            .iter()
+            .rev()
+            .find(|(_, start)| *start <= offset)
+            .map_or(-1, |(epoch, _)| *epoch)
+    }
+
+    pub fn epoch_end(&self, epoch: i32) -> (i32, i64) {
+        if epoch < 0 || epoch > self.epoch {
+            return (-1, -1);
+        }
+        let next = self.epochs.partition_point(|(e, _)| *e <= epoch);
+        let found = self
+            .epochs
+            .get(next.wrapping_sub(1))
+            .map_or(epoch, |(e, _)| *e);
+        let end = self.epochs.get(next).map_or(self.end, |(_, start)| *start);
+        (found, end)
+    }
+
+    /// Drops whole batches, then reconstructs the state that would result from appending the prefix.
+    pub fn rewind(&mut self, before: i64) {
+        let keep = self.batches.partition_point(|b| b.last < before);
+        let Some(first_lost) = self.batches.get(keep) else {
+            return;
+        };
+        self.end = first_lost.base;
+        self.batches.truncate(keep);
+        self.epochs.retain(|(_, start)| *start < self.end);
+        self.producers.clear();
+        self.open.clear();
+        self.aborted.clear();
+        for b in &self.batches {
+            let h = Header::read(&b.data).expect("stored batch was checked before appending");
+            if h.producer_id < 0 {
+                continue;
+            }
+            let state = self.producers.entry(h.producer_id).or_default();
+            state.bump(h.epoch);
+            if let Some(commit) = b.marker {
+                if let Some(first) = self.open.remove(&h.producer_id)
+                    && !commit
+                {
+                    self.aborted.push((h.producer_id, first, b.base));
+                }
+            } else {
+                state.track(&h, b.base);
+                if h.transactional {
+                    self.open.entry(h.producer_id).or_insert(b.base);
+                }
+            }
         }
     }
 
@@ -87,16 +207,18 @@ impl Partition {
         self.open.values().copied().min().unwrap_or(self.end)
     }
 
-    fn store(&mut self, data: &[u8], last_offset_delta: i32) -> i64 {
+    fn store(&mut self, data: &[u8], last_offset_delta: i32, marker: Option<bool>) -> i64 {
         let base = self.end;
         let mut data = BytesMut::from(data);
         // Neither the offset nor the leader epoch is part of the checksum.
         data[..8].copy_from_slice(&base.to_be_bytes());
-        data[12..16].copy_from_slice(&0i32.to_be_bytes());
+        data[12..16].copy_from_slice(&self.epoch.to_be_bytes());
         let last = base + i64::from(last_offset_delta);
         self.batches.push(Stored {
+            base,
             last,
             data: data.freeze(),
+            marker,
         });
         self.end = last + 1;
         base
@@ -105,50 +227,36 @@ impl Partition {
     /// Stores a batch of a producer, and returns its offset.
     pub fn produce(&mut self, data: &[u8], h: &Header) -> Result<i64, E> {
         if h.producer_id < 0 {
-            return Ok(self.store(data, h.last_offset_delta));
+            return Ok(self.store(data, h.last_offset_delta, None));
         }
         let p = self.producers.entry(h.producer_id).or_default();
         if h.epoch < p.epoch {
             return Err(E::InvalidProducerEpoch);
         }
-        if h.epoch > p.epoch {
-            *p = ProducerState {
-                epoch: h.epoch,
-                ..Default::default()
-            };
-        }
+        p.bump(h.epoch);
         if let Some((_, offset)) = p.last.iter().find(|(s, _)| *s == h.sequence) {
             return Ok(*offset);
         }
         if h.sequence != p.next.unwrap_or(0) {
             return Err(E::OutOfOrderSequenceNumber);
         }
-        p.next = Some((h.sequence + h.last_offset_delta + 1) & 0x7fff_ffff);
-        p.last.push_back((h.sequence, self.end));
-        if p.last.len() > REMEMBERED {
-            p.last.pop_front();
-        }
+        p.track(h, self.end);
         if h.transactional {
             self.open.entry(h.producer_id).or_insert(self.end);
         }
-        Ok(self.store(data, h.last_offset_delta))
+        Ok(self.store(data, h.last_offset_delta, None))
     }
 
     /// Ends the transaction of a producer.
     pub fn mark(&mut self, producer_id: i64, epoch: i16, commit: bool, now: i64) {
         let p = self.producers.entry(producer_id).or_default();
-        if epoch > p.epoch {
-            *p = ProducerState {
-                epoch,
-                ..Default::default()
-            };
-        }
+        p.bump(epoch);
         if let Some(first) = self.open.remove(&producer_id)
             && !commit
         {
             self.aborted.push((producer_id, first, self.end));
         }
-        self.store(&marker(producer_id, epoch, commit, now), 0);
+        self.store(&marker(producer_id, epoch, commit, now), 0, Some(commit));
     }
 
     /// Aborted transactions that a reader of these offsets has to know.

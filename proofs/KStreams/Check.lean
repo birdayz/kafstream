@@ -13,6 +13,7 @@ import KStreams.Early
 import KStreams.Memory
 import KStreams.Wal
 import KStreams.Lease
+import KStreams.KafkaVersions
 import KStreams.AtLeastOnce
 import KStreams.LooseSink
 import KStreams.Keys
@@ -328,5 +329,24 @@ namespace KStreams
 #guard_msgs in #print axioms Lease.impatient_ones_overlap
 /-- info: 'KStreams.Lease.stopping_before_the_begin_says_nothing' does not depend on any axioms -/
 #guard_msgs in #print axioms Lease.stopping_before_the_begin_says_nothing
+
+/-- info: 'KStreams.KafkaVersions.unsupported_never_dispatches' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.unsupported_never_dispatches
+
+/-- info: 'KStreams.KafkaVersions.muted_never_dispatches' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.muted_never_dispatches
+
+/-- info: 'KStreams.KafkaVersions.no_application_before_login' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.no_application_before_login
+/-- info: 'KStreams.KafkaVersions.login_expires' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.login_expires
+
+/-- info: 'KStreams.KafkaVersions.clean_election_keeps_log' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.clean_election_keeps_log
+/-- info: 'KStreams.KafkaVersions.election_advances_epoch' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.election_advances_epoch
+
+/-- info: 'KStreams.KafkaVersions.recreated_topic_rejects_old_id' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.recreated_topic_rejects_old_id
 
 end KStreams

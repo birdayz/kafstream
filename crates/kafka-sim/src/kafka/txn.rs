@@ -1,6 +1,6 @@
 //! The transaction coordinator.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ pub struct Txn {
     /// The one before, if its producer has asked for a new one itself.
     pub before: Option<i16>,
     pub phase: Phase,
-    pub partitions: BTreeSet<(String, i32)>,
+    pub partitions: BTreeMap<(String, i32), uuid::Uuid>,
     pub groups: BTreeSet<String>,
     pub since: Instant,
     pub timeout: Duration,
@@ -73,8 +73,11 @@ impl State {
         if self.partition(&partition.0, partition.1).is_none() {
             return Err(E::UnknownTopicOrPartition);
         }
+        let topic_id = self
+            .topic_id(&partition.0)
+            .ok_or(E::UnknownTopicOrPartition)?;
         let txn = self.begin(id, producer.0, producer.1)?;
-        txn.partitions.insert(partition);
+        txn.partitions.insert(partition, topic_id);
         Ok(())
     }
 
@@ -95,7 +98,10 @@ impl State {
         if (txn.producer_id, txn.epoch) != producer {
             return Err(E::InvalidProducerEpoch);
         }
-        match txn.phase == Phase::Ongoing && txn.partitions.contains(partition) {
+        let topic_id = self
+            .topic_id(&partition.0)
+            .ok_or(E::UnknownTopicOrPartition)?;
+        match txn.phase == Phase::Ongoing && txn.partitions.get(partition) == Some(&topic_id) {
             true => Ok(()),
             false => Err(E::InvalidTxnState),
         }
@@ -119,7 +125,7 @@ impl Cluster {
                 epoch: 0,
                 before: None,
                 phase: Phase::Empty,
-                partitions: BTreeSet::new(),
+                partitions: BTreeMap::new(),
                 groups: BTreeSet::new(),
                 since: Instant::now(),
                 timeout,
@@ -195,7 +201,7 @@ impl Cluster {
     /// Tells all partitions and groups how the transaction has ended, in any order.
     async fn write_markers(self: Arc<Self>, id: String) {
         enum To {
-            Partition((String, i32)),
+            Partition((String, i32, uuid::Uuid)),
             Group(String),
         }
         let (producer_id, epoch, commit, mut targets) = {
@@ -204,7 +210,10 @@ impl Cluster {
             let Phase::Ending(commit) = txn.phase else {
                 unreachable!("only this function ends it")
             };
-            let partitions = txn.partitions.iter().cloned().map(To::Partition);
+            let partitions = txn
+                .partitions
+                .iter()
+                .map(|((name, p), id)| To::Partition((name.clone(), *p, *id)));
             let targets: Vec<_> = partitions
                 .chain(txn.groups.iter().cloned().map(To::Group))
                 .collect();
@@ -216,9 +225,12 @@ impl Cluster {
             let now = self.sim.now_ms();
             let mut state = self.state();
             match to {
-                To::Partition((t, p)) => {
-                    let partition = state.partition(&t, p).expect("topics are not deleted");
-                    partition.mark(producer_id, epoch, commit, now);
+                To::Partition((t, p, topic_id)) => {
+                    if state.topic_id(&t) == Some(topic_id)
+                        && let Some(partition) = state.partition(&t, p)
+                    {
+                        partition.mark(producer_id, epoch, commit, now);
+                    }
                 }
                 To::Group(g) => {
                     let group = state.group(&g);

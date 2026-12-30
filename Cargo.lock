@@ -2997,15 +2997,21 @@ name = "kafka-sim"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "crc32c",
  "fastrand",
  "futures",
+ "hmac 0.12.1",
  "kafka-client",
  "kafka-protocol",
+ "pbkdf2",
+ "sha2 0.10.9",
+ "subtle",
  "testcontainers-modules",
  "testcontainers-redpanda",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
