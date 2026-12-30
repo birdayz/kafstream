@@ -35,7 +35,7 @@ def restore (l : Log) : Task := ⟨l, l, none, false⟩
 def base (t : Task) := (t.pending.map Prod.fst).getD t.saved
 
 inductive Step (d : Nat) : Task → Task → Prop
-  | retry (t) : Step d t t -- failed call: all its tentative work rolled back (Loading)
+  | retry (t) : Step d t t -- failed call: the task goes back to its last checkpoint
   | takeover (t) : Step d t (restore t.saved)
   | move (t b effect other) : t.live.now ≤ b →
     Step d t { t with

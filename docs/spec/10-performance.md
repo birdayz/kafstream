@@ -43,11 +43,13 @@ encoded into the batch. What the user's types allocate is up to them. A test cou
 **P-3** (done) A value that nobody has changed is passed on as it came, without encoding it again.
 No test: it is only faster, the result is the same.
 
-**P-4** (done) Checkpoints and heartbeats have threads and Kafka connections of their own. So has compaction.
-No test: only seen in benchmarks.
+**P-4** (done) Checkpoints are not held up by the processing, although they are on the same threads (H-1): after
+each slice, a worker lets tokio do everything else that is ready.
+No test: only seen in benchmarks. With 4 workers on 4 threads and 16 busy partitions, a checkpoint takes 0.25 s,
+as with threads of its own.
 
-*Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
-line behind all busy tasks.
+*Why it is a rule:* once, all of it was in one line behind the busy tasks, and a checkpoint took 1.3 s instead
+of 0.2 s.
 
 **P-9** (done) **Waiting for the memory is the most expensive part**, more than any computation, once there are
 more keys than fit into the cache of the processor. So the keys of 32 records are looked up at the same time:
@@ -63,18 +65,13 @@ same.
 *What was tried and did not help:* unpacking LZ4 without a copy in between, and processing each group right
 after it was looked up, so that records are read only once. That is 5% fewer instructions, but 1% of the time.
 
-**P-8** (done) Processing has threads of its own, `Config::threads`, by default one per CPU. So the runtime of
-the user stays free for the rest of the application, such as an HTTP server. It cannot be held up by us, nor
-hold us up.
+**P-8** (done) So many partitions are processed at the same time as `Config::threads` says, by default one per
+CPU ([23](23-threads.md)).
 
 Code that blocks a thread cannot be stopped, because tokio only takes a thread back at an `await`. So there is a
 warning, once for each task: if functions take 100 ms for each record of a slice, with the name of the topic,
 and if a sink works for a second without an `await`, with its name.
-Checked by `task.rs::only_slow_functions_block` and `sink.rs::a_sink_that_blocks_is_noticed`. No test looks at
-the threads themselves.
-
-*Why:* a task works for up to 100 ms at a time (A-51), and everything else on the same threads would wait for
-it. All sinks together have two threads, so one that blocks holds up others.
+Checked by `task.rs::only_slow_functions_block` and `sink.rs::a_sink_that_blocks_is_noticed`.
 
 **P-6** (done) All tasks of an instance together have at most 256 requests to object storage in flight
 (`storage_requests`).

@@ -56,7 +56,8 @@ Checked by `order.rs::a_topic_with_another_partitioner_is_refused`.
 
 ## Functions
 
-**M-11** (done) Functions of the user may be called more than once for a record, but only one call has an effect
-that anybody can see. So they may even be random. They must not have effects of their own, except in `for_each`
-and `inspect`.
+**M-11** (done) Functions of the user run once for a record (F-1). Only after a crash or an error, they are
+called again for the records since the last checkpoint, and then only the last call has an effect that anybody
+can see. So they may even be random. They must not have effects of their own, except in `for_each` and
+`inspect`.
 Checked by `Task.lean::exactly_once`.

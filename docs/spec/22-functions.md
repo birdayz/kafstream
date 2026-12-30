@@ -1,13 +1,14 @@
 # 22 Functions
 
 **A function runs once, from its first line to its last.** If it reads state that is not in memory, it waits
-there and goes on. If it sends more than can leave at the moment, it waits there too. It is ordinary code,
-without `async`:
+there and goes on. If it sends more than can leave at the moment, it waits there too. The functions of a
+`Processor` are ordinary `async` Rust:
 
 ```rust
-fn on_tick(&self, state: &mut PartitionOf<Reminders>, cx: &mut TickContext<'_, User, String>) -> Result<()> {
-    for (due, text) in state.due.drain(..end) {   // loads piece by piece, and forgets what is behind it
-        cx.send(due.user, text);                  // waits if too much is on its way
+async fn on_tick(&self, state: &mut PartitionOf<Reminders>, cx: &mut TickContext<'_, User, String>) -> Result<()> {
+    let mut due = state.due.drain(..end);             // loads piece by piece, and forgets what is behind it
+    while let Some((due, text)) = due.next().await {
+        cx.send(due.user, text).await;                // waits if too much is on its way
     }
     Ok(())
 }
@@ -19,27 +20,34 @@ function had read or sent until its end had to fit in memory.
 
 ## Rules
 
-**F-1** (building) **Nothing is run again.** For each record, tick and answer of a call, a function is called
-once per attempt of the task. After a crash or an error the task goes back to its last checkpoint, and then the
+**F-1** (done) **Nothing is run again.** For each record, tick and answer of a call, a function is called once
+per attempt of the task. After a crash or an error the task goes back to its last checkpoint, and then the
 record is processed again, as always (M-11).
+Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`.
 
-**F-2** (building) **Reading waits.** `Map::get` gives the entry, or `None` if there is none. There is no error
-for "not in memory". If object storage cannot be reached, it is tried again, and if that does not help, the task
-fails and starts again. The function never sees any of it.
+**F-2** (done) **Reading waits.** `Map::get` gives the entry, or `None` if there is none. There is no error for
+"not in memory". If object storage cannot be reached, it is tried again, and if that does not help, the task
+fails and starts again. The function never sees any of it: it does not get beyond the `await`.
+Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
+`sim.rs::output_is_correct_after_any_faults`.
 
-**F-3** (building) **A range is an iterator that loads in pieces.** `range` loads the next piece when it is
-needed and keeps only a small part of what is behind it, so it does not matter how long the range is. `take(1)`
-loads one piece. `drain` also removes the entries that it gives out.
+**F-3** (done) **A range loads in pieces.** `next` and `next_back` load the next piece when it is needed, and
+only a small part of what is behind it stays in memory. So it does not matter how long the range is, and who
+stops after the first entry has loaded one piece. `drain` also removes the entries that it gives out.
+Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ranges_of_a_map`.
 
-**F-4** (building) **Sending waits.** At most some megabytes of a task are on their way to the brokers. When
-there is more, `send` waits until there is room.
+**F-4** (done) **Sending waits.** At most some megabytes of a task are on their way to the brokers. When there
+is more, `send` of a `Processor` waits until there is room. What a plain function returns for one record, such
+as that of `flat_map` or the closure of `process`, has to fit in memory.
+Checked by `functions.rs::sending_waits_if_too_much_is_on_its_way`.
 
-**F-5** (building) **What one call changes has to fit in memory**, because a checkpoint has all of it or
-nothing. That are the entries that it writes or removes, not what it reads or sends. If there can be more,
-`cx.again()` divides it (T-16).
+**F-5** (done) **What one call changes has to fit in memory**, because a checkpoint has all of it or nothing.
+That are the entries that it writes or removes, not what it reads or sends. If there can be more, `cx.again()`
+divides it (T-16).
+No test: it is a limit, and nothing that is built.
 
-**F-6** (building) **While one function waits, those of other keys go on.** Otherwise a task would load one
-entry after the other. The result is the same as if the records were processed one after the other:
+**F-6** (done) **While one function waits, those of other keys go on.** Otherwise a task would load one entry
+after the other. The result is the same as if the records were processed one after the other:
 
 - Functions for the same key never overlap.
 - What a function sends is held back until all records before it are done.
@@ -47,27 +55,36 @@ entry after the other. The result is the same as if the records were processed o
   until all records before it are done.
 - Ticks and checkpoints wait until no function is in the middle.
 
-**F-7** (building) **Each function has a stack of its own**, so it can be put aside in the middle, and the
-thread does something else meanwhile. Reading something that is in memory costs nothing extra.
+All of them are part of the one tokio task of their partition (H-2). They are not tasks of their own, and never
+run at the same moment. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
+Checked by `lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
+`sim.rs::output_is_correct_after_any_faults`.
 
-**F-8** (building) **A task stays on one thread.** A function can have things on its stack that must not get to
-another thread, such as an `Rc`, or an interpreter that belongs to its thread. The compiler checks that for
-`async` functions, but not here. When a task starts, it gets the thread with the fewest tasks.
+**F-7** (done) **Only what can wait is async.** `map`, `filter`, `aggregate` and all others stay plain
+functions, and cost what a function call costs. The steps behind each other call each other directly. When one
+of them can wait, it is put aside and runs when the plain ones before it are done. **Everything that comes after
+it for the same record is put aside too.** So the order is always the same, whether the state is in memory or
+not, and if one step fails, the same others have seen the record (A-21).
+Checked by `sim.rs::output_is_correct_after_any_faults`, which has found that: at first, only the step itself
+waited, and the result depended on what was in memory.
 
-**F-9** (planned) **Tasks can move to another thread again.** F-8 has a price: two busy tasks on one thread
-cannot get out of each other's way while another thread is idle. A task may move when none of its functions is
-in the middle, which is the case after each batch of records. What is needed: the engine's own state of a task
-must be able to move, and whoever has state of the thread in functions has to be able to say no. **Not to be
-forgotten:** this was put off only to get the rest done first.
+**F-8** (done) **A function can go on on another thread after each `await`.** So what it holds has to be `Send`,
+and the compiler checks that. It must not block, as everywhere in async Rust: `tokio::task::spawn_blocking` is
+for that.
+No test: the compiler sees to it.
+
+**F-9** (done) **Tasks move between threads.** They run wherever there is room (H-3).
+Checked by `scheduler.rs::cpus_come_and_go`.
 
 ## Why not something else
 
-*`async` functions* would need nothing special, and the compiler would check F-8. But everything between a
-source and a sink would have to be `async` too, also `map` and `filter`, with a price for each record. And user
-code would be full of `await`.
+*A stack for each function*, so that plain functions can wait without `async`: it was built, and it worked. But
+nobody can move such a stack to another thread, because the compiler does not know what is on it. So each
+partition had to stay on one thread. With 16 partitions on 4 threads, that was 2.0M instead of 4.6M records per
+second, because some threads had nothing to do while others had too much. And it was a world of its own, next to
+that of async Rust.
 
-*A thread for each function:* it can wait without any tricks, but going to another thread takes microseconds,
-and hundreds of functions that wait at the same time would need as many threads. The simulation could not run it
-either, because it has one thread and its own time.
+*A thread for each function:* going to another thread takes microseconds, and hundreds of functions that wait at
+the same time would need as many threads.
 
 *Naming the keys in advance:* a function often knows the next key only when it has read something.

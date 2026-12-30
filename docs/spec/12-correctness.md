@@ -53,7 +53,7 @@ proof.
 | Aborted transactions | K-2 | Exactly the committed records are returned | done |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-3, W-5 to W-10, W-15 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time; it does not matter when the work is done; steps behind `closed()` never get a result too late; the order of records does not change sessions | done |
-| Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | done |
+| Functions at the same time | F-6 | The same result as one record after the other, however they take turns; no dead ends | done |
 | Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | done, without A-32 |
 | Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
 | Sending less often | A-31 | The newest value of each key is sent whenever it is due, and at most once | done |

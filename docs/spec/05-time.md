@@ -198,9 +198,14 @@ is called again soon, without waiting for the next multiple, until it does not s
 - Ticks wait for memory like records do (E-7), whoever has caused them.
 
 ```rust
-let due: Vec<_> = state.due.first(..end, 1000)?.map(|(due, text)| (due, text.clone())).collect();
-if due.len() == 1000 {
-    cx.again();
+let (mut due, mut sent) = (state.due.drain(..end), 0);
+while let Some((due, text)) = due.next().await {
+    cx.send(due.user, text).await;
+    sent += 1;
+    if sent == 1000 {
+        cx.again();
+        break;
+    }
 }
 ```
 
@@ -216,7 +221,7 @@ ranking every ten seconds. It follows task time, not a timer on the instance. Th
 ```rust
 fn tick_every(&self) -> Option<Duration> { None }
 
-fn on_tick(
+async fn on_tick(
     &self,
     state: &mut PartitionOf<Self::State>,
     cx: &mut TickContext<'_, Self::Key, Self::Out>,
@@ -292,11 +297,10 @@ Unlike `process`, there is no key to inherit. Check each key **before** forwardi
 Reject a missing key or another partition. Report the processor, time, expected partition, actual partition if
 any and partition count. A subsequent `key_by` works as usual.
 
-A tick and all its downstream work are one call for A-37. The key of a send can be absent from the prefetched
-keys. On missing state discard the whole call's changes and sends, load what is missing and retry at the same
-time. Neither lookahead nor a retry of the record counts as another tick. A bad key, an error returned by
-`on_tick` or a downstream error during a tick fails the task, even with skip or dead letters (A-20): there is no
-input record to put aside. Like `process`, the function must have no outside effects (M-11).
+The key of a send can be absent from the prefetched keys. Then `send` waits until its state is there (F-2). A
+bad key, an error returned by `on_tick` or a downstream error during a tick fails the task, even with skip or
+dead letters (A-20): there is no input record to put aside. Like `process`, the function must have no outside
+effects (M-11).
 
 ### Commit and replay
 
@@ -315,8 +319,8 @@ Run resulting ticks and include their changes and sends in the checkpoint before
 The driver has one partition; test wrong partitions with several in simulation.
 
 `StatsSnapshot::ticks` counts successful processor ticks on this instance, including no-ops, not multiples
-skipped, lookahead or failed attempts. Like processed records, it measures work, not durability: work lost on
-restart may count again. It does not increase the input record count.
+skipped or failed attempts. Like processed records, it measures work, not durability: work lost on restart may
+count again. It does not increase the input record count.
 
 Without ticks, keep the existing slice loop: no per-record schedule check, allocation, division, extra clock
 call, timer, poll or store. Choose the path once per slice. Measure it with P-1. With ticks, cost depends on the

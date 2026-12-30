@@ -1,0 +1,215 @@
+//! Functions that wait in the middle (`docs/spec/22-functions.md`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
+
+use kstreams::runtime::{Machine, Room, World};
+use kstreams::{
+    App, Config, Context, Map, Processor, Record, Result, State, StatsSnapshot, Stores, Topic,
+    Topology,
+};
+use simulation::kafka::Raw;
+use simulation::network::Wire;
+use simulation::{Cluster, Host, Sim};
+use slatedb::object_store::memory::InMemory;
+
+const IN: Topic<String, u64> = Topic::new("in");
+const OUT: Topic<String, u64> = Topic::new("out");
+const KEYS: u64 = 50;
+
+struct Setup {
+    sim: Arc<Sim>,
+    cluster: Arc<Cluster>,
+    state: Arc<InMemory>,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let sim = Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start(sim.clone());
+        cluster.create_topic("in", 1);
+        cluster.create_topic("out", 1);
+        let state = Arc::new(InMemory::new());
+        Setup {
+            sim,
+            cluster,
+            state,
+        }
+    }
+
+    fn input(&self, values: std::ops::Range<u64>) {
+        for v in values {
+            let key = format!("k{}", v % KEYS);
+            let (now, value) = (self.sim.now_ms(), v.to_be_bytes());
+            (self.cluster).append("in", 0, now, Some(key.as_bytes()), Some(&value));
+        }
+    }
+
+    async fn run<P>(&self, processor: P, change: impl FnOnce(World) -> World) -> StatsSnapshot
+    where
+        P: Processor<Key = String, In = u64, Out = u64>,
+    {
+        let wire = Wire {
+            sim: self.sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: self.cluster.clone(),
+        };
+        let t = Topology::new("app");
+        t.stream(IN).process_with(processor).to(OUT);
+        let world = World::simulated(Arc::new(wire), self.sim.clock(), 1);
+        let app = App::new(t, Config::new(Cluster::address(), "unused"))
+            .world(change(world))
+            .object_store(self.state.clone());
+        let stats = app.stats();
+        let some_time = tokio::time::sleep(Duration::from_secs(60));
+        app.run_until(some_time).await.unwrap();
+        assert!(self.sim.failures().is_empty());
+        stats.snapshot()
+    }
+}
+
+/// Its memory is full when the application starts, so the scan of the state ends at once. Then there is room again.
+struct FullAtFirst(tokio::time::Instant);
+
+impl Machine for FullAtFirst {
+    fn memory(&self, _held: u64) -> Room {
+        let is_full = self.0.elapsed() < Duration::from_secs(5);
+        Room {
+            limit: 1 << 30,
+            used: if is_full { 1 << 30 } else { 100 << 20 },
+        }
+    }
+}
+
+/// Reads an entry, and another one that depends on it, and counts how often it is called.
+struct Follow {
+    calls: Arc<AtomicUsize>,
+    done: Arc<AtomicUsize>,
+}
+
+#[derive(Stores)]
+struct Links {
+    next: Map<u64, u64>,
+    seen: State<u64>,
+}
+
+impl Processor for Follow {
+    type Key = String;
+    type In = u64;
+    type Out = u64;
+    type State = Links;
+
+    async fn process(
+        &self,
+        links: &mut Links,
+        r: Record<String, u64>,
+        cx: &mut Context<'_, u64>,
+    ) -> Result<()> {
+        self.calls.fetch_add(1, Relaxed);
+        let seen = links.seen.get_or_insert_default();
+        let mut sum = 0;
+        for i in 0..*seen {
+            sum += links.next.get(&i).await.copied().unwrap_or(0);
+            cx.send(sum).await;
+        }
+        links.next.put(seen, r.value);
+        *seen += 1;
+        self.done.fetch_add(1, Relaxed);
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn functions_run_once_also_if_their_state_is_not_in_memory() {
+    let setup = Setup::new();
+    let (calls, done) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let follow = || Follow {
+        calls: calls.clone(),
+        done: done.clone(),
+    };
+    setup.input(0..500);
+    setup.run(follow(), |w| w).await;
+    assert_eq!(calls.swap(0, Relaxed), 500);
+    done.store(0, Relaxed);
+    // The functions have to load what they need.
+    setup.input(500..1000);
+    let machine = Arc::new(FullAtFirst(tokio::time::Instant::now()));
+    let small = |mut w: World| {
+        w.machine = Some(machine);
+        w.with_scan_pause(Duration::from_secs(1))
+    };
+    let stats = setup.run(follow(), small).await;
+    assert_eq!((stats.input, stats.restarts), (500, 0));
+    assert!(
+        stats.loaded >= 10 * KEYS,
+        "only {} were loaded",
+        stats.loaded
+    );
+    assert_eq!((calls.load(Relaxed), done.load(Relaxed)), (500, 500));
+    // As if everything had been in memory: each value of a key sends the sums of those before it.
+    let mut expected = Vec::new();
+    let mut all = vec![Vec::new(); KEYS as usize];
+    for v in 0..1000 {
+        let before = &mut all[(v % KEYS) as usize];
+        expected.extend(before.iter().scan(0, |sum, v| {
+            *sum += v;
+            Some(*sum)
+        }));
+        before.push(v);
+    }
+    let got = setup.cluster.read("out", 0).unwrap().into_iter();
+    let got: Vec<_> = got
+        .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+/// Sends more than may wait, and looks how much of it has arrived before it ends.
+struct Much {
+    cluster: Arc<Cluster>,
+    arrived: Arc<AtomicUsize>,
+}
+
+#[derive(Stores)]
+struct Nothing {
+    n: State<u64>,
+}
+
+impl Processor for Much {
+    type Key = String;
+    type In = u64;
+    type Out = u64;
+    type State = Nothing;
+
+    async fn process(
+        &self,
+        _: &mut Nothing,
+        _: Record<String, u64>,
+        cx: &mut Context<'_, u64>,
+    ) -> Result<()> {
+        for n in 0..10_000 {
+            cx.send(n).await;
+        }
+        let sent = self.cluster.raw("out", 0)?;
+        let records = sent.iter().filter(|r| matches!(r, Raw::Record(..))).count();
+        self.arrived.store(records, Relaxed);
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sending_waits_if_too_much_is_on_its_way() {
+    let setup = Setup::new();
+    setup.input(0..1);
+    let arrived = Arc::<AtomicUsize>::default();
+    let much = Much {
+        cluster: setup.cluster.clone(),
+        arrived: arrived.clone(),
+    };
+    setup.run(much, |w| w.with_batch_bytes(4096)).await;
+    let arrived = arrived.load(Relaxed);
+    assert!(arrived > 5_000, "only {arrived} have arrived");
+    assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
+}

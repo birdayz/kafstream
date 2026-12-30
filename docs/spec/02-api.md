@@ -135,8 +135,7 @@ Checked by `store.rs::state_counts_as_changed_only_if_it_was`,
 `api.rs::process_has_state_and_any_number_of_results`.
 
 **A-17** (done) `for_each` runs at least once per record: again after a crash, for everything since the last
-checkpoint, and if state had to be loaded for the record (A-37). All other outputs are exactly-once (see
-[08](08-outputs.md)).
+checkpoint. All other outputs are exactly-once (see [08](08-outputs.md)).
 No test: comes with the simulation.
 
 ## Tables
@@ -179,17 +178,17 @@ impl Processor for NewPages {
     type Out = u64;
     type State = Visitor;
 
-    fn process(
+    async fn process(
         &self,
         visitor: &mut Visitor,
         visit: Record<User, Page>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
-        if visitor.seen.get(&visit.value)?.is_none() {
+        if visitor.seen.get(&visit.value).await.is_none() {
             visitor.seen.put(&visit.value, ());
             let pages = visitor.pages.get_or_insert_default();
             *pages += 1;
-            cx.send(*pages);
+            cx.send(*pages).await;
         }
         Ok(())
     }
@@ -249,8 +248,9 @@ name says what it costs, and is easy to search for.
 
 ## Waiting for other services
 
-**A-52** (done) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` and
-all others take normal functions. `map_async` is the only operator that takes an async one:
+**A-52** (done) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` with a
+closure and all others take normal functions. Only a `Processor` is async, because it reads state and sends as
+much as it likes (A-37), and `map_async`, for other services:
 
 ```rust
 orders
@@ -330,9 +330,8 @@ something else. The simulation cuts at random.
 records at once, if it has such a request.
 
 **A-49** (shelved) A processor can ask another service in the middle of a function: `cx.lookup(&self.devices,
-&id)?`. It works like state that is not in memory (A-37), without `async`: if the answer is not there, the call
-is dropped, the answer is fetched, and the function runs again. Because the functions run ahead for the whole
-chunk, most questions of a chunk are sent together. The service is a type of the user:
+&id).await?`. It waits like a read of the state (A-37), and the questions of functions for other keys go out
+meanwhile (F-6). The service is a type of the user:
 
 ```rust
 trait Lookup {
@@ -370,26 +369,15 @@ of the partition for it (A-36) and a tick (T-14).
 **A-41** (shelved) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
 This needs the time of the task (T-1).
 
-**A-37** (done) Reading state looks as if everything were in memory: `map.get(&key)?`, without `async`. If
-something is missing, everything that the record has changed or sent in its task is dropped, the missing entries
-are loaded, and the record is processed again. So:
+**A-37** (done) Reading state is an `await`: `map.get(&key).await`. If the entry is in memory, it goes on at
+once, and otherwise it is loaded. The function runs once, and other keys go on meanwhile. All about it is in
+[22](22-functions.md).
+Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
+`store.rs::is_like_a_map_that_is_always_in_memory`, `graph.rs::a_chunk_without_records_leaves_nothing_behind`,
+`sim.rs::output_is_correct_after_any_faults`, `sim.rs::state_that_is_missing_without_a_word_is_found`.
 
-- What counts is whether something was missing, not what the function returns. A function that ignores the error
-  is called again as well. `Loading.lean::ignored_errors_are_wrong` shows why.
-- What was loaded for a record stays in memory until it is done. So it ends, after at most as many runs as it
-  reads something.
-- Before a chunk is processed, the functions run once for all of its records without any effect, to load most of
-  what is missing at once. `for_each` and `inspect` are not called for it. When a record is processed again,
-  they are.
-- None of this happens if everything is in memory, or if the task has no `Map`.
-
-Proven by `Loading.lean::call_correct`, `Loading.lean::call_ends`.
-Checked by `store.rs::is_like_a_map_that_is_always_in_memory`,
-`graph.rs::a_chunk_without_records_leaves_nothing_behind`, `sim.rs::output_is_correct_after_any_faults`,
-`sim.rs::state_that_is_missing_without_a_word_is_found`.
-
-*Why:* a function that names its keys in advance cannot use what the state says about them, and one that waits
-for each read takes many milliseconds per record. M-11 allows several calls already.
+*Why:* a function that names its keys in advance cannot use what the state says about them. Before, there was no
+`await`, and the function was called again when the entry was there.
 
 **A-38** (planned) All operators with state, such as `count`, windows, joins, `top` and `dedupe_by`, are built
 with `Processor` and `Stores`, and use nothing that is not public. They must not get slower by that (P-1).
