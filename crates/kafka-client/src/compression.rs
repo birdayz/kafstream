@@ -19,6 +19,7 @@ use thiserror::Error;
 const XERIAL_MAGIC: &[u8; 8] = b"\x82SNAPPY\x00";
 
 const SNAPPY_COMP_BUF_RETAIN_BYTES: usize = 2 * 1024 * 1024;
+const ZSTD_WINDOW_MAX: u64 = 1 << 27;
 
 /// Maximum decompressed size permitted for a single Kafka RecordBatch (`256 MiB`),
 /// protecting against Snappy varint bombs and Gzip/LZ4/Zstd zip bombs.
@@ -182,14 +183,14 @@ pub fn decompress_record_batch_with_limit(
                 .min(4 * 1024 * 1024)
                 .min(max_bytes);
             let mut out = Vec::with_capacity(cap);
-            read_bounded(FrameDecoder::new(&raw[..]), max_bytes, &mut out, "lz4")?;
+            decompress_lz4(&raw, max_bytes, &mut out)?;
             Ok(Bytes::from(out))
         }
         Compression::Zstd => decompress_zstd(&raw, max_bytes),
     }
 }
 
-fn read_bounded<R: Read>(
+pub(crate) fn read_bounded<R: Read>(
     reader: R,
     max_bytes: usize,
     out: &mut Vec<u8>,
@@ -207,10 +208,48 @@ fn read_bounded<R: Read>(
     Ok(())
 }
 
-fn create_zstd_dctx() -> zstd::zstd_safe::DCtx<'static> {
-    let mut dctx = zstd::zstd_safe::DCtx::create();
-    let _ = dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(23));
-    dctx
+fn decompress_lz4(src: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+    read_bounded(FrameDecoder::new(lz4_frame(src)?), max_bytes, out, "lz4")
+}
+
+pub(crate) fn lz4_frame(src: &[u8]) -> Result<&[u8]> {
+    // Kafka uses one frame, with independent blocks and no external dictionary. FrameDecoder alone
+    // accepts a missing end mark, so locate it before decoding.
+    let [0x04, 0x22, 0x4d, 0x18, flg, bd, ..] = *src else {
+        bail!("invalid LZ4 frame header");
+    };
+    if flg & 0xe3 != 0x60 {
+        bail!("unsupported LZ4 frame flags");
+    }
+    let block_size = match bd {
+        0x40 => 64 << 10,
+        0x50 => 256 << 10,
+        0x60 => 1 << 20,
+        0x70 => 4 << 20,
+        _ => bail!("invalid LZ4 maximum block size"),
+    };
+    let mut pos = 7 + if flg & 8 == 0 { 0 } else { 8 };
+    let block_checksum_len = if flg & 16 == 0 { 0 } else { 4 };
+    loop {
+        let len = src
+            .get(pos..)
+            .and_then(|b| b.first_chunk::<4>())
+            .ok_or_else(|| anyhow::anyhow!("truncated LZ4 frame"))?;
+        let len = u32::from_le_bytes(*len) & 0x7fff_ffff;
+        pos += 4;
+        if len == 0 {
+            pos += if flg & 4 == 0 { 0 } else { 4 };
+            break;
+        }
+        if len > block_size {
+            bail!("invalid LZ4 block size");
+        }
+        pos = pos
+            .checked_add(len as usize + block_checksum_len)
+            .ok_or_else(|| anyhow::anyhow!("invalid LZ4 block size"))?;
+    }
+    src.get(..pos)
+        .ok_or_else(|| anyhow::anyhow!("truncated LZ4 frame"))
 }
 
 thread_local! {
@@ -220,107 +259,88 @@ thread_local! {
         RefCell::new(snap::raw::Encoder::new());
     static SNAPPY_COMP_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ZSTD_DCTX: RefCell<zstd::zstd_safe::DCtx<'static>> =
-        RefCell::new(create_zstd_dctx());
+        RefCell::new(zstd::zstd_safe::DCtx::create());
 }
 
-fn zstd_decompress_stream_into(raw: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
-    const ZSTD_DCTX_RESET_OUTPUT_THRESHOLD: usize = 1024 * 1024;
-    let start_len = out.len();
-    let max_total = start_len.saturating_add(max_bytes);
-    if let Ok(Some(sz)) = zstd::zstd_safe::get_frame_content_size(raw) {
-        if sz > max_bytes as u64 {
-            return Err(CompressionError::DecompressedSizeExceeded { limit: max_bytes }.into());
-        }
-        let target = (sz as usize).min(INITIAL_DECOMPRESS_CAP).min(max_bytes);
-        out.reserve(target);
-    }
-    if raw.is_empty() {
-        return Ok(());
-    }
-    ZSTD_DCTX.with(|cell| -> Result<()> {
+fn decompress_zstd_into(mut raw: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> Result<()> {
+    use zstd::zstd_safe::{find_frame_compressed_size, get_error_name, get_frame_content_size};
+
+    let error = || CompressionError::DecompressedSizeExceeded { limit: max_bytes };
+    let mut remaining = max_bytes;
+    ZSTD_DCTX.with(|cell| {
         let mut dctx = cell.borrow_mut();
-        dctx.reset(zstd::zstd_safe::ResetDirective::SessionOnly)
-            .map_err(|code| {
-                anyhow::anyhow!("zstd reset: {}", zstd::zstd_safe::get_error_name(code))
-            })?;
-        let mut in_buf = zstd::zstd_safe::InBuffer::around(raw);
-        let mut last_ret: usize = 0;
-        let mut peak_written: usize = 0;
-        let res = (|| -> Result<()> {
-            while in_buf.pos < raw.len() || last_ret != 0 {
-                let cur_written = out.len() - start_len;
-                if cur_written >= max_bytes {
-                    // Probe 1 byte to check if more output remains (exact DecompressedSizeExceeded check).
-                    let mut probe = [0u8; 1];
-                    let mut probe_out = zstd::zstd_safe::OutBuffer::around(&mut probe);
-                    let before_in = in_buf.pos;
-                    last_ret = dctx
-                        .decompress_stream(&mut probe_out, &mut in_buf)
-                        .map_err(|code| {
-                            if in_buf.pos >= raw.len() {
-                                anyhow::anyhow!(
-                                    "zstd decompress record batch: truncated input frame"
-                                )
-                            } else {
-                                anyhow::anyhow!(
-                                    "zstd decompress record batch: {}",
-                                    zstd::zstd_safe::get_error_name(code)
-                                )
-                            }
-                        })?;
-                    if probe_out.pos() > 0 {
-                        return Err(CompressionError::DecompressedSizeExceeded {
-                            limit: max_bytes,
-                        }
-                        .into());
-                    }
-                    if in_buf.pos >= raw.len() && last_ret == 0 {
+        while !raw.is_empty() {
+            let declared = get_frame_content_size(raw)
+                .map_err(|_| anyhow::anyhow!("invalid zstd frame header"))?;
+            if declared.is_some_and(|size| size > remaining as u64) {
+                return Err(error().into());
+            }
+            let size = find_frame_compressed_size(raw)
+                .map_err(|code| anyhow::anyhow!("invalid zstd frame: {}", get_error_name(code)))?;
+            let (frame, tail) = raw
+                .split_at_checked(size)
+                .ok_or_else(|| anyhow::anyhow!("truncated zstd frame"))?;
+            raw = tail;
+            if !frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                // Zstd also permits skippable frames, which carry no output.
+                continue;
+            }
+            let window = if frame[4] & 0x20 != 0 {
+                // A single-segment frame uses its content size as the window.
+                declared.unwrap_or(0)
+            } else {
+                let desc = frame[5];
+                let base = 1_u64 << (10 + (desc >> 3));
+                base + (base >> 3) * u64::from(desc & 7)
+            };
+            if window > ZSTD_WINDOW_MAX {
+                bail!("zstd frame window exceeds 128 MiB");
+            }
+            let start = out.len();
+            // Bulk decoding uses the output for its window, not a separately allocated window
+            // of the size named by the frame. Only grow the output when the decoder needs it.
+            let mut size = (declared.unwrap_or(64 * 1024) as usize)
+                .min(64 * 1024)
+                .min(remaining);
+            loop {
+                if size > out.capacity() - start {
+                    let reserve = out
+                        .capacity()
+                        .saturating_mul(2)
+                        .saturating_sub(start)
+                        .max(size)
+                        .min(remaining);
+                    out.try_reserve_exact(reserve)
+                        .context("zstd output buffer")?;
+                }
+                let spare = out.capacity() - start;
+                let (decoded, capacity) = if spare > remaining {
+                    // A reused buffer can have room from a previous call with a higher limit.
+                    out.resize(start + size, 0);
+                    let decoded = dctx.decompress(&mut out[start..], frame);
+                    out.truncate(start + decoded.unwrap_or(0));
+                    (decoded, size)
+                } else {
+                    let mut dst = std::io::Cursor::new(&mut *out);
+                    dst.set_position(start as u64);
+                    (dctx.decompress(&mut dst, frame), spare)
+                };
+                match decoded {
+                    Ok(written) => {
+                        remaining -= written;
                         break;
                     }
-                    if in_buf.pos == before_in && last_ret != 0 {
-                        bail!("zstd decompress record batch: truncated input frame");
+                    Err(code) if get_error_name(code) == "Destination buffer is too small" => {
+                        if capacity >= remaining {
+                            return Err(error().into());
+                        }
+                        size = capacity.saturating_mul(2).max(1).min(remaining);
                     }
-                    continue;
-                }
-                let remaining_cap = max_total - out.len();
-                let chunk_cap = remaining_cap.clamp(1, 64 * 1024);
-                out.reserve(chunk_cap);
-                let old_len = out.len();
-                let before_in = in_buf.pos;
-                // Safe `WriteBuf for Vec<u8>`: writes directly into spare capacity and updates `out.len()`.
-                let mut out_buf = zstd::zstd_safe::OutBuffer::around_pos(out, old_len);
-                last_ret = dctx
-                    .decompress_stream(&mut out_buf, &mut in_buf)
-                    .map_err(|code| {
-                        anyhow::anyhow!(
-                            "zstd decompress record batch: {}",
-                            zstd::zstd_safe::get_error_name(code)
-                        )
-                    })?;
-                let written = out.len() - old_len;
-                let total_written = out.len() - start_len;
-                peak_written = peak_written.max(total_written);
-                if total_written > max_bytes {
-                    out.truncate(start_len);
-                    return Err(
-                        CompressionError::DecompressedSizeExceeded { limit: max_bytes }.into(),
-                    );
-                }
-                if written == 0 && in_buf.pos == before_in && last_ret != 0 {
-                    bail!("zstd decompress record batch: truncated input frame");
+                    Err(code) => bail!("zstd decompress record batch: {}", get_error_name(code)),
                 }
             }
-            if last_ret != 0 {
-                bail!("zstd decompress record batch: truncated input frame");
-            }
-            Ok(())
-        })();
-        // Release unusually large decompression windows (> 1 MiB output) so threads never pin
-        // an 8 MiB window buffer permanently after a single oversized batch.
-        if peak_written > ZSTD_DCTX_RESET_OUTPUT_THRESHOLD {
-            *dctx = create_zstd_dctx();
         }
-        res
+        Ok(())
     })
 }
 
@@ -362,7 +382,7 @@ fn decompress_zstd(raw: &[u8], max_bytes: usize) -> Result<Bytes> {
         .min(INITIAL_DECOMPRESS_CAP)
         .min(max_bytes);
     let mut out = Vec::with_capacity(cap);
-    zstd_decompress_stream_into(raw, max_bytes, &mut out)?;
+    decompress_zstd_into(raw, max_bytes, &mut out)?;
     Ok(Bytes::from(out))
 }
 
@@ -402,15 +422,32 @@ impl CompressionCodecConfig {
         Self { codec: 2, level: 0 }
     }
     pub fn lz4() -> Self {
-        Self { codec: 3, level: 0 }
+        Self { codec: 3, level: 9 }
     }
     pub fn zstd() -> Self {
-        Self { codec: 4, level: 0 }
+        Self { codec: 4, level: 3 }
     }
     pub fn with_level(mut self, level: i32) -> Self {
         self.level = level;
         self
     }
+    /// Set a compression level with Kafka's producer configuration bounds (KIP-390).
+    pub fn with_kafka_level(self, level: i32) -> Result<Self> {
+        let valid = match self.codec_type() {
+            Some(KafkaCompression::Gzip) => level == -1 || (1..=9).contains(&level),
+            Some(KafkaCompression::Lz4) => (1..=17).contains(&level),
+            Some(KafkaCompression::Zstd) => (-131_072..=22).contains(&level),
+            _ => false,
+        };
+        if !valid {
+            bail!(
+                "invalid Kafka compression level {level} for codec {}",
+                self.codec
+            );
+        }
+        Ok(self.with_level(level))
+    }
+
     pub fn codec_type(self) -> Option<KafkaCompression> {
         match self.codec {
             0 => Some(KafkaCompression::None),
@@ -477,12 +514,15 @@ impl Compressor {
                     compiled.push(CompiledCodec::Snappy);
                 }
                 KafkaCompression::Lz4 => {
-                    // pierrec/lz4/v4 accepts arbitrary level ints (defaulting / clamping internally).
-                    let lvl = if c.level >= 0 { c.level as u32 } else { 0 };
+                    let lvl = if (1..=17).contains(&c.level) {
+                        c.level as u32
+                    } else {
+                        9
+                    };
                     compiled.push(CompiledCodec::Lz4(lvl));
                 }
                 KafkaCompression::Zstd => {
-                    let lvl = if (1..=22).contains(&c.level) {
+                    let lvl = if (-131_072..=22).contains(&c.level) {
                         c.level
                     } else {
                         3
@@ -514,7 +554,21 @@ impl Compressor {
                     out.truncate(n);
                     return Ok((out, KafkaCompression::Snappy));
                 }
-                CompiledCodec::Lz4(_lvl) => {
+                CompiledCodec::Lz4(level) if *level != 9 => {
+                    let mut out = Vec::new();
+                    // Kafka uses fast compression at its default (9), and HC otherwise.
+                    // The native HC implementation has its own internal ceiling.
+                    let mut enc = lz4::EncoderBuilder::new()
+                        .block_mode(lz4::BlockMode::Independent)
+                        .checksum(lz4::ContentChecksum::NoChecksum)
+                        .level((*level).max(3))
+                        .build(&mut out)
+                        .context("lz4 start record batch")?;
+                    enc.write_all(src).context("lz4 compress")?;
+                    enc.finish().1.context("lz4 finish")?;
+                    return Ok((out, KafkaCompression::Lz4));
+                }
+                CompiledCodec::Lz4(_) => {
                     let mut frame_info = FrameInfo::new();
                     frame_info.block_mode = BlockMode::Independent;
                     let mut out = Vec::new();
@@ -607,8 +661,8 @@ pub(crate) fn decompress_into(
                 snappy_raw_decompress_into(src, max_bytes, out)
             }
         }
-        KafkaCompression::Lz4 => read_bounded(FrameDecoder::new(src), max_bytes, out, "lz4"),
-        KafkaCompression::Zstd => zstd_decompress_stream_into(src, max_bytes, out),
+        KafkaCompression::Lz4 => decompress_lz4(src, max_bytes, out),
+        KafkaCompression::Zstd => decompress_zstd_into(src, max_bytes, out),
     }
 }
 
@@ -671,6 +725,113 @@ fn xerial_decode_into(out: &mut Vec<u8>, src: &[u8], max_bytes: usize) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Java: GzipCompressionTest.testCompressionDecompression, NoCompressionTest.testCompressionDecompression, SnappyCompressionTest.testCompressionDecompression, ZstdCompressionTest.testCompressionDecompression
+    #[test]
+    fn kafka_compression_roundtrips() {
+        let data = b"data".repeat(256);
+        for codec in [
+            Compression::None,
+            Compression::Gzip,
+            Compression::Snappy,
+            Compression::Zstd,
+        ] {
+            let mut raw = BytesMut::from(data.as_slice());
+            let mut wire = BytesMut::new();
+            compress_record_batch(&mut raw, &mut wire, codec).unwrap();
+            if codec == Compression::Zstd {
+                assert!(matches!(
+                    zstd::zstd_safe::get_frame_content_size(&wire),
+                    Ok(None)
+                ));
+            }
+            assert_eq!(
+                decompress_record_batch(&mut wire.freeze(), codec).unwrap(),
+                data
+            );
+        }
+    }
+
+    /// Java: GzipCompressionTest.testLevelValidator, Lz4CompressionTest.testCompressionLevels, ZstdCompressionTest.testCompressionLevels
+    #[test]
+    fn kafka_level_bounds() {
+        for (c, allowed, denied) in [
+            (
+                CompressionCodecConfig::gzip(),
+                &[-1, 1, 9][..],
+                &[-2, 0, 10][..],
+            ),
+            (CompressionCodecConfig::lz4(), &[1, 9, 17], &[0, 18]),
+            (
+                CompressionCodecConfig::zstd(),
+                &[-131_072, 0, 3, 22],
+                &[-131_073, 23],
+            ),
+        ] {
+            for level in allowed {
+                assert_eq!(c.with_kafka_level(*level).unwrap().level, *level);
+            }
+            for level in denied {
+                assert!(c.with_kafka_level(*level).is_err());
+            }
+        }
+    }
+
+    /// Java: Lz4CompressionTest.testCompressionDecompression, GzipCompressionTest.testCompressionLevels
+    #[test]
+    fn kafka_compression_levels_roundtrip() {
+        let data = b"data".repeat(32_768);
+        for (c, levels) in [
+            (CompressionCodecConfig::gzip(), &[-1, 1, 9][..]),
+            (CompressionCodecConfig::lz4(), &[1, 9, 17]),
+            (CompressionCodecConfig::zstd(), &[-7, 3, 22]),
+        ] {
+            for level in levels {
+                let c = c.with_kafka_level(*level).unwrap();
+                let (wire, codec) = Compressor::new(&[c])
+                    .unwrap()
+                    .unwrap()
+                    .compress(&data, CompressFlag::NONE)
+                    .unwrap();
+                assert_eq!(Some(codec), c.codec_type());
+                assert_eq!(Decompressor.decompress(&wire, codec).unwrap(), data);
+            }
+        }
+    }
+
+    /// Java: Lz4CompressionTest.testHeaderPrematureEnd, Lz4CompressionTest.testNotSupported, Lz4CompressionTest.testBadFrameChecksum, Lz4CompressionTest.testBadBlockSize
+    #[test]
+    fn lz4_rejects_bad_frames() {
+        let mut frame_info = FrameInfo::new();
+        frame_info.block_checksums = true;
+        let mut encoder = FrameEncoder::with_frame_info(frame_info, Vec::new());
+        let data = b"data".repeat(256);
+        encoder.write_all(&data).unwrap();
+        let good = encoder.finish().unwrap();
+        let mut out = Vec::new();
+        decompress_lz4(&good, usize::MAX, &mut out).unwrap();
+        assert_eq!(out, data);
+        for (offset, value) in [
+            (0, 0),
+            (4, good[4] | 1),
+            (6, good[6] ^ 0xff),
+            (10, 0x40),
+            (good.len() - 5, good[good.len() - 5] ^ 1),
+        ] {
+            let mut bad = good.clone();
+            bad[offset] = value;
+            assert!(
+                decompress_lz4(&bad, usize::MAX, &mut Vec::new()).is_err(),
+                "byte {offset}"
+            );
+        }
+        for len in [2, good.len() - 4, good.len() - 1] {
+            assert!(
+                decompress_lz4(&good[..len], usize::MAX, &mut Vec::new()).is_err(),
+                "length {len}"
+            );
+        }
+    }
 
     #[test]
     fn test_roundtrip_all_codecs() {
@@ -829,7 +990,35 @@ mod tests {
     }
 
     #[test]
-    fn zstd_dctx_reuse_preserves_window_log_limit_max_bytes_and_multiframe() {
+    fn zstd_does_not_allocate_the_window_named_by_a_small_frame() {
+        // Streaming Zstd, no content size, a 128 MiB window, one four-byte raw block.
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0, (27 - 10) << 3, 0x21, 0, 0];
+        frame.extend_from_slice(b"data");
+        let mut out = Vec::new();
+        decompress_zstd_into(&frame, 16, &mut out).unwrap();
+        assert_eq!(out, b"data");
+        assert!(out.capacity() <= 16);
+        let mut reused = Vec::with_capacity(4096);
+        let error = decompress_zstd_into(&frame, 3, &mut reused).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CompressionError>(),
+            Some(&CompressionError::DecompressedSizeExceeded { limit: 3 })
+        );
+        assert!(reused.is_empty());
+        frame[5] += 1;
+        assert!(decompress_zstd_into(&frame, usize::MAX, &mut Vec::new()).is_err());
+
+        // The size in a single-segment header cannot cause a large reservation either.
+        let mut bogus = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        bogus.extend_from_slice(&(128_u32 * 1024 * 1024).to_le_bytes());
+        bogus.extend_from_slice(&frame[6..]);
+        let mut out = Vec::new();
+        assert!(decompress_zstd_into(&bogus, 256 << 20, &mut out).is_err());
+        assert!(out.capacity() <= 64 * 1024);
+    }
+
+    #[test]
+    fn zstd_dctx_reuse_preserves_max_bytes_and_multiframe() {
         let f1 = zstd::bulk::compress(b"first-frame-payload-", 1).unwrap();
         let f2 = zstd::bulk::compress(b"second-frame-payload!", 1).unwrap();
         let mut combined = Vec::with_capacity(f1.len() + f2.len());

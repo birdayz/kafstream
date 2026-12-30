@@ -67,3 +67,36 @@ pub(crate) fn check(context: &'static str, code: i16) -> Result<()> {
         Some(error) => Err(Error::Broker { context, error }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Java: ErrorsTest.testUniqueErrorCodes
+    #[test]
+    fn kafka_4_1_1_error_codes() {
+        // Every code in Errors.java. The flags follow each exception's superclass chain.
+        const RETRIABLE: &[i16] = &[
+            2, 3, 5, 6, 7, 9, 13, 14, 15, 16, 19, 20, 41, 51, 56, 70, 71, 72, 74, 75, 78, 80, 83,
+            84, 88, 89, 100, 103, 106, 122, 123, 133,
+        ];
+        for code in (-1..=133).filter(|&code| code != 0) {
+            let err = check("test", code).unwrap_err();
+            let decoded = err.code().unwrap();
+            assert!(!matches!(decoded, ResponseError::Unknown(_)), "{code}");
+            assert_eq!(decoded.code(), code);
+            assert_eq!(err.is_retriable(), RETRIABLE.contains(&code), "{decoded:?}");
+        }
+        // Like Java's UNKNOWN_SERVER_ERROR, unknown codes are not retriable.
+        // Keep the original value for diagnostics.
+        let err = check("test", i16::MAX).unwrap_err();
+        assert_eq!(err.code(), Some(ResponseError::Unknown(i16::MAX)));
+        assert!(!err.is_retriable());
+    }
+
+    /// Java: ErrorsTest.testNoneException
+    #[test]
+    fn zero_is_success() {
+        assert!(check("test", 0).is_ok());
+    }
+}

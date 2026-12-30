@@ -412,9 +412,17 @@ async fn finish(
             continue;
         }
         let records = p.records.unwrap_or_default();
-        let Some(next_offset) = records::next_offset(&records) else {
-            part.dry.send_replace(part.offset);
-            continue;
+        let next_offset = match records::checked_next_offset(&records) {
+            Ok(Some(offset)) => offset,
+            Ok(None) => {
+                part.dry.send_replace(part.offset);
+                continue;
+            }
+            Err(e) => {
+                let _ = part.tx.try_send(Err(e));
+                parts.remove(&key);
+                continue;
+            }
         };
         part.offset = next_offset;
         part.served = tick;
