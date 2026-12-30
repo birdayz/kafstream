@@ -112,6 +112,25 @@ As a cross-check, we repeated the balanced `orders` runs in this second series t
 at the same lower scheduling priority in this series (nice 10). The machine was busier. All 102 measured runs
 across both series processed the expected input count (6 billion in all) with zero task restarts.
 
+### Borrowing across `await`
+
+2026-12-31. **Both sides are async**, `9abc650` → `7c9b938`. A map now keeps the value it lent even if a
+second handle removes the entry. Five alternating pairs per row on four CPUs, 24M records, 100k customers,
+32 partitions, Redpanda and S3 on separate cores as above. Medians, no task restarts. `busy` times the app
+and we measured CPU (user plus kernel) and peak RSS for the entire process. `orders` reports its own numbers
+in `dev/bench.sh`.
+
+| Work | M records/s | CPU ns/record | Peak RSS MiB |
+|---|---|---|---|
+| `busy` count | 5.17 → 5.05 | 693 → 719 | 396 → 409 |
+| `busy` four map reads | 2.33 → 2.31 | 1643 → 1649 | 629 → 679 |
+| `orders` | 5.72 → 5.72 | 621 → 613 | 423 → 421 |
+
+The first fix cost 12% more CPU on the map workload. The 19-byte key needed a separate allocation and
+`perf` attributed 9% of user cycles to comparing the bytes. A key never grows, so we used the space for its
+capacity to fit up to 22 bytes in the entry instead of 16. In the final comparison CPU cost on that workload
+was nearly unchanged. Keeping values alive still costs memory, and even the count job carries an unused map.
+
 ### Repeating it
 
 Start the development stack, put its services on separate cores and use a fresh application ID for each run.
