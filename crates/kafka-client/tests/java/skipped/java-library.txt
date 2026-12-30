@@ -1,0 +1,240 @@
+# Tests of Java that we do not need: its libraries and the way the Java client is built
+AbstractConfigTest.* | the configuration framework of Java: classes by name, config providers, reflection
+ConfigDefTest.* | the configuration framework of Java (ConfigDef); what a setting of a client does is tested with the client
+AllowedPathsTest.* | config providers of Java
+DirectoryConfigProviderTest.* | config providers of Java
+EnvVarConfigProviderTest.* | config providers of Java
+FileConfigProviderTest.* | config providers of Java
+ConfigTransformerTest.* | replaces variables with values of config providers of Java
+JaasContextTest.* | parses JAAS configuration, which only Java has
+LoginManagerTest.* | how Java shares login objects between clients of one JVM
+OAuthBearerLoginModuleTest.* | the JAAS login module and its Subject
+OAuthBearerSaslClientCallbackHandlerTest.* | takes the token from the Subject of JAAS
+OAuthBearerTokenCallbackTest.* | a callback object of JAAS
+OAuthBearerLoginCallbackHandlerTest.testInvalidCallbackGeneratesUnsupportedCallbackException | the callback interface of JAAS
+OAuthBearerLoginCallbackHandlerTest.testNotConfigured | the callback interface of JAAS
+ExpiringCredentialRefreshingLoginTest.testLoginExceptionCausesCorrectLogout | logout of a JAAS LoginContext
+BasicOAuthBearerTokenTest.noErrorIfModifyScope | a mutable set of Java
+SaslExtensionsTest.* | the immutable map of Java
+DefaultJwtRetrieverTest.testSaslOauthbearerTokenEndpointUrlIsNotAllowed | the allow list of URLs is a system property of the JVM
+ConfigurationUtilsTest.testThrowIfFileIsNotAllowed | the allow list of URLs is a system property of the JVM
+ConfigurationUtilsTest.testThrowIfURLIsNotAllowed | the allow list of URLs is a system property of the JVM
+CommonNameLoggingTrustManagerFactoryWrapperTest.* | a Java TrustManager that only logs the names of certificates
+SslFactoryTest.staleSslEngineFactoryShouldBeClosed | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testClientSpecifiedSslEngineFactoryUsed | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testServerSpecifiedSslEngineFactoryUsed | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testEngineFactoryClosed | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testInvalidSslEngineFactory | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testSslFactoryWithCustomKeyManagerConfiguration | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testSslFactoryWithIncorrectProviderClassConfiguration | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testSslFactoryWithoutProviderClassConfiguration | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testUsedConfigs | SslEngineFactory, key managers and security providers that Java loads by class name
+SslFactoryTest.testClientMode | SslEngineFactory, key managers and security providers that Java loads by class name
+SslTransportLayerTest.testCustomClientAndServerSslEngineFactory | SslEngineFactory and SecureRandom that Java loads by class name
+SslTransportLayerTest.testCustomClientSslEngineFactory | SslEngineFactory and SecureRandom that Java loads by class name
+SslTransportLayerTest.testCustomServerSslEngineFactory | SslEngineFactory and SecureRandom that Java loads by class name
+SslTransportLayerTest.testInvalidSslEngineFactory | SslEngineFactory and SecureRandom that Java loads by class name
+SslTransportLayerTest.testInvalidSecureRandomImplementation | SslEngineFactory and SecureRandom that Java loads by class name
+SslTransportLayerTest.testNetReadBufferResize | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testNetWriteBufferResize | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testApplicationBufferResize | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testGatheringWrite | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testScatteringRead | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testHandshakeUnwrapContinuesUnwrappingOnNeedUnwrapAfterAllBytesRead | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testSSLEngineCloseInboundInvokedOnClose | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testSelectorPollReadSize | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testNetworkThreadTimeRecorded | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testCloseSsl | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslTransportLayerTest.testClosePlaintext | buffers of Java's SSLEngine and channels; the TLS library does this for us
+SslSelectorTest.* | buffers, muting, memory pool and key managers of the Java selector with SSLEngine
+SelectorTest.testCantSendWithInProgress | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testSendWithoutConnecting | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testExistingConnectionId | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testMute | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testMuteOnOOM | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testClearCompletedSendsAndReceives | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testImmediatelyConnectedCleaned | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testConnectException | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.registerFailure | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testCloseAllChannels | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testConnectDisconnectDuringInSinglePoll | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testWriteCompletesSendWithNoBytesWritten | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testChannelCloseWhileProcessingReceives | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testExpireConnectionWithPendingReceives | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testExpireClosedConnectionWithPendingReceives | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testCloseOldestConnectionWithMultiplePendingReceives | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testLowestPriorityChannel | the internals of the Java NIO selector: channels, selection keys, muting
+SelectorTest.testPartialSendAndReceiveReflectedInMetrics | metrics of the Java selector
+SelectorTest.testOutboundConnectionsCountInConnectionCreationMetric | metrics of the Java selector
+SelectorTest.testInboundConnectionsCountInConnectionCreationMetric | metrics of the Java selector
+SelectorTest.testConnectionsByClientMetric | metrics of the Java selector
+SelectorTest.testMetricsCleanupOnSelectorClose | metrics of the Java selector
+KafkaChannelTest.* | the send and receive objects of a Java channel
+NetworkReceiveTest.testRequiredMemoryAmountKnownWhenNotSet | ByteBuffer memory pools of Java
+NetworkReceiveTest.testRequiredMemoryAmountKnownWhenSet | ByteBuffer memory pools of Java
+NetworkReceiveTest.testSizeWithPredefineBuffer | ByteBuffer memory pools of Java
+ChannelBuildersTest.* | builds Java channel and principal classes by name
+SaslChannelBuilderTest.* | life cycle of the Java channel builder and native GSSAPI credentials of Java
+InFlightRequestsTest.* | a Java queue of requests; request timeouts stay open in NetworkClientTest
+NetworkClientTest.testCorrelationId | Java keeps a range of correlation IDs for logging in again on the same connection, which we do not do (K-7)
+NetworkClientTest.testSendToUnreadyNode | misuse of an internal Java API
+MetadataTest.testClusterListenerGetsNotifiedOfUpdate | Java listeners, copies and threads
+MetadataTest.testClusterCopy | Java listeners, copies and threads
+MetadataTest.testConcurrentUpdateAndFetchForSnapshotAndCluster | Java listeners, copies and threads
+MetadataTest.testMetadataUpdateAfterClose | Java listeners, copies and threads
+ProducerMetadataTest.testMetadataAwaitAfterClose | waking a waiting Java thread
+ClusterTest.* | a Java value class
+PartitionInfoTest.* | toString of a Java class
+TopicPartitionTest.* | Java serialization
+TopicIdPartitionTest.* | equals, hashCode and toString of Java
+UuidTest.testCompareUuids | comparisons and collections of the Java Uuid class; we use the one of kafka-protocol
+UuidTest.testHashCode | comparisons and collections of the Java Uuid class; we use the one of kafka-protocol
+UuidTest.testSignificantBits | comparisons and collections of the Java Uuid class; we use the one of kafka-protocol
+UuidTest.testToArray | comparisons and collections of the Java Uuid class; we use the one of kafka-protocol
+UuidTest.testToList | comparisons and collections of the Java Uuid class; we use the one of kafka-protocol
+UuidTest.testUuidEquality | comparisons and collections of the Java Uuid class; we use the one of kafka-protocol
+KafkaFutureTest.* | the future type of Java; we are async Rust
+LRUCacheTest.* | a Java collection
+PartitionStatesTest.* | a Java collection; the order of partitions in fetches is tested with the fetcher
+ImplicitLinkedHashCollectionTest.* | a Java collection
+ImplicitLinkedHashMultiCollectionTest.* | a Java collection
+FixedOrderMapTest.* | a Java collection
+CollectionUtilsTest.* | helpers for Java collections
+CircularIteratorTest.* | a Java iterator
+FlattenedIteratorTest.* | a Java iterator
+MappedIteratorTest.* | a Java iterator
+AbstractIteratorTest.* | a Java iterator
+TopicIdPartitionSetTest.* | a Java collection
+TopicPartitionComparatorTest.* | a Java comparator
+IdempotentCloserTest.* | a helper for close() of Java
+PluginTest.* | wraps Java plugins that are loaded by class name
+SecurityManagerCompatibilityTest.* | the Java SecurityManager
+GarbageCollectedMemoryPoolTest.* | a ByteBuffer pool that relies on the Java garbage collector
+BufferSupplierTest.* | reuse of Java ByteBuffers
+BufferPoolTest.outOfMemoryOnAllocation | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testCantAllocateMoreMemoryThanWeHave | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testCleanupMemoryAvailabilityOnMetricsException | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testCleanupMemoryAvailabilityWaiterOnBlockTimeout | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testCleanupMemoryAvailabilityWaiterOnInterruption | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testCloseAllocations | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testCloseNotifyWaiters | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testDelayedAllocation | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testLargeAvailableMemory | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testSimple | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+BufferPoolTest.testStressfulSituation | the ByteBuffer pool of Java; what a full buffer does to send() stays open
+ByteBufferAccessorTest.* | Java ByteBuffer
+DataOutputStreamWritableTest.* | Java ByteBuffer and streams
+ByteBufferChannelTest.* | Java ByteBuffer
+ByteBufferInputStreamTest.* | Java streams
+ByteBufferOutputStreamTest.* | Java streams
+ByteBufferUnmapperTest.* | unmaps memory of the JVM
+ChunkedBytesStreamTest.* | a Java InputStream
+SendBuilderTest.* | how Java writes requests from ByteBuffers without copies
+MultiRecordsSendTest.* | a Java send object
+Lz4CompressionTest.testArrayBackedBuffer | kinds of Java ByteBuffers and skip() of a Java stream
+Lz4CompressionTest.testArrayBackedBufferSlice | kinds of Java ByteBuffers and skip() of a Java stream
+Lz4CompressionTest.testDirectBuffer | kinds of Java ByteBuffers and skip() of a Java stream
+Lz4CompressionTest.testSkip | kinds of Java ByteBuffers and skip() of a Java stream
+ByteUtilsTest.testDouble | Rust has these (from_be_bytes, from_le_bytes)
+ByteUtilsTest.testReadInt | Rust has these (from_be_bytes, from_le_bytes)
+ByteUtilsTest.testReadUnsignedInt | Rust has these (from_be_bytes, from_le_bytes)
+ByteUtilsTest.testReadUnsignedIntLEFromArray | Rust has these (from_be_bytes, from_le_bytes)
+ByteUtilsTest.testReadUnsignedIntLEFromInputStream | Rust has these (from_be_bytes, from_le_bytes)
+ByteUtilsTest.testWriteUnsignedIntLEToArray | Rust has these (from_be_bytes, from_le_bytes)
+ByteUtilsTest.testWriteUnsignedIntLEToOutputStream | Rust has these (from_be_bytes, from_le_bytes)
+BytesTest.* | the Bytes class of Java
+ChecksumsTest.* | feeds Java's Checksum from ByteBuffers
+AppInfoParserTest.* | registers the Java version info in JMX
+ConfigUtilsTest.testConfigMapToRedactedStringForEmptyMap | helpers for Java config maps
+ConfigUtilsTest.testGetBoolean | helpers for Java config maps
+ExitTest.* | exit and shutdown hooks of the JVM
+JavaTest.* | detects the JVM
+LoggingSignalHandlerTest.* | signal handlers of the JVM
+SanitizerTest.* | names for JMX
+SecurityUtilsTest.* | Java security providers and principals of a broker
+ShellTest.* | runs programs from Java
+ThreadUtilsTest.* | names of Java threads
+MockTimeTest.* | the fake clock of the Java tests
+TimeTest.* | waiting on a Java monitor
+TimerTest.* | the timer class of Java; we use the time of tokio
+TimedRequestStateTest.* | the timer class of Java
+PrimitiveRefTest.* | mutable numbers for Java lambdas
+UtilsTest.ensureCapacityTest | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.getNullableSizePrefixedArrayExact | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.getNullableSizePrefixedArrayExactEmpty | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.getNullableSizePrefixedArrayInvalid | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.getNullableSizePrefixedArrayNull | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.getNullableSizePrefixedArrayRemainder | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.getNullableSizePrefixedArrayUnderflow | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.mkStringTest | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.parseMapTest | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.shouldAcceptValidDateFormats | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.shouldThrowOnInvalidDateFormatOrNullTimestamp | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testAbs | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testCharacterArrayEquality | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testCloseAll | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testCloseAllQuietly | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testConvertTo32BitField | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testDiff | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testDisjointIntersectionOfMany | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testEntriesWithPrefix | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testFileAsStringNamedPipe | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testFileAsStringSimpleFile | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testFormatBytes | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testIsBlank | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testLoadProps | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testMax | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testMin | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testPropsToMap | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testReadBytes | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testReadFullyIfEofIsReached | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testReadFullyOrFailWithPartialFileChannelReads | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testReadFullyOrFailWithRealFile | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testReadFullyWithPartialFileChannelReads | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testRecursiveDelete | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testRecursiveDeleteWithDeletedFile | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testReplaceSuffix | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testToLogDateTimeFormat | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testTryAll | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testUnion | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testUnionOfMany | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testUnionOfNone | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.testUnionOfOne | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.toArray | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.toArrayDirectByteBuffer | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.utf8ByteArraySerde | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.utf8ByteBufferSerde | general helpers for Java (files, collections, ByteBuffers, strings)
+UtilsTest.writeToBuffer | general helpers for Java (files, collections, ByteBuffers, strings)
+ListDeserializerTest.* | a Java deserializer that loads classes by name; our records are bytes
+ListSerializerTest.* | a Java serializer that loads classes by name; our records are bytes
+SerializationTest.* | the serializer classes of Java; our records are bytes
+RequestFutureTest.* | a future type of the Java consumer
+FutureRecordMetadataTest.* | the Future of Java for a sent record
+RecordSendTest.* | the Future of Java for a sent record
+WakeupTriggerTest.* | wakeup() between Java threads; we drop the future
+BaseHeartbeatThreadTest.* | the heartbeat thread of Java
+ConsumerNetworkThreadTest.* | the background thread of the Java consumer
+CompletableEventReaperTest.* | expires the events between the two Java threads
+RequestManagersTest.* | how the Java objects are wired together
+FetchBufferTest.* | the queue between the two Java threads
+FetchConfigTest.* | builds a Java config object
+AbstractCoordinatorTest.testWakeupAfterJoinGroupReceived | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupAfterJoinGroupReceivedExternalCompletion | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupAfterJoinGroupSent | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupAfterJoinGroupSentExternalCompletion | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupAfterSyncGroupReceived | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupAfterSyncGroupReceivedExternalCompletion | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupAfterSyncGroupSentExternalCompletion | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupFromEnsureCoordinatorReady | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testWakeupInOnJoinComplete | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testUncaughtExceptionInHeartbeatThread | wakeup() and the heartbeat thread of Java
+AbstractCoordinatorTest.testPollHeartbeatAwakesHeartbeatThread | wakeup() and the heartbeat thread of Java
+ConsumerCoordinatorTest.testWakeupDuringJoin | wakeup() and threads of Java
+ConsumerCoordinatorTest.testWakeupFromAssignmentCallback | wakeup() and threads of Java
+ConsumerCoordinatorTest.testThreadSafeAssignedPartitionsMetric | wakeup() and threads of Java
+ConsumerCoordinatorTest.testOnAssignmentExceptionShouldBeRenderedIfNotKafkaException | how Java wraps exceptions that are not its own
+ConsumerCoordinatorTest.testOnPartitionsAssignExceptionShouldBeRenderedIfNotKafkaException | how Java wraps exceptions that are not its own
+ConsumerCoordinatorTest.testOnRevokeExceptionShouldBeRenderedIfNotKafkaException | how Java wraps exceptions that are not its own
+NodeApiVersionsTest.testUnknownApiVersionsToString | toString of a Java class
+NodeApiVersionsTest.testVersionsToString | toString of a Java class
+NodeApiVersionsTest.testUnsupportedVersionsToString | toString of a Java class
