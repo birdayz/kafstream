@@ -1,5 +1,6 @@
 //! Describes what an application does, and splits it into sub-topologies.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::panic::Location;
 use std::sync::Arc;
@@ -66,6 +67,7 @@ impl OnError {
 #[derive(Default)]
 struct Build {
     sources: Vec<SourceDef>,
+    processors: Vec<Arc<dyn Any + Send + Sync>>,
     ticks: Vec<Option<(usize, Tick)>>,
     /// What writes the value of a key again, for the topics of tables: the sink, and the scope of the key.
     repairs: Vec<(usize, usize, Repair)>,
@@ -216,6 +218,12 @@ impl Topology {
             .insert(s.tables, graph::table_root(s.topic.as_str().into(), step));
         s.tables += 1;
         table
+    }
+
+    pub(crate) fn processor(&self, step: impl Any + Send + Sync) -> usize {
+        let mut b = self.build.borrow_mut();
+        b.processors.push(Arc::new(step));
+        b.processors.len() - 1
     }
 
     pub(crate) fn calls(&self, source: usize, max: usize) -> usize {
@@ -706,6 +714,7 @@ impl Build {
             .map(|(sink, scope, repair)| (sink_at[*sink], *scope, repair.clone()))
             .collect();
         let parts = Parts {
+            processors: self.processors.clone(),
             repairs,
             calls,
             call_at,

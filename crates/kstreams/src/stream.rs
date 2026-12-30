@@ -891,7 +891,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                     schedule.bind(processor.clone(), stores.clone(), scope, next.clone()),
                 );
             }
-            let step = Arc::new(Processing {
+            let step = topology.processor(Processing {
                 processor,
                 stores,
                 shares,
@@ -899,8 +899,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
             });
             Arc::new(move |cx, item| {
                 let (value, kept) = item.keep(cx.raw_record());
-                let step = step.clone();
-                cx.later(ProcessingLater { step, kept, value });
+                cx.later(ProcessingLater::<P> { step, kept, value });
                 Ok(())
             })
         })
@@ -1013,7 +1012,7 @@ impl<P: Processor> Processing<P> {
 }
 
 struct ProcessingLater<P: Processor> {
-    step: Arc<Processing<P>>,
+    step: usize,
     kept: Kept,
     value: P::In,
 }
@@ -1022,6 +1021,7 @@ impl<P: Processor> Later for ProcessingLater<P> {
     fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
         Box::pin(async move {
             let ProcessingLater { step, kept, value } = *self;
+            let step = cx.processor::<Processing<P>>(step);
             let rest = kept.rest(cx.raw_record());
             step.run(cx, rest, value).await
         })

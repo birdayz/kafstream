@@ -273,6 +273,22 @@ fn the_same_state_twice_needs_a_name() {
     );
 }
 
+#[test]
+fn each_stream_calls_its_own_processor() {
+    const OTHER: Topic<String, u64> = Topic::new("other");
+    const DELTAS: Topic<String, u64> = Topic::new("deltas");
+    let t = Topology::new("app");
+    t.stream(NUMBERS).process_with(Difference).to(RESULT);
+    t.stream(OTHER).process_as("other", Difference).to(DELTAS);
+    let mut app = TestDriver::new(t);
+    for (a, b) in [(1u64, 10u64), (3, 40)] {
+        app.send(NUMBERS, "a", a);
+        app.send(OTHER, "a", b);
+    }
+    assert_eq!(app.received(RESULT), [("a".into(), 1), ("a".into(), 2)]);
+    assert_eq!(app.received(DELTAS), [("a".into(), 10), ("a".into(), 30)]);
+}
+
 /// The message with which a topology is refused.
 fn problem(t: Topology) -> String {
     let refused =

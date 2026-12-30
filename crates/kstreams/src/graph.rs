@@ -425,6 +425,13 @@ struct Own {
 }
 
 impl<'c> Cx<'c> {
+    /// Keep a step's number across the wait, not an `Arc` that all CPUs would count for every record.
+    pub fn processor<P: 'static>(&self, step: usize) -> &'c P {
+        self.parts.processors[step]
+            .downcast_ref()
+            .expect("the topology knows the type")
+    }
+
     pub fn time(&self) -> i64 {
         self.output.slice.time
     }
@@ -986,6 +993,7 @@ pub(crate) async fn load_range(
 
 /// A sub-topology that is ready to run, the same for all tasks.
 pub(crate) struct Parts {
+    pub processors: Vec<Arc<dyn Any + Send + Sync>>,
     /// How many calls each `map_async` has open at most.
     pub calls: Vec<usize>,
     pub call_at: Vec<usize>,

@@ -43,10 +43,10 @@ encoded into the batch. What the user's types allocate is up to them. A test cou
 **P-3** (done) A value that nobody has changed is passed on as it came, without encoding it again.
 No test: it is only faster, the result is the same.
 
-**P-4** (done) Checkpoints are not held up by the processing, although they are on the same threads (H-1): after
-each slice, a worker lets tokio do everything else that is ready.
-No test: only seen in benchmarks. With 4 workers on 4 threads and 16 busy partitions, a checkpoint takes 0.25 s,
-as with threads of its own.
+**P-4** (done) Checkpoints share the processing threads (H-1) but do not have to wait for the whole backlog.
+After each slice a worker yields to Tokio, so that a ready checkpoint gets a turn. A long slice can still delay
+a checkpoint.
+No test: see [checkpoint times at the same CPU budget](../../BENCHMARKS.md#same-cpu-budget).
 
 *Why it is a rule:* once, all of it was in one line behind the busy tasks, and a checkpoint took 1.3 s instead
 of 0.2 s.

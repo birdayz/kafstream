@@ -55,18 +55,22 @@ after the other. The result is the same as if the records were processed one aft
   until all records before it are done.
 - Ticks and checkpoints wait until no function is in the middle.
 
-All of them are part of the one tokio task of their partition (H-2). They are not tasks of their own, and never
-run at the same moment. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
+All of them are part of the same partition future (H-2). They are not tasks of their own, and never run at the
+same moment. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
 Checked by `lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 **F-7** (done) **Only what can wait is async.** `map`, `filter`, `aggregate` and all others stay plain
-functions, and cost what a function call costs. The steps behind each other call each other directly. When one
-of them can wait, it is put aside and runs when the plain ones before it are done. **Everything that comes after
-it for the same record is put aside too.** So the order is always the same, whether the state is in memory or
-not, and if one step fails, the same others have seen the record (A-21).
-Checked by `sim.rs::output_is_correct_after_any_faults`, which has found that: at first, only the step itself
-waited, and the result depended on what was in memory.
+functions. The steps behind each other call each other directly. When one of them can wait, it is put aside and
+runs when the plain ones before it are done. **Everything that comes after it for the same record is put aside
+too.** So the order is always the same, whether the state is in memory or not, and if one step fails, the same
+others have seen the record (A-21).
+
+What is put aside for a `Processor` keeps the number of the step, not a counted reference to it. Otherwise every
+core changes the same counter twice per record. The topology owns the steps as long as any partition runs.
+Checked by `processors.rs::each_stream_calls_its_own_processor` and
+`sim.rs::output_is_correct_after_any_faults`. The simulation caught a bug where only the step itself waited and
+the result depended on what was in memory.
 
 **F-8** (done) **A function can go on on another thread after each `await`.** So what it holds has to be `Send`,
 and the compiler checks that. It must not block, as everywhere in async Rust: `tokio::task::spawn_blocking` is
