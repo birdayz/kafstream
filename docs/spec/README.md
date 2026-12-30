@@ -23,6 +23,8 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `key_by` planned |
 | [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf, JSON and Avro | done |
 | [19 Elasticity](19-elasticity.md) | Uses the memory and CPU that the container has, and more if it gets more while it runs | done |
+| [21 At least once](21-at-least-once.md) | Results that do not wait for a checkpoint, and can come again after a crash | building |
+| [22 Functions](22-functions.md) | Each function runs once, and can wait in the middle | building |
 | [20 Telemetry](20-telemetry.md) | Logs, metrics and traces, with OpenTelemetry | done |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
 
@@ -39,7 +41,14 @@ of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), o
 joins (J-\*), sending less often (A-31), sinks that write at least once (O-24), and the number of partitions of
 a `key_by` (R-14).
 
-Next: early results ([17](17-early-results.md)).
+Next, in this order:
+
+1. **Functions run once** ([22](22-functions.md)): nothing is run again because state was missing, reading state
+   and sending wait instead. A task stays on its thread for that.
+2. **At least once** ([21](21-at-least-once.md)) as another choice, for results through many steps within
+   milliseconds.
+3. **Tasks move between threads again** (F-9), as soon as the first two are done. Important, and only put off.
+4. Tables that every task has as a whole, and fewer requests to object storage while nothing happens.
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),
