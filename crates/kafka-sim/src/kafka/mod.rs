@@ -4,10 +4,12 @@ mod decided;
 mod group;
 mod log;
 mod txn;
+mod versions;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -18,7 +20,6 @@ use kafka_protocol::error::ResponseError as E;
 use kafka_protocol::messages::add_partitions_to_txn_response::{
     AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult,
 };
-use kafka_protocol::messages::api_versions_response::ApiVersion;
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
 use kafka_protocol::messages::fetch_response::{
     AbortedTransaction, FetchableTopicResponse, PartitionData,
@@ -47,6 +48,7 @@ use crate::Sim;
 use group::Group;
 use log::{Header, Partition};
 use txn::Txn;
+pub use versions::Era;
 
 pub const BROKERS: i32 = 3;
 
@@ -66,6 +68,7 @@ pub trait Watcher: Any + Send + Sync {
 pub struct Cluster {
     watcher: Option<Arc<dyn Watcher>>,
     sim: Arc<Sim>,
+    era: Era,
     state: Mutex<State>,
     /// Changes with everything that somebody may wait for.
     changed: watch::Sender<u64>,
@@ -147,8 +150,17 @@ impl Cluster {
         Self::start_watched(sim, None)
     }
 
+    /// Use the simulated API ranges of a particular Kafka release.
+    pub fn start_in(sim: Arc<Sim>, era: Era) -> Arc<Self> {
+        Self::start_with(sim, era, None)
+    }
+
     /// `watcher` hears of each commit of offsets in a transaction.
     pub fn start_watched(sim: Arc<Sim>, watcher: Option<Arc<dyn Watcher>>) -> Arc<Self> {
+        Self::start_with(sim, Era::default(), watcher)
+    }
+
+    fn start_with(sim: Arc<Sim>, era: Era, watcher: Option<Arc<dyn Watcher>>) -> Arc<Self> {
         let state = State {
             alive: (0..BROKERS).collect(),
             ..Default::default()
@@ -156,6 +168,7 @@ impl Cluster {
         let cluster = Arc::new(Cluster {
             watcher,
             sim,
+            era,
             state: Mutex::new(state),
             changed: watch::Sender::new(0),
             up: watch::Sender::new((0..BROKERS).collect()),
@@ -429,8 +442,11 @@ impl Cluster {
     pub async fn serve(self: Arc<Self>, broker: i32, mut io: DuplexStream) {
         let serve = async {
             loop {
-                let len = io.read_i32().await? as usize;
-                let mut frame = vec![0; len];
+                let len = io.read_i32().await?;
+                if !(8..=256 << 20).contains(&len) {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+                }
+                let mut frame = vec![0; len as usize];
                 io.read_exact(&mut frame).await?;
                 let answer = self.answer(broker, frame.into()).await?;
                 let mut out = BytesMut::with_capacity(answer.len() + 4);
@@ -452,8 +468,19 @@ impl Cluster {
     }
 
     async fn answer(self: &Arc<Self>, broker: i32, mut frame: Bytes) -> Result<Bytes> {
-        let (key, version) = ((&frame[..2]).get_i16(), (&frame[2..4]).get_i16());
-        let api = ApiKey::try_from(key).map_err(|()| anyhow::anyhow!("unknown API {key}"))?;
+        // The fixed prefix is present even when we cannot decode the header or body version.
+        let mut prefix = frame.clone();
+        let key = prefix.get_i16();
+        let version = prefix.get_i16();
+        let id = prefix.get_i32();
+        let unsupported = || io::Error::from(io::ErrorKind::InvalidData);
+        let api = ApiKey::try_from(key).map_err(|()| unsupported())?;
+        if !self.era.accepts(api, version) {
+            return match api {
+                ApiKey::ApiVersions => encode::<ApiVersionsRequest>(id, 0, &self.era.unsupported()),
+                _ => Err(unsupported().into()),
+            };
+        }
         let header = RequestHeader::decode(&mut frame, api.request_header_version(version))?;
         let id = header.correlation_id;
         macro_rules! answer {
@@ -464,7 +491,7 @@ impl Cluster {
             }};
         }
         match api {
-            ApiKey::ApiVersions => answer!(ApiVersionsRequest, |_req| versions()),
+            ApiKey::ApiVersions => answer!(ApiVersionsRequest, |_req| self.era.versions()),
             ApiKey::Metadata => answer!(MetadataRequest, |req| self.metadata(req)),
             ApiKey::CreateTopics => answer!(CreateTopicsRequest, |req| self.create_topics(req)),
             ApiKey::ListOffsets => {
@@ -517,7 +544,9 @@ impl Cluster {
             ApiKey::OffsetFetch => {
                 answer!(OffsetFetchRequest, |req| self.offset_fetch(broker, req))
             }
-            ApiKey::JoinGroup => answer!(JoinGroupRequest, |req| self.join(broker, req).await),
+            ApiKey::JoinGroup => answer!(JoinGroupRequest, |req| self
+                .join(broker, version, req)
+                .await),
             ApiKey::SyncGroup => answer!(SyncGroupRequest, |req| {
                 match self.sync(broker, req).await {
                     Ok(a) => SyncGroupResponse::default().with_assignment(a),
@@ -532,7 +561,11 @@ impl Cluster {
                 let leave = |m: &leave_group_request::MemberIdentity| {
                     self.leave(&req.group_id.0, &m.member_id)
                 };
-                let result = req.members.iter().try_for_each(leave);
+                let result = if version < 3 {
+                    self.leave(&req.group_id.0, &req.member_id)
+                } else {
+                    req.members.iter().try_for_each(leave)
+                };
                 LeaveGroupResponse::default().with_error_code(code(result))
             }),
             other => bail!("{other:?} is not simulated"),
@@ -894,39 +927,6 @@ impl Cluster {
         }
         OffsetFetchResponse::default().with_topics(topics)
     }
-}
-
-fn versions() -> ApiVersionsResponse {
-    macro_rules! all {
-        ($($r:ty),* $(,)?) => {
-            vec![$(
-                ApiVersion::default()
-                    .with_api_key(<$r>::KEY)
-                    .with_min_version(<$r>::VERSIONS.min)
-                    .with_max_version(<$r>::VERSIONS.max)
-            ),*]
-        };
-    }
-    use kafka_protocol::protocol::Message;
-    ApiVersionsResponse::default().with_api_keys(all![
-        ApiVersionsRequest,
-        MetadataRequest,
-        CreateTopicsRequest,
-        ListOffsetsRequest,
-        ProduceRequest,
-        FetchRequest,
-        FindCoordinatorRequest,
-        InitProducerIdRequest,
-        AddPartitionsToTxnRequest,
-        AddOffsetsToTxnRequest,
-        TxnOffsetCommitRequest,
-        EndTxnRequest,
-        OffsetFetchRequest,
-        JoinGroupRequest,
-        SyncGroupRequest,
-        HeartbeatRequest,
-        LeaveGroupRequest,
-    ])
 }
 
 fn encode<R: Request>(id: i32, version: i16, response: &R::Response) -> Result<Bytes> {

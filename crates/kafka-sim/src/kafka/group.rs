@@ -188,7 +188,12 @@ fn refused(e: E, member: &str) -> JoinGroupResponse {
 }
 
 impl Cluster {
-    pub async fn join(&self, broker: i32, req: JoinGroupRequest) -> JoinGroupResponse {
+    pub async fn join(
+        &self,
+        broker: i32,
+        version: i16,
+        req: JoinGroupRequest,
+    ) -> JoinGroupResponse {
         let name = req.group_id.0.to_string();
         let instance = req.group_instance_id.as_ref().map(|i| i.to_string());
         let mut id = req.member_id.to_string();
@@ -224,7 +229,7 @@ impl Cluster {
                     if group.leader == before {
                         group.leader = id.clone();
                     }
-                } else if instance.is_none() {
+                } else if instance.is_none() && version >= 4 {
                     group.announced.push(id.clone());
                     return refused(E::MemberIdRequired, &id);
                 }

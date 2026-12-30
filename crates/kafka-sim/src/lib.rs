@@ -9,5 +9,5 @@ pub mod network;
 pub mod sim;
 
 pub use host::Host;
-pub use kafka::{Cluster, Raw};
+pub use kafka::{Cluster, Era, Raw};
 pub use sim::Sim;

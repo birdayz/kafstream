@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
@@ -19,7 +19,11 @@ use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
-use tokio::io::{AsyncRead, ReadBuf};
+use kafka_protocol::messages::{
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, RequestHeader, ResponseHeader,
+};
+use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -47,6 +51,7 @@ impl Env {
 }
 
 pub async fn all(env: Env) {
+    api_versions_and_unknown_requests(&env).await;
     transactions(&env).await;
     aborts_take_back_early_records(&env).await;
     batches_that_come_again_are_recognized(&env).await;
@@ -60,6 +65,131 @@ pub async fn all(env: Env) {
     membership(&env).await;
     static_members_come_back_without_a_rebalance(&env).await;
     a_group_can_refuse_a_member(&env).await;
+}
+
+// These probes intentionally send a version which Conn::send would reject before writing it.
+async fn raw_connection(env: &Env) -> (ReadHalf, WriteHalf) {
+    env.network
+        .connect(env.brokers.split(',').next().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn write_header(w: &mut WriteHalf, api: ApiKey, version: i16, id: i32) {
+    let mut frame = BytesMut::new();
+    RequestHeader::default()
+        .with_request_api_key(api as i16)
+        .with_request_api_version(version)
+        .with_correlation_id(id)
+        .with_client_id(Some(StrBytes::from_static_str("conformance")))
+        .encode(&mut frame, api.request_header_version(version))
+        .unwrap();
+    if api == ApiKey::ApiVersions && version >= 3 {
+        ApiVersionsRequest::default()
+            .with_client_software_name(StrBytes::from_static_str("conformance"))
+            .with_client_software_version(StrBytes::from_static_str("1"))
+            .encode(&mut frame, 3)
+            .unwrap();
+    }
+    let mut out = BytesMut::new();
+    out.put_i32(frame.len() as i32);
+    out.extend_from_slice(&frame);
+    w.write_all(&out).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+async fn api_versions(r: &mut ReadHalf, w: &mut WriteHalf, version: i16) -> ApiVersionsResponse {
+    write_header(w, ApiKey::ApiVersions, version, 71).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let len = r.read_i32().await.unwrap();
+        assert!((4..1_000_000).contains(&len));
+        let mut frame = vec![0; len as usize];
+        r.read_exact(&mut frame).await.unwrap();
+        let mut body = Bytes::from(frame);
+        assert_eq!(
+            ResponseHeader::decode(&mut body, 0).unwrap().correlation_id,
+            71
+        );
+        let response = ApiVersionsResponse::decode(&mut body, 0).unwrap();
+        assert!(body.is_empty(), "the fallback response must be exactly v0");
+        response
+    })
+    .await
+    .expect("ApiVersions response")
+}
+
+fn version_range(response: &ApiVersionsResponse, api: ApiKey) -> (i16, i16) {
+    let mut versions = response.api_keys.iter().filter(|v| v.api_key == api as i16);
+    let version = versions.next().expect("advertised API range");
+    assert!(versions.next().is_none(), "duplicate API range");
+    (version.min_version, version.max_version)
+}
+
+pub async fn api_versions_and_unknown_requests(env: &Env) {
+    let (mut r, mut w) = raw_connection(env).await;
+    let too_new = api_versions(&mut r, &mut w, 1000).await;
+    assert_eq!(too_new.error_code, ResponseError::UnsupportedVersion.code());
+    let supported = api_versions(&mut r, &mut w, 0).await;
+    assert_eq!(supported.error_code, 0);
+    assert_eq!(
+        version_range(&too_new, ApiKey::ApiVersions),
+        version_range(&supported, ApiKey::ApiVersions),
+    );
+    // Redpanda returns its whole table, Apache just the ApiVersions entry.
+
+    let (_, hi) = version_range(&supported, ApiKey::Metadata);
+    write_header(&mut w, ApiKey::Metadata, hi + 1, 72).await;
+    match tokio::time::timeout(Duration::from_secs(10), r.read_i32()).await {
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            ()
+        }
+        got => panic!("the broker should disconnect on an unsupported Metadata version: {got:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_era_has_its_own_range() {
+    use crate::{Cluster, Era, Host, Sim, network::Wire};
+
+    for (era, api, metadata, produce, fetch) in [
+        (Era::Kafka2_1, 2, 7, 7, 10),
+        (Era::Kafka2_8, 3, 9, 9, 12),
+        (Era::Kafka3_9, 4, 9, 11, 12),
+        (Era::Kafka4_1, 4, 9, 11, 12),
+    ] {
+        let sim = Sim::new(1);
+        sim.calm();
+        let env = Env {
+            network: Arc::new(Wire {
+                cluster: Cluster::start_in(sim.clone(), era),
+                host: Arc::new(Host::new("test".into())),
+                sim: sim.clone(),
+            }),
+            brokers: Cluster::address(),
+            run: "era".into(),
+        };
+        let (mut r, mut w) = raw_connection(&env).await;
+        let got = api_versions(&mut r, &mut w, api + 1).await;
+        assert_eq!(got.error_code, ResponseError::UnsupportedVersion.code());
+        if era == Era::Kafka2_1 {
+            assert!(got.api_keys.is_empty());
+        } else {
+            assert_eq!(version_range(&got, ApiKey::ApiVersions), (0, api));
+            assert_eq!(got.api_keys.len(), 1);
+        }
+        let got = api_versions(&mut r, &mut w, 0).await;
+        assert_eq!(got.error_code, 0);
+        assert_eq!(version_range(&got, ApiKey::ApiVersions), (0, api));
+        assert_eq!(version_range(&got, ApiKey::Metadata), (0, metadata));
+        assert_eq!(version_range(&got, ApiKey::Produce), (3, produce));
+        assert_eq!(version_range(&got, ApiKey::Fetch), (4, fetch));
+        assert_eq!(sim.failures(), Vec::<String>::new());
+    }
 }
 
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {

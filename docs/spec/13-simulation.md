@@ -59,6 +59,16 @@ Checked by `conformance.rs::simulated_kafka`.
 guess.
 No test: `Cluster::fail` ends the run.
 
+**D-19** (done) A cluster picks its Kafka protocol era at startup: 2.1.1, 2.8.2, 3.9.1, or 4.1.1
+(the default). It advertises only simulated APIs. Their ranges are the intersection of the release
+ranges and the message versions the simulation handles. In particular, it does not serve the old wire
+schemas removed from the protocol codec. One table is used both to advertise and to accept versions.
+An unsupported request closes just its connection, without applying it. An unsupported `ApiVersions`
+request instead gets `UNSUPPORTED_VERSION` encoded as v0; since Kafka 2.4 (KIP-511) this includes the
+range for `ApiVersions` itself. The same connection can then retry.
+Proven by `KafkaVersions.lean::unsupported_never_dispatches`.
+Checked by `conformance.rs::api_versions_and_unknown_requests`, `conformance.rs::every_era_has_its_own_range`.
+
 **D-7** (done) The test suite for V-13 is in `crates/kafka-sim/src/conformance.rs`. It runs in the simulation
 with every `cargo test`, and with `--features containers` against Redpanda and Apache Kafka, in containers of
 its own.

@@ -13,6 +13,7 @@ import KStreams.Early
 import KStreams.Memory
 import KStreams.Wal
 import KStreams.Lease
+import KStreams.KafkaVersions
 import KStreams.AtLeastOnce
 import KStreams.LooseSink
 import KStreams.Keys
@@ -328,5 +329,8 @@ namespace KStreams
 #guard_msgs in #print axioms Lease.impatient_ones_overlap
 /-- info: 'KStreams.Lease.stopping_before_the_begin_says_nothing' does not depend on any axioms -/
 #guard_msgs in #print axioms Lease.stopping_before_the_begin_says_nothing
+
+/-- info: 'KStreams.KafkaVersions.unsupported_never_dispatches' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.unsupported_never_dispatches
 
 end KStreams
