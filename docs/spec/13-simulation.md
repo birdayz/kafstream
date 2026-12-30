@@ -6,8 +6,10 @@ is in `crates/simulation`.
 ## One world
 
 **D-1** (done) A run is one tokio runtime with one thread and simulated time. When nobody has anything to do,
-time jumps to the next timer. All randomness comes from one generator per run.
-Checked by `sim.rs::the_same_seed_does_the_same`.
+time jumps to the next timer. All randomness comes from one generator per run. The real machine decides only how
+many runs can go on at once. Inside a run, an instance has four workers (H-3) and 2 GiB of memory unless the
+simulation sets something else.
+Checked by `world.rs::a_simulation_never_asks_the_real_machine`, `sim.rs::the_same_seed_does_the_same`.
 
 **D-2** (done) An **instance** is a complete `App` with a **host** of its own. All its connections and all its
 object storage go through the host.

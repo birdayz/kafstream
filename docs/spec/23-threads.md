@@ -30,10 +30,10 @@ locks in the way of the functions. A partition that waits takes no thread, so th
 than threads.
 Checked by `scheduler.rs::cpus_come_and_go`.
 
-**H-3** (done) **Workers are ordinary Tokio tasks.** `Config::threads` sets their number, by default one per
-CPU. Each worker takes the next ready partition, runs it until it waits or its slice ends (A-51), yields to
-Tokio and starts again. Any free worker can take any ready partition. The container's CPU limit can reduce how
-many run at once (E-12).
+**H-3** (done) **Workers are ordinary Tokio tasks.** `Config::threads` sets their number. Zero, the default,
+means one per CPU of the machine where the application starts (D-1 in a simulation). Each worker takes the next
+ready partition, runs it until it waits or its slice ends (A-51), yields to Tokio and starts again. Any free
+worker can take any ready partition. The container's CPU limit can reduce how many run at once (E-12).
 
 The caller chooses the number of Tokio threads. With eight workers on four threads, at most four partitions run
 at once. With four workers on eight threads, at most four partitions run at once too, but the other threads can

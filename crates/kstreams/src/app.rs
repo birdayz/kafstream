@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use crate::assign::assign_tasks;
 use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
-use crate::machine::{self, Container, Machine};
+use crate::machine::Machine;
 use crate::memory::{self, Control, Memory};
 use crate::scheduler::{Backlog, Scheduler};
 use crate::schemas::{self, Marks};
@@ -112,8 +112,8 @@ pub struct Config {
     /// Whoever writes a record decides whether somebody follows it, and says so in its headers. This starts a trace for about
     /// one in so many records that have none, or for no others if it is 0. It costs some microseconds for each of them.
     pub trace_one_in: u64,
-    /// So many partitions are processed at the same time, at most. By default as many as the machine has CPUs, but not more
-    /// than the container has, also if that changes. The threads are those of the tokio runtime.
+    /// So many partitions are processed at the same time, at most. Zero (the default) means as many as the machine has CPUs at
+    /// startup. The container can lower this limit while the application runs. Tokio owns the threads.
     pub threads: usize,
 }
 
@@ -138,7 +138,7 @@ impl Config {
             fetch: FetchConfig::default(),
             call_timeout: Duration::from_secs(30),
             trace_one_in: 0,
-            threads: machine::all_cpus(),
+            threads: 0,
         }
     }
 
@@ -418,10 +418,7 @@ impl App {
             .collect();
 
         let group_client = connect().await?;
-        let machine: Arc<dyn Machine> = match &world.machine {
-            Some(machine) => machine.clone(),
-            None => Arc::new(Container::new(config.memory)),
-        };
+        let (machine, threads) = world.resources(config.memory, config.threads);
         let memory = stats.memory.clone();
         let mut control = Control::default();
         let target = memory::target(memory.step(&mut control, &*machine).unwrap_or_default());
@@ -430,7 +427,6 @@ impl App {
             // The default is the number of CPUs, and the simulation has to do the same on every machine.
             .with_shards(16)
             .build();
-        let threads = config.threads.max(1);
         let scheduler = Scheduler::new(threads);
         let mut fetch = config.fetch.clone();
         let sources = tasks.len();

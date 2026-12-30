@@ -11,7 +11,7 @@ use chrono::Utc;
 use kafka_client::network::{Network, Tcp};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 
-use crate::machine::Machine;
+use crate::machine::{self, Container, Machine, Room};
 use crate::output::BATCH_BYTES;
 use crate::task::EARLY_REQUESTS;
 
@@ -151,7 +151,39 @@ pub enum Bug {
     WaitForMemory,
 }
 
+/// For simulations without a machine of their own.
+struct Fixed(u64);
+
+impl Machine for Fixed {
+    fn memory(&self, held: u64) -> Room {
+        Room {
+            limit: self.0,
+            used: held,
+        }
+    }
+}
+
 impl World {
+    /// Resolve the defaults here, not in `Config::new`: only now do we know which machine it is.
+    pub(crate) fn resources(
+        &self,
+        memory: Option<u64>,
+        threads: usize,
+    ) -> (Arc<dyn Machine>, usize) {
+        let simulated = self.seeds.is_some();
+        let machine: Arc<dyn Machine> = match &self.machine {
+            Some(machine) => machine.clone(),
+            None if simulated => Arc::new(Fixed(memory.unwrap_or(2 << 30))),
+            None => Arc::new(Container::new(memory)),
+        };
+        let workers = match threads {
+            0 if simulated => 4,
+            0 => machine::all_cpus(),
+            n => n,
+        };
+        (machine, workers)
+    }
+
     pub fn real() -> Self {
         World {
             network: Arc::new(Tcp),
@@ -314,5 +346,35 @@ impl World {
             // An odd number, so that all seeds are different.
             Some(last) => last.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed),
         }
+    }
+}
+
+#[cfg(all(test, feature = "simulation"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_simulation_never_asks_the_real_machine() {
+        let world = World::simulated(Arc::new(Tcp), Arc::new(DefaultSystemClock::new()), 1);
+        let config = crate::Config::new("unused", "unused");
+        let (machine, workers) = world.resources(config.memory, config.threads);
+        assert_eq!(config.threads, 0);
+        assert_eq!(workers, 4);
+        assert_eq!(
+            machine.memory(123),
+            Room {
+                limit: 2 << 30,
+                used: 123
+            }
+        );
+        let (machine, workers) = world.resources(Some(1024), 7);
+        assert_eq!(workers, 7);
+        assert_eq!(
+            machine.memory(456),
+            Room {
+                limit: 1024,
+                used: 456
+            }
+        );
     }
 }
