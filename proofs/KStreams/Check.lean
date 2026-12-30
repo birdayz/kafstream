@@ -341,4 +341,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.login_expires' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.login_expires
 
+/-- info: 'KStreams.KafkaVersions.clean_election_keeps_log' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.clean_election_keeps_log
+/-- info: 'KStreams.KafkaVersions.election_advances_epoch' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.election_advances_epoch
+
 end KStreams

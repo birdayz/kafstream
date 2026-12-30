@@ -91,6 +91,18 @@ after expiry close it instead of running. A test can instead connect again. The 
 Proven by `KafkaVersions.lean::no_application_before_login`, `KafkaVersions.lean::login_expires`.
 Checked by `conformance.rs::sasl_logins`, `conformance.rs::the_sasl_session_ends`, `conformance.rs::simulated_sasl`.
 
+**D-22** (done) A partition starts at leader epoch zero and advances it when its leader changes.
+Metadata shows the current epoch; new batches carry the epoch in which they were appended. Fetch,
+ListOffsets and OffsetForLeaderEpoch fence older epochs and report unknown newer epochs. Without a current
+epoch they behave as before. OffsetForLeaderEpoch returns the epoch found and its exclusive end offset.
+Fetch v12 and later can report a diverging epoch and exclusive end, before allowing a reader to fetch again.
+A test can turn that off to get Redpanda’s behavior: ignore the last-fetched epoch and report
+`OFFSET_OUT_OF_RANGE` beyond the end.
+Only an explicit unclean election can shorten the log: it drops the suffix at a batch boundary, keeps the
+prior epoch history of the retained prefix, and then elects the requested leader with a new epoch.
+Proven by `KafkaVersions.lean::clean_election_keeps_log`, `KafkaVersions.lean::election_advances_epoch`.
+Checked by `conformance.rs::leaders_fence_epochs`, `conformance.rs::an_unclean_election_diverges`.
+
 ## Object storage
 
 **D-8** (done) All instances share one store in memory. Every request takes some time, sometimes a lot. It can

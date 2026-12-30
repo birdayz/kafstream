@@ -8,7 +8,7 @@ use kafka_client::client::{LATEST, Lane};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
-use kafka_sim::conformance::{Env, all};
+use kafka_sim::conformance::{Env, all, leaders_fence_epochs};
 use kafka_sim::network::Wire;
 use kafka_sim::{Cluster, Host, Sim};
 
@@ -34,6 +34,7 @@ fn simulated_kafka() {
                 brokers: Cluster::address(),
                 run: "sim".into(),
             };
+            leaders_fence_epochs(&env, true).await;
             all(env).await;
             assert_eq!(sim.failures(), Vec::<String>::new());
         });
@@ -51,19 +52,20 @@ mod real {
 
     use super::*;
 
-    async fn check(brokers: String) {
+    async fn check(brokers: String, diverging_fetch: bool) {
         let env = Env {
             network: Arc::new(Tcp),
             brokers,
             run: "real".into(),
         };
+        leaders_fence_epochs(&env, diverging_fetch).await;
         all(env).await;
     }
 
     #[tokio::test]
     async fn redpanda() {
         let broker = Redpanda::default().start().await.unwrap();
-        check(broker.bootstrap_servers().await.unwrap()).await;
+        check(broker.bootstrap_servers().await.unwrap(), false).await;
     }
 
     #[tokio::test]
@@ -76,7 +78,7 @@ mod real {
         let broker = broker.start().await.unwrap();
         let port = broker.get_host_port_ipv4(KAFKA_PORT).await.unwrap();
         let brokers = format!("127.0.0.1:{port}");
-        check(brokers.clone()).await;
+        check(brokers.clone(), true).await;
         let env = Env {
             network: Arc::new(Tcp),
             brokers,

@@ -11,7 +11,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use kafka_protocol::messages::add_partitions_to_txn_response::{
 };
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
 use kafka_protocol::messages::fetch_response::{
-    AbortedTransaction, FetchableTopicResponse, PartitionData,
+    AbortedTransaction, EpochEndOffset, FetchableTopicResponse, PartitionData,
 };
 use kafka_protocol::messages::list_offsets_response::{
     ListOffsetsPartitionResponse, ListOffsetsTopicResponse,
@@ -35,6 +35,9 @@ use kafka_protocol::messages::metadata_response::{
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
 use kafka_protocol::messages::offset_fetch_response::{
     OffsetFetchResponsePartition, OffsetFetchResponseTopic,
+};
+use kafka_protocol::messages::offset_for_leader_epoch_response::{
+    EpochEndOffset as LeaderEpochEnd, OffsetForLeaderTopicResult,
 };
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::txn_offset_commit_response::{
@@ -74,6 +77,7 @@ pub struct Cluster {
     era: Era,
     sasl: Option<SaslConfig>,
     throttle_ms: AtomicI32,
+    diverging_fetch: AtomicBool,
     state: Mutex<State>,
     /// Changes with everything that somebody may wait for.
     changed: watch::Sender<u64>,
@@ -185,6 +189,7 @@ impl Cluster {
             era,
             sasl,
             throttle_ms: AtomicI32::new(0),
+            diverging_fetch: AtomicBool::new(true),
             state: Mutex::new(state),
             changed: watch::Sender::new(0),
             up: watch::Sender::new((0..BROKERS).collect()),
@@ -271,7 +276,7 @@ impl Cluster {
         let alive = state.alive.clone();
         for p in state.topics.values_mut().flatten() {
             if p.leader == broker {
-                p.leader = alive[self.sim.dice().usize(..alive.len())];
+                p.elect(alive[self.sim.dice().usize(..alive.len())]);
             }
         }
         drop(state);
@@ -292,7 +297,7 @@ impl Cluster {
         let alive = state.alive.clone();
         for p in state.topics.values_mut().flatten() {
             if self.sim.dice().u8(..3) == 0 {
-                p.leader = alive[self.sim.dice().usize(..alive.len())];
+                p.elect(alive[self.sim.dice().usize(..alive.len())]);
             }
         }
         state.shift += self.sim.dice().i32(0..3);
@@ -302,6 +307,48 @@ impl Cluster {
     }
 
     // For the test itself, without any connection.
+
+    /// Use Apache Kafka’s diverging Fetch replies (the default), or ignore the
+    /// last-fetched epoch like Redpanda.
+    pub fn set_diverging_fetch(&self, enabled: bool) {
+        self.diverging_fetch.store(enabled, Relaxed);
+    }
+
+    /// Explicitly move one partition without losing data.
+    pub fn elect_leader(&self, topic: &str, partition: i32, leader: i32) -> bool {
+        self.elect(topic, partition, leader, None)
+    }
+
+    /// Move to a stale replica that lacks the batches containing or following `from_offset`.
+    pub fn elect_unclean(
+        &self,
+        topic: &str,
+        partition: i32,
+        leader: i32,
+        from_offset: i64,
+    ) -> bool {
+        self.elect(topic, partition, leader, Some(from_offset))
+    }
+
+    fn elect(&self, topic: &str, partition: i32, leader: i32, truncate: Option<i64>) -> bool {
+        let mut state = self.state();
+        if !state.alive.contains(&leader) {
+            return false;
+        }
+        let Some(log) = state.partition(topic, partition) else {
+            return false;
+        };
+        if log.leader == leader || truncate.is_some_and(|o| o < 0 || o > log.end) {
+            return false;
+        }
+        if let Some(offset) = truncate {
+            log.rewind(offset);
+        }
+        log.elect(leader);
+        drop(state);
+        self.touch();
+        true
+    }
 
     pub fn create_topic(&self, topic: &str, partitions: i32) {
         let mut state = self.state();
@@ -569,7 +616,9 @@ impl Cluster {
                 answer!(ListOffsetsRequest, |req| self.list_offsets(broker, req))
             }
             ApiKey::Produce => answer!(ProduceRequest, |req| self.produce(broker, req)?),
-            ApiKey::Fetch => answer!(FetchRequest, |req| self.fetch(broker, req).await),
+            ApiKey::Fetch => answer!(FetchRequest, |req| self.fetch(broker, version, req).await),
+            ApiKey::OffsetForLeaderEpoch => answer!(OffsetForLeaderEpochRequest, |req| self
+                .offset_for_leader_epoch(broker, req)),
             ApiKey::FindCoordinator => {
                 answer!(FindCoordinatorRequest, |req| {
                     let node = self.state().coordinator(&req.key);
@@ -660,6 +709,7 @@ impl Cluster {
                 MetadataResponsePartition::default()
                     .with_partition_index(i as i32)
                     .with_leader_id(p.leader.into())
+                    .with_leader_epoch(p.epoch)
             });
             t.with_partitions(parts.collect())
         };
@@ -701,16 +751,24 @@ impl Cluster {
             for p in &t.partitions {
                 let answer =
                     ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
-                parts.push(match state.partition(&t.name.0, p.partition_index) {
-                    None => answer.with_error_code(E::UnknownTopicOrPartition.code()),
-                    Some(log) if !log.is_led_by(broker) => {
-                        answer.with_error_code(E::NotLeaderOrFollower.code())
-                    }
-                    Some(log) => answer.with_offset(match (p.timestamp, req.isolation_level) {
-                        (-1, 0) => log.end,
-                        (-1, _) => log.stable_end(),
-                        _ => 0,
-                    }),
+                let result = state
+                    .partition(&t.name.0, p.partition_index)
+                    .ok_or(E::UnknownTopicOrPartition)
+                    .and_then(|log| {
+                        log.check_leader(broker, p.current_leader_epoch)?;
+                        let offset = match (p.timestamp, req.isolation_level) {
+                            (-1, 0) => log.end,
+                            (-1, _) => log.stable_end(),
+                            _ => 0,
+                        };
+                        Ok((offset, log.epoch_at(offset)))
+                    });
+                parts.push(match result {
+                    Ok((offset, epoch)) => answer.with_offset(offset).with_leader_epoch(epoch),
+                    Err(error) => answer
+                        .with_error_code(error.code())
+                        .with_offset(-1)
+                        .with_leader_epoch(-1),
                 });
             }
             topics.push(
@@ -720,6 +778,47 @@ impl Cluster {
             );
         }
         ListOffsetsResponse::default().with_topics(topics)
+    }
+
+    fn offset_for_leader_epoch(
+        &self,
+        broker: i32,
+        req: OffsetForLeaderEpochRequest,
+    ) -> OffsetForLeaderEpochResponse {
+        let mut state = self.state();
+        let topics = req
+            .topics
+            .into_iter()
+            .map(|t| {
+                let partitions = t
+                    .partitions
+                    .into_iter()
+                    .map(|p| {
+                        let result = state
+                            .partition(&t.topic, p.partition)
+                            .ok_or(E::UnknownTopicOrPartition)
+                            .and_then(|log| {
+                                log.check_leader(broker, p.current_leader_epoch)?;
+                                Ok(log.epoch_end(p.leader_epoch))
+                            });
+                        let answer = LeaderEpochEnd::default().with_partition(p.partition);
+                        match result {
+                            Ok((epoch, end)) => {
+                                answer.with_leader_epoch(epoch).with_end_offset(end)
+                            }
+                            Err(error) => answer
+                                .with_error_code(error.code())
+                                .with_leader_epoch(-1)
+                                .with_end_offset(-1),
+                        }
+                    })
+                    .collect();
+                OffsetForLeaderTopicResult::default()
+                    .with_topic(t.topic)
+                    .with_partitions(partitions)
+            })
+            .collect();
+        OffsetForLeaderEpochResponse::default().with_topics(topics)
     }
 
     fn produce(&self, broker: i32, req: ProduceRequest) -> Result<ProduceResponse> {
@@ -767,43 +866,81 @@ impl Cluster {
         Ok(ProduceResponse::default().with_responses(topics))
     }
 
-    async fn fetch(&self, broker: i32, req: FetchRequest) -> FetchResponse {
-        let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms as u64);
+    async fn fetch(&self, broker: i32, version: i16, req: FetchRequest) -> FetchResponse {
+        let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
         let mut changed = self.changed.subscribe();
         loop {
             changed.mark_unchanged();
-            let (response, bytes) = self.fetch_now(broker, &req);
-            if bytes >= req.min_bytes as usize {
+            let (response, bytes) = self.fetch_now(broker, version, &req);
+            if bytes >= req.min_bytes.max(0) as usize {
                 return response;
             }
             tokio::select! {
                 biased;
                 _ = changed.changed() => {}
-                () = tokio::time::sleep_until(deadline) => return self.fetch_now(broker, &req).0,
+                () = tokio::time::sleep_until(deadline) => return self.fetch_now(broker, version, &req).0,
             }
         }
     }
 
     /// What is there now, and how much. An error counts as something.
-    fn fetch_now(&self, broker: i32, req: &FetchRequest) -> (FetchResponse, usize) {
+    fn fetch_now(&self, broker: i32, version: i16, req: &FetchRequest) -> (FetchResponse, usize) {
         let mut state = self.state();
         let (mut topics, mut total) = (Vec::new(), 0);
         for t in &req.topics {
             let mut parts = Vec::new();
             for p in &t.partitions {
-                let answer = PartitionData::default().with_partition_index(p.partition);
-                let (log, error) = match state.partition(&t.topic.0, p.partition) {
-                    None => (None, Some(E::UnknownTopicOrPartition)),
-                    Some(log) if !log.is_led_by(broker) => (None, Some(E::NotLeaderOrFollower)),
-                    Some(log) if p.fetch_offset > log.end => (None, Some(E::OffsetOutOfRange)),
-                    Some(log) => (Some(log), None),
+                let answer = PartitionData::default()
+                    .with_partition_index(p.partition)
+                    .with_high_watermark(-1);
+                let leader = state
+                    .partition(&t.topic.0, p.partition)
+                    .ok_or(E::UnknownTopicOrPartition)
+                    .and_then(|log| {
+                        log.check_leader(broker, p.current_leader_epoch.max(-1))?;
+                        Ok(log)
+                    });
+                let log = match leader {
+                    Ok(log) => log,
+                    Err(error) => {
+                        total += 1 << 20;
+                        parts.push(answer.with_error_code(error.code()));
+                        continue;
+                    }
                 };
-                let Some(log) = log else {
-                    total += 1 << 20;
-                    parts.push(answer.with_error_code(error.map_or(0, |e| e.code())));
-                    continue;
-                };
+                let mut divergence = None;
+                let mut out_of_range = p.fetch_offset < 0;
+                if version >= 12
+                    && p.last_fetched_epoch >= 0
+                    && !out_of_range
+                    && self.diverging_fetch.load(Relaxed)
+                {
+                    let (epoch, end) = log.epoch_end(p.last_fetched_epoch);
+                    if epoch == -1 {
+                        out_of_range = true;
+                    } else if epoch < p.last_fetched_epoch || end < p.fetch_offset {
+                        divergence = Some(
+                            EpochEndOffset::default()
+                                .with_epoch(epoch)
+                                .with_end_offset(end),
+                        );
+                    }
+                }
                 let stable = log.stable_end();
+                let answer = answer
+                    .with_high_watermark(log.end)
+                    .with_last_stable_offset(stable)
+                    .with_log_start_offset(0);
+                if let Some(epoch) = divergence {
+                    total += 1 << 20;
+                    parts.push(answer.with_diverging_epoch(epoch));
+                    continue;
+                }
+                if out_of_range || p.fetch_offset > log.end {
+                    total += 1 << 20;
+                    parts.push(answer.with_error_code(E::OffsetOutOfRange.code()));
+                    continue;
+                }
                 let end = if req.isolation_level == 0 {
                     log.end
                 } else {

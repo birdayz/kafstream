@@ -350,6 +350,207 @@ async fn simulated_sasl() {
     assert_eq!(sim.failures(), Vec::<String>::new());
 }
 
+async fn named_topic(
+    conn: &Conn,
+    name: &str,
+    version: i16,
+) -> kafka_protocol::messages::metadata_response::MetadataResponseTopic {
+    use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
+
+    let req = MetadataRequest::default().with_topics(Some(vec![
+        MetadataRequestTopic::default().with_name(Some(StrBytes::from_string(name.into()).into())),
+    ]));
+    let mut res = conn.send(&req, version).unwrap().recv().await.unwrap();
+    assert_eq!(res.topics.len(), 1);
+    res.topics.remove(0)
+}
+
+async fn epoch_end(
+    conn: &Conn,
+    name: &str,
+    current: i32,
+    epoch: i32,
+) -> kafka_protocol::messages::offset_for_leader_epoch_response::EpochEndOffset {
+    use kafka_protocol::messages::{
+        OffsetForLeaderEpochRequest,
+        offset_for_leader_epoch_request::{OffsetForLeaderPartition, OffsetForLeaderTopic},
+    };
+    let req = OffsetForLeaderEpochRequest::default().with_topics(vec![
+        OffsetForLeaderTopic::default()
+            .with_topic(StrBytes::from_string(name.into()).into())
+            .with_partitions(vec![
+                OffsetForLeaderPartition::default()
+                    .with_partition(0)
+                    .with_current_leader_epoch(current)
+                    .with_leader_epoch(epoch),
+            ]),
+    ]);
+    let mut res = conn.send(&req, 4).unwrap().recv().await.unwrap();
+    res.topics.remove(0).partitions.remove(0)
+}
+
+async fn fetch_epoch(
+    conn: &Conn,
+    name: &str,
+    current: i32,
+    last: i32,
+    offset: i64,
+) -> kafka_protocol::messages::fetch_response::PartitionData {
+    use kafka_protocol::messages::{
+        FetchRequest,
+        fetch_request::{FetchPartition, FetchTopic},
+    };
+    let req = FetchRequest::default()
+        .with_replica_id((-1).into())
+        .with_session_epoch(-1)
+        .with_max_bytes(1 << 20)
+        .with_topics(vec![
+            FetchTopic::default()
+                .with_topic(StrBytes::from_string(name.into()).into())
+                .with_partitions(vec![
+                    FetchPartition::default()
+                        .with_partition(0)
+                        .with_current_leader_epoch(current)
+                        .with_last_fetched_epoch(last)
+                        .with_fetch_offset(offset)
+                        .with_partition_max_bytes(1 << 20),
+                ]),
+        ]);
+    let mut res = conn.send(&req, 12).unwrap().recv().await.unwrap();
+    assert_eq!(res.error_code, 0);
+    res.responses.remove(0).partitions.remove(0)
+}
+
+pub async fn leaders_fence_epochs(env: &Env, diverging_fetch: bool) {
+    use kafka_client::client::Lane;
+
+    let topic: Arc<str> = env.unique("leader-epoch").into();
+    let client = env.client().await;
+    client.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let mut p = Producer::idempotent(client.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    send(&mut p, &topic, 0, &["one"]).await.unwrap();
+    p.flush().await.unwrap();
+    let meta = client.any_conn().await.unwrap();
+    let meta = named_topic(&meta, &topic, 9).await;
+    assert_eq!(meta.error_code, 0);
+    let first = &meta.partitions[0];
+    let epoch = first.leader_epoch;
+    assert!(epoch >= 0);
+    let conn = client.conn(first.leader_id.0, Lane::Control).await.unwrap();
+    let known = epoch_end(&conn, &topic, epoch, epoch).await;
+    assert_eq!(
+        (known.error_code, known.leader_epoch, known.end_offset),
+        (0, epoch, 1)
+    );
+    let future = epoch_end(&conn, &topic, epoch + 1, epoch).await;
+    assert_eq!(future.error_code, ResponseError::UnknownLeaderEpoch.code());
+    use kafka_protocol::messages::{
+        ListOffsetsRequest,
+        list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
+    };
+    for (current, error) in [
+        (epoch, 0),
+        (epoch + 1, ResponseError::UnknownLeaderEpoch.code()),
+    ] {
+        let req = ListOffsetsRequest::default()
+            .with_replica_id((-1).into())
+            .with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(StrBytes::from_string(topic.to_string()).into())
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(0)
+                            .with_current_leader_epoch(current)
+                            .with_timestamp(LATEST),
+                    ]),
+            ]);
+        let res = conn.send(&req, 5).unwrap().recv().await.unwrap();
+        let part = &res.topics[0].partitions[0];
+        assert_eq!(part.error_code, error);
+        if error == 0 {
+            assert_eq!((part.leader_epoch, part.offset), (epoch, 1));
+        }
+    }
+    let future = fetch_epoch(&conn, &topic, epoch + 1, -1, 0).await;
+    assert_eq!(future.error_code, ResponseError::UnknownLeaderEpoch.code());
+    let data = fetch_epoch(&conn, &topic, epoch, -1, 0).await;
+    assert_eq!(data.error_code, 0);
+    let bytes = data.records.unwrap();
+    assert_eq!(&bytes[12..16], &epoch.to_be_bytes());
+    let divergent = fetch_epoch(&conn, &topic, epoch, epoch, 2).await;
+    if !diverging_fetch {
+        // Redpanda rejects the offset instead of returning Apache Kafka’s diverging_epoch tag.
+        assert_eq!(divergent.error_code, ResponseError::OffsetOutOfRange.code());
+        return;
+    }
+    assert_eq!(divergent.error_code, 0);
+    assert_eq!(
+        (
+            divergent.diverging_epoch.epoch,
+            divergent.diverging_epoch.end_offset
+        ),
+        (epoch, 1)
+    );
+    assert!(divergent.records.is_none_or(|b| b.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unclean_election_diverges() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    let wire: Arc<dyn Network> = Arc::new(Wire {
+        cluster: cluster.clone(),
+        host: Arc::new(Host::new("test".into())),
+        sim,
+    });
+    let topic = "epoch-cut";
+    cluster.create_topic(topic, 1);
+    cluster.append(topic, 0, 0, None, Some(b"first"));
+    cluster.append(topic, 0, 0, None, Some(b"second"));
+    assert!(cluster.elect_leader(topic, 0, 1));
+    assert_eq!(cluster.read(topic, 0).unwrap().len(), 2);
+    cluster.append(topic, 0, 0, None, Some(b"third"));
+    assert!(cluster.elect_unclean(topic, 0, 2, 1));
+    assert_eq!(cluster.read(topic, 0).unwrap().len(), 1);
+    let conn = Conn::connect(
+        wire.as_ref(),
+        "kafka-2:9092",
+        "epochs",
+        &Security::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        named_topic(&conn, topic, 9).await.partitions[0].leader_epoch,
+        2
+    );
+    let fenced = epoch_end(&conn, topic, 1, 0).await;
+    assert_eq!(fenced.error_code, ResponseError::FencedLeaderEpoch.code());
+    let fenced = fetch_epoch(&conn, topic, 1, 1, 3).await;
+    assert_eq!(fenced.error_code, ResponseError::FencedLeaderEpoch.code());
+    let divergent = fetch_epoch(&conn, topic, 2, 1, 3).await;
+    assert_eq!(divergent.error_code, 0);
+    assert_eq!(
+        (
+            divergent.diverging_epoch.epoch,
+            divergent.diverging_epoch.end_offset
+        ),
+        (0, 1)
+    );
+    cluster.set_diverging_fetch(false);
+    let redpanda = fetch_epoch(&conn, topic, 2, 1, 3).await;
+    assert_eq!(redpanda.error_code, ResponseError::OffsetOutOfRange.code());
+    cluster.append(topic, 0, 0, None, Some(b"replacement"));
+    let new = fetch_epoch(&conn, topic, 2, 2, 1).await;
+    assert_eq!(new.error_code, 0);
+    assert_eq!(&new.records.unwrap()[12..16], &2i32.to_be_bytes());
+}
+
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {
     let mut b = BatchBuilder::default();
     for v in values {

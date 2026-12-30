@@ -52,4 +52,17 @@ theorem login_expires (now expires : Nat) (expired : ¬ now < expires) :
     application now (submitToken true (some expires) (startLogin .handshake)) = false :=
   decide_eq_false expired
 
+structure LeaderLog where
+  epoch : Nat
+  batches : List Nat
+
+def elect (log : LeaderLog) (truncateTo : Option Nat) : LeaderLog :=
+  ⟨log.epoch + 1, truncateTo.elim log.batches (fun atBatch => log.batches.take atBatch)⟩
+
+theorem clean_election_keeps_log (log : LeaderLog) :
+    (elect log none).batches = log.batches := rfl
+
+theorem election_advances_epoch (log : LeaderLog) (atBatch : Option Nat) :
+    log.epoch < (elect log atBatch).epoch := Nat.lt_succ_self _
+
 end KStreams.KafkaVersions
