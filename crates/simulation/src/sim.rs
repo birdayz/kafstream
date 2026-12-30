@@ -98,6 +98,14 @@ impl Sim {
         trace.steps += 1;
     }
 
+    /// The same for something that is too much for the log.
+    pub fn note(&self, bytes: &[u8]) {
+        let nanos = self.elapsed().as_nanos() as u64;
+        let mut trace = self.trace.lock().expect("no panics while it is locked");
+        trace.hasher.write_u64(nanos);
+        trace.hasher.write(bytes);
+    }
+
     /// Number of steps, and a hash of all of them.
     pub fn trace(&self) -> (u64, u64) {
         let trace = self.trace.lock().expect("no panics while it is locked");

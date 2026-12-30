@@ -54,6 +54,12 @@ impl Network for Wire {
             Ok((Box::new(r) as ReadHalf, Box::new(w) as WriteHalf))
         })
     }
+
+    fn random(&self) -> [u8; 24] {
+        let mut out = [0; 24];
+        self.sim.dice().fill(&mut out);
+        out
+    }
 }
 
 /// A connection that is lost for the client. What it has sent can still arrive.
@@ -84,6 +90,7 @@ async fn carry(
         if read == 0 {
             break;
         }
+        sim.note(&buf);
         tokio::time::sleep(sim.delay(HOP)).await;
         host.pass_to(broker).await;
         tokio::time::sleep(Duration::from_millis(lost.late.load(Relaxed))).await;

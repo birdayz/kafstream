@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::conn::Conn;
 use crate::error::check;
-use crate::network::{ReadHalf, WriteHalf};
+use crate::network::{Network, ReadHalf, WriteHalf};
 use crate::{Error, Result};
 
 /// How to connect to brokers. The default is neither encrypted nor with a login.
@@ -253,7 +253,11 @@ impl Security {
     }
 
     /// Returns how long the login is valid, if the broker says so.
-    pub(crate) async fn log_in(&self, conn: &Conn) -> Result<Option<Duration>> {
+    pub(crate) async fn log_in(
+        &self,
+        conn: &Conn,
+        network: &dyn Network,
+    ) -> Result<Option<Duration>> {
         let Some(login) = &self.login else {
             return Ok(None);
         };
@@ -270,8 +274,12 @@ impl Security {
                 let message = format!("\0{user}\0{password}");
                 Ok(send(conn, message.into()).await?.1)
             }
-            Login::ScramSha256 { user, password } => scram::<Sha256>(conn, user, password).await,
-            Login::ScramSha512 { user, password } => scram::<Sha512>(conn, user, password).await,
+            Login::ScramSha256 { user, password } => {
+                scram::<Sha256>(conn, network.random(), user, password).await
+            }
+            Login::ScramSha512 { user, password } => {
+                scram::<Sha512>(conn, network.random(), user, password).await
+            }
             Login::OAuthBearer(token) => {
                 let token = token().await?;
                 let message = format!("n,,\u{1}auth=Bearer {token}\u{1}\u{1}");
@@ -330,8 +338,13 @@ macro_rules! hash {
 hash!(Sha256, 32);
 hash!(Sha512, 64);
 
-async fn scram<H: Hash>(conn: &Conn, user: &str, password: &str) -> Result<Option<Duration>> {
-    let nonce = BASE64.encode(rand::random::<[u8; 24]>());
+async fn scram<H: Hash>(
+    conn: &Conn,
+    random: [u8; 24],
+    user: &str,
+    password: &str,
+) -> Result<Option<Duration>> {
+    let nonce = BASE64.encode(random);
     let first = Scram::new(user, &nonce);
     let (answer, _) = send(conn, first.message()).await?;
     let (last, signature) = first.answer::<H>(password, &answer)?;

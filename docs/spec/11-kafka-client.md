@@ -146,6 +146,14 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::apache_kafka`.
 *Why it is a rule:* Kafka names a leader some moments before it accepts anything, so the first records failed.
 Redpanda does not do that.
 
+**K-18** (done) **A run of the client can be repeated from its seed**, down to each byte on the network and its
+time. Connections and random numbers come from a `Network`, and time and the choices of `select!` from tokio, so
+a simulation replaces all of them. The client starts no threads and no runtime. A feature is only done when the
+simulated Kafka has it as well, with its faults.
+Checked by `client.rs::the_same_seed_does_the_same` and `client.rs::what_is_committed_is_read_once_and_in_order`.
+Not covered yet: TLS, which has random numbers and a clock of its own, and logins, because the simulated Kafka
+does not ask for one.
+
 ## Other projects
 
 **K-17** (planned) **mimir-rs uses this crate instead of its own client.** Decided on 2026-12-28, to be done

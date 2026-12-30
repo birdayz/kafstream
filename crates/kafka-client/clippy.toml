@@ -2,6 +2,8 @@
 disallowed-methods = [
     { path = "std::time::Instant::now", reason = "tokio::time::Instant can be simulated" },
     { path = "std::time::SystemTime::now", reason = "ask the world" },
+    { path = "rand::random", reason = "ask the network" },
+    { path = "rand::thread_rng", reason = "ask the network" },
     { path = "std::thread::spawn", reason = "ask the world" },
     { path = "std::thread::sleep", reason = "tokio::time::sleep can be simulated" },
 ]

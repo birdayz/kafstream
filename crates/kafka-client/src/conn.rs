@@ -111,7 +111,7 @@ impl Conn {
             .iter()
             .map(|k| (k.api_key, (k.min_version, k.max_version)))
             .collect();
-        let login = tokio::time::timeout(CONNECT_TIMEOUT, security.log_in(&conn));
+        let login = tokio::time::timeout(CONNECT_TIMEOUT, security.log_in(&conn, network));
         let lifetime = login.await.map_err(|_| Error::Timeout("login"))??;
         // Not at the last moment, because requests that were sent before have to be answered.
         conn.expires = lifetime.map(|l| Instant::now() + l.mul_f64(0.8));

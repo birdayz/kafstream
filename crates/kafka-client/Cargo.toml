@@ -19,7 +19,7 @@ futures = "0.3"
 hmac = "0.12"
 parking_lot = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-rand = "0.8"
+rand = { version = "0.8", features = ["small_rng"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 sha2 = "0.10"

@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use rand::Rng;
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 
 #[derive(Debug, Clone, Default)]
 pub struct PartitionerRecord {
@@ -36,7 +37,8 @@ pub trait TopicPartitioner: Send {
 }
 
 pub trait Partitioner: Send + Sync {
-    fn for_topic(&self, topic: &str) -> Box<dyn TopicPartitioner>;
+    /// All random choices follow from `seed` (K-18).
+    fn for_topic(&self, topic: &str, seed: u64) -> Box<dyn TopicPartitioner>;
 }
 
 /// Kafka murmur2 hash (matches Apache Kafka `Utils.murmur2` and franz-go `murmur2`).
@@ -116,7 +118,7 @@ impl TopicPartitioner for ManualTopicPartitioner {
 }
 
 impl Partitioner for ManualPartitioner {
-    fn for_topic(&self, _topic: &str) -> Box<dyn TopicPartitioner> {
+    fn for_topic(&self, _topic: &str, _seed: u64) -> Box<dyn TopicPartitioner> {
         Box::new(ManualTopicPartitioner)
     }
 }
@@ -125,17 +127,15 @@ pub struct LeastBackupPartitioner;
 
 pub struct LeastBackupTopicPartitioner {
     on_part: isize,
+    rng: SmallRng,
 }
 
 impl LeastBackupTopicPartitioner {
-    pub fn new() -> Self {
-        Self { on_part: -1 }
-    }
-}
-
-impl Default for LeastBackupTopicPartitioner {
-    fn default() -> Self {
-        Self::new()
+    pub fn new(seed: u64) -> Self {
+        Self {
+            on_part: -1,
+            rng: SmallRng::seed_from_u64(seed),
+        }
     }
 }
 
@@ -158,7 +158,6 @@ impl TopicPartitioner for LeastBackupTopicPartitioner {
         if self.on_part == -1 || self.on_part >= n as isize {
             let mut least_backup = i64::MAX;
             let mut npicked = 0usize;
-            let mut rng = rand::thread_rng();
             for _ in 0..n {
                 let (pick, b) = backup.next();
                 if b < least_backup {
@@ -167,7 +166,7 @@ impl TopicPartitioner for LeastBackupTopicPartitioner {
                     npicked = 1;
                 } else if b == least_backup {
                     npicked += 1;
-                    if rng.gen_range(0..npicked) == 0 {
+                    if self.rng.gen_range(0..npicked) == 0 {
                         self.on_part = pick as isize;
                     }
                 }
@@ -178,8 +177,8 @@ impl TopicPartitioner for LeastBackupTopicPartitioner {
 }
 
 impl Partitioner for LeastBackupPartitioner {
-    fn for_topic(&self, _topic: &str) -> Box<dyn TopicPartitioner> {
-        Box::new(LeastBackupTopicPartitioner::new())
+    fn for_topic(&self, _topic: &str, seed: u64) -> Box<dyn TopicPartitioner> {
+        Box::new(LeastBackupTopicPartitioner::new(seed))
     }
 }
 
@@ -205,7 +204,7 @@ impl UniformBytesPartitioner {
         }
     }
 
-    pub fn for_topic_concrete(&self, _topic: &str) -> UniformBytesTopicPartitioner {
+    pub fn for_topic_concrete(&self, _topic: &str, seed: u64) -> UniformBytesTopicPartitioner {
         UniformBytesTopicPartitioner {
             threshold_bytes: self.bytes,
             adaptive: self.adaptive,
@@ -213,6 +212,7 @@ impl UniformBytesPartitioner {
             bytes: 0,
             on_part: -1,
             calc: Vec::new(),
+            rng: SmallRng::seed_from_u64(seed),
             hasher: if self.keys {
                 Some(self.hasher.clone())
             } else {
@@ -229,6 +229,7 @@ pub struct UniformBytesTopicPartitioner {
     pub bytes: usize,
     pub on_part: isize,
     calc: Vec<(f64, usize)>,
+    rng: SmallRng,
     hasher: Option<PartitionerHasher>,
 }
 
@@ -281,9 +282,8 @@ impl TopicPartitioner for UniformBytesTopicPartitioner {
         if self.on_part >= 0 && self.on_part < n as isize {
             return self.on_part as i32;
         }
-        let mut rng = rand::thread_rng();
         if !self.adaptive {
-            self.on_part = rng.gen_range(0..n) as isize;
+            self.on_part = self.rng.gen_range(0..n) as isize;
         } else {
             self.calc.clear();
             let mut t = 0.0f64;
@@ -294,7 +294,7 @@ impl TopicPartitioner for UniformBytesTopicPartitioner {
                 t += f;
                 self.calc.push((f, part));
             }
-            let r: f64 = rng.r#gen();
+            let r: f64 = self.rng.r#gen();
             let mut pick = r * t;
             let mut picked = false;
             for &(f, part) in &self.calc {

@@ -26,7 +26,7 @@ impl TopicBackupIter for TestBackupIter {
 // Upstream: github.com/twmb/franz-go/pkg/kgo/partitioner_test.go::TestLeastBackupPicksLeast
 #[test]
 fn test_least_backup_picks_least() {
-    let mut tp = LeastBackupPartitioner.for_topic("t");
+    let mut tp = LeastBackupPartitioner.for_topic("t", 1);
     let rec = PartitionerRecord::default();
     for i in 0..200 {
         tp.on_new_batch();
@@ -54,7 +54,7 @@ fn test_least_backup_picks_least() {
 #[test]
 fn test_audit_uniform_bytes_adaptive_shrink_stale_partition() {
     let ubp = UniformBytesPartitioner::new(1 << 30, true, false, None);
-    let mut p = ubp.for_topic_concrete("t");
+    let mut p = ubp.for_topic_concrete("t", 1);
     p.on_part = 5;
     p.bytes = 0;
 
@@ -117,7 +117,7 @@ fn uniform_bytes_uses_the_custom_hasher() {
         let mut backups = TestBackupIter {
             backups: vec![0; n],
         };
-        let mut tp = p.for_topic_concrete("t");
+        let mut tp = p.for_topic_concrete("t", 1);
         assert_eq!(tp.partition_by_backup(&rec, n, &mut backups), 5);
     }
 }
