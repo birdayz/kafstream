@@ -1,0 +1,14 @@
+# Tests of the Java admin client that are about Java; its requests to brokers stay open
+KafkaAdminClientTest.testDisableJmxReporter | JMX
+KafkaAdminClientTest.testExplicitlyEnableJmxReporter | JMX
+KafkaAdminClientTest.testCloseAdminClientInCallback | threads and collections of Java
+KafkaAdminClientTest.testCallFailWithUnsupportedVersionExceptionDoesNotHaveConcurrentModificationException | threads and collections of Java
+KafkaAdminClientTest.testGetOrCreateListValue | internal Java helpers and equals
+KafkaAdminClientTest.testCalcTimeoutMsRemainingAsInt | internal Java helpers and equals
+KafkaAdminClientTest.testPrettyPrintException | internal Java helpers and equals
+KafkaAdminClientTest.testEqualsOfClientQuotaFilterComponent | internal Java helpers and equals
+ConfigTest.* | equals, hashCode and lookup of a Java collection class
+MemberDescriptionTest.* | equals and hashCode of Java
+NewTopicTest.testEqualsAndHashCode | equals, toString and immutable collections of Java
+NewTopicTest.testToString | equals, toString and immutable collections of Java
+NewTopicTest.testUnmodifiableReplicasAssignments | equals, toString and immutable collections of Java
