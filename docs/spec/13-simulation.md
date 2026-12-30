@@ -81,6 +81,16 @@ before reading again. Other connections are not held up. Stopping the broker sti
 Proven by `KafkaVersions.lean::muted_never_dispatches`.
 Checked by `conformance.rs::quota_throttles_the_connection`, `conformance.rs::throttled_requests_do_not_run_early`.
 
+**D-21** (done) Tests can require SASL. On such a connection, only version negotiation and the SASL
+exchange are allowed before a successful login. `SaslHandshake` chooses PLAIN, SCRAM-SHA-256,
+SCRAM-SHA-512, or OAUTHBEARER from those configured. PLAIN checks the password; SCRAM checks the client
+proof and returns the server signature, with a reproducible salt and nonce. OAUTHBEARER checks a fixed test
+token, not a token issuer. A bad login gets `SASL_AUTHENTICATION_FAILED` and closes the connection. The
+successful `SaslAuthenticate` reply gives the configured lifetime (KIP-368); requests made on that connection
+after expiry close it instead of running. A test can instead connect again. The default has no login or expiry.
+Proven by `KafkaVersions.lean::no_application_before_login`, `KafkaVersions.lean::login_expires`.
+Checked by `conformance.rs::sasl_logins`, `conformance.rs::the_sasl_session_ends`, `conformance.rs::simulated_sasl`.
+
 ## Object storage
 
 **D-8** (done) All instances share one store in memory. Every request takes some time, sometimes a lot. It can

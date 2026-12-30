@@ -18,6 +18,7 @@ use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::network::{Network, ReadHalf, WriteHalf};
 use kafka_client::producer::{OffsetCommit, Producer};
 use kafka_client::records::BatchBuilder;
+use kafka_client::security::Login;
 use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::{
@@ -267,6 +268,85 @@ async fn throttled_requests_do_not_run_early() {
         .unwrap();
     assert_eq!(res.topics[0].error_code, 0);
     assert_eq!(cluster.partitions("not-yet"), 1);
+    assert_eq!(sim.failures(), Vec::<String>::new());
+}
+
+async fn sasl_connection(env: &Env, login: Option<Login>) -> Result<Conn> {
+    Conn::connect(
+        env.network.as_ref(),
+        env.brokers.split(',').next().unwrap(),
+        "conformance-sasl",
+        &Security { tls: None, login },
+    )
+    .await
+}
+
+/// Both the successful and the rejected credentials reach the broker.
+pub async fn sasl_logins(env: &Env, right: Login, wrong: Login) {
+    let conn = sasl_connection(env, Some(right)).await.unwrap();
+    let metadata = MetadataRequest::default().with_topics(Some(vec![]));
+    let response = conn.send(&metadata, 9).unwrap().recv().await.unwrap();
+    assert!(!response.brokers.is_empty());
+    let wrong = sasl_connection(env, Some(wrong)).await;
+    assert!(
+        matches!(wrong, Err(kafka_client::Error::Login(_))),
+        "wrong credentials must be rejected during login"
+    );
+}
+
+pub async fn the_sasl_session_ends(env: &Env, login: Login, lifetime: Duration) {
+    let metadata = MetadataRequest::default().with_topics(Some(vec![]));
+    let conn = sasl_connection(env, Some(login.clone())).await.unwrap();
+    conn.send(&metadata, 9).unwrap().recv().await.unwrap();
+    tokio::time::sleep(lifetime).await;
+    let old = async { conn.send(&metadata, 9)?.recv().await };
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), old)
+            .await
+            .unwrap(),
+        Err(kafka_client::Error::Closed),
+    ));
+    let conn = sasl_connection(env, Some(login)).await.unwrap();
+    conn.send(&metadata, 9).unwrap().recv().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulated_sasl() {
+    use crate::{Cluster, Era, Host, SaslConfig, Sim, network::Wire};
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let lifetime = Duration::from_secs(2);
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: Cluster::start_secured(
+                sim.clone(),
+                Era::default(),
+                SaslConfig {
+                    passwords: [("user".into(), "test-password".into())].into(),
+                    oauth_token: Some("fixture-token".into()),
+                    session_lifetime: lifetime,
+                },
+            ),
+            host: Arc::new(Host::new("test".into())),
+            sim: sim.clone(),
+        }),
+        brokers: Cluster::address(),
+        run: "sasl".into(),
+    };
+    for login in [Login::plain, Login::scram_sha256, Login::scram_sha512] {
+        sasl_logins(&env, login("user", "test-password"), login("user", "wrong")).await;
+    }
+    let bearer =
+        |token: &'static str| Login::oauth_bearer(move || async move { Ok(token.to_owned()) });
+    sasl_logins(&env, bearer("fixture-token"), bearer("wrong")).await;
+    the_sasl_session_ends(&env, Login::plain("user", "test-password"), lifetime).await;
+    let unauthenticated = sasl_connection(&env, None).await.unwrap();
+    let metadata = MetadataRequest::default().with_topics(Some(vec![]));
+    assert!(matches!(
+        unauthenticated.send(&metadata, 9).unwrap().recv().await,
+        Err(kafka_client::Error::Closed)
+    ));
     assert_eq!(sim.failures(), Vec::<String>::new());
 }
 

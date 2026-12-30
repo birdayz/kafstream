@@ -336,4 +336,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.muted_never_dispatches' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.muted_never_dispatches
 
+/-- info: 'KStreams.KafkaVersions.no_application_before_login' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.no_application_before_login
+/-- info: 'KStreams.KafkaVersions.login_expires' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.login_expires
+
 end KStreams

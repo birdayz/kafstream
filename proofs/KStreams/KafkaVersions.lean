@@ -24,4 +24,32 @@ theorem muted_never_dispatches (now mutedUntil : Nat) (beforeEnd : now < mutedUn
     next now mutedUntil advertised apiVersions = none := by
   simp [next, beforeEnd]
 
+inductive Login where
+  | handshake
+  | token
+  | ready (expires : Option Nat)
+  | closed
+
+def startLogin : Login → Login
+  | .handshake => .token
+  | state => state
+
+def submitToken (valid : Bool) (expires : Option Nat) : Login → Login
+  | .token => if valid then .ready expires else .closed
+  | state => state
+
+def application (now : Nat) : Login → Bool
+  | .ready none => true
+  | .ready (some endAt) => decide (now < endAt)
+  | _ => false
+
+theorem no_application_before_login (now : Nat) (expires : Option Nat) :
+    application now (startLogin .handshake) = false ∧
+    application now (submitToken false expires (startLogin .handshake)) = false :=
+  ⟨rfl, rfl⟩
+
+theorem login_expires (now expires : Nat) (expired : ¬ now < expires) :
+    application now (submitToken true (some expires) (startLogin .handshake)) = false :=
+  decide_eq_false expired
+
 end KStreams.KafkaVersions

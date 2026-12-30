@@ -3,6 +3,7 @@
 mod decided;
 mod group;
 mod log;
+mod sasl;
 mod txn;
 mod versions;
 
@@ -48,6 +49,7 @@ use tokio::time::Instant;
 use crate::Sim;
 use group::Group;
 use log::{Header, Partition};
+pub use sasl::SaslConfig;
 use txn::Txn;
 pub use versions::Era;
 
@@ -70,6 +72,7 @@ pub struct Cluster {
     watcher: Option<Arc<dyn Watcher>>,
     sim: Arc<Sim>,
     era: Era,
+    sasl: Option<SaslConfig>,
     throttle_ms: AtomicI32,
     state: Mutex<State>,
     /// Changes with everything that somebody may wait for.
@@ -154,15 +157,24 @@ impl Cluster {
 
     /// Use the simulated API ranges of a particular Kafka release.
     pub fn start_in(sim: Arc<Sim>, era: Era) -> Arc<Self> {
-        Self::start_with(sim, era, None)
+        Self::start_with(sim, era, None, None)
+    }
+
+    pub fn start_secured(sim: Arc<Sim>, era: Era, sasl: SaslConfig) -> Arc<Self> {
+        Self::start_with(sim, era, None, Some(sasl))
     }
 
     /// `watcher` hears of each commit of offsets in a transaction.
     pub fn start_watched(sim: Arc<Sim>, watcher: Option<Arc<dyn Watcher>>) -> Arc<Self> {
-        Self::start_with(sim, Era::default(), watcher)
+        Self::start_with(sim, Era::default(), watcher, None)
     }
 
-    fn start_with(sim: Arc<Sim>, era: Era, watcher: Option<Arc<dyn Watcher>>) -> Arc<Self> {
+    fn start_with(
+        sim: Arc<Sim>,
+        era: Era,
+        watcher: Option<Arc<dyn Watcher>>,
+        sasl: Option<SaslConfig>,
+    ) -> Arc<Self> {
         let state = State {
             alive: (0..BROKERS).collect(),
             ..Default::default()
@@ -171,6 +183,7 @@ impl Cluster {
             watcher,
             sim,
             era,
+            sasl,
             throttle_ms: AtomicI32::new(0),
             state: Mutex::new(state),
             changed: watch::Sender::new(0),
@@ -450,19 +463,36 @@ impl Cluster {
     /// Answers the requests of one connection, one after the other.
     pub async fn serve(self: Arc<Self>, broker: i32, mut io: DuplexStream) {
         let serve = async {
+            let mut login = sasl::Login::new(self.sasl.is_some());
             loop {
                 let len = io.read_i32().await?;
-                if !(8..=256 << 20).contains(&len) {
+                let bounds = if login.raw() {
+                    0..=512 << 10
+                } else {
+                    8..=256 << 20
+                };
+                if !bounds.contains(&len) {
                     return Err(io::Error::from(io::ErrorKind::InvalidData).into());
                 }
                 let mut frame = vec![0; len as usize];
                 io.read_exact(&mut frame).await?;
-                let (answer, throttle) = self.answer(broker, frame.into()).await?;
+                let (answer, throttle) = if login.raw() {
+                    let reply = login.authenticate(self.sasl.as_ref(), &frame, &self.sim);
+                    if reply.error_code != 0 {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+                    }
+                    (reply.auth_bytes, Duration::ZERO)
+                } else {
+                    self.answer(broker, frame.into(), &mut login).await?
+                };
                 let resume = Instant::now() + throttle;
                 let mut out = BytesMut::with_capacity(answer.len() + 4);
                 out.put_i32(answer.len() as i32);
                 out.extend_from_slice(&answer);
                 io.write_all(&out).await?;
+                if login.rejected() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+                }
                 if !throttle.is_zero() {
                     tokio::time::sleep_until(resume).await;
                 }
@@ -480,7 +510,12 @@ impl Cluster {
         }
     }
 
-    async fn answer(self: &Arc<Self>, broker: i32, mut frame: Bytes) -> Result<(Bytes, Duration)> {
+    async fn answer(
+        self: &Arc<Self>,
+        broker: i32,
+        mut frame: Bytes,
+        login: &mut sasl::Login,
+    ) -> Result<(Bytes, Duration)> {
         // The fixed prefix is present even when we cannot decode the header or body version.
         let mut prefix = frame.clone();
         let key = prefix.get_i16();
@@ -488,6 +523,9 @@ impl Cluster {
         let id = prefix.get_i32();
         let unsupported = || io::Error::from(io::ErrorKind::InvalidData);
         let api = ApiKey::try_from(key).map_err(|()| unsupported())?;
+        if !login.accepts(api) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
         if !self.era.accepts(api, version) {
             return match api {
                 ApiKey::ApiVersions => encode::<ApiVersionsRequest>(id, 0, &self.era.unsupported())
@@ -509,6 +547,22 @@ impl Cluster {
         }
         match api {
             ApiKey::ApiVersions => answer!(ApiVersionsRequest, |_req| self.era.versions()),
+            ApiKey::SaslHandshake => {
+                let req = SaslHandshakeRequest::decode(&mut frame, version)?;
+                let response = login.handshake(self.sasl.as_ref(), &req.mechanism, version);
+                Ok((
+                    encode::<SaslHandshakeRequest>(id, version, &response)?,
+                    Duration::ZERO,
+                ))
+            }
+            ApiKey::SaslAuthenticate => {
+                let req = SaslAuthenticateRequest::decode(&mut frame, version)?;
+                let response = login.authenticate(self.sasl.as_ref(), &req.auth_bytes, &self.sim);
+                Ok((
+                    encode::<SaslAuthenticateRequest>(id, version, &response)?,
+                    Duration::ZERO,
+                ))
+            }
             ApiKey::Metadata => answer!(MetadataRequest, |req| self.metadata(req)),
             ApiKey::CreateTopics => answer!(CreateTopicsRequest, |req| self.create_topics(req)),
             ApiKey::ListOffsets => {

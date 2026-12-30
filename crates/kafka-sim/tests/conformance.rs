@@ -85,6 +85,121 @@ mod real {
         request_quota(&env).await;
     }
 
+    #[tokio::test]
+    async fn apache_sasl() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use kafka_client::Login;
+        use kafka_sim::conformance::{sasl_logins, the_sasl_session_ends};
+
+        let broker = Kafka::default()
+            .with_jvm_image()
+            .with_tag("4.1.1")
+            .with_env_var("KAFKA_LISTENER_SECURITY_PROTOCOL_MAP", "BROKER:PLAINTEXT,PLAINTEXT:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT")
+            .with_env_var("KAFKA_SASL_ENABLED_MECHANISMS", "PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER")
+            .with_env_var("KAFKA_LISTENER_NAME_PLAINTEXT_PLAIN_SASL_JAAS_CONFIG", "org.apache.kafka.common.security.plain.PlainLoginModule required user_user=\"test-password\";")
+            .with_env_var("KAFKA_LISTENER_NAME_PLAINTEXT_SCRAM___SHA___256_SASL_JAAS_CONFIG", "org.apache.kafka.common.security.scram.ScramLoginModule required;")
+            .with_env_var("KAFKA_LISTENER_NAME_PLAINTEXT_SCRAM___SHA___512_SASL_JAAS_CONFIG", "org.apache.kafka.common.security.scram.ScramLoginModule required;")
+            .with_env_var("KAFKA_LISTENER_NAME_PLAINTEXT_OAUTHBEARER_SASL_JAAS_CONFIG", "org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required unsecuredLoginStringClaim_sub=\"user\";")
+            .with_env_var("KAFKA_CONNECTIONS_MAX_REAUTH_MS", "2000");
+        let broker = broker.start().await.unwrap();
+        let env = Env {
+            network: Arc::new(Tcp),
+            brokers: format!(
+                "127.0.0.1:{}",
+                broker.get_host_port_ipv4(KAFKA_PORT).await.unwrap()
+            ),
+            run: "apache-sasl".into(),
+        };
+        provision_scram(&env).await;
+        for login in [Login::plain, Login::scram_sha256, Login::scram_sha512] {
+            sasl_logins(&env, login("user", "test-password"), login("user", "wrong")).await;
+        }
+        // Kafka's test-only, local validator: no token service is needed for this fixture.
+        let jwt = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#),
+            URL_SAFE_NO_PAD.encode(br#"{"sub":"user","exp":4000000000}"#)
+        );
+        let bearer = Login::oauth_bearer(move || {
+            let token = jwt.clone();
+            async move { Ok(token) }
+        });
+        let bad = Login::oauth_bearer(|| async move { Ok("not-a-token".into()) });
+        sasl_logins(&env, bearer, bad).await;
+        the_sasl_session_ends(
+            &env,
+            Login::plain("user", "test-password"),
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    async fn provision_scram(env: &Env) {
+        use bytes::Bytes;
+        use kafka_client::{Login, Security, conn::Conn};
+        use kafka_protocol::messages::{
+            AlterUserScramCredentialsRequest,
+            alter_user_scram_credentials_request::ScramCredentialUpsertion,
+        };
+        use kafka_protocol::protocol::StrBytes;
+        use sha2::{Sha256, Sha512};
+
+        let security = Security {
+            tls: None,
+            login: Some(Login::plain("user", "test-password")),
+        };
+        let conn = Conn::connect(&Tcp, &env.brokers, "set-scram-credentials", &security)
+            .await
+            .unwrap();
+        let mut sha256 = [0; 32];
+        let mut sha512 = [0; 64];
+        let salt = b"fixture-for-scram";
+        pbkdf2::pbkdf2_hmac::<Sha256>(b"test-password", salt, 4096, &mut sha256);
+        pbkdf2::pbkdf2_hmac::<Sha512>(b"test-password", salt, 4096, &mut sha512);
+        let entries = [
+            (1, Bytes::copy_from_slice(&sha256)),
+            (2, Bytes::copy_from_slice(&sha512)),
+        ];
+        for (mechanism, salted) in entries {
+            let credential = ScramCredentialUpsertion::default()
+                .with_name(StrBytes::from_static_str("user"))
+                .with_mechanism(mechanism)
+                .with_iterations(4096)
+                .with_salt(Bytes::from_static(salt))
+                .with_salted_password(salted);
+            let req = AlterUserScramCredentialsRequest::default().with_upsertions(vec![credential]);
+            let res = conn.send(&req, 0).unwrap().recv().await.unwrap();
+            assert_eq!(res.results.len(), 1);
+            assert_eq!(res.results[0].error_code, 0, "{res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redpanda_sasl() {
+        use kafka_client::Login;
+        use redpanda::redpanda::Sasl;
+        let broker = Redpanda::default()
+            .with_cluster_property("sasl_mechanisms", "[SCRAM, PLAIN]")
+            .with_sasl(Sasl::new("user", "test-password"))
+            .start()
+            .await
+            .unwrap();
+        let env = Env {
+            network: Arc::new(Tcp),
+            brokers: broker.bootstrap_servers().await.unwrap(),
+            run: "redpanda-sasl".into(),
+        };
+        // The Redpanda fixture provisions one SCRAM mechanism per user and no OIDC issuer.
+        for login in [Login::plain, Login::scram_sha256] {
+            kafka_sim::conformance::sasl_logins(
+                &env,
+                login("user", "test-password"),
+                login("user", "wrong"),
+            )
+            .await;
+        }
+    }
+
     // Redpanda does not provide Kafka's request-percentage quota.
     async fn request_quota(env: &Env) {
         use kafka_client::{Security, conn::Conn};

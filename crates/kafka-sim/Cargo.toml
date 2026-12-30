@@ -14,10 +14,15 @@ containers = ["dep:redpanda", "dep:testcontainers-modules"]
 redpanda = { package = "testcontainers-redpanda", path = "../testcontainers-redpanda", features = ["redpanda"], optional = true }
 testcontainers-modules = { version = "0.16", features = ["kafka"], optional = true }
 anyhow = "1"
+base64 = "0.22"
 bytes = "1"
 crc32c = "0.6"
 fastrand = "2"
 futures = "0.3"
+hmac = "0.12"
 kafka-client = { path = "../kafka-client" }
 kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+subtle = "2"
 tokio = { version = "1", features = ["full", "test-util"] }
