@@ -27,6 +27,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [22 Functions](22-functions.md) | Each function runs once, and can wait in the middle | building |
 | [20 Telemetry](20-telemetry.md) | Logs, metrics and traces, with OpenTelemetry | done |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
+| [24 Parts of the Kafka client](24-kafka-client-parts.md) | How it is built, and how it is tested | partly |
 
 ## Priorities
 

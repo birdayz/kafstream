@@ -60,7 +60,7 @@ owners (C-7), and Streams does not give us a correctness benefit.
 Offsets for our tasks do not depend on group membership. A future change of group protocol would still use
 transactional IDs to fence old owners (C-6).
 
-**K-6** (done) Each task has a transactional producer. All of them share the connections.
+**K-6** (done) Each task has a transactional producer. Many of them share the connections (K-20).
 Checked by `crash.rs::at_random`.
 
 *Why:* Kafka Streams went away from one producer per task because each was expensive. Here it is an ID and some
@@ -125,6 +125,11 @@ only from version 4.0 on, and for clients that use the new requests.
 
 *What it costs:* two requests when a task starts, and one after a transaction with a lost answer.
 
+*What stays:* the copy can arrive after the transaction has ended and before the new epoch. Then it begins an
+empty one, and the coordinator refuses the new epoch as if we were an old producer. Nothing wrong gets written,
+but the producer has to start again. In the simulation, where one in 2,000 requests is lost, that is about one
+run in 300. The new transactions of Kafka 4 do not have this gap (K-25).
+
 **K-9** (done) No code from the parts of mimir-rs that come from Grafana Mimir, because those are AGPL. Code
 from franz-go is marked, and its license is included.
 Checked by `LICENSE-franz-go`.
@@ -154,10 +159,20 @@ Checked by `client.rs::the_same_seed_does_the_same` and `client.rs::what_is_comm
 Not covered yet: TLS, which has random numbers and a clock of its own, and logins, because the simulated Kafka
 does not ask for one.
 
+**K-20** (done) **Producers do not wait for each other.** Each has a connection of its own to each broker that it
+needs, also for its transactions, until there are 32 of them. More producers share those 32.
+Checked by `client.rs::producers_have_connections_of_their_own`.
+
+*Why:* Apache Kafka works on one request of a connection at a time, and with `acks=all` that takes until all
+replicas have it. 200 producers with batches of 1 KB wrote 2,400 batches per second over one connection, 17,800
+over 8, 59,300 over 32, and 55,300 over 64. Several transactional producers cannot share a request instead,
+because it names one transaction.
+
 **K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.1.1 for now, towards the brokers and
 towards the application: the same defaults, the same reaction to each error, the same result of an assignment.
 How it does that is our own business: it is `async`, on tokio, without threads of its own. Every test of the
-Java client is ported or skipped for a written reason, and `dev/java-tests.py` counts those that are open.
+Java client is ported or skipped for a written reason, and `dev/java-tests.py` counts those that are open. Its
+source is in `.reference/kafka` after `dev/java-client.sh`.
 
 *Why:* it is a client for everybody, next to Java and librdkafka in the same groups and on the same topics. The
 protocol says what a message looks like, but not what to do when. For that, the Java client is what brokers and

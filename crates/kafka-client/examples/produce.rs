@@ -1,9 +1,9 @@
 //! How fast the client writes, without anything else.
 //!
-//! `cargo run --release -p kafka-client --example produce -- <topic> <producers> <clients> <batch bytes> [seconds] [threads]`
+//! `cargo run --release -p kafka-client --example produce -- <topic> <producers> <clients> <batch bytes> [seconds] [threads] [txn]`
 //!
 //! Each producer writes to a partition of its own, as fast as its batches are acknowledged. The producers share the
-//! connections of so many clients.
+//! connections of so many clients. With `txn`, each batch is a transaction.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +30,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let topic: Arc<str> = args[0].as_str().into();
-    runtime.block_on(run(topic, producers, clients, bytes, seconds as u64))
+    let txn = args.get(6).is_some_and(|a| a == "txn");
+    runtime.block_on(run(topic, producers, clients, bytes, seconds as u64, txn))
 }
 
 async fn run(
@@ -39,6 +40,7 @@ async fn run(
     clients: usize,
     bytes: usize,
     seconds: u64,
+    txn: bool,
 ) -> Result<()> {
     let brokers = std::env::var("KAFKA_BROKERS").expect("KAFKA_BROKERS");
     let mut all = Vec::new();
@@ -53,7 +55,12 @@ async fn run(
     for p in 0..producers {
         let (client, topic) = (all[p % clients].clone(), topic.clone());
         running.push(tokio::spawn(async move {
-            let mut producer = Producer::idempotent(client, KafkaCompression::None).await?;
+            let (id, timeout) = (format!("{topic}-{p}"), Duration::from_secs(60));
+            let codec = KafkaCompression::None;
+            let mut producer = match txn {
+                true => Producer::transactional(client, &id, timeout, codec).await?,
+                false => Producer::idempotent(client, codec).await?,
+            };
             let (mut records, mut waits) = (0u64, Vec::new());
             while Instant::now() < end {
                 let mut b = BatchBuilder::default();
@@ -63,7 +70,10 @@ async fn run(
                 records += b.count() as u64;
                 let started = Instant::now();
                 producer.send([(&topic, p as i32, &mut b)]).await?;
-                producer.flush().await?;
+                match txn {
+                    true => producer.commit("bench", &[]).await?,
+                    false => producer.flush().await?,
+                }
                 waits.push(started.elapsed());
             }
             Ok::<_, Error>((records, waits))

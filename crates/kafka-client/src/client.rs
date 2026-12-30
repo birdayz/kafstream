@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use kafka_protocol::error::ResponseError;
@@ -26,6 +26,9 @@ use crate::{Error, Result};
 pub const EARLIEST: i64 = -2;
 pub const LATEST: i64 = -1;
 
+/// So many connections to a broker are for producers, at most (K-20).
+const PRODUCER_LANES: u32 = 32;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Brokers answer the requests of a connection in order, so a long poll holds up everything behind
@@ -33,7 +36,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lane {
     Control,
-    Produce,
+    /// Of a producer, also for its transactions, see [`Client::producer_lane`].
+    Produce(u8),
     Group,
     Fetch(u8),
 }
@@ -67,6 +71,8 @@ struct Inner {
     metadata: Mutex<Metadata>,
     conns: Mutex<HashMap<(String, Lane), Slot>>,
     coordinators: Mutex<HashMap<(Coordinator, String), i32>>,
+    /// How many producers there have been.
+    producers: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -107,9 +113,17 @@ impl Client {
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),
+            producers: AtomicU32::new(0),
         }));
         client.refresh_metadata(&[]).await?;
         Ok(client)
+    }
+
+    /// For a new producer. A broker of Apache Kafka works on one request of a connection at a time, and for a producer that is
+    /// until all replicas have the batch. So producers that share a connection wait for each other.
+    pub(crate) fn producer_lane(&self) -> Lane {
+        let n = self.0.producers.fetch_add(1, Ordering::Relaxed);
+        Lane::Produce((n % PRODUCER_LANES) as u8)
     }
 
     async fn conn_to(&self, addr: &str, lane: Lane) -> Result<Arc<Conn>> {
@@ -281,14 +295,15 @@ impl Client {
         code: impl Fn(&R::Response) -> i16,
     ) -> Result<R::Response> {
         let lost = AtomicBool::new(false);
-        self.coordinator_request_once((kind, key), context, req, max_version, code, &lost)
+        let of = (kind, key, Lane::Control);
+        self.coordinator_request_once(of, context, req, max_version, code, &lost)
             .await
     }
 
     /// The same for requests that must not have an effect later. Says in `lost` whether a copy may still be on its way.
     pub async fn coordinator_request_once<R: Request>(
         &self,
-        (kind, key): (Coordinator, &str),
+        (kind, key, lane): (Coordinator, &str, Lane),
         context: &'static str,
         req: &R,
         max_version: i16,
@@ -298,7 +313,7 @@ impl Client {
         retry(|| async {
             let result = async {
                 let broker = self.coordinator(kind, key).await?;
-                let conn = self.conn(broker, Lane::Control).await?;
+                let conn = self.conn(broker, lane).await?;
                 let resp = request(&conn, req, max_version).await?;
                 check(context, code(&resp))?;
                 Ok(resp)
@@ -652,6 +667,7 @@ mod tests {
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),
+            producers: AtomicU32::new(0),
         }));
         let mut first = Box::pin(client.conn_to("a", Lane::Control));
         assert!(futures::poll!(&mut first).is_pending());

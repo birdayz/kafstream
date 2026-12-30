@@ -2,12 +2,16 @@
 //!
 //! `SEED=7 cargo test -p kafka-sim --test client` runs a single seed, and with `SIM_TRACE=1` it says what happens.
 
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use kafka_client::client::Client;
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{FetchConfig, Fetcher};
+use kafka_client::network::{Network, ReadHalf, WriteHalf};
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Error, Result, Security};
@@ -248,4 +252,43 @@ fn the_same_seed_does_the_same() {
     if std::env::var("SEED").is_err() {
         assert_ne!(run(1), run(2));
     }
+}
+
+struct Counted(Wire, AtomicUsize);
+
+impl Network for Counted {
+    fn connect<'a>(&'a self, addr: &'a str) -> BoxFuture<'a, io::Result<(ReadHalf, WriteHalf)>> {
+        self.1.fetch_add(1, Relaxed);
+        self.0.connect(addr)
+    }
+}
+
+/// K-20
+#[tokio::test(start_paused = true)]
+async fn producers_have_connections_of_their_own() {
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    cluster.create_topic("t", 1);
+    let host = Arc::new(Host::new("host".into()));
+    let network = Arc::new(Counted(Wire { sim, host, cluster }, AtomicUsize::new(0)));
+    let brokers = Cluster::address();
+    let client = Client::connect_on(network.clone(), &brokers, "test", Security::default()).await;
+    let client = client.unwrap();
+    let topic: Arc<str> = "t".into();
+    let mut opened = Vec::new();
+    for _ in 0..40 {
+        let p = Producer::idempotent(client.clone(), KafkaCompression::None).await;
+        let mut p = p.unwrap();
+        for _ in 0..3 {
+            let mut b = BatchBuilder::default();
+            b.push(0, None, Some(b"x"));
+            p.send([(&topic, 0, &mut b)]).await.unwrap();
+        }
+        p.flush().await.unwrap();
+        opened.push(network.1.load(Relaxed));
+    }
+    let more: Vec<_> = opened.iter().map(|n| n - opened[0]).collect();
+    let want: Vec<_> = (0..40).map(|n| n.min(31)).collect();
+    assert_eq!(more, want);
 }

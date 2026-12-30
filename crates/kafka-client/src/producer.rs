@@ -102,8 +102,11 @@ enum Answer {
     Again(Key, Vec<i32>, Result<()>),
 }
 
-pub struct Producer {
+/// Sends batches that somebody else has made. It knows how many each partition may have without an answer, what has to be
+/// sent again, and which transaction is open.
+pub struct BatchProducer {
     client: Client,
+    lane: Lane,
     txn_id: Option<String>,
     producer_id: i64,
     epoch: i16,
@@ -123,7 +126,10 @@ pub struct Producer {
     bug: Option<ProducerBug>,
 }
 
-impl Producer {
+/// Its old name.
+pub use BatchProducer as Producer;
+
+impl BatchProducer {
     #[doc(hidden)]
     pub fn with_bug(mut self, bug: Option<ProducerBug>) -> Self {
         self.bug = bug;
@@ -178,7 +184,7 @@ impl Producer {
         let id = Some(txn_id.to_string());
         let (producer_id, epoch) = (resp.producer_id.0, resp.producer_epoch);
         let new = Self::new(client, id, producer_id, epoch, codec);
-        Ok(Producer { timeout, ..new })
+        Ok(BatchProducer { timeout, ..new })
     }
 
     /// Ends an empty transaction with this group. After that, no offsets are pending that came from others with this
@@ -213,7 +219,8 @@ impl Producer {
         epoch: i16,
         codec: KafkaCompression,
     ) -> Self {
-        Producer {
+        BatchProducer {
+            lane: client.producer_lane(),
             client,
             txn_id,
             producer_id,
@@ -303,7 +310,7 @@ impl Producer {
                     self.step().await?;
                 }
                 // Sent here and not in the future, so that batches of a partition stay in order.
-                let conn = self.client.conn(leader, Lane::Produce).await;
+                let conn = self.client.conn(leader, self.lane).await;
                 let mut batches = Vec::new();
                 for key in keys {
                     let part = self.parts.get_mut(&key).expect("it has a batch");
@@ -411,10 +418,11 @@ impl Producer {
         let left: Vec<_> = left
             .map(|b| (key.clone(), b.sequence, b.data.clone()))
             .collect();
-        let (client, txn_id, key) = (self.client.clone(), self.txn_id.clone(), key.clone());
+        let (client, lane) = (self.client.clone(), self.lane);
+        let (txn_id, key) = (self.txn_id.clone(), key.clone());
         self.inflight.push(Box::pin(async move {
             let sequences = left.iter().map(|b| b.1).collect();
-            let result = send_again(client, txn_id, left).await;
+            let result = send_again(client, lane, txn_id, left).await;
             Answer::Again(key, sequences, result)
         }));
     }
@@ -494,7 +502,7 @@ impl Producer {
             .with_v3_and_below_producer_epoch(self.epoch)
             .with_v3_and_below_topics(topics);
         self.txn_open = true;
-        let coordinator = (Coordinator::Transaction, txn_id.as_str());
+        let coordinator = (Coordinator::Transaction, txn_id.as_str(), self.lane);
         self.client
             .coordinator_request_once(
                 coordinator,
@@ -554,7 +562,7 @@ impl Producer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch)
             .with_group_id(GroupId(str_bytes(group)));
-        let coordinator = (Coordinator::Transaction, txn_id);
+        let coordinator = (Coordinator::Transaction, txn_id, self.lane);
         self.client
             .coordinator_request_once(
                 coordinator,
@@ -599,7 +607,7 @@ impl Producer {
             .with_topics(topics);
         self.client
             .coordinator_request_once(
-                (Coordinator::Group, group),
+                (Coordinator::Group, group, self.lane),
                 "TxnOffsetCommit",
                 &req,
                 3,
@@ -623,7 +631,7 @@ impl Producer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch)
             .with_committed(commit);
-        let coordinator = (Coordinator::Transaction, txn_id);
+        let coordinator = (Coordinator::Transaction, txn_id, self.lane);
         self.client
             .coordinator_request_once(coordinator, "EndTxn", &req, 3, |r| r.error_code, &self.lost)
             .await?;
@@ -695,6 +703,7 @@ fn can_resend(e: &Error) -> bool {
 /// except for requests on connections that are lost: whatever arrives twice is recognized.
 async fn send_again(
     client: Client,
+    lane: Lane,
     txn_id: Option<String>,
     mut left: Vec<(Key, i32, Bytes)>,
 ) -> Result<()> {
@@ -706,7 +715,7 @@ async fn send_again(
     loop {
         let conn = async {
             let leader = client.leader(&topic, partition).await?;
-            client.conn(leader, Lane::Produce).await
+            client.conn(leader, lane).await
         };
         // The first one counts: those behind it only fail because of that.
         let mut error = None;
