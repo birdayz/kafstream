@@ -27,8 +27,11 @@ Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memor
 
 **F-2** (done) **Reading waits.** `Map::get` gives the entry, or `None` if there is none. There is no error for
 "not in memory". If object storage cannot be reached, it is tried again, and if that does not help, the task
-fails and starts again. The function never sees any of it: it does not get beyond the `await`.
-Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
+fails and starts again. The function never sees any of it: it does not get beyond the `await`. A reference from
+`get` or a range keeps the value it read, also across an `await` and even if another handle replaces or removes
+the entry.
+Checked by `processor.rs::get_keeps_the_value_it_read`, `processor.rs::a_range_keeps_the_value_it_gave_out`,
+`functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 **F-3** (done) **A range loads in pieces.** `next` and `next_back` load the next piece when it is needed, and

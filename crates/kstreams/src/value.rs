@@ -44,6 +44,17 @@ pub trait Value: Sized + Send + Sync + 'static {
     /// For tools that show values.
     fn schema() -> ValueSchema;
 
+    /// Estimate memory outside the value itself. Use the encoded size for values that can own memory.
+    #[doc(hidden)]
+    fn heap_bytes(&self, buf: &mut BytesMut) -> usize {
+        if !std::mem::needs_drop::<Self>() {
+            return 0;
+        }
+        buf.clear();
+        self.write(buf);
+        buf.len()
+    }
+
     /// The value without the ID of a schema, which some producers write before it (G-1). `read` and `write` never have one.
     #[doc(hidden)]
     fn bare(bytes: &[u8]) -> &[u8] {

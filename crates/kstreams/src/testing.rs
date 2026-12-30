@@ -22,6 +22,7 @@ use crate::avro::Schemas;
 use crate::graph::Graph;
 use crate::key::split_window;
 use crate::output::{Output, When};
+use crate::processor::Shared;
 use crate::replay::{Committed, already};
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
@@ -683,6 +684,9 @@ impl TestDriver {
                 bytes = part;
             } else {
                 assert_eq!(info.key, schema, "{store:?} has other keys");
+            }
+            if let Some(map) = any.downcast_ref::<AtomicRefCell<Cache<Shared<V>>>>() {
+                return map.borrow().find(&bytes).map(|v| (*v.0).clone());
             }
             let Some(store) = any.downcast_ref::<AtomicRefCell<Cache<V>>>() else {
                 panic!("the values of {store:?} are of type {}", info.value);

@@ -1,9 +1,10 @@
 //! Processors: functions with state of any shape.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 use std::panic::Location;
-use std::ptr::NonNull;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -247,14 +248,75 @@ impl<K, V> TickContext<'_, K, V> {
     }
 }
 
+/// Map values can be borrowed even after the cache changes. On disk they are ordinary values.
+pub(crate) struct Shared<V>(pub Arc<V>);
+
+impl<V: Value> Value for Shared<V> {
+    fn write(&self, out: &mut BytesMut) {
+        self.0.write(out);
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self> {
+        V::read(bytes).map(|v| Shared(Arc::new(v)))
+    }
+
+    fn schema() -> crate::ValueSchema {
+        V::schema()
+    }
+
+    fn heap_bytes(&self, buf: &mut BytesMut) -> usize {
+        // The value and the two counts of the Arc.
+        size_of::<V>() + 2 * size_of::<usize>() + self.0.heap_bytes(buf)
+    }
+}
+
+type More<V> = HashMap<usize, Arc<V>, foldhash::fast::FixedState>;
+
+/// The scratch key and the values borrowed by `get` since the last exclusive borrow of this map.
+struct Lookup<V> {
+    key: BytesMut,
+    first: SmallVec<[Arc<V>; 4]>,
+    more: Option<Box<More<V>>>,
+}
+
+impl<V> Default for Lookup<V> {
+    fn default() -> Self {
+        Self {
+            key: BytesMut::new(),
+            first: SmallVec::new(),
+            more: None,
+        }
+    }
+}
+
+impl<V> Lookup<V> {
+    /// Keep each allocation only once, however often the same entry is read.
+    fn keep(&mut self, value: &Arc<V>) {
+        if self.first.iter().any(|v| Arc::ptr_eq(v, value)) {
+            return;
+        }
+        if self.first.len() < self.first.inline_size() {
+            self.first.push(value.clone());
+        } else {
+            let more = self.more.get_or_insert_with(Default::default);
+            more.entry(Arc::as_ptr(value).addr())
+                .or_insert_with(|| value.clone());
+        }
+    }
+
+    fn clear_reads(&mut self) {
+        self.first.clear();
+        self.more = None;
+    }
+}
+
 /// Many entries for each key, in the order of their own keys `K`. They are loaded one by one when they are needed, so
 /// there can be more of them than fit in memory.
 pub struct Map<K, V> {
-    /// The whole store. Nobody else uses the entries of this map while the function runs.
-    store: Handle<V>,
+    store: Handle<Shared<V>>,
     /// The key of the record, unless all keys share the entries.
     prefix: SmallVec<[u8; 32]>,
-    buf: Mutex<BytesMut>,
+    buf: Mutex<Lookup<V>>,
     key: PhantomData<fn() -> K>,
 }
 
@@ -262,18 +324,24 @@ impl<K: Key, V: Value> Map<K, V> {
     /// The value of an entry, if there is one. Waits if it is not in memory.
     pub async fn get(&self, key: &K) -> Option<&V> {
         let Handle { cache, loader } = &self.store;
-        let look = |key: &[u8]| {
-            let value = cache.borrow().look(key)?.map(NonNull::from);
-            // SAFETY: entries stay where they are while a function runs, and only this map can change those that it has, which
-            // it cannot do as long as it is borrowed.
-            Some(value.map(|value| unsafe { value.as_ref() }))
+        let look = || {
+            let mut buf = self.buf.lock();
+            Self::write_key(&self.prefix, key, &mut buf.key);
+            let cache = cache.borrow();
+            Some(cache.look(&buf.key)?.map(|value| {
+                buf.keep(&value.0);
+                // SAFETY: this map now owns an Arc to that exact allocation. Shared access can only add owners.
+                // Clearing them or dropping the map requires exclusive access, so the value outlives the borrow
+                // of self, even if another handle removes it from the cache while the function waits.
+                unsafe { &*Arc::as_ptr(&value.0) }
+            }))
         };
-        if let Some(value) = self.with_key(key, look) {
+        if let Some(value) = look() {
             return value;
         }
         self.with_key(key, |key| load(&**cache, loader, [key]))
             .await;
-        self.with_key(key, look).flatten()
+        look().flatten()
     }
 
     /// Does not need the old value, so nothing has to be loaded.
@@ -314,6 +382,7 @@ impl<K: Key, V: Value> Map<K, V> {
     /// # }
     /// ```
     pub fn drain(&mut self, range: impl RangeBounds<K>) -> Drain<'_, K, V> {
+        self.buf.get_mut().clear_reads();
         Drain::new(self.store.clone(), self.bounds(range), self.prefix.len())
     }
 
@@ -336,18 +405,27 @@ impl<K: Key, V: Value> Map<K, V> {
     }
 
     fn set(&mut self, key: &K, value: Option<V>) {
-        self.with_key(key, |key| self.store.cache.borrow_mut().put(key, value));
+        let buf = self.buf.get_mut();
+        buf.clear_reads();
+        Self::write_key(&self.prefix, key, &mut buf.key);
+        let mut cache = self.store.cache.borrow_mut();
+        let slot = cache.place(&buf.key);
+        let entry = cache.get_mut(slot);
+        match (entry.as_mut().and_then(|v| Arc::get_mut(&mut v.0)), value) {
+            (Some(old), Some(new)) => *old = new,
+            (_, value) => *entry = value.map(|v| Shared(Arc::new(v))),
+        }
     }
 
     fn with_key<T>(&self, key: &K, f: impl FnOnce(&[u8]) -> T) -> T {
         let mut buf = self.buf.lock();
-        self.write_key(key, &mut buf);
-        f(&buf)
+        Self::write_key(&self.prefix, key, &mut buf.key);
+        f(&buf.key)
     }
 
-    fn write_key(&self, key: &K, buf: &mut BytesMut) {
+    fn write_key(prefix: &[u8], key: &K, buf: &mut BytesMut) {
         buf.clear();
-        buf.extend_from_slice(&self.prefix);
+        buf.extend_from_slice(prefix);
         key.write_part(buf);
     }
 }
@@ -486,7 +564,7 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
             true => vec![K::schema(), K2::schema()],
             false => vec![K2::schema()],
         };
-        to.add::<V>(options, KeySchema::Struct(key), StoreKind::Map { keyed });
+        to.add::<Shared<V>>(options, KeySchema::Struct(key), StoreKind::Map { keyed });
     }
 
     fn take(from: &mut Access<'_, '_>) -> Self {
@@ -510,7 +588,110 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Weak;
+
     use super::*;
+
+    // A handwritten Stores can take a field twice through Access::at. Key encodings can also overlap.
+    fn maps() -> (Map<u64, Bytes>, Map<u64, Bytes>) {
+        let store = Handle {
+            cache: Arc::default(),
+            loader: None,
+        };
+        let take = || Map {
+            store: store.clone(),
+            prefix: SmallVec::new(),
+            buf: Mutex::default(),
+            key: PhantomData,
+        };
+        (take(), take())
+    }
+
+    fn insert(map: &mut Map<u64, Bytes>) -> Weak<[u8]> {
+        let owner: Arc<[u8]> = Arc::from(&b"first"[..]);
+        let alive = Arc::downgrade(&owner);
+        map.put(&1, Bytes::from_owner(owner));
+        alive
+    }
+
+    #[tokio::test]
+    async fn get_keeps_the_value_it_read() {
+        let (mut map, mut other) = maps();
+        let alive = insert(&mut map);
+        let first = map.get(&1).await.unwrap();
+        assert_eq!(first, "first");
+        tokio::task::yield_now().await;
+        other.put(&1, Bytes::from_static(b"second"));
+        assert!(alive.upgrade().is_some());
+        assert_eq!(map.get(&1).await.unwrap(), "second");
+        assert_eq!(first, "first");
+        map.remove(&1);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_range_keeps_the_value_it_gave_out() {
+        let (mut map, mut other) = maps();
+        let alive = insert(&mut map);
+        let (_, first) = map.range(..).next().await.unwrap();
+        assert_eq!(*first, "first");
+        tokio::task::yield_now().await;
+        other.remove(&1);
+        assert!(alive.upgrade().is_some());
+        assert!(map.get(&1).await.is_none());
+        assert_eq!(*first, "first");
+        drop(first);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_while_another_handle_reads() {
+        let (mut map, mut other) = maps();
+        let alive = insert(&mut map);
+        let before = map.get(&1).await.unwrap();
+        let (_, drained) = other.drain(..).next().await.unwrap();
+        assert!(alive.upgrade().is_some());
+        assert_eq!(*before, drained);
+        assert!(map.get(&1).await.is_none());
+    }
+
+    #[test]
+    fn sharing_changes_neither_the_format_nor_the_schema() {
+        let value = 42u64;
+        let mut buf = BytesMut::new();
+        Value::write(&value, &mut buf);
+        let loaded = Shared::<u64>::read(&buf).unwrap();
+        assert_eq!(*loaded.0, value);
+        let mut written = BytesMut::new();
+        loaded.write(&mut written);
+        assert_eq!(written, buf);
+        assert_eq!(Shared::<u64>::schema(), <u64 as Value>::schema());
+        assert!(loaded.heap_bytes(&mut buf) >= size_of::<u64>() + 2 * size_of::<usize>());
+    }
+
+    #[tokio::test]
+    async fn drain_after_many_reads() {
+        let (mut map, _) = maps();
+        for i in 0..100 {
+            map.put(&i, Bytes::from(i.to_string()));
+        }
+        let mut read = Vec::new();
+        for i in (0..100).cycle().take(400) {
+            read.push(map.get(&i).await.unwrap());
+        }
+        {
+            let buf = map.buf.lock();
+            assert_eq!(buf.first.len() + buf.more.as_ref().unwrap().len(), 100);
+        }
+        for (i, value) in read.into_iter().enumerate() {
+            assert_eq!(value, &(i % 100).to_string());
+        }
+        let mut drain = map.drain(..);
+        for i in 0..100 {
+            assert_eq!(drain.next().await, Some((i, Bytes::from(i.to_string()))));
+        }
+        assert!(drain.next().await.is_none());
+    }
 
     #[test]
     fn the_end_of_a_prefix_is_behind_all_that_start_with_it() {

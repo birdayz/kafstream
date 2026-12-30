@@ -3,13 +3,14 @@
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::ptr::NonNull;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use slatedb::IterationOrder;
 
 use crate::graph::{Handle, load_range};
-use crate::store::{KeyRange, Needed, Slot};
+use crate::processor::Shared;
+use crate::store::{KeyRange, Needed};
 use crate::{Key, Result, Value};
 
 /// Tests have only a few entries.
@@ -23,29 +24,23 @@ const KEEP: usize = if SMALL { 6 } else { 1000 };
 
 /// A value in a range. Use it like a reference.
 #[derive(Debug)]
-pub struct Ref<'a, V>(Where<'a, V>);
-
-#[derive(Debug)]
-enum Where<'a, V> {
-    InMemory(&'a V),
-    /// It is only here.
-    Loaded(V),
-}
+pub struct Ref<'a, V>(Found<V>, PhantomData<&'a V>);
 
 impl<V> Deref for Ref<'_, V> {
     type Target = V;
 
     fn deref(&self) -> &V {
         match &self.0 {
-            Where::InMemory(value) => value,
-            Where::Loaded(value) => value,
+            Found::InMemory(value) => value,
+            Found::Loaded(value) => value,
         }
     }
 }
 
+#[derive(Debug)]
 enum Found<V> {
-    /// It stays there as long as the map is not changed, see `Cache`.
-    InMemory(Slot),
+    InMemory(Arc<V>),
+    /// It is only here.
     Loaded(V),
 }
 
@@ -53,7 +48,7 @@ type Piece<V> = VecDeque<(Bytes, Found<V>)>;
 
 /// What is left of a range.
 struct Walk<V> {
-    store: Handle<V>,
+    store: Handle<Shared<V>>,
     left: KeyRange,
     step: usize,
     loaded: usize,
@@ -63,7 +58,7 @@ struct Walk<V> {
 }
 
 impl<V: Value> Walk<V> {
-    fn new(store: Handle<V>, left: KeyRange) -> Self {
+    fn new(store: Handle<Shared<V>>, left: KeyRange) -> Self {
         Walk {
             store,
             left,
@@ -147,9 +142,13 @@ impl<V: Value> Walk<V> {
 
     fn in_memory(&mut self, mut known: KeyRange, order: IterationOrder) -> Piece<V> {
         let cache = self.store.cache.borrow();
-        let entries = cache.places_of(&known.from, known.to.as_deref());
-        let found =
-            |(key, slot): (&[u8], Slot)| (Bytes::copy_from_slice(key), Found::InMemory(slot));
+        let entries = cache.entries_of(&known.from, known.to.as_deref());
+        let found = |(key, value): (&[u8], &Shared<V>)| {
+            (
+                Bytes::copy_from_slice(key),
+                Found::InMemory(value.0.clone()),
+            )
+        };
         let mut piece = Piece::new();
         match order {
             IterationOrder::Ascending => {
@@ -210,11 +209,14 @@ impl<V: Value> Walk<V> {
         }
         let mut loaded = loaded.into_iter().peekable();
         let mut piece = Piece::new();
-        for (key, slot) in cache.places_of(&part.from, part.to.as_deref()) {
+        for (key, value) in cache.entries_of(&part.from, part.to.as_deref()) {
             while let Some(before) = loaded.next_if(|(other, _)| other[..] < *key) {
                 piece.push_back(before);
             }
-            piece.push_back((Bytes::copy_from_slice(key), Found::InMemory(slot)));
+            piece.push_back((
+                Bytes::copy_from_slice(key),
+                Found::InMemory(value.0.clone()),
+            ));
         }
         piece.extend(loaded);
         Ok(piece)
@@ -237,7 +239,7 @@ pub struct Range<'a, K, V> {
 }
 
 impl<K: Key, V: Value> Range<'_, K, V> {
-    pub(crate) fn new(store: Handle<V>, range: KeyRange, prefix: usize) -> Self {
+    pub(crate) fn new(store: Handle<Shared<V>>, range: KeyRange, prefix: usize) -> Self {
         Range {
             walk: Walk::new(store, range),
             prefix,
@@ -266,18 +268,8 @@ impl<'a, K: Key, V: Value> Range<'a, K, V> {
 
     async fn show(&self, (key, value): (Bytes, Found<V>)) -> (K, Ref<'a, V>) {
         let store = &self.walk.store;
-        let value = match value {
-            Found::InMemory(slot) => {
-                let cache = store.cache.borrow();
-                let value = NonNull::from(cache.value(slot).expect("nobody else can change it"));
-                // SAFETY: entries stay where they are while a function runs, and this one cannot be changed as long as the
-                // map is borrowed.
-                Where::InMemory(unsafe { value.as_ref() })
-            }
-            Found::Loaded(value) => Where::Loaded(value),
-        };
         match read_key(&key[self.prefix..]) {
-            Ok(key) => (key, Ref(value)),
+            Ok(key) => (key, Ref(value, PhantomData)),
             Err(e) => store.fail(e).await,
         }
     }
@@ -293,7 +285,7 @@ pub struct Drain<'a, K, V> {
 }
 
 impl<K: Key, V: Value> Drain<'_, K, V> {
-    pub(crate) fn new(store: Handle<V>, range: KeyRange, prefix: usize) -> Self {
+    pub(crate) fn new(store: Handle<Shared<V>>, range: KeyRange, prefix: usize) -> Self {
         Drain {
             walk: Walk::new(store, range),
             prefix,
@@ -316,13 +308,20 @@ impl<K: Key, V: Value> Drain<'_, K, V> {
 
     async fn remove(&self, (key, value): (Bytes, Found<V>)) -> (K, V) {
         let store = &self.walk.store;
-        let before = {
-            let mut cache = store.cache.borrow_mut();
-            let slot = cache.place(&key);
-            cache.get_mut(slot).take()
-        };
+        store.cache.borrow_mut().put(&key, None);
         let value = match value {
-            Found::InMemory(_) => before.expect("nobody else can change it"),
+            Found::InMemory(value) => match Arc::try_unwrap(value) {
+                Ok(value) => value,
+                // Another handle still has a reference. Read a copy just as if it had come from disk.
+                Err(shared) => {
+                    let mut buf = bytes::BytesMut::new();
+                    shared.write(&mut buf);
+                    match V::read(&buf) {
+                        Ok(value) => value,
+                        Err(e) => store.fail(e).await,
+                    }
+                }
+            },
             Found::Loaded(value) => value,
         };
         match read_key(&key[self.prefix..]) {
@@ -335,7 +334,6 @@ impl<K: Key, V: Value> Drain<'_, K, V> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use atomic_refcell::AtomicRefCell;
     use slatedb::object_store::ObjectStore;
@@ -348,7 +346,7 @@ mod tests {
     type Model = BTreeMap<Vec<u8>, u64>;
 
     /// The rest of some range, as in the model, from both ends in any order.
-    async fn read(store: &Handle<u64>, model: &mut Model, random: &mut fastrand::Rng) {
+    async fn read(store: &Handle<Shared<u64>>, model: &mut Model, random: &mut fastrand::Rng) {
         let mut bound = || vec![random.u8(..60)];
         let (from, to) = (bound(), bound());
         let to = random.bool().then_some(to);
@@ -436,7 +434,7 @@ mod tests {
             let waits = Arc::<Waits>::default();
             let work = async {
                 let mut random = fastrand::Rng::with_seed(seed);
-                let cache = Arc::new(AtomicRefCell::new(Cache::<u64>::new()));
+                let cache = Arc::new(AtomicRefCell::new(Cache::<Shared<u64>>::new()));
                 let loader = Loader::new(db.clone(), FIRST_STORE, 4, waits.clone(), counts());
                 let handle = Handle {
                     cache: cache.clone(),
@@ -447,7 +445,9 @@ mod tests {
                     for _ in 0..random.usize(..40) {
                         let key = vec![random.u8(..60)];
                         let value = random.bool().then(|| random.u64(..100));
-                        cache.borrow_mut().put(&key, value);
+                        cache
+                            .borrow_mut()
+                            .put(&key, value.map(|v| Shared(Arc::new(v))));
                         match value {
                             Some(value) => model.insert(key, value),
                             None => model.remove(&key),

@@ -67,8 +67,7 @@ pub struct Sample {
 /// It only knows what is in memory. Whoever needs something else first says so, with [`want`](Self::want) for the keys of
 /// records, or waits for it in the middle of a function (`Cx::load`).
 ///
-/// **Entries stay in the same place** while functions run, also when others are added. References to their values depend on
-/// that (`Map::get`). They only go or move in `drop_old` and `shrink`, between two slices.
+/// Slots are valid until `drop_old` or `shrink`, between two slices. Values borrowed from a map have their own owners.
 pub struct Cache<V> {
     hasher: Hasher,
     index: Index,
@@ -286,7 +285,7 @@ impl<V: Value> Cache<V> {
     }
 
     /// What is in memory of a range.
-    pub(crate) fn places_of<'a>(
+    fn places_of<'a>(
         &'a self,
         from: &[u8],
         to: Option<&[u8]>,
@@ -717,8 +716,6 @@ impl<V: Value> Cache<V> {
             return;
         }
         let from = samples.len();
-        // What has nothing to clean up has no memory elsewhere.
-        let has_more = std::mem::needs_drop::<V>();
         let mut elsewhere = 0;
         let mut buf = BytesMut::new();
         for _ in 0..2 * SAMPLES {
@@ -729,10 +726,8 @@ impl<V: Value> Cache<V> {
             if e.key.spilled() {
                 elsewhere += e.key.len();
             }
-            if let Some(value) = e.value.as_ref().filter(|_| has_more) {
-                buf.clear();
-                value.write(&mut buf);
-                elsewhere += buf.len();
+            if let Some(value) = &e.value {
+                elsewhere += value.heap_bytes(&mut buf);
             }
             let age = self.now.wrapping_sub(e.used.load(Relaxed));
             samples.push(Sample { age, bytes: 0 });
