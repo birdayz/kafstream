@@ -14,7 +14,7 @@ use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{FetchConfig, Fetcher};
 use kafka_client::producer::Producer;
-use kafka_client::records::BatchBuilder;
+use kafka_client::records::{BatchBuilder, Headers};
 use kafka_client::{Client, Security};
 use kstreams::layout::{Layout, open_store};
 use kstreams::meter::{Latency, Metered};
@@ -60,6 +60,9 @@ enum Command {
         /// Milliseconds between two batches for a partition, if there is a rate. Each thread sends its own.
         #[arg(long, default_value_t = 10)]
         tick: u64,
+        /// Give each order a trace, and say for so many percent of them that somebody wants to see it.
+        #[arg(long)]
+        sampled: Option<f64>,
     },
     /// Run the application.
     Run(Run),
@@ -294,6 +297,7 @@ fn main() -> Result<()> {
                 partitions,
                 rate,
                 tick,
+                sampled,
             } => {
                 generate(
                     &cli.brokers,
@@ -301,6 +305,7 @@ fn main() -> Result<()> {
                     partitions,
                     (rate, tick),
                     cli.threads as u64,
+                    sampled,
                 )
                 .await
             }
@@ -389,6 +394,7 @@ async fn generate(
     partitions: i32,
     (rate, tick): (u64, u64),
     threads: u64,
+    sampled: Option<f64>,
 ) -> Result<()> {
     let client = Client::connect_with(brokers, "orders-gen", Security::from_env()?).await?;
     client
@@ -423,7 +429,14 @@ async fn generate(
                 value.encode(&mut buf)?;
                 let key = value.customer.as_bytes();
                 let p = partition_for(key, partitions as usize);
-                parts[p].push(now, Some(key), Some(&buf));
+                let mut headers = Headers::new();
+                if let Some(percent) = sampled {
+                    let trace = u128::from(hash(i + 1)) << 64 | u128::from(h);
+                    let is_sampled = ((h % 10_000) as f64) < percent * 100.0;
+                    let flags = u8::from(is_sampled);
+                    headers.insert("traceparent", format!("00-{trace:032x}-{:016x}-{flags:02x}", h | 1));
+                }
+                parts[p].push_with(now, Some(key), Some(&buf), headers.as_ref());
                 if parts[p].size() >= batch_bytes {
                     producer.send([(&topic, p as i32, &mut parts[p])]).await?;
                 }

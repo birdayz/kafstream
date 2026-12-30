@@ -66,6 +66,13 @@ fn service(resource: Option<Resource>) -> String {
     }
 }
 
+/// As users write it.
+#[tracing::instrument]
+fn seen(n: u64) -> u64 {
+    tracing::warn!("this is {n}");
+    n
+}
+
 #[test]
 fn everything_gets_to_the_collector() {
     let (address, requests) = collector();
@@ -74,18 +81,18 @@ fn everything_gets_to_the_collector() {
     let telemetry = kstreams_otel::init("orders").unwrap();
 
     let t = Topology::new("app");
-    t.stream(IN)
-        .map(|n| {
-            tracing::warn!("this is {n}");
-            n
-        })
-        .to(OUT);
+    t.stream(IN).map(seen).to(OUT);
     let mut app = TestDriver::new(t);
     let trace = "0af7651916cd43dd8448eb211c80319c";
     let mut record = Record::new("a", 1u64);
     let parent = format!("00-{trace}-b7ad6b7169203331-01");
     record.headers.insert("traceparent", parent);
+    record.headers.insert("baggage", "tenant=blue");
     app.send_record(IN, record);
+    let out = app.received_records(OUT);
+    let sent = |name: &str| str::from_utf8(out[0].headers.get(name).unwrap()).unwrap();
+    assert!(sent("traceparent").starts_with(&format!("00-{trace}-")));
+    assert_eq!(sent("baggage"), "tenant=blue");
     global::meter("test")
         .u64_counter("seen")
         .build()
@@ -94,6 +101,8 @@ fn everything_gets_to_the_collector() {
 
     let trace = u128::from_str_radix(trace, 16).unwrap().to_be_bytes();
     let mut seen = Vec::new();
+    let mut ids = BTreeMap::new();
+    let mut logged_in = Vec::new();
     for (path, body) in requests.try_iter() {
         match path.as_str() {
             "/v1/traces" => {
@@ -103,6 +112,7 @@ fn everything_gets_to_the_collector() {
                     let spans = of.scope_spans.into_iter().flat_map(|s| s.spans);
                     seen.extend(spans.map(|s| {
                         assert_eq!(s.trace_id, trace);
+                        ids.insert(s.name.clone(), (s.span_id, s.parent_span_id));
                         format!("span {}", s.name)
                     }));
                 }
@@ -122,6 +132,7 @@ fn everything_gets_to_the_collector() {
                     let logs = of.scope_logs.into_iter().flat_map(|s| s.log_records);
                     seen.extend(logs.map(|l| {
                         assert_eq!(l.trace_id, trace);
+                        logged_in = l.span_id;
                         format!("log {:?}", l.body.unwrap().value.unwrap())
                     }));
                 }
@@ -131,5 +142,15 @@ fn everything_gets_to_the_collector() {
     }
     seen.sort();
     let log = "log StringValue(\"this is 1\")";
-    assert_eq!(seen, [log, "metric seen", "span process in"]);
+    let all = [
+        log,
+        "metric seen",
+        "span process in",
+        "span seen",
+        "span send out",
+    ];
+    assert_eq!(seen, all);
+    // The span of the function is in that of the record, and the log is in that of the function.
+    assert_eq!(ids["seen"].1, ids["process in"].0);
+    assert_eq!(logged_in, ids["seen"].0);
 }

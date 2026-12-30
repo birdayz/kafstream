@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::Context as _;
 use bytes::BytesMut;
 use kafka_client::records::{Headers, HeadersRef, Record as RawRecord};
+use opentelemetry::trace::SpanContext;
 use schema_registry::wire::{KEY_HEADER, VALUE_HEADER};
 use smallvec::SmallVec;
 
@@ -16,7 +17,7 @@ use crate::output::{Output, When};
 use crate::sink::Binding;
 use crate::store::{AHEAD, Cache, Slot, StateStore, not_loaded};
 use crate::stream::Rest;
-use crate::telemetry::{Traced, Tracing};
+use crate::telemetry::{Cause, Spans, Tracing};
 use crate::tick::{Fired, Ticked};
 use crate::topology::TaskProcessor;
 use crate::value::is_bytes;
@@ -281,7 +282,7 @@ impl Cx<'_> {
             time: self.time(),
             behind: self.behind,
             origin,
-            trace: self.output.trace.clone(),
+            cause: self.output.cause.clone(),
         };
         self.calls.add(self.parts.call_at[step], call, work);
     }
@@ -529,8 +530,6 @@ pub(crate) struct Parts {
 }
 
 pub(crate) struct SourcePart {
-    /// The topic, or the name of a `key_by`.
-    pub name: String,
     pub topic: String,
     /// Another part of this application writes it.
     pub internal: bool,
@@ -677,6 +676,7 @@ pub(crate) fn flush<A: Value, O: 'static>(
             .downcast_ref()
             .expect("made for this type");
         for (key, value) in store.changed(when) {
+            out.cause = store.cause(when, key);
             match value {
                 None => outputs.send(parts, out, key, None, at),
                 Some(value) => show(value, &mut |value| {
@@ -684,6 +684,7 @@ pub(crate) fn flush<A: Value, O: 'static>(
                 }),
             }
         }
+        out.cause = None;
     })
 }
 
@@ -757,7 +758,7 @@ impl Parts {
         }
         let topic = &self.sources[source].topic;
         let at = format!("{topic}, partition {partition}, offset {}", r.offset);
-        if let Some(trace) = &output.trace {
+        if let Some(trace) = output.traced() {
             trace.failed(&e);
         }
         match self.on_error {
@@ -835,45 +836,54 @@ impl Graph {
         (careful, look_ahead): (bool, bool),
     ) -> Result<Outcome> {
         let from = &self.parts.sources[source];
-        if !look_ahead && let Some(trace) = self.tracing.start(source, from, self.partition, r) {
-            return self.run_traced(&trace, source, r, output, careful);
+        if !look_ahead
+            && let Some(cause) = self.tracing.start(self.at, source, from, self.partition, r)
+        {
+            return self.run_traced(cause, source, r, output, careful);
         }
-        self.run_as(source, (r, r), output, (careful, look_ahead))
+        self.run_plain(source, r, output, (careful, look_ahead))
+    }
+
+    fn changes_come_from(&mut self, span: Option<SpanContext>) {
+        for s in &mut self.stores {
+            s.store.changes_come_from(span.as_ref());
+        }
     }
 
     /// Everything that comes from this record belongs to its trace.
-    #[cold]
+    #[inline(never)]
     fn run_traced(
         &mut self,
-        trace: &Arc<Traced>,
+        cause: Cause,
         source: usize,
         r: &RawRecord<'_>,
         output: &mut Output,
         careful: bool,
     ) -> Result<Outcome> {
-        let _active = trace.enter();
-        output.trace = Some(trace.clone());
-        let headers = trace.headers.as_ref();
-        let result = self.run_as(
-            source,
-            (r, &RawRecord { headers, ..*r }),
-            output,
-            (careful, false),
-        );
-        output.trace = None;
+        let _active = cause.enter();
+        let span = cause.span();
+        let is_seen = span.is_some();
+        if is_seen {
+            self.changes_come_from(span);
+        }
+        output.cause = Some(cause);
+        let result = self.run_plain(source, r, output, (careful, false));
+        let cause = output.cause.take();
+        if is_seen {
+            self.changes_come_from(None);
+        }
         if matches!(result, Ok(Outcome::Missing)) {
             // It comes again, and that is still the same span.
-            self.tracing.again = Some(trace.clone());
+            self.tracing.again = cause.map(|c| (source, r.offset, c));
         }
         result
     }
 
-    /// `seen` is what the functions get to see of this record.
     #[inline]
-    fn run_as(
+    fn run_plain(
         &mut self,
         source: usize,
-        (r, seen): (&RawRecord<'_>, &RawRecord<'_>),
+        r: &RawRecord<'_>,
         output: &mut Output,
         (careful, look_ahead): (bool, bool),
     ) -> Result<Outcome> {
@@ -904,7 +914,7 @@ impl Graph {
             record: Some((source, r)),
         };
         for root in &from.roots {
-            let result = root(&mut cx, seen);
+            let result = root(&mut cx, r);
             // Not whether there was an error: a function can ignore it, and then do something wrong. There is a
             // proof in `Loading.lean`.
             if careful && cx.stores.iter().any(|s| s.store.is_missing()) {
@@ -969,7 +979,9 @@ impl TaskProcessor for Graph {
         if self.chunk_is_over {
             (self.chunk_is_over, self.at) = (false, 0);
             self.stores.iter_mut().for_each(|s| s.slots.clear());
+            self.tracing.next_chunk();
         }
+        self.tracing.read(records);
         let from = &self.parts.sources[source].stores;
         if self.parts.sources.len() > 1 {
             // The records of a chunk come from different sources, and each of them has a place in every store.
@@ -1092,8 +1104,8 @@ impl TaskProcessor for Graph {
         }
     }
 
-    fn trace_one_in(&mut self, records: u64) {
-        self.tracing.one_in = records;
+    fn trace(&mut self, spans: Arc<Spans>, one_in: u64) {
+        self.tracing = Tracing::new(spans, one_in);
     }
 
     fn set_round(&mut self, windows: usize, bug: Option<Bug>) {
@@ -1217,8 +1229,9 @@ impl TaskProcessor for Graph {
         output.hold();
         let before = self.calls.mark();
         // The next steps belong to the trace of the record too.
-        output.trace = call.trace.clone();
-        let active = output.trace.as_ref().map(|t| t.enter());
+        let active = call.cause.as_ref().map(Cause::enter);
+        output.cause = call.cause.clone();
+        self.changes_come_from(call.cause.as_ref().and_then(Cause::span));
         // As if there had been no waiting.
         let now = std::mem::replace(&mut output.slice.time, call.time);
         let mut cx = Cx {
@@ -1258,8 +1271,9 @@ impl TaskProcessor for Graph {
             Err(e) => Err(e.take().context("the error was handled already")?),
         };
         output.slice.time = now;
+        self.changes_come_from(None);
         if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.trace = None;
+            output.cause = None;
             output.discard();
             self.calls.forget(&before);
             for s in &mut self.stores {
@@ -1275,7 +1289,6 @@ impl TaskProcessor for Graph {
             parts.failed(partition, origin.source, raw, e, output)?;
         }
         drop(active);
-        output.trace = None;
         output.release();
         self.stores.iter_mut().for_each(|s| s.store.commit());
         self.timestamp = self.timestamp.max(call.timestamp);

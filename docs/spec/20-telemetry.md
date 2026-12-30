@@ -14,52 +14,76 @@ fn main() -> Result<()> {
 OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
 ```
 
-**X-1** (done) **The library only uses the API of OpenTelemetry**, and has no interface of its own for it.
-Without an SDK, the API does nothing. The application decides which SDK there is and where everything goes. It
-can add spans and metrics of its own with `kstreams::opentelemetry`.
+**X-1** (done) **Everything goes through the official packages of OpenTelemetry.** The library only uses the
+API, and has no interface of its own for it. Without an SDK, the API does nothing. The application decides which
+SDK there is, where everything goes, and which propagator reads and writes the trace of a record in its headers.
+`kstreams-otel` sets all of that as the standard wants it. The application can add spans and metrics of its own
+with `kstreams::opentelemetry`.
 Checked by `export.rs::everything_gets_to_the_collector`.
 
 ## Traces
 
-**X-2** (done) **A trace goes on through the application.** If a record has the header `traceparent` (W3C), and
-whoever has started the trace wants to see it, processing the record is a span. Everything that comes from the
-record has this span as its parent:
+**X-2** (done) **A trace goes on through the application, until a row is in a sink.** The spans follow the
+[semantic conventions for messaging](https://opentelemetry.io/docs/specs/semconv/messaging/kafka/):
 
 ```text
-checkout                              whoever wrote the record
-└─ process orders                     our first step
-   ├─ GET /fraud                      in a function of `map_async`, by its HTTP client
-   └─ process by-customer            after a `key_by`, maybe on another instance
-      └─ process totals               somebody who reads our output
+send orders                      whoever wrote the record
+└─ process orders                our first step
+   ├─ check_fraud                a span of the application, in a function or a call of `map_async`
+   └─ send app-by-customer-repartition        a `key_by`
+      └─ process app-by-customer-repartition  maybe on another instance
+         ├─ send totals          until the checkpoint is committed, and others can read it
+         │  └─ process totals    somebody who reads our output
+         └─ write shop.totals    until the row is in the sink
 ```
 
-- The name of the span is the topic, or the name of the `key_by`. The topic, partition and offset are in its
-  attributes.
-- The span ends when the last call of `map_async` for the record is done. An error is in it as its status.
-- While a function runs, the span is the current one. So logs and spans that a function writes belong to it.
-- Records in topics get the span as their `traceparent`, also results of aggregations, which have no other
-  headers. A dead letter keeps the header that it came with.
-- What does not come from a single record has no trace: results of ticks and of closed windows, and tables that
-  are written with a checkpoint.
+- **Whoever writes a record decides** whether somebody follows it, with the flag in `traceparent`. If it is not
+  set, there are no spans, and everything that comes from the record says the same.
+- `process` is a child of the span that has sent the record, and linked to it. It ends when the last call of
+  `map_async` for the record is done. While a function runs, it is the current span, so logs and spans of the
+  function belong to it.
+- Each record that is sent has a span, and its headers say so, also a dead letter. If a function has given it
+  another trace, that one stays, and the span is linked to it.
+- **A result can come from several records**, because a table is written once per checkpoint. A span has only
+  one parent: that is the last of these records. The others are linked.
+- The trace of a row is stored together with it. So the next owner of a task goes on with it, after a crash or
+  if the sink was away for some time.
+- An error is in the span as its status, with `error.type`. A sink that has failed and is tried again has an
+  `exception` for each time. If a task gives up before its checkpoint, its `send` spans say that.
+- What does not come from records has no trace: results of ticks and of closed windows.
 - After an error or a crash, records are processed again, and that is another span. Of the results, only one
   counts.
-- Records without a trace cost one comparison.
+- **Spans that are open need memory**, so a task has 1,000 `send` spans at most that wait for the checkpoint.
+  The others end as soon as the record is handed over. A result has 128 links at most.
+- Records without a trace cost nothing that we can measure. A header with a trace that nobody wants to see costs
+  about 0.3 µs, most of it in the propagator. Each span costs 5 to 7 µs of CPU, with sending it. See
+  [BENCHMARKS](../../BENCHMARKS.md#tracing).
+- **OpenTelemetry has locks that all threads share.** So a task asks for its tracer once, and reads the headers
+  of up to 32 records at once.
+- Spans that do not fit into the queue of the SDK are lost, and its log says so. The queue has 16,384 places if
+  nobody says something else. That is enough for some thousand traced records per second.
 
 Checked by `traces.rs::each_step_is_the_child_of_the_one_before`,
-`traces.rs::an_error_is_in_the_trace_and_the_record_stays_as_it_was`,
-`traces.rs::a_record_ends_after_its_last_call`,
-`traces.rs::results_with_state_belong_to_the_record_that_changed_them` and
-`telemetry.rs::only_traces_that_somebody_wants_to_see`.
+`traces.rs::a_trace_that_nobody_wants_to_see_has_no_spans`, `traces.rs::a_context_of_somebody_else_stays`,
+`traces.rs::an_error_is_in_the_trace_and_the_dead_letter_too`, `traces.rs::a_record_ends_after_its_last_call`,
+`traces.rs::results_with_state_belong_to_the_record_that_changed_them`,
+`traces.rs::a_result_of_several_records_is_linked_to_all_of_them`,
+`sink_traces.rs::a_row_belongs_to_the_records_that_it_comes_from` and `telemetry.rs::rows_keep_their_spans`.
 
 **X-3** (done) **`Config::trace_one_in` starts traces** for about one in so many records that have none. By
 default it is 0, so there are none. Which ones depends on the offset, so a record that is processed again is
-chosen again. Inside of the application, no traces start.
+chosen again. Inside of the application, no traces start. The sampler of the SDK has the last word.
 Checked by `telemetry.rs::an_application_can_be_watched`.
 
-*Why not the sampler of OpenTelemetry:* it is asked for each record, after the span has been described. That
-takes longer than processing a small record.
+*Why not only the sampler of the SDK:* it is asked for each record, after the span has been described. That is
+not free, and some topics have a million records per second.
 
 *Why there are no spans for checkpoints:* each task has one per second. What takes how long is in the metrics.
+
+**X-11** (done) **Spans of `tracing`, such as those of `#[instrument]`, are part of the trace** of the record
+that is being processed. If it has none, they are left out. Otherwise a function that runs for each record would
+start a trace each time. Outside of tasks they are spans like any other.
+Checked by `export.rs::everything_gets_to_the_collector` and `telemetry.rs::an_application_can_be_watched`.
 
 ## Metrics
 
@@ -153,7 +177,7 @@ Checked by `export.rs::everything_gets_to_the_collector`.
 **X-7** (done) `kstreams_otel::init(name)` installs an SDK that sends all three with OTLP. It has no settings of
 its own, only the variables that all SDKs know. Without `OTEL_EXPORTER_OTLP_ENDPOINT`, nothing is sent, and the
 logs go to stderr as always. What it returns sends the rest when it is dropped. For an application that has its
-own `tracing` subscriber, there is `Telemetry::from_env(name)` and its layer `logs()`.
+own `tracing` subscriber, there is `Telemetry::from_env(name)` with the layers `logs()` and `spans()`.
 Checked by `export.rs::everything_gets_to_the_collector`.
 
 Only OTLP over HTTP with protobuf is possible (port 4318), and not gRPC (port 4317). Collectors understand both.

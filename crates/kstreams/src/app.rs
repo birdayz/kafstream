@@ -106,8 +106,8 @@ pub struct Config {
     /// How long the functions of `map_async` are tried again before it is an error of the record. It should be
     /// less than `transaction_timeout`.
     pub call_timeout: Duration,
-    /// A record that comes with a trace is always followed. This starts a trace for every so many of those that have none,
-    /// or for no others if it is 0. That costs some microseconds for each of them.
+    /// Whoever writes a record decides whether somebody follows it, and says so in its headers. This starts a trace for about
+    /// one in so many records that have none, or for no others if it is 0. It costs some microseconds for each of them.
     pub trace_one_in: u64,
     /// For the functions of the topology, at most. Tasks share them. By default there is one for each CPU of the machine, but
     /// not more run at the same time than the container has CPUs, also if that changes. There are a few more for
@@ -799,7 +799,7 @@ async fn supervise(
             let spent = shared.stats.task(&id, &sub.sources).spent.clone();
             // A task of its own turns a panic in user code into an error.
             tokio::spawn(cpus.share(
-                async move { task::run(shared, &sub, id, stop, got_on).await },
+                telemetry::untraced(async move { task::run(shared, &sub, id, stop, got_on).await }),
                 spent,
             ))
         };

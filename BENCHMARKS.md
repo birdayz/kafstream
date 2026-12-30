@@ -256,6 +256,37 @@ reducing the number of WAL syncs. The higher observed app CPU per record remains
 at different loads, and several changes landed together. These numbers do not establish an app CPU regression
 or a CPU saving.
 
+## Tracing
+
+`orders run` as in [Throughput](#throughput), on a desktop with 12 cores that was doing other things too, with 4 threads and
+spans sent to a collector on the same machine. All records have a `traceparent`, and the producer has marked some of them as
+sampled (`orders gen --sampled`).
+
+**As fast as possible**, 8 million records, CPU time per record. The second number is with a `key_by`, for each record before
+and after it:
+
+| | one step | with `key_by` |
+|---|---|---|
+| no trace header | 0.67 µs | 1.0 µs |
+| header, but nobody wants to see it | 1.25 µs | 1.8 µs |
+| 1% sampled | 1.5 µs | 2.1 µs |
+| 100% sampled | 4.2 µs, 0.97 M/s instead of 3.6 M/s | 5.7 µs, 0.73 M/s instead of 2.7 M/s |
+
+About 0.25 µs of the second row is the header itself, which has to be read and written whoever looks at it. At this speed, 100%
+is for the producer to avoid: the SDK can send about 120,000 spans per second, and 90% of them were lost.
+
+**At a fixed rate, all records sampled.** CPU is what the process needs more than without tracing:
+
+| Records per second | one step: spans/s, CPU | with `key_by`: spans/s, CPU |
+|---|---|---|
+| 10,000 | 20,000, +0.1 | 40,000, +0.2 |
+| 20,000 | 38,000, +0.2 | 78,000, +0.5 |
+| 40,000 | 73,000, +0.4 | 153,000, +0.9 |
+
+No span was lost with `OTEL_BSP_MAX_QUEUE_SIZE=131072`. With our default of 16,384, the first losses are at 40,000 records per
+second with one step, and at 10,000 with a `key_by`: all records of a checkpoint arrive at once there. With 1% sampled, nothing
+was lost at a fixed rate up to 80,000.
+
 ## Correctness
 
 `crates/orders/tests/crash.rs` ends instances at each step of a checkpoint, kills them at random while two of

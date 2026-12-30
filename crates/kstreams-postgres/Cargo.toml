@@ -11,6 +11,7 @@ anyhow = "1"
 deadpool-postgres = "0.14"
 futures = "0.3"
 kstreams = { path = "../kstreams" }
+opentelemetry-semantic-conventions = "0.33"
 serde = "1"
 serde_json = "1"
 tokio-postgres = "0.7"

@@ -25,6 +25,7 @@ kafka-client = { path = "../kafka-client" }
 kstreams-derive = { path = "../kstreams-derive" }
 lz4_flex = "0.13"
 opentelemetry = "0.33"
+opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
 schema-registry = { path = "../schema-registry" }
 rmp-serde = "1"
 schemars = "1"

@@ -3,23 +3,28 @@
 //! This only uses the API, which does nothing until the application installs an SDK, for example with `kstreams-otel`. Logs
 //! are written with `tracing`, and get to OpenTelemetry through a bridge.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
 use kafka_client::records::{Headers, HeadersRef, Record as RawRecord};
 use opentelemetry::context::{ContextGuard, FutureExt};
+use opentelemetry::global::BoxedTracer;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
+use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::trace::{
-    SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState, Tracer,
+    Event, Link, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId,
+    Tracer,
 };
 use opentelemetry::{Context, InstrumentationScope, KeyValue, global};
+use opentelemetry_semantic_conventions::{self as conventions, attribute};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{
     self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -32,59 +37,152 @@ use crate::app::{Stats, StatsSnapshot};
 use crate::graph::SourcePart;
 use crate::machine::{CpuUse, Machine};
 use crate::world::World;
-use crate::{Error, TaskId};
+use crate::{Error, Result, TaskId};
 
 /// Whose metrics and spans these are.
 const SCOPE: &str = "kstreams";
-const PARENT: &str = "traceparent";
-const STATE: &str = "tracestate";
+/// What the conventions want for an error without a type of its own.
+const OTHER: &str = "_OTHER";
 
 // Traces.
 
-/// The trace that a record brings along, if somebody wants to see it.
-fn parent(headers: HeadersRef<'_>) -> Option<SpanContext> {
-    let text = str::from_utf8(headers.get(PARENT)?).ok()?;
-    let mut parts = text.split('-');
-    let mut next = |len| parts.next().filter(|p| p.len() == len);
-    let (version, trace, span, flags) = (next(2)?, next(32)?, next(16)?, next(2)?);
-    let state = headers.get(STATE).and_then(|s| str::from_utf8(s).ok());
-    let parent = SpanContext::new(
-        TraceId::from_hex(trace).ok()?,
-        SpanId::from_hex(span).ok()?,
-        TraceFlags::new(u8::from_str_radix(flags, 16).ok()?),
-        true,
-        state
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(TraceState::NONE),
-    );
-    (version != "ff" && parent.is_valid() && parent.is_sampled()).then_some(parent)
+/// It takes a lock that all threads share, so this is for once per task.
+fn tracer() -> BoxedTracer {
+    let scope = InstrumentationScope::builder(SCOPE).with_schema_url(conventions::SCHEMA_URL);
+    global::tracer_with_scope(scope.build())
+}
+
+/// Which trace a record belongs to is in its headers. How it is written there is up to the propagator of the application, which
+/// is most often that of the W3C.
+struct Carrier<T>(T);
+
+impl Extractor for Carrier<HeadersRef<'_>> {
+    fn get(&self, key: &str) -> Option<&str> {
+        str::from_utf8(self.0.get(key)?).ok()
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.iter().map(|(name, _)| name).collect()
+    }
+}
+
+impl Injector for Carrier<&mut Headers> {
+    fn set(&mut self, key: &str, value: String) {
+        // There is a trace state for each trace, but most often nothing is in it.
+        if !value.is_empty() {
+            self.0.insert(key, value);
+        }
+    }
+}
+
+/// These headers, with this trace.
+fn inject(headers: HeadersRef<'_>, context: &Context) -> Headers {
+    let mut headers = Headers::from(headers);
+    global::get_text_map_propagator(|p| p.inject_context(context, &mut Carrier(&mut headers)));
+    headers
+}
+
+fn span_of(context: &Context) -> Option<SpanContext> {
+    let span = context.span().span_context().clone();
+    span.is_valid().then_some(span)
+}
+
+/// Tasks have this in their context, unless a record brings a trace along. So spans of its functions do not start one.
+pub struct Untraced;
+
+pub(crate) fn untraced<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    work.with_context(Context::new().with_value(Untraced))
+}
+
+/// Whether this belongs to a record that nobody wants to follow.
+pub fn is_untraced() -> bool {
+    Context::map_current(|c| c.get::<Untraced>().is_some())
 }
 
 /// What it does belongs to the trace of the current record.
 pub(crate) fn follow<T: 'static>(work: BoxFuture<'static, T>) -> BoxFuture<'static, T> {
     let context = Context::current();
-    match context.has_active_span() {
+    match context.has_active_span() || context.get::<Untraced>().is_some() {
         true => Box::pin(work.with_context(context)),
         false => work,
     }
 }
 
-/// Starts a span for each record that has a trace, and for some others.
-#[derive(Default)]
-pub(crate) struct Tracing {
-    /// For every so many of those without one. Not for 0.
-    pub one_in: u64,
-    /// Of a record that comes again, because state was missing.
-    pub again: Option<Arc<Traced>>,
+/// What a task needs for its spans. OpenTelemetry has it behind locks that all threads share, so a task asks only once.
+pub struct Spans {
+    tracer: BoxedTracer,
+    /// Nobody records anything. This only turns out when there is something to record.
+    is_off: AtomicBool,
+    /// The headers that the propagator uses. Without them, there is no trace.
+    fields: Vec<String>,
+    app: Arc<str>,
 }
 
-/// The span of a record. It ends when nobody has it anymore, so after the last call for that record.
-pub(crate) struct Traced {
-    /// Its source and offset.
-    at: (usize, i64),
-    context: Context,
-    /// Those of the record, but with this span as the parent.
-    pub headers: Headers,
+/// What all spans of a topic have in common.
+pub(crate) struct About {
+    name: String,
+    all: Vec<KeyValue>,
+}
+
+impl Spans {
+    pub(crate) fn new(app: &str) -> Arc<Self> {
+        let fields = global::get_text_map_propagator(|p| p.fields().map(String::from).collect());
+        Arc::new(Spans {
+            tracer: tracer(),
+            is_off: AtomicBool::new(false),
+            fields,
+            app: app.into(),
+        })
+    }
+
+    pub(crate) fn about(&self, operation: &'static str, topic: &str) -> About {
+        About {
+            name: format!("{operation} {topic}"),
+            all: vec![
+                KeyValue::new(attribute::MESSAGING_SYSTEM, "kafka"),
+                KeyValue::new(attribute::MESSAGING_OPERATION_NAME, operation),
+                KeyValue::new(attribute::MESSAGING_OPERATION_TYPE, operation),
+                KeyValue::new(attribute::MESSAGING_DESTINATION_NAME, topic.to_owned()),
+                KeyValue::new(attribute::MESSAGING_CLIENT_ID, self.app.clone()),
+            ],
+        }
+    }
+
+    fn has_trace(&self, headers: HeadersRef<'_>) -> bool {
+        !headers.is_empty() && self.fields.iter().any(|f| headers.get(f).is_some())
+    }
+}
+
+fn extract(headers: HeadersRef<'_>) -> Context {
+    let nothing = Context::new();
+    global::get_text_map_propagator(|p| p.extract_with_context(&nothing, &Carrier(headers)))
+}
+
+fn about_record(key: Option<&[u8]>, is_deletion: bool) -> impl Iterator<Item = KeyValue> {
+    // The conventions want no key if there is no obvious way to write it.
+    let key = key.and_then(|k| str::from_utf8(k).ok());
+    let key = key.filter(|k| !k.contains(char::is_control));
+    let key = key.map(|k| KeyValue::new(attribute::MESSAGING_KAFKA_MESSAGE_KEY, k.to_owned()));
+    let deletion =
+        is_deletion.then(|| KeyValue::new(attribute::MESSAGING_KAFKA_MESSAGE_TOMBSTONE, true));
+    key.into_iter().chain(deletion)
+}
+
+/// Finds out which records have a trace, and starts their spans.
+#[derive(Default)]
+pub(crate) struct Tracing {
+    /// `None` if there are no spans at all.
+    spans: Option<Arc<Spans>>,
+    /// For every so many records without a trace. Not for 0.
+    one_in: u64,
+    /// Of the records of this chunk that have one, with their place in it.
+    contexts: VecDeque<(usize, Context)>,
+    /// How many records of this chunk were read.
+    read: usize,
+    /// Of a record that comes again, because state was missing. With its source and offset.
+    pub again: Option<(usize, i64, Cause)>,
+    /// For each source.
+    about: Vec<Option<About>>,
 }
 
 fn mix(offset: i64) -> u64 {
@@ -92,81 +190,147 @@ fn mix(offset: i64) -> u64 {
 }
 
 impl Tracing {
+    pub fn new(spans: Arc<Spans>, one_in: u64) -> Self {
+        Tracing {
+            spans: Some(spans),
+            one_in,
+            ..Default::default()
+        }
+    }
+
+    pub fn next_chunk(&mut self) {
+        self.contexts.clear();
+        self.read = 0;
+    }
+
+    /// Reads the headers of the next records. All of them at once, because of the lock.
+    pub fn read(&mut self, records: &[RawRecord<'_>]) {
+        let first = self.read;
+        self.read += records.len();
+        let Some(spans) = &self.spans else {
+            return;
+        };
+        let all = records.iter().zip(first..);
+        let mut some = all.filter(|(r, _)| spans.has_trace(r.headers)).peekable();
+        if some.peek().is_none() {
+            return;
+        }
+        let (nothing, contexts) = (Context::new(), &mut self.contexts);
+        global::get_text_map_propagator(|p| {
+            for (r, at) in some.by_ref() {
+                let context = p.extract_with_context(&nothing, &Carrier(r.headers));
+                contexts.push_back((at, context));
+            }
+        });
+    }
+
+    /// `at` is the place of the record in the chunk.
     #[inline]
     pub fn start(
         &mut self,
+        at: usize,
         source: usize,
         topic: &SourcePart,
         partition: i32,
         r: &RawRecord<'_>,
-    ) -> Option<Arc<Traced>> {
-        if r.headers.is_empty() && self.one_in == 0 {
+    ) -> Option<Cause> {
+        if self.contexts.is_empty() && self.one_in == 0 && self.again.is_none() {
             return None;
         }
-        let at = (source, r.offset);
-        if let Some(again) = self.again.take().filter(|a| a.at == at) {
+        self.start_with(at, source, topic, partition, r)
+    }
+
+    fn start_with(
+        &mut self,
+        at: usize,
+        source: usize,
+        topic: &SourcePart,
+        partition: i32,
+        r: &RawRecord<'_>,
+    ) -> Option<Cause> {
+        let is_same = |(s, o, _): &(usize, i64, Cause)| (*s, *o) == (source, r.offset);
+        if let Some((.., again)) = self.again.take().filter(is_same) {
             return Some(again);
         }
-        let parent = match parent(r.headers) {
-            Some(parent) => Context::new().with_remote_span_context(parent),
-            // In the middle of an application, somebody has decided already.
-            None if self.one_in == 0 || topic.internal || r.headers.get(PARENT).is_some() => {
-                return None;
-            }
-            // The same ones if they come again. Offsets alone could have a pattern.
-            None if !mix(r.offset).is_multiple_of(self.one_in) => return None,
-            None => Context::new(),
-        };
-        let tracer = global::tracer(SCOPE);
-        let span = tracer.span_builder(format!("process {}", topic.name));
-        let span = span.with_kind(SpanKind::Consumer).with_attributes([
-            KeyValue::new("messaging.system", "kafka"),
-            KeyValue::new("messaging.operation.name", "process"),
-            KeyValue::new("messaging.operation.type", "process"),
-            KeyValue::new("messaging.destination.name", topic.topic.clone()),
-            KeyValue::new("messaging.destination.partition.id", partition.to_string()),
-            KeyValue::new("messaging.kafka.offset", r.offset),
-        ]);
-        let context = parent.with_span(tracer.build_with_context(span, &parent));
-        let span = context.span();
-        if !span.is_recording() {
-            return None;
+        while self.contexts.front().is_some_and(|(i, _)| *i < at) {
+            self.contexts.pop_front();
         }
-        let of = span.span_context();
-        let (trace, id, flags) = (of.trace_id(), of.span_id(), of.trace_flags().to_u8());
-        let mut headers = Headers::from(r.headers);
-        headers.insert(PARENT, format!("00-{trace:032x}-{id:016x}-{flags:02x}"));
-        Some(Arc::new(Traced {
-            at,
-            context,
-            headers,
-        }))
+        let is_here = self.contexts.front().is_some_and(|(i, _)| *i == at);
+        let context = is_here.then(|| self.contexts.pop_front()).flatten();
+        let context = context.map(|(_, context)| context);
+        let spans = self.spans.as_ref()?;
+        let parent = context.as_ref().and_then(span_of);
+        let is_wanted = match &parent {
+            // Whoever has started the trace decides, and others have to know that too.
+            Some(parent) => parent.is_sampled(),
+            // In the middle of an application, somebody has decided already. Otherwise it is always the same ones, also
+            // if they come again. Offsets alone could have a pattern.
+            None => self.one_in > 0 && !topic.internal && mix(r.offset).is_multiple_of(self.one_in),
+        };
+        if !is_wanted || spans.is_off.load(Relaxed) {
+            return context.map(Cause::Unseen);
+        }
+        if self.about.len() <= source {
+            self.about.resize_with(source + 1, || None);
+        }
+        let about = self.about[source].get_or_insert_with(|| {
+            let mut about = spans.about("process", &topic.topic);
+            about.all.extend([
+                KeyValue::new(
+                    attribute::MESSAGING_DESTINATION_PARTITION_ID,
+                    partition.to_string(),
+                ),
+                KeyValue::new(attribute::MESSAGING_CONSUMER_GROUP_NAME, spans.app.clone()),
+            ]);
+            about
+        });
+        let mut all = Vec::with_capacity(about.all.len() + 3);
+        all.extend_from_slice(&about.all);
+        all.push(KeyValue::new(attribute::MESSAGING_KAFKA_OFFSET, r.offset));
+        all.extend(about_record(r.key, r.value.is_none()));
+        let tracer = &spans.tracer;
+        // The conventions want a link, and allow that it is the parent as well.
+        let links = parent.iter().map(|p| Link::with_context(p.clone()));
+        let span = tracer
+            .span_builder(about.name.clone())
+            .with_kind(SpanKind::Consumer)
+            .with_attributes(all)
+            .with_links(links.collect());
+        // It also has what else came along, such as baggage.
+        let before = context.clone().unwrap_or_default();
+        let new = before.with_span(tracer.build_with_context(span, &before));
+        if !new.span().is_recording() {
+            let Some(own) = span_of(&new).filter(|own| Some(own) != parent.as_ref()) else {
+                // Without an SDK, this is the span that it had before.
+                spans.is_off.store(true, Relaxed);
+                return context.map(Cause::Unseen);
+            };
+            debug_assert!(!own.is_sampled());
+            return Some(Cause::Unseen(new));
+        }
+        let mut incoming = Headers::new();
+        for f in &spans.fields {
+            if let Some(value) = r.headers.get(f) {
+                incoming.insert(f, value);
+            }
+        }
+        Some(Cause::Record(Arc::new(Traced {
+            context: new,
+            incoming,
+        })))
     }
 }
 
+/// The span of a record that is being processed. It ends when nobody has this anymore, so after the last call for that record.
+pub(crate) struct Traced {
+    context: Context,
+    /// The trace that the record has brought along, as it was in its headers.
+    incoming: Headers,
+}
+
 impl Traced {
-    /// Until this is dropped, spans and logs belong to it.
-    pub fn enter(&self) -> ContextGuard {
-        self.context.clone().attach()
-    }
-
-    /// For something that comes from this record, but does not have its headers.
-    pub fn headers_with(&self, others: HeadersRef<'_>) -> Option<Headers> {
-        if others.get(PARENT).is_some() {
-            return None;
-        }
-        let mut headers = Headers::from(others);
-        for name in [PARENT, STATE] {
-            if let Some(value) = self.headers.get(name) {
-                headers.insert(name, value);
-            }
-        }
-        Some(headers)
-    }
-
     pub fn failed(&self, e: &Error) {
-        let span = self.context.span();
-        span.set_status(Status::error(format!("{e:#}")));
+        failed(&self.context, format!("{e:#}"));
     }
 }
 
@@ -174,6 +338,229 @@ impl Drop for Traced {
     fn drop(&mut self) {
         self.context.span().end();
     }
+}
+
+fn failed(context: &Context, why: String) {
+    let span = context.span();
+    span.set_attribute(KeyValue::new(attribute::ERROR_TYPE, OTHER));
+    span.set_status(Status::error(why));
+}
+
+/// Where something that is sent comes from.
+#[derive(Clone)]
+pub(crate) enum Cause {
+    Record(Arc<Traced>),
+    /// A record whose trace nobody wants to see. It still has one, and tells others about it.
+    Unseen(Context),
+    /// The records that have changed an entry of a table. Never empty.
+    Changes(Vec<SpanContext>),
+}
+
+impl Cause {
+    pub fn changes(by: Vec<SpanContext>) -> Option<Self> {
+        (!by.is_empty()).then_some(Cause::Changes(by))
+    }
+
+    /// Until this is dropped, spans and logs belong to it.
+    pub fn enter(&self) -> ContextGuard {
+        match self {
+            Cause::Record(record) => record.context.clone(),
+            Cause::Unseen(context) => context.clone(),
+            Cause::Changes(_) => Context::new(),
+        }
+        .attach()
+    }
+
+    /// Of the record.
+    pub fn span(&self) -> Option<SpanContext> {
+        match self {
+            Cause::Record(record) => span_of(&record.context),
+            _ => None,
+        }
+    }
+
+    /// The spans that it comes from. The last one is the parent of what comes next, and the others are linked.
+    pub fn spans(&self) -> Vec<SpanContext> {
+        match self {
+            Cause::Changes(by) => by.clone(),
+            _ => self.span().into_iter().collect(),
+        }
+    }
+
+    /// Starts the span of a record that is sent. Returns the headers for it if they are not those that it has already.
+    pub fn send(
+        &self,
+        spans: &Spans,
+        about: &About,
+        (key, value): (Option<&[u8]>, Option<&[u8]>),
+        headers: HeadersRef<'_>,
+    ) -> (Option<Headers>, Option<Context>) {
+        let has_trace = spans.has_trace(headers);
+        let (parent, mut links) = match self {
+            Cause::Unseen(context) => {
+                return ((!has_trace).then(|| inject(headers, context)), None);
+            }
+            Cause::Record(record) => (record.context.clone(), Vec::new()),
+            Cause::Changes(by) => {
+                let (last, others) = by.split_last().expect("never empty");
+                (
+                    Context::new().with_remote_span_context(last.clone()),
+                    others.to_vec(),
+                )
+            }
+        };
+        let is_incoming = |incoming: &Headers| {
+            let mut fields = spans.fields.iter();
+            fields.all(|f| headers.get(f) == incoming.get(f))
+        };
+        // Somebody has given it another one. The conventions say that it stays.
+        let has_other =
+            has_trace && !matches!(self, Cause::Record(record) if is_incoming(&record.incoming));
+        if has_other {
+            links.extend(span_of(&extract(headers)));
+        }
+        let mut all = Vec::with_capacity(about.all.len() + 2);
+        all.extend_from_slice(&about.all);
+        all.extend(about_record(key, value.is_none()));
+        let span = (spans.tracer)
+            .span_builder(about.name.clone())
+            .with_kind(match has_other {
+                false => SpanKind::Producer,
+                true => SpanKind::Client,
+            })
+            .with_attributes(all)
+            .with_links(links.into_iter().map(Link::with_context).collect());
+        let context = parent.with_span(spans.tracer.build_with_context(span, &parent));
+        let headers = (!has_other).then(|| inject(headers, &context));
+        (headers, Some(context))
+    }
+}
+
+/// Spans of records that are sent. They end when others can read them.
+#[derive(Default)]
+pub(crate) struct Sending(Vec<Context>);
+
+impl Sending {
+    /// Each of them needs about as much memory as a small record.
+    const MOST: usize = 1000;
+
+    /// If there are too many, it ends right away.
+    pub fn push(&mut self, span: Context) {
+        match self.0.len() < Self::MOST {
+            true => self.0.push(span),
+            false => span.span().end(),
+        }
+    }
+
+    pub fn arrived(mut self) {
+        for span in self.0.drain(..) {
+            span.span().end();
+        }
+    }
+}
+
+/// What a task says that does not finish something.
+const GIVEN_UP: &str = "it was given up, and begins again after the last checkpoint";
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        for span in &self.0 {
+            failed(span, GIVEN_UP.into());
+            span.span().end();
+        }
+    }
+}
+
+/// Who writes rows into a sink.
+pub(crate) struct Rows {
+    tracer: BoxedTracer,
+    name: String,
+    about: Vec<KeyValue>,
+}
+
+impl Rows {
+    pub fn new(sink: &str, task: &TaskId, mut about: Vec<KeyValue>) -> Self {
+        about.push(KeyValue::new("kstreams.sink", sink.to_owned()));
+        about.push(KeyValue::new("kstreams.task", task.to_string()));
+        Rows {
+            tracer: tracer(),
+            name: format!("write {sink}"),
+            about,
+        }
+    }
+
+    /// The span of a row, once all is known about it. There can be a lot of them, so they are not kept until then.
+    pub fn wrote(
+        &self,
+        mut from: Vec<SpanContext>,
+        started: SystemTime,
+        tries: &[(SystemTime, String)],
+        is_done: bool,
+    ) {
+        let Some(parent) = from.pop() else {
+            return;
+        };
+        let parent = Context::new().with_remote_span_context(parent);
+        let failure = |(at, why): &(SystemTime, String)| {
+            let why = KeyValue::new(attribute::EXCEPTION_MESSAGE, why.clone());
+            Event::new("exception", *at, vec![why], 0)
+        };
+        let span = self
+            .tracer
+            .span_builder(self.name.clone())
+            .with_kind(SpanKind::Client)
+            .with_start_time(started)
+            .with_attributes(self.about.clone())
+            .with_events(tries.iter().map(failure).collect())
+            .with_links(from.into_iter().map(Link::with_context).collect());
+        let context = parent.with_span(self.tracer.build_with_context(span, &parent));
+        if !is_done {
+            failed(&context, GIVEN_UP.into());
+        }
+        context.span().end();
+    }
+}
+
+/// As many as OpenTelemetry keeps by default.
+const MOST_LINKS: usize = 128;
+
+/// Adds what has changed something last. If it gets too much, the one before is left out.
+pub(crate) fn add_cause<T>(all: &mut Vec<T>, last: T) {
+    if all.len() == MOST_LINKS {
+        all.pop();
+    }
+    all.push(last);
+}
+
+/// Writes the spans that a row of a sink comes from in front of it.
+pub(crate) fn write_spans(cause: Option<&Cause>, out: &mut BytesMut) {
+    let spans = cause.map(Cause::spans).unwrap_or_default();
+    let spans = &spans[spans.len().saturating_sub(MOST_LINKS)..];
+    out.put_u8(spans.len() as u8);
+    for s in spans {
+        out.put_slice(&s.trace_id().to_bytes());
+        out.put_slice(&s.span_id().to_bytes());
+        out.put_u8(s.trace_flags().to_u8());
+        let state = s.trace_state().header();
+        out.put_u16(state.len() as u16);
+        out.put_slice(state.as_bytes());
+    }
+}
+
+pub(crate) fn read_spans(row: &mut &[u8]) -> Result<Vec<SpanContext>> {
+    let n = row.try_get_u8()?;
+    let mut read = || {
+        let (mut trace, mut span) = ([0; 16], [0; 8]);
+        row.try_copy_to_slice(&mut trace)?;
+        row.try_copy_to_slice(&mut span)?;
+        let flags = TraceFlags::new(row.try_get_u8()?);
+        let mut state = vec![0; row.try_get_u16()?.into()];
+        row.try_copy_to_slice(&mut state)?;
+        let state = str::from_utf8(&state)?.parse()?;
+        let (trace, span) = (TraceId::from_bytes(trace), SpanId::from_bytes(span));
+        Ok(SpanContext::new(trace, span, flags, true, state))
+    };
+    (0..n).map(|_| read()).collect()
 }
 
 // Metrics.
@@ -468,7 +855,8 @@ fn observe(meter: &Meter, stats: &Arc<Stats>, world: &World, running: &Arc<Atomi
             each_task(&of, |task, _, t| {
                 for s in t.sources.iter().filter(|_| t.running.load(Relaxed)) {
                     let lag = s.lag();
-                    let topic = KeyValue::new("messaging.destination.name", s.topic.clone());
+                    let topic =
+                        KeyValue::new(attribute::MESSAGING_DESTINATION_NAME, s.topic.clone());
                     to.observe(lag, &[task.clone(), topic]);
                 }
             });
@@ -489,7 +877,8 @@ fn observe(meter: &Meter, stats: &Arc<Stats>, world: &World, running: &Arc<Atomi
                         _ if time == 0 => continue,
                         _ => (now - time).max(0),
                     };
-                    let topic = KeyValue::new("messaging.destination.name", s.topic.clone());
+                    let topic =
+                        KeyValue::new(attribute::MESSAGING_DESTINATION_NAME, s.topic.clone());
                     to.observe(behind as f64 / 1000.0, &[task.clone(), topic]);
                 }
             });
@@ -624,7 +1013,9 @@ impl Observed {
         });
         match error {
             None => self.duration.record(took, &[operation]),
-            Some(e) => (self.duration).record(took, &[operation, KeyValue::new("error.type", e)]),
+            Some(e) => {
+                (self.duration).record(took, &[operation, KeyValue::new(attribute::ERROR_TYPE, e)])
+            }
         }
     }
 
@@ -714,32 +1105,27 @@ impl ObjectStore for Observed {
 
 #[cfg(test)]
 mod tests {
+    use opentelemetry::trace::TraceState;
+
     use super::*;
 
     #[test]
-    fn only_traces_that_somebody_wants_to_see() {
-        let of = |text: &str| {
-            let mut headers = Headers::new();
-            headers.append(PARENT, text);
-            parent(headers.as_ref()).map(|p| (p.trace_id().to_string(), p.span_id().to_string()))
+    fn rows_keep_their_spans() {
+        let span = |n: u64| {
+            let (trace, span) = (TraceId::from(u128::from(n)), SpanId::from(n));
+            let state = TraceState::from_key_value([("n", n.to_string())]).unwrap();
+            SpanContext::new(trace, span, TraceFlags::SAMPLED, true, state)
         };
-        let trace = "0af7651916cd43dd8448eb211c80319c";
-        let span = "b7ad6b7169203331";
-        let found = Some((trace.to_string(), span.to_string()));
-        assert_eq!(of(&format!("00-{trace}-{span}-01")), found);
-        // A later version can have more.
-        assert_eq!(of(&format!("01-{trace}-{span}-01-more")), found);
-        for wrong in [
-            format!("00-{trace}-{span}-00"),
-            format!("ff-{trace}-{span}-01"),
-            format!("00-{}-{span}-01", "0".repeat(32)),
-            format!("00-{trace}-{span}"),
-            format!("00-{span}-{trace}-01"),
-            "nonsense".to_string(),
-            String::new(),
-        ] {
-            assert_eq!(of(&wrong), None, "{wrong}");
+        for n in [0, 1, 3, 200] {
+            let all: Vec<_> = (1..=n).map(span).collect();
+            let mut row = BytesMut::new();
+            write_spans(Cause::changes(all.clone()).as_ref(), &mut row);
+            row.put_slice(b"rest");
+            let mut row = &row[..];
+            let read = read_spans(&mut row).unwrap();
+            assert_eq!(read, all[all.len().saturating_sub(MOST_LINKS)..]);
+            assert_eq!(row, b"rest");
         }
-        assert!(parent(HeadersRef::default()).is_none());
+        assert!(read_spans(&mut &[2, 0, 0][..]).is_err());
     }
 }

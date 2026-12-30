@@ -421,6 +421,7 @@ impl TestDriver {
     /// A driver whose simulated clock starts at the given instant.
     #[track_caller]
     pub fn at(topology: Topology, start: Timestamp) -> Self {
+        let app = topology.app_id.clone();
         let subs = topology.subs().unwrap_or_else(|e| panic!("{e:#}"));
         let written: std::collections::BTreeSet<_> =
             subs.iter().flat_map(|s| s.sinks.iter().cloned()).collect();
@@ -428,8 +429,11 @@ impl TestDriver {
         let subs = subs.into_iter().map(|s| {
             let mut processor = (s.processor)(0);
             processor.set_schemas(&schemas);
+            let spans = crate::telemetry::Spans::new(&app);
+            processor.trace(spans.clone(), 0);
             let output = Output::new(s.sinks.iter().map(|t| (t.as_str().into(), 1)))
                 .with_tails(&s.tails)
+                .with_spans(spans)
                 .with_outbox(processor.external_sinks().len());
             Sub {
                 processor,
@@ -724,6 +728,7 @@ impl TestDriver {
                     store.collect_changes(0, 0, &mut Default::default());
                 }
             }
+            std::mem::take(&mut sub.output.sending).arrived();
             for (topic, _, mut batch) in sub.output.take_all().0 {
                 let data = batch.finish(KafkaCompression::None, Stamp::NONE);
                 let batch = data

@@ -3,7 +3,6 @@
 //! They are part of the slice in which they begin. So before a checkpoint, or before a tick, all of them are done.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use kafka_client::records::{HeadersRef, Record as RawRecord};
 use tokio::time::Instant;
 
 use crate::graph::{Cx, Item};
-use crate::telemetry::Traced;
+use crate::telemetry::Cause;
 use crate::{Headers, Result};
 
 /// Passes the result on to the next step. If it may be needed again, it is copied.
@@ -80,7 +79,7 @@ pub(crate) struct Call {
     pub behind: Option<i64>,
     /// `None` if it comes from a tick.
     pub origin: Option<Origin>,
-    pub trace: Option<Arc<Traced>>,
+    pub cause: Option<Cause>,
 }
 
 pub(crate) struct Answered {
@@ -220,7 +219,7 @@ mod tests {
             time: 0,
             behind: None,
             origin: Some(Origin::new(0, &record, false)),
-            trace: None,
+            cause: None,
         }
     }
 

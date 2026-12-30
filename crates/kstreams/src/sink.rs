@@ -1,20 +1,25 @@
 //! Exactly-once delivery into another system, after the Kafka commit (O-16).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
+use opentelemetry::KeyValue;
+use opentelemetry::time::now;
+use opentelemetry::trace::SpanContext;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::app::{Shared, Stats};
 use crate::state::{SinkStorage, TaskDb};
+use crate::telemetry::{Cause, Rows, read_spans, write_spans};
 use crate::{Key, Result, TaskId, Timestamp, Value, ValueSchema};
 
 /// The outcome of comparing the progress and writing a batch.
@@ -46,6 +51,11 @@ pub trait ExactlyOnceSink: Send + Sync + 'static {
     /// A connector may check that its own durable identity and write mode match the topology.
     fn validate_binding(&self, _application: &str, _name: &str, _table: bool) -> Result<()> {
         Ok(())
+    }
+
+    /// What traces say about it, such as `db.system.name`.
+    fn attributes(&self) -> Vec<KeyValue> {
+        Vec::new()
     }
 
     /// Target size in encoded bytes. The engine never splits a checkpoint to stay below it.
@@ -128,8 +138,17 @@ impl<K: Key, V: Value> Value for SinkRecord<K, V> {
     }
 }
 
-pub(crate) fn stage_record(out: &mut BytesMut, key: &[u8], at: i64, value: Option<&[u8]>) {
-    out.put_u32((13 + key.len() + value.map_or(0, <[u8]>::len)) as u32);
+/// Of the row that `rows` finds again.
+pub(crate) fn stage_record(
+    out: &mut BytesMut,
+    key: &[u8],
+    at: i64,
+    value: Option<&[u8]>,
+    cause: Option<&Cause>,
+) {
+    let start = out.len();
+    out.put_u32(0);
+    write_spans(cause, out);
     out.put_u32(key.len() as u32);
     out.put_slice(key);
     out.put_i64(at);
@@ -137,6 +156,8 @@ pub(crate) fn stage_record(out: &mut BytesMut, key: &[u8], at: i64, value: Optio
     if let Some(value) = value {
         out.put_slice(value);
     }
+    let len = (out.len() - start - 4) as u32;
+    out[start..start + 4].copy_from_slice(&len.to_be_bytes());
 }
 
 struct EncodedRecord<'a> {
@@ -182,6 +203,8 @@ fn rows(batches: &[Pending], table: bool) -> Result<Vec<Row<'_>>> {
                 .context("truncated sink record")?;
             data = rest;
             let at = (batch.epoch, i);
+            let mut row = row;
+            read_spans(&mut row)?;
             let row = Row { at, data: row };
             if table {
                 latest.insert(encoded_record(row.data)?.key, row);
@@ -196,6 +219,68 @@ fn rows(batches: &[Pending], table: bool) -> Result<Vec<Row<'_>>> {
     Ok(stream)
 }
 
+/// The spans that each row of a checkpoint comes from.
+fn spans(batch: &Pending) -> impl Iterator<Item = Result<Vec<SpanContext>>> {
+    let mut data = batch.data.as_ref();
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        let row = data
+            .try_get_u32()
+            .map(|len| data.split_at_checked(len as usize));
+        let Ok(Some((mut row, rest))) = row else {
+            data = &[];
+            return Some(Err(anyhow::anyhow!("truncated sink record")));
+        };
+        data = rest;
+        Some(read_spans(&mut row))
+    })
+}
+
+/// A checkpoint that is being written, for the spans of its rows.
+struct Writing {
+    started: SystemTime,
+    tries: Vec<(SystemTime, String)>,
+    /// Only if there are any.
+    rows: Option<(Arc<Rows>, Pending)>,
+}
+
+impl Writing {
+    fn start(rows: Option<(Arc<Rows>, Pending)>) -> Self {
+        Writing {
+            started: now(),
+            tries: Vec::new(),
+            rows,
+        }
+    }
+
+    fn failed(&mut self, e: &crate::Error) {
+        if self.rows.is_some() {
+            self.tries.push((now(), format!("{e:#}")));
+        }
+    }
+
+    fn arrived(mut self) {
+        self.end(true);
+    }
+
+    fn end(&mut self, is_done: bool) {
+        let Some((rows, batch)) = self.rows.take() else {
+            return;
+        };
+        for from in spans(&batch).flatten() {
+            rows.wrote(from, self.started, &self.tries, is_done);
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
 pub(crate) fn decode<K: Key, V: Value>(
     batches: &[Pending],
     table: bool,
@@ -208,6 +293,7 @@ pub(crate) fn decode<K: Key, V: Value>(
 
 trait Destination: Send + Sync {
     fn open(&self, task: SinkTask) -> BoxFuture<'_, Result<Box<dyn Connection>>>;
+    fn attributes(&self) -> Vec<KeyValue>;
     fn batch_bytes(&self) -> usize;
     fn timeout(&self) -> Duration;
 }
@@ -234,6 +320,10 @@ impl<K: Key, V: Value, S: ExactlyOnceSink<Item = SinkRecord<K, V>>> Destination 
             let typed: Typed<K, V, _> = Typed(writer, self.1, std::marker::PhantomData);
             Ok(Box::new(typed) as Box<dyn Connection>)
         })
+    }
+
+    fn attributes(&self) -> Vec<KeyValue> {
+        self.0.attributes()
     }
 
     fn batch_bytes(&self) -> usize {
@@ -280,6 +370,11 @@ pub trait AtLeastOnceSink: Send + Sync + 'static {
         &self,
         items: &[Delivery<Self::Item>],
     ) -> impl Future<Output = Result<Vec<Failed>>> + Send;
+
+    /// What traces say about it, such as `db.system.name`.
+    fn attributes(&self) -> Vec<KeyValue> {
+        Vec::new()
+    }
 
     /// How many items `write` gets at most.
     fn batch_items(&self) -> usize {
@@ -340,6 +435,10 @@ impl<K: Key, V: Value, S: AtLeastOnceSink<Item = SinkRecord<K, V>>> Destination 
         Box::pin(std::future::ready(Ok(
             Box::new(writer) as Box<dyn Connection>
         )))
+    }
+
+    fn attributes(&self) -> Vec<KeyValue> {
+        self.0.attributes()
     }
 
     fn batch_bytes(&self) -> usize {
@@ -694,6 +793,9 @@ async fn deliver(
     backlog: Arc<Backlog>,
 ) -> Result<()> {
     let (id, name) = (task.id.clone(), sink.name.clone());
+    let rows = Arc::new(Rows::new(&name, &id, sink.destination.attributes()));
+    // Of the rows that are being written, for each checkpoint. They go on until the position says that it is there.
+    let mut writing = BTreeMap::<u64, Writing>::new();
     let limit = sink.destination.timeout();
     let max_write_limit = limit.max(Duration::from_secs(600));
     let mut write_limit = limit;
@@ -750,6 +852,9 @@ async fn deliver(
         if freed != 0 {
             backlog.remove(freed);
         }
+        while let Some(first) = writing.first_entry().filter(|e| *e.key() <= from) {
+            first.remove().arrived();
+        }
         known = Some(from);
         if queue.is_empty() {
             match incoming.recv().await {
@@ -776,6 +881,15 @@ async fn deliver(
         let n = next.min(checkpoint_limit);
         let batches = &queue.make_contiguous()[..n];
         let to = batches.last().expect("one checkpoint").epoch;
+        for batch in batches {
+            if let Entry::Vacant(new) = writing.entry(batch.epoch) {
+                let has_traces = spans(batch).any(|s| s.is_ok_and(|s| !s.is_empty()));
+                new.insert(Writing::start(has_traces.then(|| {
+                    let (epoch, data) = (batch.epoch, batch.data.clone());
+                    (rows.clone(), Pending { epoch, data })
+                })));
+            }
+        }
         let started = Instant::now();
         let write = unblocked(&mut warned, &id, &name, writer.write(from, to, batches));
         match tokio::time::timeout(write_limit, write).await {
@@ -794,6 +908,7 @@ async fn deliver(
             Ok(Ok(Written::Stale)) => known = None,
             Ok(Err(error)) => {
                 known = None;
+                writing.values_mut().for_each(|w| w.failed(&error));
                 failed(format!("{from} -> {to}: {error:#}")).await?;
             }
             Err(error) => {
@@ -802,9 +917,12 @@ async fn deliver(
                 if n == 1 {
                     write_limit = write_limit.saturating_mul(2).min(max_write_limit);
                 }
+                let error = error.into();
+                writing.values_mut().for_each(|w| w.failed(&error));
                 failed(format!(
-                    "{from} -> {to}: {error}; next write at most {checkpoint_limit} checkpoints in {write_limit:?}"
-                )).await?;
+                    "{from} -> {to}: the sink has not answered; next write at most {checkpoint_limit} checkpoints in {write_limit:?}"
+                ))
+                .await?;
             }
         }
     }
@@ -841,6 +959,7 @@ mod tests {
                     key.as_bytes(),
                     epoch as i64,
                     value.as_ref().map(|v| &v[..]),
+                    None,
                 );
             }
             Pending {

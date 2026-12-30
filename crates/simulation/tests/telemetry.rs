@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use kafka_client::records::Headers;
 use kstreams::meter::{Latency, Metered};
-use kstreams::opentelemetry::global;
-use kstreams::opentelemetry::trace::SpanId;
-use kstreams::runtime::{World, partition_for};
-use kstreams::{App, Config, Context, Map, OnError, Processor, Record, Result, State, Stores};
+use kstreams::opentelemetry::trace::{SpanId, TraceContextExt};
+use kstreams::opentelemetry::{Context, global};
+use kstreams::runtime::{World, is_untraced, partition_for};
+use kstreams::{App, Config, Map, OnError, Processor, Record, Result, State, Stores};
 use kstreams::{Topic, Topology};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use simulation::network::Wire;
 use simulation::{Cluster, Host, Sim};
@@ -79,7 +80,7 @@ impl Processor for Steps {
         &self,
         seen: &mut Seen,
         r: Record<String, u64>,
-        cx: &mut Context<'_, u64>,
+        cx: &mut kstreams::Context<'_, u64>,
     ) -> Result<()> {
         let last = seen.last.unwrap_or(0);
         let next = seen.entries.get(&last)?.copied().unwrap_or(0) + 1;
@@ -139,6 +140,8 @@ fn topology() -> Topology {
     t.stream(IN)
         .try_map(|n| {
             anyhow::ensure!(n != 13, "unlucky");
+            // So `#[instrument]` does not start a trace for each of the others.
+            assert_eq!(is_untraced(), !Context::current().has_active_span());
             Ok(n)
         })
         .process_with(Steps)
@@ -162,6 +165,7 @@ fn an_application_can_be_watched() {
     let traced = InMemorySpanExporter::default();
     let tracers = SdkTracerProvider::builder().with_simple_exporter(traced.clone());
     global::set_tracer_provider(tracers.build());
+    global::set_text_map_propagator(TraceContextPropagator::new());
     let read = || read(&meters, &measured);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -269,7 +273,11 @@ fn an_application_can_be_watched() {
         second.run_until(test).await.unwrap();
         assert!(stats.snapshot().loaded > 0);
         let spans = traced.get_finished_spans().unwrap();
-        assert!(spans.iter().all(|s| s.name == "process in"));
+        let (spans, sent): (Vec<_>, Vec<_>) =
+            spans.into_iter().partition(|s| s.name == "process in");
+        // Each of them has one result, and that is part of the same trace.
+        assert!(sent.iter().all(|s| s.name == "send out"));
+        assert_eq!(sent.len(), spans.len());
         let (theirs, own): (Vec<_>, Vec<_>) =
             spans.into_iter().partition(|s| s.parent_span_id == caller);
         assert_eq!(theirs.len(), 30);

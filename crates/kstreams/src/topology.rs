@@ -704,7 +704,6 @@ impl Build {
             sources: sources
                 .iter()
                 .map(|&s| SourcePart {
-                    name: self.sources[s].name.clone(),
                     topic: self.sources[s].topic.clone(),
                     internal: self.sources[s].at.is_some(),
                     extracts_time: self.sources[s].timestamp_by.is_some(),
@@ -903,9 +902,9 @@ pub trait TaskProcessor: Send {
         unreachable!()
     }
 
-    /// Starts a trace for every so many records that have none. Not for 0.
+    /// From here on there are spans, and for every so many records that have no trace it starts one. Not for 0.
     #[doc(hidden)]
-    fn trace_one_in(&mut self, _records: u64) {}
+    fn trace(&mut self, _spans: Arc<crate::telemetry::Spans>, _one_in: u64) {}
 
     /// How many windows a tick closes at once.
     #[doc(hidden)]

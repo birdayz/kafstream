@@ -29,6 +29,7 @@ iceberg = "0.11"
 iceberg-catalog-rest = "0.11"
 iceberg-storage-opendal = "0.11"
 kstreams = { path = "../kstreams" }
+opentelemetry-semantic-conventions = "0.33"
 parquet = { version = "58.4", default-features = false, features = ["arrow", "zstd"] }
 prost = "0.14"
 prost-reflect = "0.16"

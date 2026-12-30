@@ -50,9 +50,11 @@ use anyhow::{Context, ensure};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use futures::future::BoxFuture;
 use kstreams::bytes::BytesMut;
+use kstreams::opentelemetry::KeyValue;
 use kstreams::{
     ExactlyOnceSink, Key, Result, SinkRecord, SinkTask, SinkWriter, TaskId, Tls, Value, Written,
 };
+use opentelemetry_semantic_conventions::attribute::{DB_COLLECTION_NAME, DB_SYSTEM_NAME};
 use tokio_postgres::NoTls;
 use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -243,6 +245,14 @@ impl<K: Key, V: Value> ExactlyOnceSink for PostgresSink<K, V> {
             target: self.target.clone(),
             task: task.id,
         })
+    }
+
+    fn attributes(&self) -> Vec<KeyValue> {
+        let mut all = vec![KeyValue::new(DB_SYSTEM_NAME, "postgresql")];
+        if let Write::Table(_) = self.target.write {
+            all.push(KeyValue::new(DB_COLLECTION_NAME, self.target.name.clone()));
+        }
+        all
     }
 
     fn validate_binding(&self, application: &str, name: &str, table: bool) -> Result<()> {

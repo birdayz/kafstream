@@ -8,10 +8,11 @@ use bytes::{Bytes, BytesMut};
 use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
+use opentelemetry::trace::SpanContext;
 
 use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
-use crate::telemetry::Traced;
+use crate::telemetry::{About, Cause, Sending, Spans, Traced, add_cause};
 use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
@@ -36,8 +37,12 @@ pub struct Output {
     pub(crate) corrections: u64,
     /// Those that were skipped or put aside.
     pub(crate) failed: u64,
-    /// Of the record that is being processed.
-    pub(crate) trace: Option<Arc<Traced>>,
+    /// Where the next results come from, if somebody follows that.
+    pub(crate) cause: Option<Cause>,
+    /// The spans of records that no checkpoint has committed yet.
+    pub(crate) sending: Sending,
+    /// `None` if there are no spans at all.
+    spans: Option<Arc<Spans>>,
     /// What a record sends, until it is certain that this counts.
     held: Held,
     /// If set, only the newest value of each key is sent, with the next checkpoint. It says whether the key had a value.
@@ -54,6 +59,8 @@ struct Newest {
     timestamp: i64,
     /// Whether it had one at the last checkpoint.
     was: bool,
+    /// The records with a trace that it comes from.
+    from: Vec<SpanContext>,
 }
 
 #[derive(Default)]
@@ -78,6 +85,7 @@ struct HeldRecord {
     key: Option<Range<usize>>,
     value: Option<Range<usize>>,
     headers: Headers,
+    cause: Option<Cause>,
 }
 
 struct Sink {
@@ -90,6 +98,8 @@ struct Sink {
     early: bool,
     /// Says which schema the values have.
     mark: Option<Arc<Mark>>,
+    /// What all of its spans have in common.
+    about: Option<About>,
 }
 
 /// Which outputs of a table.
@@ -114,6 +124,7 @@ impl Output {
             tail: 0,
             early: false,
             mark: None,
+            about: None,
         };
         Output {
             sinks: sinks.into_iter().map(sink).collect(),
@@ -127,6 +138,11 @@ impl Output {
         for (sink, tail) in self.sinks.iter_mut().zip(tails) {
             sink.tail = *tail;
         }
+        self
+    }
+
+    pub(crate) fn with_spans(mut self, spans: Arc<Spans>) -> Self {
+        self.spans = Some(spans);
         self
     }
 
@@ -168,14 +184,12 @@ impl Output {
         value: Option<&[u8]>,
         headers: HeadersRef<'_>,
     ) {
-        // Results of an aggregation, for example.
-        if let Some(trace) = &self.trace
-            && let Some(with) = trace.headers_with(headers)
-        {
-            return self.send(sink, timestamp, key, value, with.as_ref());
-        }
         if self.held.on || self.keep.is_some() {
             self.send_later(sink, timestamp, key, value, headers);
+            return;
+        }
+        if self.cause.is_some() {
+            self.send_traced(sink, timestamp, key, value, headers);
             return;
         }
         let Sink {
@@ -184,6 +198,7 @@ impl Output {
             tail,
             early,
             mark,
+            ..
         } = &mut self.sinks[sink];
         let p = match key {
             Some(key) => {
@@ -210,6 +225,37 @@ impl Output {
         }
     }
 
+    #[inline(never)]
+    fn send_traced(
+        &mut self,
+        sink: usize,
+        timestamp: i64,
+        key: Option<&[u8]>,
+        value: Option<&[u8]>,
+        headers: HeadersRef<'_>,
+    ) {
+        let (Some(cause), Some(spans)) = (self.cause.take(), &self.spans) else {
+            return;
+        };
+        let Sink { topic, about, .. } = &mut self.sinks[sink];
+        let about = about.get_or_insert_with(|| spans.about("send", topic));
+        let (with, span) = cause.send(spans, about, (key, value), headers);
+        let headers = with.as_ref().map_or(headers, Headers::as_ref);
+        self.send(sink, timestamp, key, value, headers);
+        if let Some(span) = span {
+            self.sending.push(span);
+        }
+        self.cause = Some(cause);
+    }
+
+    /// The record that is being processed, if it has a trace.
+    pub(crate) fn traced(&self) -> Option<&Arc<Traced>> {
+        match &self.cause {
+            Some(Cause::Record(record)) => Some(record),
+            _ => None,
+        }
+    }
+
     #[cold]
     fn send_later(
         &mut self,
@@ -222,7 +268,11 @@ impl Output {
         let to = Target::Topic(sink);
         match self.keep {
             Some(was) if !self.held.on => self.replace(to, timestamp, key, value, was),
-            keep => self.held.push(keep, to, timestamp, key, value, headers),
+            keep => {
+                let from = self.cause.clone();
+                self.held
+                    .push(keep, to, timestamp, key, value, headers, from);
+            }
         }
     }
 
@@ -279,6 +329,7 @@ impl Output {
                 key,
                 value,
                 HeadersRef::default(),
+                self.cause.clone(),
             );
         } else if let Some(was) = self.keep {
             self.replace(Target::Outbox(sink), timestamp, key, value, was);
@@ -288,6 +339,7 @@ impl Output {
                 key.unwrap_or_default(),
                 timestamp,
                 value,
+                self.cause.as_ref(),
             );
         }
     }
@@ -323,16 +375,21 @@ impl Output {
     ) {
         let key = Bytes::copy_from_slice(key.unwrap_or_default());
         let value = value.map(Bytes::copy_from_slice);
+        let from = self.cause.as_ref().map(Cause::spans).unwrap_or_default();
         let new = self.newest.len();
         let at = *self.newest_at.entry((sink, key.clone())).or_insert(new);
         match self.newest.get_mut(at) {
-            Some(old) => (old.value, old.timestamp) = (value, timestamp),
+            Some(old) => {
+                (old.value, old.timestamp) = (value, timestamp);
+                from.into_iter().for_each(|f| add_cause(&mut old.from, f));
+            }
             None => self.newest.push(Newest {
                 sink,
                 key,
                 value,
                 timestamp,
                 was,
+                from,
             }),
         }
     }
@@ -360,6 +417,7 @@ impl Output {
             .collect();
         for n in now {
             let (key, value) = (Some(&n.key[..]), n.value.as_deref());
+            self.cause = Cause::changes(n.from);
             // A key that never had a value does not have to be deleted.
             match n.sink {
                 _ if value.is_none() && !n.was => {}
@@ -369,6 +427,7 @@ impl Output {
                 Target::Outbox(sink) => self.send_external(sink, n.timestamp, key, value),
             }
         }
+        self.cause = None;
     }
 
     /// Keeps what is sent from here on until `release` or `discard`.
@@ -389,13 +448,13 @@ impl Output {
         for r in held.records.drain(..) {
             let bytes = |at: Option<Range<usize>>| at.map(|at| &held.buf[at]);
             let (key, value) = (bytes(r.key), bytes(r.value));
-            self.keep = r.keep;
+            (self.keep, self.cause) = (r.keep, r.cause);
             match r.sink {
                 Target::Topic(sink) => self.send(sink, r.timestamp, key, value, r.headers.as_ref()),
                 Target::Outbox(sink) => self.send_external(sink, r.timestamp, key, value),
             }
         }
-        self.keep = None;
+        (self.keep, self.cause) = (None, None);
         self.held = held;
         self.held.counts = [self.late, self.corrections, self.failed];
         self.discard();
@@ -445,6 +504,7 @@ impl Output {
 }
 
 impl Held {
+    #[expect(clippy::too_many_arguments, reason = "all of a record")]
     fn push(
         &mut self,
         newest: Option<bool>,
@@ -453,6 +513,7 @@ impl Held {
         key: Option<&[u8]>,
         value: Option<&[u8]>,
         headers: HeadersRef<'_>,
+        cause: Option<Cause>,
     ) {
         let mut keep = |bytes: Option<&[u8]>| {
             let at = self.buf.len();
@@ -467,6 +528,7 @@ impl Held {
             key,
             value,
             headers: headers.into(),
+            cause,
         });
     }
 }

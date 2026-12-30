@@ -179,6 +179,7 @@ pub mod runtime {
     pub use crate::key::show_bounds;
     pub use crate::machine::{Machine, Room};
     pub use crate::output::partition_for;
+    pub use crate::telemetry::is_untraced;
     pub use crate::topology::StoreInfo;
     pub use crate::window::{COUNTERS, NOTES, sessions_of};
     pub use crate::world::{Bug, Files, World};

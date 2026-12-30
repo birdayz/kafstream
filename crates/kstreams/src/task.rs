@@ -30,7 +30,7 @@ use crate::repair;
 use crate::replay::{Claim, Committed, Recovered};
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, TaskDb};
-use crate::telemetry::TaskStats;
+use crate::telemetry::{Spans, TaskStats};
 use crate::tick::Ticked;
 use crate::time::{Clock, Partition, Saved, metadata, parse};
 use crate::topology::{SubTopology, TaskProcessor};
@@ -289,7 +289,8 @@ async fn run_with(
     }
     let mut processor = (sub.processor)(id.partition);
     processor.set_round(cx.world.round, cx.world.bug);
-    processor.trace_one_in(cx.config.trace_one_in);
+    let spans = Spans::new(&cx.app_id);
+    processor.trace(spans.clone(), cx.config.trace_one_in);
     processor.set_schemas(&cx.schemas);
     // Each task has a partition of its own in these topics (O-47).
     let partitions = cx.partitions[&sub.sources[0]];
@@ -362,6 +363,7 @@ async fn run_with(
         output: Output::new(sinks)
             .with_tails(&sub.tails)
             .with_marks(&cx.marks)
+            .with_spans(spans)
             .with_early(id.partition, early.into_iter())
             .with_batch_bytes(cx.world.batch_bytes)
             .with_outbox(external_count),
@@ -1506,6 +1508,7 @@ impl Task {
         }
         let changes = changes.freeze();
         let batches = self.output.take_all();
+        let sending = std::mem::take(&mut self.output.sending);
         let mut outbox = Vec::new();
         let mut indexes = Vec::new();
         let senders = self.writer.as_ref().map(|writer| {
@@ -1578,6 +1581,7 @@ impl Task {
                 places = vec!["0-0.0.0".parse()?];
             }
             offsets.commit(&mut producer, &places).await?;
+            sending.arrived();
             if !sink_first {
                 dispatch()?;
             }

@@ -2,11 +2,12 @@
 
 use std::any::Any;
 use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::ops::{Bound, Range};
 
 use bytes::{Bytes, BytesMut};
+use opentelemetry::trace::SpanContext;
 use smallvec::SmallVec;
 
 use crate::index::{Index, soon};
@@ -14,6 +15,7 @@ use crate::memory::OLDEST;
 use crate::output::When;
 use crate::segments::{SEGMENT, Segments};
 use crate::state::Changes;
+use crate::telemetry::{Cause, add_cause};
 use crate::{Result, Value};
 
 /// Position of a key in a [`Cache`]. Valid until the end of the current chunk of records.
@@ -86,6 +88,28 @@ pub struct Cache<V> {
     order: OnceCell<BTreeMap<ShortKey, u32>>,
     missing: RefCell<Missing>,
     undo: Undo,
+    /// `None` if none of the changes since the last checkpoint comes from a record with a trace.
+    traced: Option<Box<ChangedBy>>,
+}
+
+/// Which records with a trace have changed an entry, for the spans of the results.
+#[derive(Default)]
+struct ChangedBy {
+    now: Option<SpanContext>,
+    /// By the place of the entry, and whether the change was sent before the checkpoint.
+    entries: HashMap<u32, Vec<(SpanContext, bool)>>,
+}
+
+impl ChangedBy {
+    fn note(&mut self, entry: u32) {
+        let Some(now) = &self.now else {
+            return;
+        };
+        let all = self.entries.entry(entry).or_default();
+        if all.last().is_none_or(|(last, _)| last != now) {
+            add_cause(all, (now.clone(), false));
+        }
+    }
 }
 
 /// Keys from the first one up to the second one, which is not part of it. `None` is the end of the store.
@@ -149,6 +173,7 @@ impl<V: Value> Cache<V> {
             order: OnceCell::new(),
             missing: RefCell::default(),
             undo: Undo::default(),
+            traced: None,
         }
     }
 
@@ -379,6 +404,9 @@ impl<V: Value> Cache<V> {
     }
 
     fn remove(&mut self, i: u32) {
+        if let Some(traced) = &mut self.traced {
+            traced.entries.remove(&i);
+        }
         let hash = self.hash(&self.entries[i as usize].key);
         self.index.remove(hash, i);
         let e = &mut self.entries[i as usize];
@@ -422,6 +450,9 @@ impl<V: Value> Cache<V> {
     }
 
     fn mark(&mut self, slot: Slot) {
+        if let Some(traced) = &mut self.traced {
+            traced.note(slot.0);
+        }
         let e = &mut self.entries[slot.0 as usize];
         if !e.unsent {
             e.unsent = true;
@@ -433,6 +464,16 @@ impl<V: Value> Cache<V> {
                 self.dirty.push(slot.0);
             }
         }
+    }
+
+    /// The records with a trace that have changed this entry, since the table was last written.
+    pub(crate) fn cause(&self, when: When, key: &[u8]) -> Option<Cause> {
+        let traced = self.traced.as_ref()?;
+        let all = traced.entries.get(&self.position(key)?)?;
+        let new = all
+            .iter()
+            .filter(|(_, was_sent)| when == When::Late || !was_sent);
+        Cause::changes(new.map(|(by, _)| by.clone()).collect())
     }
 
     /// Everything that changed since the last checkpoint, or since the table was last written.
@@ -489,6 +530,9 @@ pub trait StateStore: Any + Send {
     fn unsent(&self) -> bool;
     #[doc(hidden)]
     fn sent(&mut self);
+    /// From here on, changes come from this record.
+    #[doc(hidden)]
+    fn changes_come_from(&mut self, by: Option<&SpanContext>);
     /// The time from here on.
     fn at(&mut self, tick: u16);
     /// How many bytes it has in memory, about.
@@ -682,6 +726,7 @@ impl<V: Value> StateStore for Cache<V> {
         }
         self.dirty = dirty;
         self.dirty.clear();
+        self.traced = None;
     }
 
     fn track(&mut self) {
@@ -695,6 +740,16 @@ impl<V: Value> StateStore for Cache<V> {
     fn sent(&mut self) {
         for i in self.unsent.drain(..) {
             self.entries[i as usize].unsent = false;
+            let traced = self.traced.as_mut();
+            if let Some(all) = traced.and_then(|t| t.entries.get_mut(&i)) {
+                all.iter_mut().for_each(|(_, was_sent)| *was_sent = true);
+            }
+        }
+    }
+
+    fn changes_come_from(&mut self, by: Option<&SpanContext>) {
+        if by.is_some() || self.traced.is_some() {
+            self.traced.get_or_insert_default().now = by.cloned();
         }
     }
 

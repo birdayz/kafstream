@@ -80,8 +80,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use iceberg::TableIdent;
 use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE};
+use kstreams::opentelemetry::KeyValue;
 use kstreams::row::{AsItIs, Mapped, Shape};
 use kstreams::{ExactlyOnceSink, Key, Row, SinkRecord, SinkTask, Value};
+use opentelemetry_semantic_conventions::attribute::{DB_COLLECTION_NAME, DB_SYSTEM_NAME};
 use uuid::Uuid;
 
 pub use crate::catalog::Catalog;
@@ -317,6 +319,13 @@ where
         };
         let cached = self.upsert.then_some(self.lake.cached_keys);
         Ok(IcebergWriter::new(committer, task, rows, cached))
+    }
+
+    fn attributes(&self) -> Vec<KeyValue> {
+        vec![
+            KeyValue::new(DB_SYSTEM_NAME, "iceberg"),
+            KeyValue::new(DB_COLLECTION_NAME, self.name.clone()),
+        ]
     }
 
     fn validate_binding(&self, _: &str, _: &str, table: bool) -> Result<()> {
