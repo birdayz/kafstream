@@ -301,24 +301,38 @@ fn decompress_zstd_into(mut raw: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> 
                 .min(64 * 1024)
                 .min(remaining);
             loop {
-                out.reserve_exact(size);
-                let mut dst = std::io::Cursor::new(&mut *out);
-                dst.set_position(start as u64);
-                match dctx.decompress(&mut dst, frame) {
-                    Ok(written) if written <= remaining => {
+                if size > out.capacity() - start {
+                    let reserve = out
+                        .capacity()
+                        .saturating_mul(2)
+                        .saturating_sub(start)
+                        .max(size)
+                        .min(remaining);
+                    out.try_reserve_exact(reserve)
+                        .context("zstd output buffer")?;
+                }
+                let spare = out.capacity() - start;
+                let (decoded, capacity) = if spare > remaining {
+                    // A reused buffer can have room from a previous call with a higher limit.
+                    out.resize(start + size, 0);
+                    let decoded = dctx.decompress(&mut out[start..], frame);
+                    out.truncate(start + decoded.unwrap_or(0));
+                    (decoded, size)
+                } else {
+                    let mut dst = std::io::Cursor::new(&mut *out);
+                    dst.set_position(start as u64);
+                    (dctx.decompress(&mut dst, frame), spare)
+                };
+                match decoded {
+                    Ok(written) => {
                         remaining -= written;
                         break;
                     }
-                    Ok(_) => {
-                        out.truncate(start);
-                        return Err(error().into());
-                    }
                     Err(code) if get_error_name(code) == "Destination buffer is too small" => {
-                        let spare = out.capacity() - start;
-                        if spare >= remaining {
+                        if capacity >= remaining {
                             return Err(error().into());
                         }
-                        size = spare.saturating_mul(2).max(1).min(remaining);
+                        size = capacity.saturating_mul(2).max(1).min(remaining);
                     }
                     Err(code) => bail!("zstd decompress record batch: {}", get_error_name(code)),
                 }
@@ -982,7 +996,13 @@ mod tests {
         decompress_zstd_into(&frame, 16, &mut out).unwrap();
         assert_eq!(out, b"data");
         assert!(out.capacity() <= 16);
-        assert!(decompress_zstd_into(&frame, 3, &mut Vec::new()).is_err());
+        let mut reused = Vec::with_capacity(4096);
+        let error = decompress_zstd_into(&frame, 3, &mut reused).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CompressionError>(),
+            Some(&CompressionError::DecompressedSizeExceeded { limit: 3 })
+        );
+        assert!(reused.is_empty());
         frame[5] += 1;
         assert!(decompress_zstd_into(&frame, usize::MAX, &mut Vec::new()).is_err());
 
