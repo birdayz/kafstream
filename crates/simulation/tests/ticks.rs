@@ -10,7 +10,7 @@ use kstreams::{
 };
 use simulation::host::Health;
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -71,7 +71,7 @@ fn run(mode: Idle, partitions: i32) -> (Arc<Cluster>, kstreams::StatsSnapshot, i
     let answer = runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", partitions);
         let wire = Wire {
             sim: sim.clone(),
@@ -201,7 +201,7 @@ fn reminders(bug: Option<Bug>) -> Vec<u64> {
     let answer = runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 1);
         cluster.create_topic("out", 1);
         let store = Arc::new(InMemory::new());

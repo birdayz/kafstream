@@ -10,6 +10,8 @@ use kstreams::{
     Context, Map, PartitionOf, Processor, Record, State, Stores, Stream, TickContext, Topic, Value,
 };
 
+use crate::kafka::{Moved, Watcher};
+use crate::run::time_went_back;
 use crate::{Cluster, app::INPUTS};
 
 const OUT: Topic<String, u64> = Topic::new("ticks");
@@ -171,9 +173,30 @@ impl Histories {
     }
 }
 
+impl Watcher for Histories {
+    fn commits(&self, producer: Producer, group: &str, moved: &[Moved<'_>]) -> Vec<String> {
+        if group != "app" {
+            return Vec::new();
+        }
+        self.commit(producer);
+        let back = moved.iter().filter_map(|m| {
+            let (old, new) = (&m.before?.1, &m.after.1);
+            let of = m.of;
+            time_went_back(old, new)
+                .then(|| format!("{of:?}: committed time went back from {old} to {new}"))
+        });
+        back.collect()
+    }
+}
+
+/// Of the cluster that `crate::cluster` has started.
+pub(crate) fn histories(cluster: &Cluster) -> &Histories {
+    cluster.watcher().expect("started with it")
+}
+
 /// Everything from before the last tick was sent, once and in order. It can need a moment, until all portions are done.
 pub(crate) fn check_portions(cluster: &Cluster, period: i64) -> Result<()> {
-    let history = cluster.histories.committed.lock().unwrap();
+    let history = histories(cluster).committed.lock().unwrap();
     for p in 0..cluster.partitions(INPUTS[0]) {
         let (mut previous, mut count, mut due) = (0, 0u64, 0);
         for (now, record) in &history[&p] {
@@ -195,7 +218,7 @@ pub(crate) fn check_portions(cluster: &Cluster, period: i64) -> Result<()> {
 }
 
 pub(crate) fn check(cluster: &Cluster, period: i64) -> Result<()> {
-    let history = cluster.histories.committed.lock().unwrap();
+    let history = histories(cluster).committed.lock().unwrap();
     for p in 0..cluster.partitions(INPUTS[0]) {
         let (mut previous, mut count, mut last) = (0, 0u64, None);
         let mut want = Vec::new();

@@ -7,7 +7,7 @@ use kstreams::runtime::World;
 use kstreams::{App, Config, Topic, Topology};
 use simulation::host::Health;
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -22,7 +22,7 @@ async fn left(stops: bool) -> usize {
     };
     let sim = Sim::new(1);
     sim.calm();
-    let cluster = Cluster::start(sim.clone());
+    let cluster = simulation::cluster(sim.clone());
     cluster.create_topic("in", 3);
     let host = Arc::new(Host::new("host".into()));
     let wire = Wire {

@@ -154,6 +154,15 @@ Checked by `client.rs::the_same_seed_does_the_same` and `client.rs::what_is_comm
 Not covered yet: TLS, which has random numbers and a clock of its own, and logins, because the simulated Kafka
 does not ask for one.
 
+**K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.1.1 for now, towards the brokers and
+towards the application: the same defaults, the same reaction to each error, the same result of an assignment.
+How it does that is our own business: it is `async`, on tokio, without threads of its own. Every test of the
+Java client is ported or skipped for a written reason, and `dev/java-tests.py` counts those that are open.
+
+*Why:* it is a client for everybody, next to Java and librdkafka in the same groups and on the same topics. The
+protocol says what a message looks like, but not what to do when. For that, the Java client is what brokers and
+other clients are tested with.
+
 ## Other projects
 
 **K-17** (planned) **mimir-rs uses this crate instead of its own client.** Decided on 2026-12-28, to be done

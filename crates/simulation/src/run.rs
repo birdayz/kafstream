@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::app::{Destination, INPUTS, Sent, Shape};
+use crate::clock::Clocks;
 use crate::host::Health;
 use crate::iceberg::{ENDPOINTS, Lake};
 use crate::joins;
@@ -421,7 +422,7 @@ impl Runner {
                     };
                     let times = times.into_iter();
                     let times = times.map(|(time, r)| (time, r.and_then(key))).collect();
-                    cluster.histories.stage(producer, partition, times);
+                    crate::ticks::histories(&cluster).stage(producer, partition, times);
                 }
             }))
         } else {
@@ -816,7 +817,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     if options.without_faults {
         sim.calm();
     }
-    let cluster = Cluster::start(sim.clone());
+    let cluster = crate::cluster(sim.clone());
     let shape = Shape::random(&mut sim.dice());
     let (partitions, records, seconds, instances, config) = {
         let mut dice = sim.dice();

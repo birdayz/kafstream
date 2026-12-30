@@ -8,9 +8,9 @@ use kafka_client::compression::KafkaCompression;
 use kafka_client::producer::{OffsetCommit, Producer, ProducerBug};
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Result, Security};
-use simulation::kafka::{BROKERS, Raw};
-use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use kafka_sim::kafka::{BROKERS, Raw};
+use kafka_sim::network::Wire;
+use kafka_sim::{Cluster, Host, Sim};
 
 const PARTITIONS: i32 = 3;
 

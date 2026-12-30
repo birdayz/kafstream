@@ -8,9 +8,9 @@ use kafka_client::client::{LATEST, Lane};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
-use simulation::conformance::{Env, all};
-use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use kafka_sim::conformance::{Env, all};
+use kafka_sim::network::Wire;
+use kafka_sim::{Cluster, Host, Sim};
 
 #[test]
 fn simulated_kafka() {

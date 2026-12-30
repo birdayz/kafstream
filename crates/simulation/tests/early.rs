@@ -8,7 +8,7 @@ use kstreams::runtime::{World, partition_for};
 use kstreams::{App, Config, OnError, Session, Stream, Topic, Topology, Tumbling, Windowed};
 use simulation::host::Health;
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Raw, Sim};
+use simulation::{Clocks, Cluster, Host, Raw, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -44,7 +44,7 @@ fn run_with<F: Future<Output = ()>>(
         if calm {
             sim.calm();
         }
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 2);
         prepare(&cluster);
         let t = Topology::new("app");
@@ -237,7 +237,7 @@ fn crash(cut: Option<Duration>) {
     runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 1);
         let store = Arc::new(InMemory::new());
         let start = |name: &str| {
@@ -329,7 +329,7 @@ fn forgotten(table: fn(Stream<'_, String, u64>)) {
     runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 1);
         let store = Arc::new(InMemory::new());
         // Something from outside, so the second try is not like the first.

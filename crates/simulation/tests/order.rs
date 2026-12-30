@@ -7,7 +7,7 @@ use kstreams::runtime::{Bug, World, partition_for};
 use kstreams::{App, Config, Json, StatsSnapshot, Topic, Topology};
 use serde::{Deserialize, Serialize};
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 #[derive(Json, Serialize, Deserialize)]
@@ -28,7 +28,7 @@ fn in_world<F: Future<Output = ()>>(f: impl FnOnce(Arc<Sim>, Arc<Cluster>) -> F)
     runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         f(sim, cluster).await;
     });
     runtime.shutdown_background();

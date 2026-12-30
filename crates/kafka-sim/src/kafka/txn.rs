@@ -222,17 +222,17 @@ impl Cluster {
                 }
                 To::Group(g) => {
                     let group = state.group(&g);
-                    if commit && g == "app" {
-                        self.histories.commit((producer_id, epoch));
-                        for (of, (_, new)) in group.pending_offsets(producer_id) {
-                            if let Some((_, old)) = group.offsets.get(of)
-                                && crate::run::time_went_back(old, new)
-                            {
-                                self.sim.fail(format!(
-                                    "{of:?}: committed time went back from {old} to {new}"
-                                ));
-                            }
-                        }
+                    if commit && let Some(watcher) = &self.watcher {
+                        let pending = group.pending_offsets(producer_id);
+                        let moved: Vec<_> = pending
+                            .map(|(of, after)| super::Moved {
+                                of,
+                                before: group.offsets.get(of),
+                                after,
+                            })
+                            .collect();
+                        let wrong = watcher.commits((producer_id, epoch), &g, &moved);
+                        wrong.into_iter().for_each(|w| self.sim.fail(w));
                     }
                     group.end_txn(producer_id, epoch, commit);
                 }

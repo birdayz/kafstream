@@ -1,6 +1,6 @@
 //! Writing and reading with the client alone, in a cluster that does not hold still (K-18 in `docs/spec`).
 //!
-//! `SEED=7 cargo test -p simulation --test client` runs a single seed, and with `SIM_TRACE=1` it says what happens.
+//! `SEED=7 cargo test -p kafka-sim --test client` runs a single seed, and with `SIM_TRACE=1` it says what happens.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,9 +11,9 @@ use kafka_client::fetcher::{FetchConfig, Fetcher};
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Error, Result, Security};
-use simulation::kafka::BROKERS;
-use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use kafka_sim::kafka::BROKERS;
+use kafka_sim::network::Wire;
+use kafka_sim::{Cluster, Host, Sim};
 use tokio::sync::watch;
 
 const PARTITIONS: i32 = 3;

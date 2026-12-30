@@ -1,23 +1,25 @@
 //! A simulated world for kstreams applications: `docs/spec/13-simulation.md`.
 
 pub mod app;
-pub mod conformance;
+pub mod clock;
 mod early;
-pub mod host;
 mod iceberg;
 mod joins;
-pub mod kafka;
-pub mod network;
 pub mod objects;
 mod outside;
 pub mod registry;
 pub mod run;
 mod sales;
-pub mod sim;
 mod sink;
 mod ticks;
 mod windows;
 
-pub use host::Host;
-pub use kafka::{Cluster, Raw};
-pub use sim::Sim;
+use std::sync::Arc;
+
+pub use clock::Clocks;
+pub use kafka_sim::{Cluster, Host, Raw, Sim, host, kafka, network, sim};
+
+/// A Kafka cluster that checks what the application `app` commits.
+pub fn cluster(sim: Arc<Sim>) -> Arc<Cluster> {
+    Cluster::start_watched(sim, Some(Arc::new(ticks::Histories::default())))
+}

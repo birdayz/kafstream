@@ -1,20 +1,16 @@
 //! Time, chance and the record of what has happened.
 
 use std::fmt;
-use std::future::Future;
 use std::hash::{DefaultHasher, Hasher};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use fastrand::Rng;
-use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::time::Instant;
 
 /// When the simulated world begins, in seconds since 1970.
-const EPOCH: i64 = 1_800_000_000;
+pub const EPOCH: i64 = 1_800_000_000;
 
 pub struct Sim {
     start: Instant,
@@ -112,31 +108,8 @@ impl Sim {
         (trace.steps, trace.hasher.finish())
     }
 
-    pub fn clock(self: &Arc<Self>) -> Arc<dyn SystemClock> {
-        self.clock_that_is(0)
-    }
-
-    /// A clock that is ahead by some milliseconds, or behind.
-    pub fn clock_that_is(self: &Arc<Self>, ahead: i64) -> Arc<dyn SystemClock> {
-        let ahead = TimeDelta::milliseconds(ahead);
-        Arc::new(Clock(self.start, ahead))
-    }
-}
-
-/// The clock for SlateDB.
-#[derive(Debug)]
-struct Clock(Instant, TimeDelta);
-
-impl SystemClock for Clock {
-    fn now(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp(EPOCH, 0).expect("in range") + self.0.elapsed() + self.1
-    }
-
-    fn sleep<'a>(&'a self, d: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(tokio::time::sleep(d))
-    }
-
-    fn ticker<'a>(&'a self, d: Duration) -> SystemClockTicker<'a> {
-        SystemClockTicker::new(self, d)
+    /// When the run has begun.
+    pub fn start(&self) -> Instant {
+        self.start
     }
 }

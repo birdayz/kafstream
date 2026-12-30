@@ -6,7 +6,7 @@ use std::time::Duration;
 use kstreams::runtime::{World, partition_for};
 use kstreams::{App, Config, Topic, Topology};
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -23,7 +23,7 @@ fn run(before: Option<i32>, wanted: Option<u32>) -> i32 {
     let partitions = runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 2);
         if let Some(n) = before {
             cluster.create_topic(MOVED, n);

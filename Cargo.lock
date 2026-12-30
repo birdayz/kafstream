@@ -2989,6 +2989,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kafka-sim"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc32c",
+ "fastrand",
+ "futures",
+ "kafka-client",
+ "kafka-protocol",
+ "testcontainers-modules",
+ "testcontainers-redpanda",
+ "tokio",
+]
+
+[[package]]
 name = "kstreams"
 version = "0.0.0"
 dependencies = [
@@ -5551,6 +5567,7 @@ dependencies = [
  "iceberg",
  "kafka-client",
  "kafka-protocol",
+ "kafka-sim",
  "kstreams",
  "kstreams-iceberg",
  "opentelemetry_sdk",
@@ -5560,8 +5577,6 @@ dependencies = [
  "serde_json",
  "slatedb",
  "slatedb-common",
- "testcontainers-modules",
- "testcontainers-redpanda",
  "tokio",
  "tracing",
  "tracing-subscriber",

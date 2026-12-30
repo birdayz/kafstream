@@ -4,7 +4,7 @@ description = "Kafka client for kstreams-rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-# Parts are ported from franz-go, see LICENSE-franz-go.
+# Parts are ported from franz-go, see LICENSE-franz-go. The tests in `tests/java` come from Apache Kafka.
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 
 [dependencies]

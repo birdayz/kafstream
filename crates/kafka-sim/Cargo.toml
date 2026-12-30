@@ -1,0 +1,23 @@
+[package]
+name = "kafka-sim"
+description = "A Kafka cluster in simulated time, with faults, to test Kafka clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests against real brokers, which need Docker.
+containers = ["dep:redpanda", "dep:testcontainers-modules"]
+
+[dependencies]
+redpanda = { package = "testcontainers-redpanda", path = "../testcontainers-redpanda", features = ["redpanda"], optional = true }
+testcontainers-modules = { version = "0.16", features = ["kafka"], optional = true }
+anyhow = "1"
+bytes = "1"
+crc32c = "0.6"
+fastrand = "2"
+futures = "0.3"
+kafka-client = { path = "../kafka-client" }
+kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client"] }
+tokio = { version = "1", features = ["full", "test-util"] }

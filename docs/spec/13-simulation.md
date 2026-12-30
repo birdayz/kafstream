@@ -1,7 +1,7 @@
 # 13 Simulation
 
 The rules about *why* and *what for* are in [12](12-correctness.md). This is how the simulated world behaves. It
-is in `crates/simulation`.
+is in `crates/simulation`, and the cluster in `crates/kafka-sim`, so that clients can be tested alone.
 
 ## One world
 
@@ -59,7 +59,7 @@ Checked by `conformance.rs::simulated_kafka`.
 guess.
 No test: `Cluster::fail` ends the run.
 
-**D-7** (done) The test suite for V-13 is in `crates/simulation/src/conformance.rs`. It runs in the simulation
+**D-7** (done) The test suite for V-13 is in `crates/kafka-sim/src/conformance.rs`. It runs in the simulation
 with every `cargo test`, and with `--features containers` against Redpanda and Apache Kafka, in containers of
 its own.
 Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.

@@ -66,11 +66,11 @@ impl State {
 }
 
 impl Cluster {
-    pub(crate) fn keep_decided(&self) {
+    pub fn keep_decided(&self) {
         self.state().decided = Some(Archive::new());
     }
 
-    pub(crate) fn decided_rows(&self, topic: &str, part: i32, to: u64) -> Vec<(u64, Arc<[Seen]>)> {
+    pub fn decided_rows(&self, topic: &str, part: i32, to: u64) -> Vec<(u64, Arc<[Seen]>)> {
         let state = self.state();
         state
             .decided

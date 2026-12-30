@@ -5,6 +5,7 @@ mod group;
 mod log;
 mod txn;
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -49,8 +50,21 @@ use txn::Txn;
 
 pub const BROKERS: i32 = 3;
 
+/// A partition with its old and its new offset and metadata.
+pub struct Moved<'a> {
+    pub of: &'a (String, i32),
+    pub before: Option<&'a (i64, String)>,
+    pub after: &'a (i64, String),
+}
+
+/// Checks what an application commits.
+pub trait Watcher: Any + Send + Sync {
+    /// The offsets of a transaction are about to count. What is wrong with them fails the run.
+    fn commits(&self, producer: (i64, i16), group: &str, moved: &[Moved<'_>]) -> Vec<String>;
+}
+
 pub struct Cluster {
-    pub(crate) histories: crate::ticks::Histories,
+    watcher: Option<Arc<dyn Watcher>>,
     sim: Arc<Sim>,
     state: Mutex<State>,
     /// Changes with everything that somebody may wait for.
@@ -130,12 +144,17 @@ fn seen(r: kafka_client::records::Record<'_>) -> Seen {
 
 impl Cluster {
     pub fn start(sim: Arc<Sim>) -> Arc<Self> {
+        Self::start_watched(sim, None)
+    }
+
+    /// `watcher` hears of each commit of offsets in a transaction.
+    pub fn start_watched(sim: Arc<Sim>, watcher: Option<Arc<dyn Watcher>>) -> Arc<Self> {
         let state = State {
             alive: (0..BROKERS).collect(),
             ..Default::default()
         };
         let cluster = Arc::new(Cluster {
-            histories: Default::default(),
+            watcher,
             sim,
             state: Mutex::new(state),
             changed: watch::Sender::new(0),
@@ -162,6 +181,12 @@ impl Cluster {
     }
 
     /// For `Client::connect`.
+    /// The one that it was started with.
+    pub fn watcher<T: Watcher>(&self) -> Option<&T> {
+        let watcher: &dyn Any = &**self.watcher.as_ref()?;
+        watcher.downcast_ref()
+    }
+
     pub fn address() -> String {
         let all: Vec<_> = (0..BROKERS).map(|b| format!("kafka-{b}:9092")).collect();
         all.join(",")
@@ -328,7 +353,7 @@ impl Cluster {
         self.records(topic, partition, seen)
     }
 
-    pub(crate) fn records<T>(
+    pub fn records<T>(
         &self,
         topic: &str,
         partition: i32,
@@ -369,7 +394,7 @@ impl Cluster {
     }
 
     /// The coordinator's decision can reach the sink before the group sees its marker.
-    pub(crate) fn decided_checkpoint(&self, group: &str, sub: &str, partition: i32) -> u64 {
+    pub fn decided_checkpoint(&self, group: &str, sub: &str, partition: i32) -> u64 {
         let mut state = self.state();
         let id = format!("{group}-{sub}-{partition}");
         let pending = state
