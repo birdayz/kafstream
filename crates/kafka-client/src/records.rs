@@ -14,8 +14,10 @@ const PREFIX: usize = 12;
 /// The CRC covers everything after itself.
 const CRC_END: usize = 21;
 
+const LOG_APPEND_TIME: i16 = 1 << 3;
 const TRANSACTIONAL: i16 = 1 << 4;
 const CONTROL: i16 = 1 << 5;
+const DELETE_HORIZON: i16 = 1 << 6;
 
 /// One batch as it came from the broker, records still compressed.
 #[derive(Debug, Clone)]
@@ -23,6 +25,7 @@ pub struct Batch {
     pub base_offset: i64,
     pub last_offset: i64,
     pub base_timestamp: i64,
+    pub max_timestamp: i64,
     pub producer_id: i64,
     pub producer_epoch: i16,
     pub count: usize,
@@ -40,9 +43,18 @@ impl Batch {
         self.attributes & CONTROL != 0
     }
 
+    /// If this batch was compacted with a delete horizon, the header stores it as the base timestamp.
+    pub fn delete_horizon_ms(&self) -> Option<i64> {
+        (self.attributes & DELETE_HORIZON != 0).then_some(self.base_timestamp)
+    }
+
     /// Decompresses into `buf`, which can be reused, and iterates over the records.
     pub fn records<'a>(&'a self, buf: &'a mut Vec<u8>) -> Result<Records<'a>> {
-        let codec = match self.attributes & 7 {
+        let codec = match if self.count == 0 {
+            0
+        } else {
+            self.attributes & 7
+        } {
             0 => KafkaCompression::None,
             1 => KafkaCompression::Gzip,
             2 => KafkaCompression::Snappy,
@@ -68,25 +80,26 @@ impl Batch {
             left: self.count,
             base_offset: self.base_offset,
             base_timestamp: self.base_timestamp,
+            log_append_time: (self.attributes & LOG_APPEND_TIME != 0).then_some(self.max_timestamp),
         })
     }
 
     /// If this ends a transaction of its producer: whether it commits it.
     pub fn marker(&self) -> Result<Option<bool>> {
-        self.is_control()
-            .then(|| self.is_commit_marker())
-            .transpose()
-    }
-
-    /// For a control batch: true if it commits, false if it aborts.
-    fn is_commit_marker(&self) -> Result<bool> {
+        if !self.is_control() || self.count == 0 {
+            return Ok(None);
+        }
         let mut buf = Vec::new();
         let record = self.records(&mut buf)?.next();
-        let key = record.transpose()?.and_then(|r| r.key).unwrap_or_default();
-        // Key: version i16, type i16 (0 abort, 1 commit).
-        match key {
-            [_, _, 0, kind, ..] => Ok(*kind == 1),
-            _ => Err(Error::protocol("malformed control record")),
+        let mut key = record.transpose()?.and_then(|r| r.key).unwrap_or_default();
+        // Future versions keep these two fields. Other control types do not end transactions.
+        if key.len() < 4 || key.get_i16() < 0 {
+            return Err(Error::protocol("malformed control record key"));
+        }
+        match key.get_i16() {
+            0 => Ok(Some(false)),
+            1 => Ok(Some(true)),
+            _ => Ok(None),
         }
     }
 }
@@ -97,10 +110,11 @@ pub fn next_offset(data: &[u8]) -> Option<i64> {
     let mut next = None;
     while rest.len() >= HEADER {
         let len = PREFIX + (&rest[8..]).get_i32().max(0) as usize;
-        if rest.len() < len {
+        if len < HEADER || rest.len() < len || rest[16] != 2 {
             break;
         }
-        next = Some((&rest[..]).get_i64() + (&rest[23..]).get_i32() as i64 + 1);
+        let delta = i64::from((&rest[23..]).get_i32());
+        next = Some((&rest[..]).get_i64().checked_add(delta + 1)?);
         rest = &rest[len..];
     }
     next
@@ -130,20 +144,21 @@ pub fn batches(mut data: Bytes) -> Result<Vec<Batch>> {
         }
         let mut h = &batch[CRC_END..HEADER];
         let base_offset = (&batch[..]).get_i64();
+        let attributes = h.get_i16();
+        let last_offset = base_offset
+            .checked_add(i64::from(h.get_i32()))
+            .ok_or_else(|| Error::protocol("record batch offsets overflow"))?;
+        let count = usize::try_from((&batch[57..]).get_i32())
+            .map_err(|_| Error::protocol("negative record count"))?;
         out.push(Batch {
             base_offset,
-            attributes: h.get_i16(),
-            last_offset: base_offset + h.get_i32() as i64,
+            attributes,
+            last_offset,
             base_timestamp: h.get_i64(),
-            producer_id: {
-                h.advance(8);
-                h.get_i64()
-            },
+            max_timestamp: h.get_i64(),
+            producer_id: h.get_i64(),
             producer_epoch: h.get_i16(),
-            count: {
-                h.advance(4);
-                h.get_i32().max(0) as usize
-            },
+            count,
             records: batch.slice(HEADER..),
         });
     }
@@ -177,6 +192,8 @@ pub fn fates(batches: Vec<Batch>, aborted: &[(i64, i64)]) -> Result<Vec<(Batch, 
                 active.retain(|id| *id != b.producer_id);
             }
             Fate::End(commits)
+        } else if b.is_control() {
+            continue;
         } else if b.is_transactional() && active.contains(&b.producer_id) {
             Fate::Aborted
         } else {
@@ -219,16 +236,30 @@ impl<'a> HeadersRef<'a> {
         self.count == 0 || self.count == UNREAD && matches!(self.data, [] | [0])
     }
 
-    /// Name and value of each header, in order. Ends early if the data is malformed.
+    /// Name and value of each header, in order. A null value appears as an empty slice.
     pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
+        self.iter_nullable()
+            .map(|(name, value)| (name, value.unwrap_or_default()))
+    }
+
+    /// Name and value of each header, distinguishing null from an empty value.
+    pub fn iter_nullable(&self) -> impl Iterator<Item = (&'a str, Option<&'a [u8]>)> + use<'a> {
         let (mut count, mut data) = (self.count, self.data);
         if count == UNREAD {
-            count = varint(&mut data).unwrap_or(0);
+            count = varint::<5>(&mut data).unwrap_or(0);
         }
         (0..count).map_while(move |_| {
             let name = str::from_utf8(nullable(&mut data)??).ok()?;
-            Some((name, nullable(&mut data)?.unwrap_or_default()))
+            Some((name, nullable(&mut data)?))
         })
+    }
+
+    /// The last header with that name. `Some(None)` means its value is null.
+    pub fn last(&self, name: &str) -> Option<Option<&'a [u8]>> {
+        self.iter_nullable()
+            .filter(|h| h.0 == name)
+            .map(|h| h.1)
+            .last()
     }
 
     /// The first header with that name.
@@ -239,7 +270,7 @@ impl<'a> HeadersRef<'a> {
 
 impl PartialEq for HeadersRef<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.iter().eq(other.iter())
+        self.iter_nullable().eq(other.iter_nullable())
     }
 }
 
@@ -249,7 +280,7 @@ impl std::fmt::Debug for HeadersRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
         f.debug_map()
-            .entries(self.iter().map(|(n, v)| (n, text(v))))
+            .entries(self.iter_nullable().map(|(n, v)| (n, v.map(text))))
             .finish()
     }
 }
@@ -284,26 +315,36 @@ impl Headers {
 
     /// Adds a header. There may be several with the same name.
     pub fn append(&mut self, name: &str, value: impl AsRef<[u8]>) {
-        let mut buf = BytesMut::new();
-        for field in [name.as_bytes(), value.as_ref()] {
-            put_varint(&mut buf, field.len() as i64);
-            buf.extend_from_slice(field);
+        self.append_nullable(name, Some(value.as_ref()));
+    }
+
+    pub fn append_nullable(&mut self, name: &str, value: Option<&[u8]>) {
+        put_varint(&mut self.data, name.len() as i64);
+        self.data.extend_from_slice(name.as_bytes());
+        if let Some(value) = value {
+            put_varint(&mut self.data, value.len() as i64);
+            self.data.extend_from_slice(value);
+        } else {
+            put_varint(&mut self.data, -1);
         }
-        self.data.extend_from_slice(&buf);
         self.count += 1;
     }
 
     pub fn remove(&mut self, name: &str) {
         if self.get(name).is_some() {
             let old = std::mem::take(self);
-            for (n, v) in old.iter().filter(|h| h.0 != name) {
-                self.append(n, v);
+            for (n, v) in old.iter_nullable().filter(|h| h.0 != name) {
+                self.append_nullable(n, v);
             }
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.as_ref().iter()
+    }
+
+    pub fn iter_nullable(&self) -> impl Iterator<Item = (&str, Option<&[u8]>)> {
+        self.as_ref().iter_nullable()
     }
 
     pub fn len(&self) -> usize {
@@ -333,8 +374,9 @@ impl From<HeadersRef<'_>> for Headers {
     fn from(h: HeadersRef<'_>) -> Self {
         let mut headers = Headers::new();
         if !h.is_empty() {
-            h.iter()
-                .for_each(|(name, value)| headers.append(name, value));
+            for (name, value) in h.iter_nullable() {
+                headers.append_nullable(name, value);
+            }
         }
         headers
     }
@@ -345,6 +387,7 @@ pub struct Records<'a> {
     left: usize,
     base_offset: i64,
     base_timestamp: i64,
+    log_append_time: Option<i64>,
 }
 
 impl<'a> Iterator for Records<'a> {
@@ -353,37 +396,42 @@ impl<'a> Iterator for Records<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
-        let record = self.read();
-        if record.is_none() {
-            self.left = 0;
+        if let Some(record) = self.read() {
+            if self.left != 0 || self.data.is_empty() {
+                return Some(Ok(record));
+            }
         }
-        Some(record.ok_or_else(|| Error::protocol("malformed record")))
+        self.left = 0;
+        Some(Err(Error::protocol(
+            "malformed record or incorrect batch count",
+        )))
     }
 }
 
 impl<'a> Records<'a> {
     #[inline]
     fn read(&mut self) -> Option<Record<'a>> {
-        let len = varint(&mut self.data)?;
+        let len = varint::<5>(&mut self.data)?;
         let mut r = take(&mut self.data, len)?;
         take(&mut r, 1)?; // attributes, unused
-        let timestamp = self.base_timestamp.wrapping_add(varint(&mut r)?);
-        let offset = self.base_offset + varint(&mut r)?;
+        let delta = varint::<10>(&mut r)?;
+        let timestamp = self
+            .log_append_time
+            .unwrap_or(self.base_timestamp.wrapping_add(delta));
+        let offset = self.base_offset.checked_add(varint::<5>(&mut r)?)?;
         let key = nullable(&mut r)?;
         let value = nullable(&mut r)?;
-        // The number of headers is read later, but it has to be there.
-        if r.is_empty() {
-            return None;
-        }
+        let headers = if r == [0] {
+            HeadersRef::default()
+        } else {
+            read_headers(r)?
+        };
         Some(Record {
             offset,
             timestamp,
             key,
             value,
-            headers: HeadersRef {
-                count: UNREAD,
-                data: r,
-            },
+            headers,
         })
     }
 }
@@ -398,27 +446,52 @@ fn take<'a>(b: &mut &'a [u8], n: i64) -> Option<&'a [u8]> {
 /// A length and that many bytes. The outer `None` means malformed.
 #[inline]
 fn nullable<'a>(b: &mut &'a [u8]) -> Option<Option<&'a [u8]>> {
-    match varint(b)? {
-        -1 => Some(None),
+    match varint::<5>(b)? {
+        n if n < 0 => Some(None),
         n => take(b, n).map(Some),
     }
 }
 
+#[cold]
+fn read_headers(mut data: &[u8]) -> Option<HeadersRef<'_>> {
+    let count = varint::<5>(&mut data)?;
+    if !(0..=i64::try_from(data.len() / 2).ok()?).contains(&count) {
+        return None;
+    }
+    let headers = HeadersRef { count, data };
+    for _ in 0..count {
+        let len = varint::<5>(&mut data)?;
+        take(&mut data, len)?;
+        nullable(&mut data)?;
+    }
+    data.is_empty().then_some(headers)
+}
+
 #[inline]
-fn varint(b: &mut &[u8]) -> Option<i64> {
-    let mut v = 0u64;
-    for (i, &byte) in b.iter().enumerate().take(10) {
-        v |= u64::from(byte & 0x7f) << (7 * i);
+fn varint<const N: usize>(b: &mut &[u8]) -> Option<i64> {
+    let (&first, tail) = b.split_first()?;
+    let decode = |v: u64| (v >> 1) as i64 ^ -((v & 1) as i64);
+    if first < 0x80 {
+        *b = tail;
+        return Some(decode(u64::from(first)));
+    }
+    let mut v = u64::from(first & 0x7f);
+    for (i, &byte) in tail.iter().enumerate().take(N - 1) {
+        let shift = 7 * (i + 1);
+        v |= u64::from(byte & 0x7f) << shift;
         if byte < 0x80 {
-            *b = &b[i + 1..];
-            return Some((v >> 1) as i64 ^ -((v & 1) as i64));
+            if i == N - 2 && byte > if N == 5 { 0x0f } else { 0x01 } {
+                return None;
+            }
+            *b = &tail[i + 1..];
+            return Some(decode(v));
         }
     }
     None
 }
 
 #[inline]
-fn put_varint(buf: &mut BytesMut, v: i64) {
+fn put_varint(buf: &mut impl BufMut, v: i64) {
     let mut v = ((v << 1) ^ (v >> 63)) as u64;
     while v >= 0x80 {
         buf.put_u8(v as u8 | 0x80);
@@ -522,6 +595,9 @@ impl BatchBuilder {
 
     /// Encodes the batch and starts a new one.
     pub fn finish(&mut self, codec: KafkaCompression, stamp: Stamp) -> Result<Bytes> {
+        if self.is_empty() {
+            return Ok(Bytes::new());
+        }
         let mut out = BytesMut::with_capacity(HEADER + self.records.len());
         out.put_i64(0); // base offset, assigned by the broker
         out.put_i32(0); // length
@@ -543,7 +619,8 @@ impl BatchBuilder {
         out.put_i32(self.count);
         crate::compression::compress_record_batch(&mut self.records, &mut out, codec.to_protocol())
             .map_err(Error::protocol)?;
-        let len = (out.len() - PREFIX) as i32;
+        let len = i32::try_from(out.len() - PREFIX)
+            .map_err(|_| Error::protocol("record batch too large"))?;
         out[8..12].copy_from_slice(&len.to_be_bytes());
         let crc = crc32c::crc32c(&out[CRC_END..]);
         out[17..21].copy_from_slice(&crc.to_be_bytes());
@@ -712,6 +789,335 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Java: MemoryRecordsBuilderTest.testWriteEmptyRecordSet
+    #[test]
+    fn an_empty_builder_writes_no_batch() {
+        let mut b = BatchBuilder::default();
+        for codec in CODECS {
+            assert!(b.finish(codec, Stamp::NONE).unwrap().is_empty());
+        }
+        b.push(5, None, None);
+        assert!(
+            !b.finish(KafkaCompression::None, Stamp::NONE)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            b.finish(KafkaCompression::None, Stamp::NONE)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Java: Crc32CTest.testValue, MemoryRecordsTest.testChecksum
+    #[test]
+    fn crc32c_matches_kafka_vectors() {
+        assert_eq!(crc32c::crc32c(b"Some String"), 608_512_271);
+        let mut b = BatchBuilder::default();
+        b.push(283843, Some(b"key1"), Some(b"value1"));
+        b.push(1234, Some(b"key2"), Some(b"value2"));
+        let bytes = b.finish(KafkaCompression::None, Stamp::NONE).unwrap();
+        assert_eq!((&bytes[17..]).get_u32(), 3_851_219_455);
+    }
+
+    /// Java: DefaultRecordBatchTest.buildDefaultRecordBatch, DefaultRecordBatchTest.buildDefaultRecordBatchWithProducerId
+    #[test]
+    fn batch_offsets_timestamps_and_producer_stamp() {
+        for (producer_id, producer_epoch, sequence) in [(-1, -1, -1), (23423, 145, 983)] {
+            let mut b = BatchBuilder::default();
+            b.push(1, Some(b"a"), Some(b"v"));
+            b.push(2, Some(b"b"), Some(b"v"));
+            let stamp = Stamp {
+                producer_id,
+                producer_epoch,
+                base_sequence: sequence,
+                transactional: false,
+            };
+            let data = patch_batch(b.finish(KafkaCompression::None, stamp).unwrap(), |data| {
+                // The broker writes the offset, which is not covered by the CRC.
+                data[..8].copy_from_slice(&1234567_i64.to_be_bytes());
+            });
+            assert_eq!(next_offset(&data), Some(1234569));
+            assert_eq!((&data[53..]).get_i32(), sequence);
+            let batch = batches(data).unwrap().pop().unwrap();
+            assert_eq!((batch.base_offset, batch.last_offset), (1234567, 1234568));
+            assert_eq!(batch.max_timestamp, 2);
+            assert_eq!(
+                (batch.producer_id, batch.producer_epoch),
+                (producer_id, producer_epoch)
+            );
+            let mut buf = Vec::new();
+            let mut records = batch.records(&mut buf).unwrap();
+            for (offset, t, key) in [(1234567, 1, &b"a"[..]), (1234568, 2, &b"b"[..])] {
+                let record = records.next().unwrap().unwrap();
+                assert_eq!(
+                    (record.offset, record.timestamp, record.key, record.value),
+                    (offset, t, Some(key), Some(&b"v"[..]))
+                );
+            }
+            assert!(records.next().is_none());
+        }
+    }
+
+    /// Java: DefaultRecordTest.testInvalidKeySize, DefaultRecordTest.testInvalidValueSize, DefaultRecordTest.testInvalidHeaderKey, DefaultRecordTest.testInvalidHeaderValue, DefaultRecordTest.testInvalidSizeOfBodyInBytes, DefaultRecordTest.testUnderflowReadingTimestamp, DefaultRecordTest.testUnderflowReadingVarlong, DefaultRecordTest.testInvalidVarlong
+    #[test]
+    fn truncated_fields_do_not_borrow_from_the_next_record() {
+        let good = [0, 0, 0, 1, 1, 0];
+        let invalid = [
+            (&[0, 0, 0, 104][..], 4),        // key extends past the body
+            (&[0, 0, 0, 1, 104], 5),         // value extends past the body
+            (&[0, 0, 0, 1, 1, 2, 20], 7),    // header key extends past the body
+            (&[0, 0, 0, 1, 1, 2, 0, 20], 8), // header value extends past the body
+            (&good[..], 5),                  // body size is shorter than its fields
+            (&[0], 1),                       // no timestamp
+            (&[0, 0x80], 2),                 // truncated varlong
+            (
+                &[
+                    0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                ],
+                11,
+            ),
+        ];
+        for (body, len) in invalid {
+            let mut wire = BytesMut::new();
+            put_varint(&mut wire, len);
+            wire.extend_from_slice(body);
+            put_varint(&mut wire, good.len() as i64);
+            wire.extend_from_slice(&good);
+            let mut records = Records {
+                data: &wire,
+                left: 2,
+                base_offset: 0,
+                base_timestamp: 0,
+                log_append_time: None,
+            };
+            assert!(records.next().unwrap().is_err(), "{body:?}");
+        }
+    }
+
+    fn patch_batch(data: Bytes, patch: impl FnOnce(&mut [u8])) -> Bytes {
+        let mut data = BytesMut::from(data.as_ref());
+        patch(&mut data);
+        let crc = crc32c::crc32c(&data[CRC_END..]);
+        data[17..21].copy_from_slice(&crc.to_be_bytes());
+        data.freeze()
+    }
+
+    /// Java: DefaultRecordBatchTest.testInvalidRecordCountTooLittleCompressedV2, DefaultRecordBatchTest.testInvalidRecordCountTooLittleNonCompressedV2
+    #[test]
+    fn declared_count_too_small() {
+        for codec in CODECS {
+            let data = patch_batch(encode(&rows(), codec, Stamp::NONE), |data| {
+                data[57..61].copy_from_slice(&1_i32.to_be_bytes());
+            });
+            let batch = batches(data).unwrap().pop().unwrap();
+            assert!(
+                batch
+                    .records(&mut Vec::new())
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .is_err(),
+                "{codec:?}"
+            );
+        }
+    }
+
+    /// Java: DefaultRecordBatchTest.testInvalidRecordCountTooManyCompressedV2, DefaultRecordBatchTest.testInvalidRecordCountTooManyNonCompressedV2
+    #[test]
+    fn declared_count_too_large() {
+        let rows = rows();
+        for codec in CODECS {
+            let data = patch_batch(encode(&rows, codec, Stamp::NONE), |data| {
+                data[57..61].copy_from_slice(&(rows.len() as i32 + 1).to_be_bytes());
+            });
+            let batch = batches(data).unwrap().pop().unwrap();
+            let mut buf = Vec::new();
+            let mut records = batch.records(&mut buf).unwrap();
+            for _ in &rows {
+                assert!(records.next().unwrap().is_ok());
+            }
+            assert!(records.next().unwrap().is_err(), "{codec:?}");
+            assert!(records.next().is_none());
+        }
+    }
+
+    /// Java: DefaultRecordBatchTest.testSetLogAppendTime
+    #[test]
+    fn log_append_time_overrides_record_timestamps() {
+        let rows = rows();
+        for codec in CODECS {
+            let data = patch_batch(encode(&rows, codec, Stamp::NONE), |data| {
+                data[22] |= 8;
+                data[35..43].copy_from_slice(&25_i64.to_be_bytes());
+            });
+            let batch = batches(data).unwrap().pop().unwrap();
+            let mut buf = Vec::new();
+            assert_eq!(
+                batch
+                    .records(&mut buf)
+                    .unwrap()
+                    .map(|r| r.unwrap().timestamp)
+                    .collect::<Vec<_>>(),
+                vec![25; rows.len()]
+            );
+        }
+    }
+
+    /// Java: DefaultRecordTest.testBasicSerdeInvalidHeaderCountTooHigh, DefaultRecordTest.testBasicSerdeInvalidHeaderCountTooLow, DefaultRecordTest.testInvalidNumHeaders, DefaultRecordTest.testNullHeaderKey
+    #[test]
+    fn malformed_headers_invalidate_record() {
+        for data in [&[0, 0, 0][..], &[4, 0, 0], &[1], &[2, 1, 0]] {
+            let mut builder = BatchBuilder::default();
+            builder.push_with(
+                0,
+                None,
+                None,
+                HeadersRef {
+                    count: UNREAD,
+                    data,
+                },
+            );
+            let batch = batches(builder.finish(KafkaCompression::None, Stamp::NONE).unwrap())
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(
+                batch
+                    .records(&mut Vec::new())
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn network_offsets_do_not_overflow() {
+        let data = patch_batch(
+            encode(&rows(), KafkaCompression::None, Stamp::NONE),
+            |data| {
+                data[..8].copy_from_slice(&i64::MAX.to_be_bytes());
+            },
+        );
+        assert_eq!(next_offset(&data), None);
+        assert!(batches(data).is_err());
+    }
+
+    /// Java: RecordHeadersTest.testNew, RecordHeadersTest.testAdd, RecordHeadersTest.testLastHeader, RecordHeadersTest.testRemove, RecordHeadersTest.testAddRemoveInterleaved
+    #[test]
+    fn duplicate_and_nullable_headers() {
+        let mut headers = Headers::new();
+        assert!(headers.is_empty());
+        assert_eq!(headers.as_ref().last("x"), None);
+        headers.append("x", b"first");
+        headers.append("y", b"other");
+        headers.append_nullable("x", None);
+        assert_eq!(headers.as_ref().last("x"), Some(None));
+        headers.remove("y");
+        headers.append("x", b"");
+        let expected = [
+            ("x", Some(&b"first"[..])),
+            ("x", None),
+            ("x", Some(&b""[..])),
+        ];
+        assert_eq!(headers.iter_nullable().collect::<Vec<_>>(), expected);
+        let mut b = BatchBuilder::default();
+        b.push_with(50, None, None, headers.as_ref());
+        let batch = batches(b.finish(KafkaCompression::None, Stamp::NONE).unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut buf = Vec::new();
+        let record = batch.records(&mut buf).unwrap().next().unwrap().unwrap();
+        assert_eq!(record.headers.iter_nullable().collect::<Vec<_>>(), expected);
+        let mut owned = Headers::from(record.headers);
+        owned.remove("x");
+        assert!(owned.is_empty());
+    }
+
+    /// Java: MemoryRecordsBuilderTest.testRecordTimestampsWithDeleteHorizon
+    #[test]
+    fn delete_horizon_is_the_base_timestamp() {
+        for codec in CODECS {
+            let mut b = BatchBuilder::default();
+            b.push(100, Some(b"0"), Some(b"0"));
+            b.push(150, Some(b"1"), None);
+            b.push(200, Some(b"2"), Some(b"2"));
+            let data = patch_batch(b.finish(codec, Stamp::NONE).unwrap(), |data| {
+                data[22] |= DELETE_HORIZON as u8;
+                data[27..35].copy_from_slice(&50_i64.to_be_bytes());
+                data[35..43].copy_from_slice(&150_i64.to_be_bytes());
+            });
+            let batch = batches(data).unwrap().pop().unwrap();
+            let mut buf = Vec::new();
+            assert_eq!(batch.delete_horizon_ms(), Some(50));
+            assert_eq!(batch.max_timestamp, 150);
+            assert_eq!(
+                batch
+                    .records(&mut buf)
+                    .unwrap()
+                    .map(|r| r.unwrap().timestamp)
+                    .collect::<Vec<_>>(),
+                [50, 100, 150]
+            );
+        }
+    }
+
+    /// Java: ControlRecordTypeTest.testParseUnknownType, ControlRecordTypeTest.testParseUnknownVersion
+    #[test]
+    fn marker_type_and_version() {
+        for (key, expected) in [
+            (&[0, 0, 1, 81][..], None),
+            (&[0, 5, 0, 0, 0, 0, 91, 136], Some(false)),
+            (&[0, 0, 0, 1], Some(true)),
+        ] {
+            let mut b = BatchBuilder::default();
+            b.push(0, Some(key), None);
+            let data = patch_batch(
+                b.finish(KafkaCompression::None, Stamp::NONE).unwrap(),
+                |data| {
+                    data[22] |= CONTROL as u8;
+                },
+            );
+            let batch = batches(data).unwrap().pop().unwrap();
+            assert_eq!(batch.marker().unwrap(), expected);
+            assert!(committed(vec![batch], &[]).unwrap().is_empty());
+        }
+    }
+
+    /// Java: ByteUtilsTest.testVarintSerde, ByteUtilsTest.testVarlongSerde, ByteUtilsTest.testSizeOfVarlong
+    #[test]
+    fn signed_varints_at_width_boundaries() {
+        let mut values = vec![i64::MIN, i64::MAX, 0, -1, 1];
+        for shift in (6..63).step_by(7) {
+            let edge = 1_i64 << shift;
+            values.extend([edge - 1, edge, -edge, -edge - 1]);
+        }
+        for value in values {
+            let mut wire = BytesMut::new();
+            put_varint(&mut wire, value);
+            assert_eq!(wire.len(), varint_len(value));
+            assert_eq!(varint::<10>(&mut &wire[..]), Some(value));
+            if i32::try_from(value).is_ok() {
+                assert_eq!(varint::<5>(&mut &wire[..]), Some(value));
+            }
+        }
+    }
+
+    /// Java: ByteUtilsTest.testInvalidVarint, ByteUtilsTest.testInvalidVarlong
+    #[test]
+    fn varints_cannot_exceed_their_wire_width() {
+        assert_eq!(varint::<5>(&mut &[0x80; 6][..]), None);
+        assert_eq!(varint::<10>(&mut &[0x80; 11][..]), None);
+        assert_eq!(varint::<5>(&mut &[0x80, 0x80, 0x80, 0x80, 0x10][..]), None);
+        assert_eq!(
+            varint::<10>(&mut &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2][..]),
+            None
+        );
     }
 
     fn txn_batch(base: i64, pid: i64, control: Option<bool>) -> Batch {
