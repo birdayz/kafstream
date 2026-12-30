@@ -75,14 +75,11 @@ NetworkReceiveTest.testRequiredMemoryAmountKnownWhenSet | ByteBuffer memory pool
 NetworkReceiveTest.testSizeWithPredefineBuffer | ByteBuffer memory pools of Java
 ChannelBuildersTest.* | builds Java channel and principal classes by name
 SaslChannelBuilderTest.* | life cycle of the Java channel builder and native GSSAPI credentials of Java
-InFlightRequestsTest.* | a Java queue of requests; request timeouts stay open in NetworkClientTest
-NetworkClientTest.testCorrelationId | Java keeps a range of correlation IDs for logging in again on the same connection, which we do not do (K-7)
+InFlightRequestsTest.testCompleteLastSent | a Java queue of requests; request timeouts stay open in NetworkClientTest
+InFlightRequestsTest.testCompleteLastSentThrowsIfNoInFlights | a Java queue of requests; request timeouts stay open in NetworkClientTest
+InFlightRequestsTest.testCompleteNextThrowsIfNoInFlights | a Java queue of requests; request timeouts stay open in NetworkClientTest
 NetworkClientTest.testSendToUnreadyNode | misuse of an internal Java API
-MetadataTest.testClusterListenerGetsNotifiedOfUpdate | Java listeners, copies and threads
-MetadataTest.testClusterCopy | Java listeners, copies and threads
-MetadataTest.testConcurrentUpdateAndFetchForSnapshotAndCluster | Java listeners, copies and threads
 MetadataTest.testMetadataUpdateAfterClose | Java listeners, copies and threads
-ProducerMetadataTest.testMetadataAwaitAfterClose | waking a waiting Java thread
 ClusterTest.* | a Java value class
 PartitionInfoTest.* | toString of a Java class
 TopicPartitionTest.* | Java serialization
@@ -104,32 +101,23 @@ CircularIteratorTest.* | a Java iterator
 FlattenedIteratorTest.* | a Java iterator
 MappedIteratorTest.* | a Java iterator
 AbstractIteratorTest.* | a Java iterator
-TopicIdPartitionSetTest.* | a Java collection
-TopicPartitionComparatorTest.* | a Java comparator
+TopicIdPartitionSetTest.testIsEmpty | a Java collection
+TopicIdPartitionSetTest.testRetrieveTopicIds | a Java collection
+TopicIdPartitionSetTest.testRetrieveTopicNames | a Java collection
+TopicIdPartitionSetTest.testRetrieveTopicPartitions | a Java collection
+TopicIdPartitionSetTest.testToString | a Java collection
+TopicIdPartitionSetTest.testToStringSorted | a Java collection
 IdempotentCloserTest.* | a helper for close() of Java
 PluginTest.* | wraps Java plugins that are loaded by class name
 SecurityManagerCompatibilityTest.* | the Java SecurityManager
 GarbageCollectedMemoryPoolTest.* | a ByteBuffer pool that relies on the Java garbage collector
 BufferSupplierTest.* | reuse of Java ByteBuffers
 BufferPoolTest.outOfMemoryOnAllocation | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testCantAllocateMoreMemoryThanWeHave | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testCleanupMemoryAvailabilityOnMetricsException | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testCleanupMemoryAvailabilityWaiterOnBlockTimeout | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testCleanupMemoryAvailabilityWaiterOnInterruption | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testCloseAllocations | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testCloseNotifyWaiters | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testDelayedAllocation | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testLargeAvailableMemory | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testSimple | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-BufferPoolTest.testStressfulSituation | the ByteBuffer pool of Java; what a full buffer does to send() stays open
-ByteBufferAccessorTest.* | Java ByteBuffer
-DataOutputStreamWritableTest.* | Java ByteBuffer and streams
 ByteBufferChannelTest.* | Java ByteBuffer
 ByteBufferInputStreamTest.* | Java streams
 ByteBufferOutputStreamTest.* | Java streams
 ByteBufferUnmapperTest.* | unmaps memory of the JVM
 ChunkedBytesStreamTest.* | a Java InputStream
-SendBuilderTest.* | how Java writes requests from ByteBuffers without copies
 MultiRecordsSendTest.* | a Java send object
 Lz4CompressionTest.testArrayBackedBuffer | kinds of Java ByteBuffers and skip() of a Java stream
 Lz4CompressionTest.testArrayBackedBufferSlice | kinds of Java ByteBuffers and skip() of a Java stream
@@ -143,7 +131,6 @@ ByteUtilsTest.testReadUnsignedIntLEFromInputStream | Rust has these (from_be_byt
 ByteUtilsTest.testWriteUnsignedIntLEToArray | Rust has these (from_be_bytes, from_le_bytes)
 ByteUtilsTest.testWriteUnsignedIntLEToOutputStream | Rust has these (from_be_bytes, from_le_bytes)
 BytesTest.* | the Bytes class of Java
-ChecksumsTest.* | feeds Java's Checksum from ByteBuffers
 AppInfoParserTest.* | registers the Java version info in JMX
 ConfigUtilsTest.testConfigMapToRedactedStringForEmptyMap | helpers for Java config maps
 ConfigUtilsTest.testGetBoolean | helpers for Java config maps
@@ -157,7 +144,7 @@ ThreadUtilsTest.* | names of Java threads
 MockTimeTest.* | the fake clock of the Java tests
 TimeTest.* | waiting on a Java monitor
 TimerTest.* | the timer class of Java; we use the time of tokio
-TimedRequestStateTest.* | the timer class of Java
+TimedRequestStateTest.testToStringUpdatesTimer | the timer class of Java
 PrimitiveRefTest.* | mutable numbers for Java lambdas
 UtilsTest.ensureCapacityTest | general helpers for Java (files, collections, ByteBuffers, strings)
 UtilsTest.getNullableSizePrefixedArrayExact | general helpers for Java (files, collections, ByteBuffers, strings)
@@ -174,7 +161,6 @@ UtilsTest.testAbs | general helpers for Java (files, collections, ByteBuffers, s
 UtilsTest.testCharacterArrayEquality | general helpers for Java (files, collections, ByteBuffers, strings)
 UtilsTest.testCloseAll | general helpers for Java (files, collections, ByteBuffers, strings)
 UtilsTest.testCloseAllQuietly | general helpers for Java (files, collections, ByteBuffers, strings)
-UtilsTest.testConvertTo32BitField | general helpers for Java (files, collections, ByteBuffers, strings)
 UtilsTest.testDiff | general helpers for Java (files, collections, ByteBuffers, strings)
 UtilsTest.testDisjointIntersectionOfMany | general helpers for Java (files, collections, ByteBuffers, strings)
 UtilsTest.testEntriesWithPrefix | general helpers for Java (files, collections, ByteBuffers, strings)
@@ -210,31 +196,24 @@ ListSerializerTest.* | a Java serializer that loads classes by name; our records
 SerializationTest.* | the serializer classes of Java; our records are bytes
 RequestFutureTest.* | a future type of the Java consumer
 FutureRecordMetadataTest.* | the Future of Java for a sent record
-RecordSendTest.* | the Future of Java for a sent record
 WakeupTriggerTest.* | wakeup() between Java threads; we drop the future
 BaseHeartbeatThreadTest.* | the heartbeat thread of Java
-ConsumerNetworkThreadTest.* | the background thread of the Java consumer
-CompletableEventReaperTest.* | expires the events between the two Java threads
+ConsumerNetworkThreadTest.testCleanupInvokesReaper | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testEnsureCloseStopsRunningThread | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testNetworkClientDelegateAndRequestManagersInitializeResourcesError | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testNetworkClientDelegateInitializeResourcesError | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testRequestManagersInitializeResourcesError | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testRequestsTransferFromManagersToClientOnThreadRun | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testRunOnceInvokesReaper | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testRunOnceRecordApplicationEventQueueSizeAndApplicationEventQueueTime | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testRunOnceRecordTimeBetweenNetworkThreadPoll | the background thread of the Java consumer
+ConsumerNetworkThreadTest.testStartupAndTearDown | the background thread of the Java consumer
 RequestManagersTest.* | how the Java objects are wired together
-FetchBufferTest.* | the queue between the two Java threads
+FetchBufferTest.testBasicPeekAndPoll | the queue between the two Java threads
+FetchBufferTest.testBufferedPartitions | the queue between the two Java threads
+FetchBufferTest.testWakeup | the queue between the two Java threads
 FetchConfigTest.* | builds a Java config object
-AbstractCoordinatorTest.testWakeupAfterJoinGroupReceived | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupAfterJoinGroupReceivedExternalCompletion | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupAfterJoinGroupSent | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupAfterJoinGroupSentExternalCompletion | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupAfterSyncGroupReceived | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupAfterSyncGroupReceivedExternalCompletion | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupAfterSyncGroupSentExternalCompletion | wakeup() and the heartbeat thread of Java
 AbstractCoordinatorTest.testWakeupFromEnsureCoordinatorReady | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testWakeupInOnJoinComplete | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testUncaughtExceptionInHeartbeatThread | wakeup() and the heartbeat thread of Java
-AbstractCoordinatorTest.testPollHeartbeatAwakesHeartbeatThread | wakeup() and the heartbeat thread of Java
-ConsumerCoordinatorTest.testWakeupDuringJoin | wakeup() and threads of Java
-ConsumerCoordinatorTest.testWakeupFromAssignmentCallback | wakeup() and threads of Java
-ConsumerCoordinatorTest.testThreadSafeAssignedPartitionsMetric | wakeup() and threads of Java
-ConsumerCoordinatorTest.testOnAssignmentExceptionShouldBeRenderedIfNotKafkaException | how Java wraps exceptions that are not its own
-ConsumerCoordinatorTest.testOnPartitionsAssignExceptionShouldBeRenderedIfNotKafkaException | how Java wraps exceptions that are not its own
-ConsumerCoordinatorTest.testOnRevokeExceptionShouldBeRenderedIfNotKafkaException | how Java wraps exceptions that are not its own
 NodeApiVersionsTest.testUnknownApiVersionsToString | toString of a Java class
 NodeApiVersionsTest.testVersionsToString | toString of a Java class
 NodeApiVersionsTest.testUnsupportedVersionsToString | toString of a Java class
