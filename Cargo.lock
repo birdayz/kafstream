@@ -3007,6 +3007,7 @@ dependencies = [
  "testcontainers-modules",
  "testcontainers-redpanda",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

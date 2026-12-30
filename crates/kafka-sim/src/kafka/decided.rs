@@ -30,13 +30,15 @@ impl State {
             at = Some(here);
         }
         let mut all = Archive::new();
-        for (topic, part) in &txn.partitions {
-            if !topic.starts_with("out-") {
+        for ((topic, part), id) in &txn.partitions {
+            if !topic.starts_with("out-") || self.topic_id(topic) != Some(*id) {
                 continue;
             }
             let (position, partition) = at.context("output without a checkpoint")?;
             ensure!(partition == *part, "output is in another partition");
-            let log = &self.topics[topic][*part as usize];
+            let log = self
+                .partition_view(topic, *part)
+                .context("transaction partition")?;
             let start = log.open_start(producer).unwrap_or(log.end);
             let mut rows = Vec::new();
             let mut buf = Vec::new();

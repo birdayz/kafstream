@@ -47,10 +47,10 @@ impl Versions {
 
 // Release ranges include stable versions only. The first number is the newest version we handle.
 const APIS: &[Versions] = &[
-    Versions::new::<ProduceRequest>(11, [(0, 7), (0, 9), (0, 11), (3, 13)]),
-    Versions::new::<FetchRequest>(12, [(0, 10), (0, 12), (0, 17), (4, 18)]),
+    Versions::new::<ProduceRequest>(13, [(0, 7), (0, 9), (0, 11), (3, 13)]),
+    Versions::new::<FetchRequest>(18, [(0, 10), (0, 12), (0, 17), (4, 18)]),
     Versions::new::<ListOffsetsRequest>(10, [(0, 4), (0, 6), (0, 9), (1, 10)]),
-    Versions::new::<MetadataRequest>(9, [(0, 7), (0, 11), (0, 12), (0, 13)]),
+    Versions::new::<MetadataRequest>(13, [(0, 7), (0, 11), (0, 12), (0, 13)]),
     Versions::new::<OffsetFetchRequest>(7, [(0, 5), (0, 7), (0, 9), (1, 9)]),
     Versions::new::<FindCoordinatorRequest>(3, [(0, 2), (0, 3), (0, 6), (0, 6)]),
     Versions::new::<JoinGroupRequest>(9, [(0, 3), (0, 7), (0, 9), (0, 9)]),
@@ -59,7 +59,8 @@ const APIS: &[Versions] = &[
     Versions::new::<SyncGroupRequest>(5, [(0, 2), (0, 5), (0, 5), (0, 5)]),
     Versions::new::<SaslHandshakeRequest>(1, [(0, 1); 4]),
     Versions::new::<ApiVersionsRequest>(4, [(0, 2), (0, 3), (0, 4), (0, 4)]),
-    Versions::new::<CreateTopicsRequest>(6, [(0, 3), (0, 7), (0, 7), (2, 7)]),
+    Versions::new::<CreateTopicsRequest>(7, [(0, 3), (0, 7), (0, 7), (2, 7)]),
+    Versions::new::<DeleteTopicsRequest>(6, [(0, 3), (0, 6), (0, 6), (1, 6)]),
     Versions::new::<InitProducerIdRequest>(5, [(0, 1), (0, 4), (0, 5), (0, 5)]),
     Versions::new::<OffsetForLeaderEpochRequest>(4, [(0, 2), (0, 4), (0, 4), (2, 4)]),
     Versions::new::<AddPartitionsToTxnRequest>(3, [(0, 1), (0, 3), (0, 4), (0, 5)]),

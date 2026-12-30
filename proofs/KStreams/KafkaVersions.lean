@@ -65,4 +65,11 @@ theorem clean_election_keeps_log (log : LeaderLog) :
 theorem election_advances_epoch (log : LeaderLog) (atBatch : Option Nat) :
     log.epoch < (elect log atBatch).epoch := Nat.lt_succ_self _
 
+def topicById (current requested : Nat) : Option Nat :=
+  if current = requested then some current else none
+
+theorem recreated_topic_rejects_old_id (current old : Nat) (fresh : current ≠ old) :
+    topicById current old = none := by
+  simp [topicById, fresh]
+
 end KStreams.KafkaVersions

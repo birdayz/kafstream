@@ -91,6 +91,15 @@ impl Group {
         self.pending.get(&producer).into_iter().flatten()
     }
 
+    pub(super) fn remove_topic(&mut self, topic: &str) {
+        let keep = |(name, _): &Of| name != topic;
+        self.offsets.retain(|of, _| keep(of));
+        for offsets in self.pending.values_mut() {
+            offsets.retain(|of, _| keep(of));
+        }
+        self.pending.retain(|_, p| !p.is_empty());
+    }
+
     pub fn is_pending(&self, of: &Of) -> bool {
         self.pending.values().any(|p| p.contains_key(of))
     }

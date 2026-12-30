@@ -160,9 +160,9 @@ async fn every_era_has_its_own_range() {
 
     for (era, api, metadata, produce, fetch) in [
         (Era::Kafka2_1, 2, 7, 7, 10),
-        (Era::Kafka2_8, 3, 9, 9, 12),
-        (Era::Kafka3_9, 4, 9, 11, 12),
-        (Era::Kafka4_1, 4, 9, 11, 12),
+        (Era::Kafka2_8, 3, 11, 9, 12),
+        (Era::Kafka3_9, 4, 12, 11, 17),
+        (Era::Kafka4_1, 4, 13, 13, 18),
     ] {
         let sim = Sim::new(1);
         sim.calm();
@@ -549,6 +549,216 @@ async fn an_unclean_election_diverges() {
     let new = fetch_epoch(&conn, topic, 2, 2, 1).await;
     assert_eq!(new.error_code, 0);
     assert_eq!(&new.records.unwrap()[12..16], &2i32.to_be_bytes());
+}
+
+pub async fn topic_ids_survive_no_name_reuse(env: &Env, require_all: bool) {
+    use kafka_client::{client::Lane, records::Stamp};
+    use kafka_protocol::messages::{
+        CreateTopicsRequest, DeleteTopicsRequest, FetchRequest, ProduceRequest,
+        create_topics_request::CreatableTopic,
+        delete_topics_request::DeleteTopicState,
+        fetch_request::{FetchPartition, FetchTopic},
+        metadata_request::MetadataRequestTopic,
+        produce_request::{PartitionProduceData, TopicProduceData},
+    };
+    use uuid::Uuid;
+
+    let c = env.client().await;
+    let conn = c.any_conn().await.unwrap();
+    let has = |api: ApiKey, version: i16| {
+        conn.broker_versions(api as i16)
+            .is_some_and(|(_, max)| max >= version)
+    };
+    if !has(ApiKey::Metadata, 10) {
+        assert!(
+            !require_all,
+            "the broker must support topic IDs in Metadata"
+        );
+        return;
+    }
+    let topic = env.unique("topic-id");
+    let name = StrBytes::from_string(topic.clone()).into();
+    let create = CreateTopicsRequest::default()
+        .with_timeout_ms(5000)
+        .with_topics(vec![
+            CreatableTopic::default()
+                .with_name(name)
+                .with_num_partitions(1)
+                .with_replication_factor(1),
+        ]);
+    let create_topic = async || {
+        let response = conn.send(&create, 7).unwrap().recv().await.unwrap();
+        assert_eq!(response.topics[0].error_code, 0);
+        c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+        let meta = named_topic(&conn, &topic, 10).await;
+        assert_eq!(meta.error_code, 0);
+        assert!(!meta.topic_id.is_nil());
+        if has(ApiKey::CreateTopics, 7) {
+            assert_eq!(response.topics[0].topic_id, meta.topic_id);
+        }
+        meta
+    };
+    let old = create_topic().await;
+    let remove = async |id: Uuid| {
+        let del = if has(ApiKey::DeleteTopics, 6) {
+            DeleteTopicsRequest::default()
+                .with_topics(vec![DeleteTopicState::default().with_topic_id(id)])
+        } else {
+            DeleteTopicsRequest::default()
+                .with_topic_names(vec![StrBytes::from_string(topic.clone()).into()])
+        };
+        conn.send(&del.with_timeout_ms(5000), 6)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .responses
+            .remove(0)
+    };
+    assert_eq!(remove(old.topic_id).await.error_code, 0);
+    let new = create_topic().await;
+    assert_ne!(old.topic_id, new.topic_id);
+    if has(ApiKey::DeleteTopics, 6) {
+        // A late duplicate of the first request must not delete the replacement.
+        assert_eq!(
+            remove(old.topic_id).await.error_code,
+            ResponseError::UnknownTopicId.code()
+        );
+    }
+
+    if has(ApiKey::Metadata, 12) {
+        let metadata = MetadataRequest::default().with_topics(Some(
+            vec![old.topic_id, new.topic_id]
+                .into_iter()
+                .map(|id| MetadataRequestTopic::default().with_topic_id(id))
+                .collect(),
+        ));
+        let response = conn.send(&metadata, 12).unwrap().recv().await.unwrap();
+        let gone = response
+            .topics
+            .iter()
+            .find(|t| t.topic_id == old.topic_id)
+            .unwrap();
+        assert!(gone.name.is_none());
+        assert_eq!(gone.error_code, ResponseError::UnknownTopicId.code());
+        let replacement = response
+            .topics
+            .iter()
+            .find(|t| t.topic_id == new.topic_id)
+            .unwrap();
+        assert_eq!(replacement.error_code, 0);
+        assert_eq!(replacement.name.as_ref().unwrap().0.as_str(), topic);
+    } else {
+        assert!(!require_all);
+    }
+
+    let leader = c
+        .conn(new.partitions[0].leader_id.0, Lane::Control)
+        .await
+        .unwrap();
+    if has(ApiKey::Produce, 13) {
+        let mut b = BatchBuilder::default();
+        b.push(1_700_000_000_000, None, Some(b"new incarnation"));
+        let bytes = b.finish(KafkaCompression::None, Stamp::NONE).unwrap();
+        for (id, error) in [
+            (old.topic_id, ResponseError::UnknownTopicId.code()),
+            (new.topic_id, 0),
+        ] {
+            let produce = ProduceRequest::default()
+                .with_acks(1)
+                .with_timeout_ms(5000)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_topic_id(id)
+                        .with_partition_data(vec![
+                            PartitionProduceData::default()
+                                .with_index(0)
+                                .with_records(Some(bytes.clone())),
+                        ]),
+                ]);
+            let res = leader.send(&produce, 13).unwrap().recv().await.unwrap();
+            assert_eq!(res.responses[0].topic_id, id);
+            let part = &res.responses[0].partition_responses[0];
+            assert_eq!(part.error_code, error);
+            if error == 0 {
+                assert_eq!(part.base_offset, 0);
+            }
+        }
+    } else {
+        // Redpanda has not always advertised topic ID-based Produce.
+        assert!(!require_all);
+    }
+    if has(ApiKey::Fetch, 13) {
+        for (id, error) in [
+            (old.topic_id, ResponseError::UnknownTopicId.code()),
+            (new.topic_id, 0),
+        ] {
+            let fetch = FetchRequest::default()
+                .with_session_epoch(-1)
+                .with_max_bytes(1 << 20)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic_id(id)
+                        .with_partitions(vec![
+                            FetchPartition::default().with_partition_max_bytes(1 << 20),
+                        ]),
+                ]);
+            let res = leader.send(&fetch, 13).unwrap().recv().await.unwrap();
+            assert_eq!(res.error_code, 0);
+            assert_eq!(res.responses[0].topic_id, id);
+            assert_eq!(res.responses[0].partitions[0].error_code, error);
+        }
+    } else {
+        assert!(!require_all);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_marker_skips_a_recreated_topic() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+    use kafka_protocol::messages::DeleteTopicsRequest;
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: cluster.clone(),
+            host: Arc::new(Host::new("test".into())),
+            sim,
+        }),
+        brokers: Cluster::address(),
+        run: "old-marker".into(),
+    };
+    let topic = Arc::<str>::from("reused");
+    cluster.create_topic(&topic, 1);
+    let client = env.client().await;
+    let mut old = producer(&client, "old-log", 60).await.unwrap();
+    send(&mut old, &topic, 0, &["old"]).await.unwrap();
+    old.flush().await.unwrap();
+    let remove = DeleteTopicsRequest::default()
+        .with_topic_names(vec![StrBytes::from_string(topic.to_string()).into()]);
+    let conn = client.any_conn().await.unwrap();
+    assert_eq!(
+        conn.send(&remove, 5)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .responses[0]
+            .error_code,
+        0
+    );
+    cluster.create_topic(&topic, 1);
+    old.commit("unused", &[]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cluster.is_settled() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cluster.raw(&topic, 0).unwrap().is_empty());
 }
 
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {

@@ -8,7 +8,7 @@ use kafka_client::client::{LATEST, Lane};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
-use kafka_sim::conformance::{Env, all, leaders_fence_epochs};
+use kafka_sim::conformance::{Env, all, leaders_fence_epochs, topic_ids_survive_no_name_reuse};
 use kafka_sim::network::Wire;
 use kafka_sim::{Cluster, Host, Sim};
 
@@ -35,6 +35,7 @@ fn simulated_kafka() {
                 run: "sim".into(),
             };
             leaders_fence_epochs(&env, true).await;
+            topic_ids_survive_no_name_reuse(&env, true).await;
             all(env).await;
             assert_eq!(sim.failures(), Vec::<String>::new());
         });
@@ -59,6 +60,7 @@ mod real {
             run: "real".into(),
         };
         leaders_fence_epochs(&env, diverging_fetch).await;
+        topic_ids_survive_no_name_reuse(&env, diverging_fetch).await;
         all(env).await;
     }
 

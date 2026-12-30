@@ -23,6 +23,7 @@ use kafka_protocol::messages::add_partitions_to_txn_response::{
     AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult,
 };
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::fetch_response::{
     AbortedTransaction, EpochEndOffset, FetchableTopicResponse, PartitionData,
 };
@@ -48,6 +49,7 @@ use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, Str
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::Sim;
 use group::Group;
@@ -86,7 +88,9 @@ pub struct Cluster {
 
 #[derive(Default)]
 pub struct State {
-    topics: BTreeMap<String, Vec<Partition>>,
+    topics: BTreeMap<String, Topic>,
+    names_by_id: BTreeMap<Uuid, String>,
+    next_topic_id: u128,
     txns: BTreeMap<String, Txn>,
     groups: BTreeMap<String, Group>,
     next_producer_id: i64,
@@ -97,11 +101,49 @@ pub struct State {
     alive: Vec<i32>,
 }
 
+struct Topic {
+    id: Uuid,
+    partitions: Vec<Partition>,
+}
+
 impl State {
     fn partition(&mut self, topic: &str, partition: i32) -> Option<&mut Partition> {
         self.topics
             .get_mut(topic)?
+            .partitions
             .get_mut(usize::try_from(partition).ok()?)
+    }
+
+    fn partition_view(&self, topic: &str, partition: i32) -> Option<&Partition> {
+        self.topics
+            .get(topic)?
+            .partitions
+            .get(usize::try_from(partition).ok()?)
+    }
+
+    fn topic_id(&self, name: &str) -> Option<Uuid> {
+        self.topics.get(name).map(|t| t.id)
+    }
+
+    fn topic_name(&self, id: Uuid) -> Option<&str> {
+        self.names_by_id.get(&id).map(String::as_str)
+    }
+
+    fn create_topic(&mut self, name: &str, partitions: Vec<Partition>) {
+        self.delete_topic(name);
+        self.next_topic_id += 1;
+        let id = Uuid::from_u128(self.next_topic_id);
+        self.topics.insert(name.into(), Topic { id, partitions });
+        self.names_by_id.insert(id, name.into());
+    }
+
+    fn delete_topic(&mut self, name: &str) -> Option<Uuid> {
+        let topic = self.topics.remove(name)?;
+        self.names_by_id.remove(&topic.id);
+        for g in self.groups.values_mut() {
+            g.remove_topic(name);
+        }
+        Some(topic.id)
     }
 
     fn group(&mut self, name: &str) -> &mut Group {
@@ -274,7 +316,7 @@ impl Cluster {
         }
         state.alive.retain(|b| *b != broker);
         let alive = state.alive.clone();
-        for p in state.topics.values_mut().flatten() {
+        for p in state.topics.values_mut().flat_map(|t| &mut t.partitions) {
             if p.leader == broker {
                 p.elect(alive[self.sim.dice().usize(..alive.len())]);
             }
@@ -295,7 +337,7 @@ impl Cluster {
     pub fn move_leaders(&self) {
         let mut state = self.state();
         let alive = state.alive.clone();
-        for p in state.topics.values_mut().flatten() {
+        for p in state.topics.values_mut().flat_map(|t| &mut t.partitions) {
             if self.sim.dice().u8(..3) == 0 {
                 p.elect(alive[self.sim.dice().usize(..alive.len())]);
             }
@@ -354,11 +396,14 @@ impl Cluster {
         let mut state = self.state();
         let alive = state.alive.clone();
         let all = (0..partitions).map(|p| Partition::new(alive[p as usize % alive.len()]));
-        state.topics.insert(topic.to_string(), all.collect());
+        state.create_topic(topic, all.collect());
     }
 
     pub fn partitions(&self, topic: &str) -> i32 {
-        self.state().topics.get(topic).map_or(0, |t| t.len() as i32)
+        self.state()
+            .topics
+            .get(topic)
+            .map_or(0, |t| t.partitions.len() as i32)
     }
 
     pub fn append(
@@ -610,12 +655,15 @@ impl Cluster {
                     Duration::ZERO,
                 ))
             }
-            ApiKey::Metadata => answer!(MetadataRequest, |req| self.metadata(req)),
+            ApiKey::Metadata => answer!(MetadataRequest, |req| self.metadata(version, req)),
             ApiKey::CreateTopics => answer!(CreateTopicsRequest, |req| self.create_topics(req)),
+            ApiKey::DeleteTopics => {
+                answer!(DeleteTopicsRequest, |req| self.delete_topics(version, req))
+            }
             ApiKey::ListOffsets => {
                 answer!(ListOffsetsRequest, |req| self.list_offsets(broker, req))
             }
-            ApiKey::Produce => answer!(ProduceRequest, |req| self.produce(broker, req)?),
+            ApiKey::Produce => answer!(ProduceRequest, |req| self.produce(broker, version, req)?),
             ApiKey::Fetch => answer!(FetchRequest, |req| self.fetch(broker, version, req).await),
             ApiKey::OffsetForLeaderEpoch => answer!(OffsetForLeaderEpochRequest, |req| self
                 .offset_for_leader_epoch(broker, req)),
@@ -692,7 +740,7 @@ impl Cluster {
         }
     }
 
-    fn metadata(&self, req: MetadataRequest) -> MetadataResponse {
+    fn metadata(&self, version: i16, req: MetadataRequest) -> MetadataResponse {
         let state = self.state();
         let broker = |b: &i32| {
             MetadataResponseBroker::default()
@@ -702,22 +750,45 @@ impl Cluster {
         };
         let topic = |name: &str| {
             let t = MetadataResponseTopic::default().with_name(Some(TopicName(text(name))));
-            let Some(parts) = state.topics.get(name) else {
+            let Some(topic) = state.topics.get(name) else {
                 return t.with_error_code(E::UnknownTopicOrPartition.code());
             };
-            let parts = parts.iter().enumerate().map(|(i, p)| {
+            let parts = topic.partitions.iter().enumerate().map(|(i, p)| {
                 MetadataResponsePartition::default()
                     .with_partition_index(i as i32)
                     .with_leader_id(p.leader.into())
                     .with_leader_epoch(p.epoch)
             });
-            t.with_partitions(parts.collect())
+            t.with_topic_id(topic.id).with_partitions(parts.collect())
         };
-        let names = req.topics.unwrap_or_default();
-        let names = names.iter().filter_map(|t| t.name.as_ref());
+        let topics = match req.topics {
+            Some(asked) if version >= 12 && asked.iter().any(|t| !t.topic_id.is_nil()) => asked
+                .iter()
+                .filter(|t| !t.topic_id.is_nil())
+                .map(|t| match state.topic_name(t.topic_id) {
+                    Some(name) => topic(name),
+                    None => MetadataResponseTopic::default()
+                        .with_name(None)
+                        .with_topic_id(t.topic_id)
+                        .with_error_code(E::UnknownTopicId.code()),
+                })
+                .collect(),
+            Some(asked) if version > 0 || !asked.is_empty() => asked
+                .iter()
+                .map(|t| match &t.name {
+                    Some(name) if t.topic_id.is_nil() => topic(&name.0),
+                    name => MetadataResponseTopic::default()
+                        .with_name(name.clone())
+                        .with_topic_id(t.topic_id)
+                        .with_error_code(E::InvalidRequest.code()),
+                })
+                .collect(),
+            _ => state.topics.keys().map(|t| topic(t)).collect(),
+        };
         MetadataResponse::default()
             .with_brokers(state.alive.iter().map(broker).collect())
-            .with_topics(names.map(|n| topic(&n.0)).collect())
+            .with_controller_id(state.alive[0].into())
+            .with_topics(topics)
     }
 
     fn create_topics(&self, req: CreateTopicsRequest) -> CreateTopicsResponse {
@@ -726,21 +797,68 @@ impl Cluster {
             if self.partitions(&t.name.0) > 0 {
                 return result.with_error_code(E::TopicAlreadyExists.code());
             }
-            self.create_topic(&t.name.0, t.num_partitions);
+            if t.num_partitions == 0 || t.num_partitions < -1 {
+                return result.with_error_code(E::InvalidPartitions.code());
+            }
+            if req.validate_only {
+                return result;
+            }
+            let count = t.num_partitions.max(1);
+            self.create_topic(&t.name.0, count);
             // Metadata has the leaders before they know it themselves.
             let mut state = self.state();
-            for p in state.topics.get_mut(&*t.name.0).into_iter().flatten() {
+            let Some(topic) = state.topics.get_mut(&*t.name.0) else {
+                return result;
+            };
+            for p in &mut topic.partitions {
                 let wait = self.sim.delay(Duration::from_millis(50));
                 p.ready_at = Some(Instant::now() + wait);
             }
+            let id = topic.id;
             drop(state);
             self.log(format_args!(
                 "creates {} with {} partitions",
-                &*t.name.0, t.num_partitions
+                &*t.name.0, count
             ));
-            result
+            result.with_topic_id(id)
         };
         CreateTopicsResponse::default().with_topics(req.topics.iter().map(create).collect())
+    }
+
+    fn delete_topics(&self, version: i16, req: DeleteTopicsRequest) -> DeleteTopicsResponse {
+        let mut state = self.state();
+        let names = req.topic_names.into_iter().map(|n| (Some(n), Uuid::nil()));
+        let ids = req.topics.into_iter().map(|t| (t.name, t.topic_id));
+        let responses = names
+            .chain(ids)
+            .map(|(name, id)| {
+                let (name, id, result) = match (name, id.is_nil()) {
+                    (Some(name), true) => {
+                        let id = state.delete_topic(&name.0);
+                        (
+                            Some(name),
+                            id.unwrap_or_default(),
+                            id.map(|_| ()).ok_or(E::UnknownTopicOrPartition),
+                        )
+                    }
+                    (None, false) => match state.topic_name(id).map(text) {
+                        Some(name) => {
+                            state.delete_topic(&name);
+                            (Some(TopicName(name)), id, Ok(()))
+                        }
+                        None => (None, id, Err(E::UnknownTopicId)),
+                    },
+                    (name, _) => (name, id, Err(E::InvalidRequest)),
+                };
+                DeletableTopicResult::default()
+                    .with_name(name)
+                    .with_topic_id(if version >= 6 { id } else { Uuid::nil() })
+                    .with_error_code(code(result))
+            })
+            .collect();
+        drop(state);
+        self.touch();
+        DeleteTopicsResponse::default().with_responses(responses)
     }
 
     fn list_offsets(&self, broker: i32, req: ListOffsetsRequest) -> ListOffsetsResponse {
@@ -821,14 +939,27 @@ impl Cluster {
         OffsetForLeaderEpochResponse::default().with_topics(topics)
     }
 
-    fn produce(&self, broker: i32, req: ProduceRequest) -> Result<ProduceResponse> {
+    fn produce(&self, broker: i32, version: i16, req: ProduceRequest) -> Result<ProduceResponse> {
         let mut state = self.state();
         let txn = req.transactional_id.as_ref().map(|t| t.0.to_string());
         let mut topics = Vec::new();
+        let mut hinted = BTreeSet::new();
         for t in &req.topic_data {
             let mut parts = Vec::new();
+            let name = if version >= 13 {
+                state.topic_name(t.topic_id).map(str::to_string)
+            } else {
+                Some(t.name.0.to_string())
+            };
             for p in &t.partition_data {
-                let of = (t.name.0.to_string(), p.index);
+                let mut answer = PartitionProduceResponse::default()
+                    .with_index(p.index)
+                    .with_base_offset(-1);
+                let Some(name) = &name else {
+                    parts.push(answer.with_error_code(E::UnknownTopicId.code()));
+                    continue;
+                };
+                let of = (name.clone(), p.index);
                 let data = p.records.as_ref().context("a request without records")?;
                 let h = Header::read(data).context("not exactly one batch")?;
                 let allowed = match &txn {
@@ -837,7 +968,17 @@ impl Cluster {
                 };
                 let result = match state.partition(&of.0, of.1) {
                     None => Err(E::UnknownTopicOrPartition),
-                    Some(log) if !log.is_led_by(broker) => Err(E::NotLeaderOrFollower),
+                    Some(log) if !log.is_led_by(broker) => {
+                        if version >= 10 {
+                            hinted.insert(log.leader);
+                            answer = answer.with_current_leader(
+                                produce_response::LeaderIdAndEpoch::default()
+                                    .with_leader_id(log.leader.into())
+                                    .with_leader_epoch(log.epoch),
+                            );
+                        }
+                        Err(E::NotLeaderOrFollower)
+                    }
                     // The replicas are away, before or after the leader has stored the batch.
                     Some(_) if self.sim.fault(0.002) => Err(E::NotEnoughReplicas),
                     Some(log) => allowed.and_then(|()| log.produce(data, &h)),
@@ -849,7 +990,6 @@ impl Cluster {
                 if let Err(e) = result {
                     self.log(format_args!("refuses a batch for {of:?}: {e:?}"));
                 }
-                let answer = PartitionProduceResponse::default().with_index(p.index);
                 parts.push(match result {
                     Ok(offset) => answer.with_base_offset(offset),
                     Err(e) => answer.with_error_code(e.code()),
@@ -858,12 +998,24 @@ impl Cluster {
             topics.push(
                 TopicProduceResponse::default()
                     .with_name(t.name.clone())
+                    .with_topic_id(t.topic_id)
                     .with_partition_responses(parts),
             );
         }
         drop(state);
         self.touch();
-        Ok(ProduceResponse::default().with_responses(topics))
+        let endpoints = hinted
+            .into_iter()
+            .map(|id| {
+                produce_response::NodeEndpoint::default()
+                    .with_node_id(id.into())
+                    .with_host(text(&format!("kafka-{id}")))
+                    .with_port(9092)
+            })
+            .collect();
+        Ok(ProduceResponse::default()
+            .with_responses(topics)
+            .with_node_endpoints(endpoints))
     }
 
     async fn fetch(&self, broker: i32, version: i16, req: FetchRequest) -> FetchResponse {
@@ -885,26 +1037,46 @@ impl Cluster {
 
     /// What is there now, and how much. An error counts as something.
     fn fetch_now(&self, broker: i32, version: i16, req: &FetchRequest) -> (FetchResponse, usize) {
-        let mut state = self.state();
+        let state = self.state();
         let (mut topics, mut total) = (Vec::new(), 0);
+        let mut hinted = BTreeSet::new();
         for t in &req.topics {
+            let name = if version >= 13 {
+                state.topic_name(t.topic_id).ok_or(E::UnknownTopicId)
+            } else {
+                Ok(t.topic.0.as_str())
+            };
             let mut parts = Vec::new();
             for p in &t.partitions {
                 let answer = PartitionData::default()
                     .with_partition_index(p.partition)
                     .with_high_watermark(-1);
-                let leader = state
-                    .partition(&t.topic.0, p.partition)
-                    .ok_or(E::UnknownTopicOrPartition)
-                    .and_then(|log| {
-                        log.check_leader(broker, p.current_leader_epoch.max(-1))?;
-                        Ok(log)
-                    });
+                let local = name.and_then(|name| {
+                    state
+                        .partition_view(name, p.partition)
+                        .ok_or(E::UnknownTopicOrPartition)
+                });
+                let leader = local.and_then(|log| {
+                    log.check_leader(broker, p.current_leader_epoch.max(-1))?;
+                    Ok(log)
+                });
                 let log = match leader {
                     Ok(log) => log,
                     Err(error) => {
                         total += 1 << 20;
-                        parts.push(answer.with_error_code(error.code()));
+                        let mut answer = answer.with_error_code(error.code());
+                        if version >= 16
+                            && error == E::NotLeaderOrFollower
+                            && let Ok(log) = local
+                        {
+                            hinted.insert(log.leader);
+                            answer = answer.with_current_leader(
+                                fetch_response::LeaderIdAndEpoch::default()
+                                    .with_leader_id(log.leader.into())
+                                    .with_leader_epoch(log.epoch),
+                            );
+                        }
+                        parts.push(answer);
                         continue;
                     }
                 };
@@ -986,10 +1158,25 @@ impl Cluster {
             topics.push(
                 FetchableTopicResponse::default()
                     .with_topic(t.topic.clone())
+                    .with_topic_id(t.topic_id)
                     .with_partitions(parts),
             );
         }
-        (FetchResponse::default().with_responses(topics), total)
+        let endpoints = hinted
+            .into_iter()
+            .map(|id| {
+                fetch_response::NodeEndpoint::default()
+                    .with_node_id(id.into())
+                    .with_host(text(&format!("kafka-{id}")))
+                    .with_port(9092)
+            })
+            .collect();
+        (
+            FetchResponse::default()
+                .with_responses(topics)
+                .with_node_endpoints(endpoints),
+            total,
+        )
     }
 
     fn init_producer_id(

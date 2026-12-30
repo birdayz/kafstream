@@ -103,6 +103,14 @@ prior epoch history of the retained prefix, and then elects the requested leader
 Proven by `KafkaVersions.lean::clean_election_keeps_log`, `KafkaVersions.lean::election_advances_epoch`.
 Checked by `conformance.rs::leaders_fence_epochs`, `conformance.rs::an_unclean_election_diverges`.
 
+**D-23** (done) Creating a topic gives it a new, nonzero topic ID, including when a name is reused after
+`DeleteTopics`. Leadership moves do not change the ID. Metadata v10 and up returns it, and from v12 it can
+look topics up by ID. Fetch and Produce use IDs instead of names from v13. An unknown ID gets
+`UNKNOWN_TOPIC_ID`, not the partition of a newly created topic with the same name. An in-flight transaction
+marker also belongs to the old identity, and must not go into a new incarnation of that partition.
+Proven by `KafkaVersions.lean::recreated_topic_rejects_old_id`.
+Checked by `conformance.rs::topic_ids_survive_no_name_reuse`, `conformance.rs::an_old_marker_skips_a_recreated_topic`.
+
 ## Object storage
 
 **D-8** (done) All instances share one store in memory. Every request takes some time, sometimes a lot. It can

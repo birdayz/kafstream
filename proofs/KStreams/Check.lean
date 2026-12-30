@@ -346,4 +346,7 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.election_advances_epoch' does not depend on any axioms -/
 #guard_msgs in #print axioms KafkaVersions.election_advances_epoch
 
+/-- info: 'KStreams.KafkaVersions.recreated_topic_rejects_old_id' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.recreated_topic_rejects_old_id
+
 end KStreams
