@@ -20,7 +20,6 @@ use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -35,15 +34,9 @@ pub struct Env {
 
 impl Env {
     async fn client(&self) -> Client {
-        let (on, network) = (Handle::current(), self.network.clone());
-        let client = Client::connect_on(
-            on,
-            network,
-            &self.brokers,
-            "conformance",
-            Security::default(),
-        )
-        .await;
+        let network = self.network.clone();
+        let client =
+            Client::connect_on(network, &self.brokers, "conformance", Security::default()).await;
         client.expect("can connect")
     }
 

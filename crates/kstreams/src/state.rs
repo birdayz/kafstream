@@ -209,8 +209,6 @@ impl FrozenChanges {
 
 #[derive(Clone)]
 pub(crate) struct DbOptions {
-    /// Runs compactions, so that they do not get in the way of processing.
-    pub background: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_id: u64,
     pub world: World,
@@ -332,7 +330,6 @@ impl TaskDb {
             of: world.clock.clone(),
             ahead: AtomicI64::new(0),
         });
-        let background = options.background.clone();
         let compactor = CompactorBuilder::new(path, store.clone())
             .with_options(CompactorOptions {
                 poll_interval: files.compact_every,
@@ -340,7 +337,7 @@ impl TaskDb {
             })
             .with_system_clock(clock.clone())
             .with_seed(world.seed())
-            .with_runtime(background.clone());
+            .with_runtime(Handle::current());
         let recovered = Arc::new(Mutex::new(None));
         let path: Arc<str> = path.into();
         let replay = Replay {
@@ -355,7 +352,7 @@ impl TaskDb {
             .with_seed(world.seed())
             .with_settings(settings)
             .with_compactor_builder(compactor)
-            .with_gc_runtime(background)
+            .with_gc_runtime(Handle::current())
             .with_db_cache(options.block_cache.clone(), options.block_cache_id)
             .with_block_cache_policy(cache)
             .with_wal_writer(Box::new(replay))
@@ -1024,7 +1021,6 @@ pub(crate) mod tests {
         codec: Codec,
     ) -> Result<(TaskDb, Recovered)> {
         let options = DbOptions {
-            background: Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world,

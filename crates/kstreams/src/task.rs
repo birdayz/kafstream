@@ -29,6 +29,7 @@ use crate::output::{Output, Way, When, partition_for};
 use crate::preload::{self, Loaded, Preload};
 use crate::repair;
 use crate::replay::{Claim, Committed, Recovered};
+use crate::scheduler::{Backlog, pass_turn};
 use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, Loader, TaskDb, Waits};
 use crate::telemetry::{Spans, TaskStats};
@@ -75,7 +76,6 @@ async fn open_db(
     id: &TaskId,
 ) -> Result<(TaskDb, Recovered, Claimed)> {
     let options = DbOptions {
-        background: cx.background.clone(),
         block_cache: cx.block_cache.clone(),
         block_cache_id: cx.block_cache_ids.fetch_add(1, Relaxed),
         world: cx.world.clone(),
@@ -197,6 +197,7 @@ struct Task {
     /// There was a checkpoint since the start.
     got_on: Arc<AtomicBool>,
     counts: Arc<TaskStats>,
+    backlog: Arc<Backlog>,
 }
 
 pub(crate) async fn run(
@@ -205,6 +206,7 @@ pub(crate) async fn run(
     id: TaskId,
     stop: watch::Receiver<bool>,
     got_on: Arc<AtomicBool>,
+    backlog: Arc<Backlog>,
 ) -> Result<()> {
     let started = Instant::now();
     let mut asked = stop.clone();
@@ -215,7 +217,7 @@ pub(crate) async fn run(
     // The order matters. First nobody else can write state, then nobody else can commit, and only then the offsets are
     // final. `TaskDb::open` does it. There is a proof in `proofs/`.
     let (db, recovered, claimed) = open_db(&cx, sub, &id).await?;
-    let run = (stop, got_on, turn);
+    let run = (stop, got_on, turn, backlog);
     let result = run_with(cx, sub, id, run, (db.clone(), recovered), claimed, started).await;
     let result = match result {
         // Then the next start has nothing to do. Sinks may have written something at last.
@@ -235,8 +237,7 @@ async fn claim(cx: &Shared, sources: &[String], id: &TaskId) -> Result<Claimed> 
     let txn_id = format!("{app}-{}-{}", id.sub, id.partition);
     let timeout = cx.transaction_timeout();
     let codec = KafkaCompression::Lz4;
-    let mut producer =
-        Producer::transactional(cx.io_client.clone(), &txn_id, timeout, codec).await?;
+    let mut producer = Producer::transactional(cx.client.clone(), &txn_id, timeout, codec).await?;
     producer.clear_offsets(app).await?;
     let parts: Vec<_> = (sources.iter())
         .map(|t| (t.as_str(), id.partition))
@@ -249,7 +250,12 @@ async fn run_with(
     cx: Arc<Shared>,
     sub: &SubTopology,
     id: TaskId,
-    (mut stop, got_on, turn): (watch::Receiver<bool>, Arc<AtomicBool>, Starting),
+    (mut stop, got_on, turn, backlog): (
+        watch::Receiver<bool>,
+        Arc<AtomicBool>,
+        Starting,
+        Arc<Backlog>,
+    ),
     (db, recovered): (TaskDb, Recovered),
     (producer, committed): Claimed,
     started: Instant,
@@ -430,6 +436,7 @@ async fn run_with(
         stop: stop.clone(),
         got_on,
         counts,
+        backlog,
         cx,
         id,
     };
@@ -1132,12 +1139,20 @@ impl Task {
             self.next_turn = Instant::now() + self.cx.memory.pause();
         }
         self.count_late();
-        if more {
-            // Others want to run too.
-            self.counts.waits_for(Activity::Cpu);
-            tokio::task::yield_now().await;
-        }
+        self.set_backlog(more);
+        pass_turn().await;
         Ok(())
+    }
+
+    /// Tells the scheduler how much there is to do. What fits into a slice does not take long.
+    fn set_backlog(&self, more: bool) {
+        let behind = |(i, s): (usize, &Source)| {
+            let end = self.counts.sources[i].end.load(Relaxed);
+            end.saturating_sub(s.position).max(0) as u64
+        };
+        let behind: u64 = self.sources.iter().enumerate().map(behind).sum();
+        let is_little = !more && behind <= self.slice as u64;
+        self.backlog.set(if is_little { 0 } else { behind.max(1) });
     }
 
     async fn idle_advance(&mut self, before: i64) -> Result<()> {
@@ -1454,7 +1469,7 @@ impl Task {
         let offsets = self.offsets(&producer);
         self.last_commit = Instant::now();
         let places = self.named();
-        self.checkpoint = Some(self.cx.io.spawn(async move {
+        self.checkpoint = Some(tokio::spawn(async move {
             offsets.commit(&mut producer, &places).await?;
             Ok((offsets.time, None))
         }));
@@ -1483,7 +1498,7 @@ impl Task {
         self.next_flush = Instant::now() + self.cx.world.files.flush_every;
         self.logged = 0;
         let db = self.db.clone();
-        self.flush = Some(self.cx.io.spawn(async move { db.flush().await }));
+        self.flush = Some(tokio::spawn(async move { db.flush().await }));
     }
 
     /// Everything up to this checkpoint is in files (C-17).
@@ -1568,7 +1583,7 @@ impl Task {
         self.progressed = false;
         let meters = self.cx.meters.clone();
         // Processing continues in the meantime.
-        self.checkpoint = Some(self.cx.io.spawn(async move {
+        self.checkpoint = Some(tokio::spawn(async move {
             let dispatch = || -> Result<()> {
                 if let Some(senders) = &senders {
                     for (i, (_, data)) in indexes.iter().zip(&outbox) {

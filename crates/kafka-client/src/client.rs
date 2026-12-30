@@ -62,7 +62,6 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
 struct Inner {
     seeds: Vec<String>,
     client_id: String,
-    runtime: tokio::runtime::Handle,
     network: Arc<dyn Network>,
     security: Security,
     metadata: Mutex<Metadata>,
@@ -90,14 +89,11 @@ impl Client {
 
     /// With TLS or a login.
     pub async fn connect_with(brokers: &str, client_id: &str, security: Security) -> Result<Self> {
-        let runtime = tokio::runtime::Handle::current();
-        Self::connect_on(runtime, Arc::new(Tcp), brokers, client_id, security).await
+        Self::connect_on(Arc::new(Tcp), brokers, client_id, security).await
     }
 
-    /// Like [`connect`](Self::connect), with connections on another runtime. So they are not held up
-    /// when the current one is busy. They are made by `network`.
+    /// The same with connections that are made by `network`.
     pub async fn connect_on(
-        runtime: tokio::runtime::Handle,
         network: Arc<dyn Network>,
         brokers: &str,
         client_id: &str,
@@ -106,7 +102,6 @@ impl Client {
         let client = Client(Arc::new(Inner {
             seeds: brokers.split(',').map(|s| s.trim().to_string()).collect(),
             client_id: client_id.to_string(),
-            runtime,
             network,
             security,
             metadata: Mutex::default(),
@@ -145,7 +140,7 @@ impl Client {
             *slot = Some(conn.clone());
             Ok(conn)
         };
-        let connect = self.0.runtime.spawn(connect);
+        let connect = tokio::spawn(connect);
         connect.await.map_err(Error::protocol)?
     }
 
@@ -652,7 +647,6 @@ mod tests {
         let client = Client(Arc::new(Inner {
             seeds: Vec::new(),
             client_id: String::new(),
-            runtime: tokio::runtime::Handle::current(),
             network: Arc::new(Away),
             security: Security::default(),
             metadata: Mutex::default(),

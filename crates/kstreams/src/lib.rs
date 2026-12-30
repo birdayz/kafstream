@@ -111,6 +111,7 @@ mod registry;
 mod repair;
 mod replay;
 pub mod row;
+mod scheduler;
 mod schemas;
 mod segments;
 mod sink;

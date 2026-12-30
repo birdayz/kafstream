@@ -706,7 +706,7 @@ impl Writer {
             "{id}: pending output for sinks not in the topology: {:?}",
             saved.keys().collect::<Vec<_>>()
         );
-        let join = cx.sinks.spawn(async move {
+        let join = tokio::spawn(async move {
             futures::future::try_join_all(writes).await?;
             Ok(())
         });

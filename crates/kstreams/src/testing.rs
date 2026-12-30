@@ -57,7 +57,6 @@ impl TestTask {
     /// The task starts somewhere else. The storage of the owners before is locked.
     pub async fn owner(&self) -> crate::Result<SinkTask> {
         let options = DbOptions {
-            background: tokio::runtime::Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world: World::real(),

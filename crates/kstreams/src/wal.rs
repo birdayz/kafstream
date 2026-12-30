@@ -22,7 +22,6 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -179,7 +178,6 @@ impl Wal {
         name: u64,
         wait: Duration,
         tasks: Arc<AtomicU32>,
-        on: &Handle,
     ) -> Self {
         let (requests, waiting) = mpsc::unbounded_channel();
         let wal = Wal {
@@ -188,7 +186,7 @@ impl Wal {
             codec,
             requests,
         };
-        on.spawn(collect(store, folder.into(), name, wait, tasks, waiting));
+        tokio::spawn(collect(store, folder.into(), name, wait, tasks, waiting));
         wal
     }
 
@@ -206,11 +204,10 @@ impl Wal {
     /// For a single task, in tests.
     pub fn alone(store: Arc<dyn ObjectStore>) -> Self {
         let one = Arc::new(AtomicU32::new(1));
-        let on = Handle::current();
         let name = fastrand::u64(..);
         // One after the other, so that all of them are tried.
         let codec = [Codec::None, Codec::Lz4, Codec::Zstd][name as usize % 3];
-        Self::start(store, "wal", codec, name, Duration::ZERO, one, &on)
+        Self::start(store, "wal", codec, name, Duration::ZERO, one)
     }
 
     fn path(folder: &str, object: &str) -> Path {
@@ -363,15 +360,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let tasks = Arc::new(AtomicU32::new(3));
         let wait = Duration::from_secs(60);
-        let wal = Wal::start(
-            store.clone(),
-            "app/wal",
-            Codec::Lz4,
-            7,
-            wait,
-            tasks,
-            &Handle::current(),
-        );
+        let wal = Wal::start(store.clone(), "app/wal", Codec::Lz4, 7, wait, tasks);
         let save = |task| wal.save(entry(task, 5));
         let (x, y, z) = tokio::try_join!(save("x"), save("y"), save("z")).unwrap();
         assert!(x.object == y.object && y.object == z.object);

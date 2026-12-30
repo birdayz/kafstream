@@ -31,10 +31,9 @@ fn run(seed: u64, bug: Option<ProducerBug>) -> Result<(), String> {
             host: Arc::new(Host::new("host".into())),
             cluster: cluster.clone(),
         };
-        let on = tokio::runtime::Handle::current();
         let brokers = Cluster::address();
         let client =
-            Client::connect_on(on, Arc::new(wire), &brokers, "test", Security::default()).await;
+            Client::connect_on(Arc::new(wire), &brokers, "test", Security::default()).await;
         let (moving, dice) = (cluster.clone(), sim.clone());
         let moves = tokio::spawn(async move {
             // Otherwise a copy of an old request mostly finds that its broker is not the right one any more.
