@@ -1054,9 +1054,15 @@ impl Task {
             self.waits.add(started);
         }
         self.set_complete();
-        match self.processor.has_ticks() {
-            true => self.records::<_, true, MERGED>(records, of, wall).await?,
-            false => self.records::<_, false, MERGED>(records, of, wall).await?,
+        if !self.complete && self.processor.may_wait() {
+            self.waits.overlap.set(true);
+            let result = self.overlapping::<_, MERGED>(records, of, wall).await;
+            self.waits.overlap.set(false);
+            result?;
+        } else if self.processor.has_ticks() {
+            self.records::<_, true, MERGED>(records, of, wall).await?;
+        } else {
+            self.records::<_, false, MERGED>(records, of, wall).await?;
         }
         if !self.cx.world.has(Bug::OpenCalls) {
             self.calls().await?;
@@ -1267,28 +1273,89 @@ impl Task {
                     self.ticks(before).await?;
                 }
             }
-            let output = &mut self.output;
-            self.processor.process(source, &r, output)?;
-            #[cfg(feature = "simulation")]
-            if self.cx.world.observe_checkpoint.is_some() {
-                // Those of tables are not in any stream.
-                let key = r.key.filter(|_| !self.first[source]);
-                let record = key.map(|k| (k.to_vec(), r.value.map(<[u8]>::to_vec)));
-                self.advances.push((output.slice.time, record));
-            }
-            #[cfg(feature = "simulation")]
-            if let Some(observe) = &self.cx.world.observe_time {
-                for (i, s) in self.sources.iter().enumerate() {
-                    let pos = if i == source { r.offset } else { s.position };
-                    observe(&s.topic, self.id.partition, pos, output.slice.time);
-                }
-            }
+            self.processor.process(source, &r, &mut self.output)?;
+            self.observe_record(source, &r);
             if MERGED {
                 self.clock.finish(source, self.output.slice);
                 self.sources[source].position = r.offset + 1;
             }
         }
         Ok(())
+    }
+
+    /// The same if some of the state is not in memory: while a function waits for it, those for other keys go on (F-6).
+    async fn overlapping<'a, R, const MERGED: bool>(
+        &mut self,
+        records: impl Iterator<Item = kafka_client::Result<R>>,
+        of: impl Fn(R) -> (usize, RawRecord<'a>),
+        wall: i64,
+    ) -> Result<()> {
+        let most = self.cx.config.parallel_loads.max(1);
+        for r in records {
+            let (source, r) = of(r?);
+            if MERGED {
+                self.output.slice = self.clock.slice(source, wall);
+            }
+            let before = self.output.slice.time;
+            self.processor.note_time(source, &r, &mut self.output);
+            let now = self.output.slice.time;
+            if before != now && self.processor.due(0, before, now).is_some() {
+                while self.next_done(true).await? {}
+                self.ticks(before).await?;
+            }
+            while !self.processor.has_room(&r, most) {
+                self.next_done(true).await?;
+            }
+            self.processor.start(source, &r, &self.output);
+            // It runs until it has to wait.
+            while self.next_done(false).await? {}
+            self.observe_record(source, &r);
+            if MERGED {
+                self.clock.finish(source, self.output.slice);
+                self.sources[source].position = r.offset + 1;
+            }
+        }
+        while self.next_done(true).await? {}
+        Ok(())
+    }
+
+    /// Goes on with functions that have waited, until the first one of them is done, or until all of them wait again. Returns
+    /// false if none is done.
+    async fn next_done(&mut self, wait: bool) -> Result<bool> {
+        let mut idle: Option<Instant> = None;
+        let next = std::future::poll_fn(|cx| {
+            if let Some(since) = idle.take() {
+                self.waits.add(since);
+            }
+            match self.processor.poll_next(cx, &mut self.output) {
+                Poll::Pending if wait => {
+                    idle = Some(Instant::now());
+                    Poll::Pending
+                }
+                Poll::Pending => Poll::Ready(None),
+                Poll::Ready(done) => Poll::Ready(done),
+            }
+        });
+        Ok(next.await.transpose()?.is_some())
+    }
+
+    /// For simulations.
+    fn observe_record(&mut self, source: usize, r: &RawRecord<'_>) {
+        let _ = (source, r);
+        #[cfg(feature = "simulation")]
+        if self.cx.world.observe_checkpoint.is_some() {
+            // Those of tables are not in any stream.
+            let key = r.key.filter(|_| !self.first[source]);
+            let record = key.map(|k| (k.to_vec(), r.value.map(<[u8]>::to_vec)));
+            self.advances.push((self.output.slice.time, record));
+        }
+        #[cfg(feature = "simulation")]
+        if let Some(observe) = &self.cx.world.observe_time {
+            for (i, s) in self.sources.iter().enumerate() {
+                let pos = if i == source { r.offset } else { s.position };
+                observe(&s.topic, self.id.partition, pos, self.output.slice.time);
+            }
+        }
     }
 
     fn count_positions(&self) {

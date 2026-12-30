@@ -5,7 +5,7 @@
 //!
 //! That is only safe on the same thread, because nobody knows what is on that stack (F-8). [`Stays`] sees to it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::pin::{Pin, pin};
 use std::ptr::NonNull;
@@ -36,18 +36,47 @@ thread_local! {
     static HERE: Cell<Option<Here>> = const { Cell::new(None) };
 }
 
-pub(crate) struct Fiber<T>(Routine<Result<T>>);
+/// Making one takes some microseconds, and the memory that it has used stays with it.
+const SPARE: usize = 256;
+
+thread_local! {
+    static STACKS: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
+}
+
+/// It is there until it is dropped.
+pub(crate) struct Fiber<T>(Option<Routine<Result<T>>>);
+
+impl<T> Drop for Fiber<T> {
+    fn drop(&mut self) {
+        if let Some(routine) = self.0.take()
+            && routine.done()
+        {
+            // Not when the thread ends.
+            let _ = STACKS.try_with(|all| {
+                let mut all = all.borrow_mut();
+                if all.len() < SPARE {
+                    all.push(routine.into_stack());
+                }
+            });
+        }
+    }
+}
 
 impl<T: 'static> Fiber<T> {
     pub fn new(future: impl Future<Output = Result<T>> + 'static) -> Self {
-        let stack = DefaultStack::new(STACK).expect("there is room for a stack");
+        let stack = STACKS.with(|all| all.borrow_mut().pop());
+        let stack =
+            stack.unwrap_or_else(|| DefaultStack::new(STACK).expect("there is room for a stack"));
         // Large ones do not get to another stack.
         let future = Box::pin(future);
-        Fiber(Coroutine::with_stack(stack, move |stop: &Stop, waker| {
-            let stop = NonNull::from(stop);
-            HERE.set(Some(Here { stop, waker }));
-            wait(future)
-        }))
+        Fiber(Some(Coroutine::with_stack(
+            stack,
+            move |stop: &Stop, waker| {
+                let stop = NonNull::from(stop);
+                HERE.set(Some(Here { stop, waker }));
+                wait(future)
+            },
+        )))
     }
 }
 
@@ -63,7 +92,8 @@ impl<T> Future for Fiber<T> {
             }
         }
         let _before = Before(HERE.take());
-        match self.0.resume(NonNull::from(cx.waker())) {
+        let routine = self.0.as_mut().expect("there until it is dropped");
+        match routine.resume(NonNull::from(cx.waker())) {
             CoroutineResult::Yield(None) => Poll::Pending,
             // What is on its stack is dropped together with it.
             CoroutineResult::Yield(Some(e)) => Poll::Ready(Err(e)),

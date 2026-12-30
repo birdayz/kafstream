@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -71,6 +73,24 @@ impl TestTask {
             id: self.id.clone(),
             storage: SinkStorage::new(db, &self.sink),
         })
+    }
+}
+
+/// Waits for something on this thread, also if it belongs to another runtime.
+fn block_on<T>(work: impl Future<Output = T>) -> T {
+    struct Thread(std::thread::Thread);
+    impl Wake for Thread {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Thread(std::thread::current())).into();
+    let mut work = pin!(work);
+    loop {
+        match work.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(done) => return done,
+            Poll::Pending => std::thread::park(),
+        }
     }
 }
 
@@ -359,7 +379,7 @@ impl Sub {
             loop {
                 let next = std::future::poll_fn(|cx| match processor.calls() {
                     Some(calls) => calls.poll_next(cx),
-                    None => std::task::Poll::Ready(None),
+                    None => Poll::Ready(None),
                 });
                 let Some(answered) = next.await else {
                     return;
@@ -375,7 +395,7 @@ impl Sub {
             .expect("a runtime for map_async");
         {
             let _here = runtime.enter();
-            futures::executor::block_on(run);
+            block_on(run);
         }
         runtime.shutdown_background();
     }

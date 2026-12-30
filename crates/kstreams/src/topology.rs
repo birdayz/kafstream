@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use anyhow::bail;
 use kafka_client::records::Record as RawRecord;
@@ -224,6 +225,13 @@ impl Topology {
 
     pub(crate) fn store_name(&self, store: usize) -> String {
         self.build.borrow().stores[store].info.name.clone()
+    }
+
+    /// Whether all keys of a task share something in these stores.
+    pub(crate) fn shares(&self, stores: &[usize]) -> bool {
+        let b = self.build.borrow();
+        let shared = [StoreKind::Single, StoreKind::Map { keyed: false }];
+        (stores.iter()).any(|s| shared.contains(&b.stores[*s].part.kind))
     }
 
     pub(crate) fn tick_order(&self) -> usize {
@@ -844,6 +852,39 @@ pub trait TaskProcessor {
     /// Called for the same records in the same order. It waits for state that is not in memory.
     fn process(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output)
     -> Result<()>;
+
+    /// Whether functions may have to wait for state that `prefetch` has not named. Then those for other keys can go on
+    /// meanwhile (F-6): instead of `process`, there is `note_time` and `start` for each record, and `poll_next` until all
+    /// of them are done.
+    #[doc(hidden)]
+    fn may_wait(&self) -> bool {
+        false
+    }
+
+    /// Moves the time of the task on to that of this record.
+    #[doc(hidden)]
+    fn note_time(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &mut Output) {}
+
+    /// Whether the record can start, if there are `most` at the same time.
+    #[doc(hidden)]
+    fn has_room(&self, _record: &RawRecord<'_>, _most: usize) -> bool {
+        true
+    }
+
+    #[doc(hidden)]
+    fn start(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &Output) {
+        unreachable!()
+    }
+
+    /// Waits until the first of those that have started is done. `None` if there are none.
+    #[doc(hidden)]
+    fn poll_next(
+        &mut self,
+        _cx: &mut Context<'_>,
+        _output: &mut Output,
+    ) -> Poll<Option<Result<()>>> {
+        Poll::Ready(None)
+    }
 
     /// Calls that have to be finished before the next checkpoint, if there can be any.
     #[doc(hidden)]

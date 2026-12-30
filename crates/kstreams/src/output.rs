@@ -43,7 +43,7 @@ pub struct Output {
     pub(crate) sending: Sending,
     /// `None` if there are no spans at all.
     spans: Option<Arc<Spans>>,
-    /// What a record sends, until it is certain that this counts.
+    /// What a record sends while others before it are not done yet.
     held: Held,
     /// If set, only the newest value of each key is sent, with the next checkpoint. It says whether the key had a value.
     keep: Option<bool>,
@@ -66,8 +66,6 @@ struct Newest {
 #[derive(Default)]
 struct Held {
     on: bool,
-    /// `late`, `corrections` and `failed` before.
-    counts: [u64; 3],
     records: Vec<HeldRecord>,
     buf: Vec<u8>,
 }
@@ -430,23 +428,20 @@ impl Output {
         self.cause = None;
     }
 
-    /// Keeps what is sent from here on until `release` or `discard`.
-    pub(crate) fn hold(&mut self) {
-        self.held.on = true;
-        self.held.counts = [self.late, self.corrections, self.failed];
+    /// Keeps what is sent from here on, until somebody else releases it.
+    pub(crate) fn hold(&mut self, slice: crate::time::Slice) {
+        (self.held.on, self.slice) = (true, slice);
     }
 
-    pub(crate) fn discard(&mut self) {
-        self.held.on = false;
-        [self.late, self.corrections, self.failed] = self.held.counts;
-        self.held.records.clear();
-        self.held.buf.clear();
-    }
-
-    pub(crate) fn release(&mut self) {
-        let mut held = std::mem::take(&mut self.held);
-        for r in held.records.drain(..) {
-            let bytes = |at: Option<Range<usize>>| at.map(|at| &held.buf[at]);
+    /// Sends what the other one has kept.
+    pub(crate) fn release(&mut self, other: &mut Output) {
+        self.late += std::mem::take(&mut other.late);
+        self.corrections += std::mem::take(&mut other.corrections);
+        self.failed += std::mem::take(&mut other.failed);
+        let Held { records, buf, .. } = &mut other.held;
+        let before = (self.keep.take(), self.cause.take());
+        for r in records.drain(..) {
+            let bytes = |at: Option<Range<usize>>| at.map(|at| &buf[at]);
             let (key, value) = (bytes(r.key), bytes(r.value));
             (self.keep, self.cause) = (r.keep, r.cause);
             match r.sink {
@@ -454,10 +449,8 @@ impl Output {
                 Target::Outbox(sink) => self.send_external(sink, r.timestamp, key, value),
             }
         }
-        (self.keep, self.cause) = (None, None);
-        self.held = held;
-        self.held.counts = [self.late, self.corrections, self.failed];
-        self.discard();
+        (self.keep, self.cause) = before;
+        buf.clear();
     }
 
     /// Bytes that wait to be sent, without the batches that are still being filled.

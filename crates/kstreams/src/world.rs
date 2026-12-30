@@ -111,6 +111,10 @@ pub enum Bug {
     ReadUncommitted,
     /// Entries are dropped from memory although the database does not have them yet.
     EvictEarly,
+    /// Functions with state of the whole partition do not wait for the records before theirs.
+    OutOfTurn,
+    /// Functions for the same key are in the middle at the same time.
+    SameKey,
     /// State that is not in memory looks as if it did not exist.
     IgnoreMissing,
     /// What is loaded in the background replaces what is in memory.

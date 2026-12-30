@@ -876,6 +876,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         let scope = self.flow.scopes[0];
         let schedule = crate::tick::Schedule::new(topology, &processor, &stores, name, at);
         let processor = Arc::new(processor);
+        let shares = topology.shares(&stores);
         self.then(move |next| {
             if let Some(schedule) = schedule {
                 topology.tick(
@@ -888,6 +889,9 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let (value, rest) = item.split();
                 rest.require_key()?;
                 let record = rest.record::<K, V>(value)?;
+                if shares {
+                    cx.take_turn();
+                }
                 let mut key = std::mem::take(cx.scratch());
                 key.clear();
                 record.key().write_part(&mut key);

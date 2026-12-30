@@ -585,6 +585,8 @@ pub(crate) struct Waits {
     /// Entries of its state that were loaded one by one.
     pub loaded: Cell<usize>,
     pub time: Cell<Duration>,
+    /// Several wait at the same time, so the time of each of them says nothing.
+    pub overlap: Cell<bool>,
 }
 
 impl Waits {
@@ -620,7 +622,9 @@ impl Loader {
         self.counts.waits_for(Activity::State);
         let started = Instant::now();
         let result = fiber::wait(work);
-        self.waits.add(started);
+        if !self.waits.overlap.get() {
+            self.waits.add(started);
+        }
         match result {
             Ok(done) => done,
             Err(e) => fiber::fail(e.context("cannot read the state")),

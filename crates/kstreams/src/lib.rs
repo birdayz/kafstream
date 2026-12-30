@@ -93,6 +93,7 @@ mod graph;
 mod groups;
 mod index;
 mod key;
+mod lanes;
 pub mod layout;
 mod loose;
 mod machine;
