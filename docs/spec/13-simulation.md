@@ -8,8 +8,10 @@ is in `crates/simulation`.
 **D-1** (done) A run is one tokio runtime with one thread and simulated time. When nobody has anything to do,
 time jumps to the next timer. All randomness comes from one generator per run. The real machine decides only how
 many runs can go on at once. Inside a run, an instance has four workers (H-3) and 2 GiB of memory unless the
-simulation sets something else.
-Checked by `world.rs::a_simulation_never_asks_the_real_machine`, `sim.rs::the_same_seed_does_the_same`.
+simulation sets something else. The default machine reports four CPUs and no CPU time used or throttled (X-4):
+simulated time stands still while code runs.
+Checked by `world.rs::a_simulation_never_asks_the_real_machine`, `sim.rs::the_same_seed_does_the_same` and
+`telemetry.rs::an_application_can_be_watched`.
 
 When a simulated host or broker changes, it wakes those waiting for that change in the order they started
 waiting. Listen before checking the state, so no change can get lost. The order matters: whoever goes first gets

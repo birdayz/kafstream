@@ -11,7 +11,7 @@ use chrono::Utc;
 use kafka_client::network::{Network, Tcp};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 
-use crate::machine::{self, Container, Machine, Room};
+use crate::machine::{self, Container, CpuUse, Machine, Room};
 use crate::output::BATCH_BYTES;
 use crate::task::EARLY_REQUESTS;
 
@@ -154,12 +154,23 @@ pub enum Bug {
 /// For simulations without a machine of their own.
 struct Fixed(u64);
 
+const SIMULATED_CPUS: usize = 4;
+
 impl Machine for Fixed {
     fn memory(&self, held: u64) -> Room {
         Room {
             limit: self.0,
             used: held,
         }
+    }
+
+    fn cpu_use(&self) -> Option<CpuUse> {
+        // Simulated time stands still while code runs.
+        Some(CpuUse {
+            used: 0.0,
+            throttled: 0.0,
+            limit: SIMULATED_CPUS as f64,
+        })
     }
 }
 
@@ -177,7 +188,7 @@ impl World {
             None => Arc::new(Container::new(memory)),
         };
         let workers = match threads {
-            0 if simulated => 4,
+            0 if simulated => SIMULATED_CPUS,
             0 => machine::all_cpus(),
             n => n,
         };

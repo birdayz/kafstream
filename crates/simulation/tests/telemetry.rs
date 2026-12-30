@@ -222,6 +222,9 @@ fn an_application_can_be_watched() {
             let of = |name: &str| now[&format!("kstreams.{name}")];
             let all = KEYS as f64;
             the_dashboard_knows(&measured);
+            assert_eq!(of("cpu.limit"), 4.0);
+            assert_eq!(of("cpu.time"), 0.0);
+            assert_eq!(of("cpu.throttled"), 0.0);
             assert_eq!(of("records.processed"), all + 1.0);
             assert_eq!(of("records.sent"), all);
             assert_eq!(of("records.failed"), 1.0);
