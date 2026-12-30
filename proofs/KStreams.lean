@@ -33,4 +33,6 @@ import KStreams.Ownership
 import KStreams.Resend
 import KStreams.Memory
 import KStreams.Wal
+import KStreams.Lease
+import KStreams.AtLeastOnce
 import KStreams.Check

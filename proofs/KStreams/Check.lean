@@ -12,6 +12,8 @@ import KStreams.Groups
 import KStreams.Early
 import KStreams.Memory
 import KStreams.Wal
+import KStreams.Lease
+import KStreams.AtLeastOnce
 import KStreams.LooseSink
 import KStreams.Keys
 import KStreams.Aborted
@@ -304,5 +306,27 @@ namespace KStreams
 #guard_msgs in #print axioms Wal.reader
 /-- info: 'KStreams.Wal.tables_first_has_a_gap' does not depend on any axioms -/
 #guard_msgs in #print axioms Wal.tables_first_has_a_gap
+/-- info: 'KStreams.AtLeastOnce.nothing_lost' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms AtLeastOnce.nothing_lost
+/-- info: 'KStreams.AtLeastOnce.last_value_is_right' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms AtLeastOnce.last_value_is_right
+/-- info: 'KStreams.AtLeastOnce.same_records' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms AtLeastOnce.same_records
+/-- info: 'KStreams.AtLeastOnce.can_finish' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms AtLeastOnce.can_finish
+/-- info: 'KStreams.AtLeastOnce.totals_can_be_too_high' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms AtLeastOnce.totals_can_be_too_high
+/-- info: 'KStreams.AtLeastOnce.too_early_commit_loses' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms AtLeastOnce.too_early_commit_loses
+/-- info: 'KStreams.Lease.one_at_a_time' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Lease.one_at_a_time
+/-- info: 'KStreams.Lease.in_blocks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Lease.in_blocks
+/-- info: 'KStreams.Lease.can_begin' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Lease.can_begin
+/-- info: 'KStreams.Lease.impatient_ones_overlap' does not depend on any axioms -/
+#guard_msgs in #print axioms Lease.impatient_ones_overlap
+/-- info: 'KStreams.Lease.stopping_before_the_begin_says_nothing' does not depend on any axioms -/
+#guard_msgs in #print axioms Lease.stopping_before_the_begin_says_nothing
 
 end KStreams

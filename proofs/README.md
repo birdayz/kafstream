@@ -174,6 +174,27 @@ For systems that only take items (`LooseSink.lean`):
 | `same_id_same_item` | An ID always stands for the same item, so ignoring known ones gives each item once |
 | `last_value_wins` | A database that compares versions ends up with the last value of each key |
 
+For at least once, where results do not wait for a commit (`AtLeastOnce.lean`), with any number of steps after each other:
+
+| Theorem | Meaning |
+|---|---|
+| `nothing_lost` | Every committed result is in its topic, and they are in the right order there (L-1) |
+| `last_value_is_right` | The last record of a key is never an old one, whatever has crashed |
+| `same_records` | In the end, each topic has the records that it has to have, and no others. Only how often is not known |
+| `can_finish` | There is no dead end: everything can always be processed and committed |
+| `totals_can_be_too_high` | A sum behind another step can count a record twice, and stays so |
+| `too_early_commit_loses` | A commit that does not wait for the results can lose them |
+
+And for how its owners see to it that only one of them sends (`Lease.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `one_at_a_time` | At any moment, only one owner may send results (L-4) |
+| `in_blocks` | Nothing of an old owner comes after something of a newer one |
+| `can_begin` | A new owner can always begin, after a fixed time at the latest |
+| `impatient_ones_overlap` | Without the wait, two of them send at the same time |
+| `stopping_before_the_begin_says_nothing` | Whoever has not begun yet must not say that nobody sends |
+
 For the encoding of keys (`Keys.lean`) and for the client (`Aborted.lean`):
 
 | Theorem | Meaning |
