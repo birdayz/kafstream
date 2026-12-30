@@ -859,16 +859,6 @@ pub trait TaskProcessor: Send {
         output: &mut Output,
     ) -> Result<bool>;
 
-    #[doc(hidden)]
-    fn settle<'x>(
-        &'x mut self,
-        _source: usize,
-        _record: &'x RawRecord<'x>,
-        _output: &'x mut Output,
-    ) -> BoxFuture<'x, Result<()>> {
-        unreachable!()
-    }
-
     /// Whether all state is in memory, so that nobody has to wait for it.
     #[doc(hidden)]
     fn set_complete(&mut self, complete: bool) {
@@ -1023,7 +1013,7 @@ impl StoreInfo {
 }
 
 /// Makes the processor for a partition.
-pub type NewProcessor = Arc<dyn Fn(i32) -> Box<dyn TaskProcessor> + Send + Sync>;
+pub type NewProcessor = Arc<dyn Fn(i32) -> Box<Graph> + Send + Sync>;
 
 /// A part of the topology that needs no repartitioning.
 #[derive(Clone)]

@@ -19,6 +19,7 @@ use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 
 use crate::avro::Schemas;
+use crate::graph::Graph;
 use crate::key::split_window;
 use crate::output::{Output, When};
 use crate::replay::{Committed, already};
@@ -325,7 +326,7 @@ pub struct TestDriver {
 }
 
 struct Sub {
-    processor: Box<dyn TaskProcessor>,
+    processor: Box<Graph>,
     /// Topics, and how many of their records are processed.
     sources: Vec<(String, usize)>,
     /// Whether it is before others with the same time.

@@ -11,7 +11,7 @@ use kafka_client::records::HeadersRef;
 
 use crate::calls::{Finish, repeat};
 use crate::gate::Gate;
-use crate::graph::{Consumer, Cx, Item, Step, Tee, both, flush, waiting};
+use crate::graph::{Consumer, Cx, Item, Kept, Later, Step, Tee, both, flush, waiting};
 use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
@@ -898,9 +898,9 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                 next,
             });
             Arc::new(move |cx, item| {
-                let (value, kept) = item.keep();
+                let (value, kept) = item.keep(cx.raw_record());
                 let step = step.clone();
-                cx.later(move |cx| Box::pin(async move { step.run(cx, kept.rest(), value).await }));
+                cx.later(ProcessingLater { step, kept, value });
                 Ok(())
             })
         })
@@ -1009,6 +1009,22 @@ impl<P: Processor> Processing<P> {
         let Sending { cx, sent, .. } = out;
         state.give_back(&mut Access::new(cx, &self.stores, &[]));
         result.and(sent)
+    }
+}
+
+struct ProcessingLater<P: Processor> {
+    step: Arc<Processing<P>>,
+    kept: Kept,
+    value: P::In,
+}
+
+impl<P: Processor> Later for ProcessingLater<P> {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        Box::pin(async move {
+            let ProcessingLater { step, kept, value } = *self;
+            let rest = kept.rest(cx.raw_record());
+            step.run(cx, rest, value).await
+        })
     }
 }
 

@@ -53,13 +53,35 @@ impl<'a, V> Item<'a, V> {
         (self.value, rest)
     }
 
-    /// All that is needed to go on with it later.
-    pub fn keep(self) -> (V, Kept) {
+    /// All that is needed to go on with it later. What comes from the record is still there then.
+    pub fn keep(self, record: Option<&RawRecord<'_>>) -> (V, Kept) {
+        let is_the_end = |all: &[u8], part: &[u8]| {
+            let (all, part) = (all.as_ptr_range(), part.as_ptr_range());
+            all.start <= part.start && part.end == all.end
+        };
+        let of_record = record.is_some_and(|r| {
+            let same_key = match (self.key, r.key) {
+                (Some(a), Some(b)) => std::ptr::eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            let same_raw = self
+                .raw
+                .is_none_or(|raw| r.value.is_some_and(|v| is_the_end(v, raw)));
+            same_key && same_raw && self.headers.is_empty() && r.headers.is_empty()
+        });
+        let own = (!of_record).then(|| {
+            Box::new(OwnParts {
+                key: self.key.map(SmallVec::from_slice),
+                raw: self.raw.map(Bytes::copy_from_slice),
+                headers: self.headers.into(),
+            })
+        });
+        // The end of the value, in all formats.
+        let raw = self.raw.filter(|_| of_record).map(|raw| raw.len() as u32);
         let kept = Kept {
-            key: self.key.map(SmallVec::from_slice),
-            raw: self.raw.map(Bytes::copy_from_slice),
             timestamp: self.timestamp,
-            headers: self.headers.into(),
+            raw,
+            own,
         };
         (self.value, kept)
     }
@@ -71,27 +93,44 @@ impl<'a, V> Item<'a, V> {
     }
 }
 
-/// An item without its value, for a step that goes on later.
+/// An item without its value, for a step that goes on later. It is made for each record, so it is small.
 pub(crate) struct Kept {
+    timestamp: i64,
+    /// How many bytes at the end of the value of the record are the encoded value.
+    raw: Option<u32>,
+    /// `None` if the key and the headers are those of the record.
+    own: Option<Box<OwnParts>>,
+}
+
+struct OwnParts {
     key: Option<SmallVec<[u8; 32]>>,
     raw: Option<Bytes>,
-    timestamp: i64,
     headers: Headers,
 }
 
 impl Kept {
-    pub fn rest(&self) -> Rest<'_> {
+    /// The record has to be the same as in `keep`.
+    pub fn rest<'a>(&'a self, record: Option<&'a RawRecord<'a>>) -> Rest<'a> {
+        let (key, headers) = match &self.own {
+            Some(own) => (own.key.as_deref(), own.headers.as_ref()),
+            None => (record.and_then(|r| r.key), HeadersRef::default()),
+        };
         Rest {
-            key: self.key.as_deref(),
+            key,
             timestamp: self.timestamp,
-            headers: self.headers.as_ref(),
+            headers,
         }
     }
 
-    fn with<V>(&self, value: V) -> Item<'_, V> {
+    fn with<'a, V>(&'a self, record: Option<&'a RawRecord<'a>>, value: V) -> Item<'a, V> {
+        let raw = match &self.own {
+            Some(own) => own.raw.as_deref(),
+            None => (self.raw.zip(record.and_then(|r| r.value)))
+                .map(|(len, value)| &value[value.len() - len as usize..]),
+        };
         Item {
-            raw: self.raw.as_deref(),
-            ..self.rest().with(value)
+            raw,
+            ..self.rest(record).with(value)
         }
     }
 }
@@ -111,25 +150,69 @@ pub(crate) fn waiting<V: Send + 'static>(step: impl Step<V>) -> Consumer<V> {
             cx.at_once = before;
             return done.expect("there is nothing to wait for");
         }
-        let (value, kept) = item.keep();
+        let (value, kept) = item.keep(cx.raw_record());
         let step = step.clone();
-        cx.later(move |cx| Box::pin(async move { step.run(cx, kept.with(value)).await }));
+        cx.later(Waiting { step, kept, value });
         Ok(())
     })
 }
 
 /// The rest of a step, with everything that it needs.
-type Run = dyn for<'x, 'c> FnOnce(&'x mut Cx<'c>) -> BoxFuture<'x, Result<()>> + Send;
+pub(crate) trait Later: Send {
+    /// `self` stays where it is, so nothing of it is copied.
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>>;
+}
+
+/// The next step with an item that was kept.
+struct Pass<V> {
+    next: Consumer<V>,
+    kept: Kept,
+    value: V,
+}
+
+impl<V: Send + 'static> Later for Pass<V> {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        let Pass { next, kept, value } = *self;
+        let item = kept.with(cx.raw_record(), value);
+        Box::pin(std::future::ready(next(cx, item)))
+    }
+}
+
+struct Waiting<V, S> {
+    step: Arc<S>,
+    kept: Kept,
+    value: V,
+}
+
+impl<V: Send + 'static, S: Step<V>> Later for Waiting<V, S> {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        Box::pin(async move {
+            let Waiting { step, kept, value } = *self;
+            let item = kept.with(cx.raw_record(), value);
+            step.run(cx, item).await
+        })
+    }
+}
+
+/// Another stream of the same topic.
+struct Another(Root);
+
+impl Later for Another {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        let (_, r) = cx.record.expect("this is about a record");
+        Box::pin(std::future::ready(self.0(cx, r)))
+    }
+}
 
 struct Job {
     at: usize,
     scope: usize,
     /// If the key is not that of the record: the places of this one.
-    frame: Option<SmallVec<[Slot; 8]>>,
+    frame: Option<Box<[Slot]>>,
     behind: Option<i64>,
     /// Also if one before it has failed.
     always: bool,
-    run: Box<Run>,
+    run: Box<dyn Later>,
 }
 
 /// The headers without one of them, if it is there.
@@ -268,6 +351,9 @@ impl<V: Send + 'static> Tee<V> {
     where
         V: Copy,
     {
+        if !self.is_used() {
+            return Ok(());
+        }
         let (value, rest) = item.split();
         let all = self.consumers.get().map_or(&[][..], |c| c);
         let mut result = Ok(());
@@ -353,6 +439,10 @@ impl<'c> Cx<'c> {
         self.behind.map_or(time, |b| time.min(b))
     }
 
+    pub fn raw_record(&self) -> Option<&'c RawRecord<'c>> {
+        self.record.map(|(_, r)| r)
+    }
+
     pub fn has(&self, bug: Bug) -> bool {
         self.bug == Some(bug)
     }
@@ -385,25 +475,23 @@ impl<'c> Cx<'c> {
     }
 
     fn pass_later<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) {
-        let (value, kept) = item.keep();
+        let (value, kept) = item.keep(self.raw_record());
         let next = next.clone();
-        self.later(move |cx| Box::pin(async move { next(cx, kept.with(value)) }));
+        self.later(Pass { next, kept, value });
     }
 
     /// Runs the rest of a step when the plain functions before it are done. Whoever waits for them calls `settle`.
-    pub fn later(
-        &mut self,
-        run: impl for<'x, 'y> FnOnce(&'x mut Cx<'y>) -> BoxFuture<'x, Result<()>> + Send + 'static,
-    ) {
+    pub fn later(&mut self, rest: impl Later + 'static) {
+        let run = Box::new(rest);
         let frame = self.at.checked_sub(FRAMES);
-        let frame = frame.map(|f| SmallVec::from_slice(&self.own.frames[f..f + self.stores.len()]));
+        let frame = frame.map(|f| self.own.frames[f..f + self.stores.len()].into());
         self.own.jobs.push(Job {
             at: self.at,
             scope: self.scope,
             frame,
             behind: self.behind,
             always: false,
-            run: Box::new(run),
+            run,
         });
     }
 
@@ -420,28 +508,31 @@ impl<'c> Cx<'c> {
         if !self.is_unsettled() {
             return Ok(());
         }
-        self.run_jobs().await
+        self.run_nested().await
     }
 
-    fn run_jobs(&mut self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            let mut result = Ok(());
-            // One of them can lead to others. Those are done before the next one, as if one function called the other.
-            if self.own.jobs.len() == 1 {
-                let job = self.own.jobs.pop().expect("there is one");
-                result = self.run(job).await;
-            } else {
-                for job in std::mem::take(&mut self.own.jobs) {
-                    if result.is_ok() || job.always {
-                        result = both(result, self.run(job).await);
-                    }
+    /// They can lead to others, so this can be inside of itself.
+    fn run_nested(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.run_jobs())
+    }
+
+    async fn run_jobs(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        // One of them can lead to others. Those are done before the next one, as if one function called the other.
+        if self.own.jobs.len() == 1 {
+            let job = self.own.jobs.pop().expect("there is one");
+            result = self.run(job).await;
+        } else {
+            for job in std::mem::take(&mut self.own.jobs) {
+                if result.is_ok() || job.always {
+                    result = both(result, self.run(job).await);
                 }
             }
-            if self.output.has_much() {
-                self.let_out().await;
-            }
-            result
-        })
+        }
+        if self.output.has_much() {
+            self.let_out().await;
+        }
+        result
     }
 
     async fn run(&mut self, job: Job) -> Result<()> {
@@ -452,7 +543,7 @@ impl<'c> Cx<'c> {
             self.own.frames.extend(slots);
             self.at = FRAMES + frame;
         }
-        let result = (job.run)(self).await;
+        let result = job.run.run(self).await;
         let result = both(result, self.settle().await);
         self.own.frames.truncate(frame);
         (self.at, self.scope, self.behind) = before;
@@ -464,20 +555,23 @@ impl<'c> Cx<'c> {
         }
     }
 
+    /// Not a part of the futures around it, because it is large, and those are made for each record.
     #[cold]
-    async fn let_out(&mut self) {
-        let Some(lane) = self.lane else {
-            return self.output.leave().await;
-        };
-        lane.turn().await;
-        let out = {
-            let mut main = self.main.borrow_mut();
-            main.release(self.output);
-            main.way_out()
-        };
-        if let Some((way, batches)) = out {
-            way.wait(batches).await;
-        }
+    fn let_out(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(lane) = self.lane else {
+                return self.output.leave().await;
+            };
+            lane.turn().await;
+            let out = {
+                let mut main = self.main.borrow_mut();
+                main.release(self.output);
+                main.way_out()
+            };
+            if let Some((way, batches)) = out {
+                way.wait(batches).await;
+            }
+        })
     }
 
     /// Waits until all records before this one are done. From here on, nobody else changes anything.
@@ -1368,11 +1462,7 @@ impl Core {
                 true => root(&mut cx, r),
                 // As in `Cx::pass`.
                 false => {
-                    let root = root.clone();
-                    cx.later(move |cx| {
-                        let (_, r) = cx.record.expect("set above");
-                        Box::pin(async move { root(cx, r) })
-                    });
+                    cx.later(Another(root.clone()));
                     cx.own.jobs.last_mut().expect("just added").always = true;
                     Ok(())
                 }
@@ -1406,7 +1496,7 @@ impl Core {
         let mut cx = self.cx(with);
         cx.record = Some((source, r));
         let begun = cx.own.error.take().map_or(Ok(()), Err);
-        let result = both(begun, cx.settle().await);
+        let result = both(begun, cx.run_jobs().await);
         self.conclude(source, r, result, cx.output)
     }
 }
@@ -1423,6 +1513,27 @@ impl Graph {
         (&self.core, with)
     }
 
+    /// The rest of what `process` has begun, see there.
+    pub async fn settle(
+        &mut self,
+        source: usize,
+        r: &RawRecord<'_>,
+        output: &mut Output,
+    ) -> Result<()> {
+        let cause = self.cause.take();
+        let (core, with) = self.with(output);
+        match &cause {
+            None => core.settle(source, r, with).await?,
+            Some(cause) => {
+                let work: BoxFuture<'_, _> = Box::pin(core.settle(source, r, with));
+                core.traced(Some(cause), work).await?;
+                output.cause = None;
+            }
+        }
+        self.done_with();
+        Ok(())
+    }
+
     fn done_with(&mut self) {
         if let Some(timestamp) = self.own.extracted.take() {
             self.timestamp = self.timestamp.max(timestamp);
@@ -1433,7 +1544,12 @@ impl Graph {
     }
 
     /// Those that functions have asked for.
+    #[inline]
     fn start_calls(&mut self) {
+        // Most applications have none, and this is called for each record.
+        if self.own.calls.is_empty() {
+            return;
+        }
         for (step, call, work) in self.own.calls.drain(..) {
             self.calls.add(step, call, work);
         }
@@ -1556,26 +1672,6 @@ impl TaskProcessor for Graph {
         }
         self.done_with();
         Ok(false)
-    }
-
-    fn settle<'x>(
-        &'x mut self,
-        source: usize,
-        r: &'x RawRecord<'x>,
-        output: &'x mut Output,
-    ) -> BoxFuture<'x, Result<()>> {
-        Box::pin(async move {
-            let cause = self.cause.take();
-            let (core, with) = self.with(output);
-            let work = core.settle(source, r, with);
-            match &cause {
-                None => work.await?,
-                Some(_) => core.traced(cause.as_ref(), work).await?,
-            }
-            output.cause = None;
-            self.done_with();
-            Ok(())
-        })
     }
 
     fn may_wait(&self) -> bool {

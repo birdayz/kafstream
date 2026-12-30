@@ -262,14 +262,18 @@ impl<K: Key, V: Value> Map<K, V> {
     /// The value of an entry, if there is one. Waits if it is not in memory.
     pub async fn get(&self, key: &K) -> Option<&V> {
         let Handle { cache, loader } = &self.store;
-        self.with_key(key, |key| load(&**cache, loader, [key]))
-            .await;
-        self.with_key(key, |key| {
-            let value = NonNull::from(cache.borrow().find(key)?);
+        let look = |key: &[u8]| {
+            let value = cache.borrow().look(key)?.map(NonNull::from);
             // SAFETY: entries stay where they are while a function runs, and only this map can change those that it has, which
             // it cannot do as long as it is borrowed.
-            Some(unsafe { value.as_ref() })
-        })
+            Some(value.map(|value| unsafe { value.as_ref() }))
+        };
+        if let Some(value) = self.with_key(key, look) {
+            return value;
+        }
+        self.with_key(key, |key| load(&**cache, loader, [key]))
+            .await;
+        self.with_key(key, look).flatten()
     }
 
     /// Does not need the old value, so nothing has to be loaded.

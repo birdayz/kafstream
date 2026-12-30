@@ -25,6 +25,7 @@ use crate::activity::Activity;
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
 use crate::exit::Exit;
+use crate::graph::Graph;
 use crate::memory::{OLDEST, Order, Share, Starting, TURN};
 use crate::output::{Output, Way, When, partition_for};
 use crate::preload::{self, Loaded, Preload};
@@ -124,7 +125,7 @@ struct Task {
     cx: Arc<Shared>,
     id: TaskId,
     db: TaskDb,
-    processor: Box<dyn TaskProcessor>,
+    processor: Box<Graph>,
     /// First byte of the database keys of each store.
     store_ids: Vec<u8>,
     sources: Vec<Source>,

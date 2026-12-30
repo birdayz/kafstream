@@ -233,6 +233,16 @@ impl<V: Value> Cache<V> {
         self.complete || self.known_from(key).is_some()
     }
 
+    /// The value of a key, or that it has none. `None` if that is not known.
+    pub(crate) fn look(&self, key: &[u8]) -> Option<Option<&V>> {
+        if let Some(i) = self.position(key) {
+            let e = &self.entries[i as usize];
+            e.used.store(self.now, Relaxed);
+            return Some(e.value.as_ref());
+        }
+        (self.complete || self.known_from(key).is_some()).then_some(None)
+    }
+
     pub(crate) fn position(&self, key: &[u8]) -> Option<u32> {
         let is_it = |i: u32| *self.entries[i as usize].key == *key;
         self.index.find(self.hash(key), is_it)
