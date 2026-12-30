@@ -127,6 +127,8 @@ struct Job {
     /// If the key is not that of the record: the places of this one.
     frame: Option<SmallVec<[Slot; 8]>>,
     behind: Option<i64>,
+    /// Also if one before it has failed.
+    always: bool,
     run: Box<Run>,
 }
 
@@ -227,7 +229,7 @@ pub(crate) struct Tee<V> {
     clone: OnceLock<fn(&V) -> V>,
 }
 
-impl<V> Tee<V> {
+impl<V: Send + 'static> Tee<V> {
     pub fn new() -> Self {
         Tee {
             new: Mutex::default(),
@@ -270,7 +272,7 @@ impl<V> Tee<V> {
         let all = self.consumers.get().map_or(&[][..], |c| c);
         let mut result = Ok(());
         for next in all {
-            result = both(result, next(cx, rest.with(value)));
+            result = both(result, cx.pass_always(next, rest.with(value)));
         }
         result
     }
@@ -284,9 +286,9 @@ impl<V> Tee<V> {
                 value: self.copy(&item.value),
                 ..item
             };
-            next(cx, copy)?;
+            cx.pass(next, copy)?;
         }
-        last(cx, item)
+        cx.pass(last, item)
     }
 }
 
@@ -332,8 +334,8 @@ struct Own {
     calls: Vec<(usize, Call, Work)>,
     /// Steps that go on when the plain ones are done.
     jobs: Vec<Job>,
-    /// The record is among the dead letters.
-    dead: bool,
+    /// What went wrong in the plain steps, if there are others left to do.
+    error: Option<Error>,
 }
 
 impl<'c> Cx<'c> {
@@ -355,6 +357,39 @@ impl<'c> Cx<'c> {
         self.bug == Some(bug)
     }
 
+    /// Calls the next step. Whoever does that more than once uses this: if a step before this one has to wait, this one waits
+    /// too. So everything happens in the same order, and after an error nothing else does, whether the state is in memory or
+    /// not.
+    #[inline]
+    pub fn pass<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) -> Result<()> {
+        if self.own.jobs.is_empty() {
+            return next(self, item);
+        }
+        self.pass_later(next, item);
+        Ok(())
+    }
+
+    /// The same for steps that also have to see it if those before them fail.
+    #[inline]
+    pub fn pass_always<V: Send + 'static>(
+        &mut self,
+        next: &Consumer<V>,
+        item: Item<'_, V>,
+    ) -> Result<()> {
+        if self.own.jobs.is_empty() {
+            return next(self, item);
+        }
+        self.pass_later(next, item);
+        self.own.jobs.last_mut().expect("just added").always = true;
+        Ok(())
+    }
+
+    fn pass_later<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) {
+        let (value, kept) = item.keep();
+        let next = next.clone();
+        self.later(move |cx| Box::pin(async move { next(cx, kept.with(value)) }));
+    }
+
     /// Runs the rest of a step when the plain functions before it are done. Whoever waits for them calls `settle`.
     pub fn later(
         &mut self,
@@ -367,6 +402,7 @@ impl<'c> Cx<'c> {
             scope: self.scope,
             frame,
             behind: self.behind,
+            always: false,
             run: Box::new(run),
         });
     }
@@ -396,8 +432,9 @@ impl<'c> Cx<'c> {
                 result = self.run(job).await;
             } else {
                 for job in std::mem::take(&mut self.own.jobs) {
-                    // All of them run, even if one fails, see `Tee::push_to_all`.
-                    result = both(result, self.run(job).await);
+                    if result.is_ok() || job.always {
+                        result = both(result, self.run(job).await);
+                    }
                 }
             }
             if self.output.has_much() {
@@ -1169,7 +1206,7 @@ impl Graph {
 }
 
 impl Parts {
-    /// What to do with a record whose processing has failed. Returns whether it is done with.
+    /// What to do with a record whose processing has failed.
     fn failed(
         &self,
         partition: i32,
@@ -1177,7 +1214,7 @@ impl Parts {
         r: &RawRecord<'_>,
         e: crate::Error,
         output: &mut Output,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         // Whoever comes too late cannot be blamed for a result that was due before.
         if e.is::<HeldBack>() {
             return Err(e);
@@ -1197,10 +1234,9 @@ impl Parts {
                 output.failed += 1;
                 let why = format!("{e:#}");
                 self.dead_letter(sink, partition, source, r, &why, &[], output);
-                return Ok(true);
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1312,7 +1348,7 @@ impl Core {
         result
     }
 
-    /// Runs the plain steps. The others are in `Own::jobs` after that.
+    /// Runs the plain steps. The others are in `Own::jobs` after that, if there are any.
     #[inline]
     fn begin(&self, source: usize, r: &RawRecord<'_>, with: With<'_>) -> Result<()> {
         let from = &self.parts.sources[source];
@@ -1326,28 +1362,52 @@ impl Core {
         }
         let mut cx = self.cx(with);
         cx.record = Some((source, r));
+        let mut result = Ok(());
         for root in &from.roots {
-            let Err(e) = root(&mut cx, r) else { continue };
-            if (self.parts).failed(self.partition, source, r, e, cx.output)? {
-                // Once is enough, even if other branches fail as well.
-                cx.own.dead = true;
-                break;
-            }
+            let done = match cx.own.jobs.is_empty() {
+                true => root(&mut cx, r),
+                // As in `Cx::pass`.
+                false => {
+                    let root = root.clone();
+                    cx.later(move |cx| {
+                        let (_, r) = cx.record.expect("set above");
+                        Box::pin(async move { root(cx, r) })
+                    });
+                    cx.own.jobs.last_mut().expect("just added").always = true;
+                    Ok(())
+                }
+            };
+            result = both(result, done);
         }
+        if cx.own.jobs.is_empty() {
+            return self.conclude(source, r, result, cx.output);
+        }
+        cx.own.error = result.err();
         Ok(())
+    }
+
+    /// All streams of the topic have seen the record. If several of them have failed, that counts once.
+    #[inline]
+    fn conclude(
+        &self,
+        source: usize,
+        r: &RawRecord<'_>,
+        result: Result<()>,
+        output: &mut Output,
+    ) -> Result<()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => (self.parts).failed(self.partition, source, r, e, output),
+        }
     }
 
     /// Runs the others.
     async fn settle(&self, source: usize, r: &RawRecord<'_>, with: With<'_>) -> Result<()> {
         let mut cx = self.cx(with);
         cx.record = Some((source, r));
-        if let Err(e) = cx.settle().await
-            && !cx.own.dead
-        {
-            (self.parts).failed(self.partition, source, r, e, cx.output)?;
-        }
-        cx.own.dead = false;
-        Ok(())
+        let begun = cx.own.error.take().map_or(Ok(()), Err);
+        let result = both(begun, cx.settle().await);
+        self.conclude(source, r, result, cx.output)
     }
 }
 

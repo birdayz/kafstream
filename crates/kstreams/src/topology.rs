@@ -560,13 +560,13 @@ impl Topology {
         build.sources[a.max(b)].same_as = a.min(b);
     }
 
-    pub(crate) fn tee<V: 'static>(&self, clone: fn(&V) -> V) -> Arc<Tee<V>> {
+    pub(crate) fn tee<V: Send + 'static>(&self, clone: fn(&V) -> V) -> Arc<Tee<V>> {
         let tee = self.tee_without_clone();
         tee.clone_with(clone);
         tee
     }
 
-    pub(crate) fn tee_without_clone<V: 'static>(&self) -> Arc<Tee<V>> {
+    pub(crate) fn tee_without_clone<V: Send + 'static>(&self) -> Arc<Tee<V>> {
         let tee = Arc::new(Tee::new());
         let later = tee.clone();
         let complete = &mut self.build.borrow_mut().complete;

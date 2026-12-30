@@ -68,7 +68,7 @@ impl<A> Clone for View<A> {
     }
 }
 
-impl<A: 'static> View<A> {
+impl<A: Send + 'static> View<A> {
     /// `show` makes the value from the state.
     pub fn of_store<S: Value>(
         topology: &Topology,
@@ -141,7 +141,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
 }
 
 /// Writes the value that a key has now.
-fn send_now<A: 'static>(scope: usize, out: Arc<Out<A>>, look: Arc<Look<A>>) -> Repair {
+fn send_now<A: Send + 'static>(scope: usize, out: Arc<Out<A>>, look: Arc<Look<A>>) -> Repair {
     Arc::new(move |cx, key| {
         let (out, look) = (out.clone(), look.clone());
         Box::pin(async move {
@@ -155,7 +155,7 @@ fn send_now<A: 'static>(scope: usize, out: Arc<Out<A>>, look: Arc<Look<A>>) -> R
     })
 }
 
-impl<'t, K: Key, A: 'static> Table<'t, K, A> {
+impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     /// Writes the current value of each key that changed to a topic, once per second or once per checkpoint, whichever is
     /// more often. If a key is deleted, it writes a record without a value.
     ///
@@ -252,7 +252,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     /// # app.send(CITIES, 1u64, "Paris");
     /// # assert_eq!(app.received(PROFILES), [(1, "ann from Paris".into())]);
     /// ```
-    pub fn join<B: 'static, C: 'static>(
+    pub fn join<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         f: impl Fn(&A, &B) -> C + Send + Sync + 'static,
@@ -261,7 +261,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     /// Like [`join`](Self::join), for all keys of this table.
-    pub fn left_join<B: 'static, C: 'static>(
+    pub fn left_join<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         f: impl Fn(&A, Option<&B>) -> C + Send + Sync + 'static,
@@ -270,7 +270,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     /// Like [`join`](Self::join), for the keys of both tables. At least one of the values is there.
-    pub fn outer_join<B: 'static, C: 'static>(
+    pub fn outer_join<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         f: impl Fn(Option<&A>, Option<&B>) -> C + Send + Sync + 'static,
@@ -283,7 +283,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     /// `f` has a result exactly if `has` says so, for the sides that have a value.
-    fn combine<B: 'static, C: 'static>(
+    fn combine<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         has: fn(bool, bool) -> bool,
@@ -377,7 +377,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Gives each record the value that the table has for its key. Records without one are dropped, see
     /// [`left_join`](Self::left_join).
     ///
@@ -407,7 +407,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// let customers = t.table("customers", Topic::<u64, String>::new("customers"));
     /// t.stream(Topic::<String, u64>::new("orders")).join(&customers, |order, name| order).ignore();
     /// ```
-    pub fn join<T: 'static, W: 'static>(
+    pub fn join<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
         f: impl Fn(V, &T) -> W + Send + Sync + 'static,
@@ -416,7 +416,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Like [`join`](Self::join), but also with records whose key is not in the table.
-    pub fn left_join<T: 'static, W: 'static>(
+    pub fn left_join<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
         f: impl Fn(V, Option<&T>) -> W + Send + Sync + 'static,
@@ -424,7 +424,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         self.look_up(table, move |value, t| Some(f(value, t)))
     }
 
-    fn look_up<T: 'static, W: 'static>(
+    fn look_up<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
         f: impl Fn(V, Option<&T>) -> Option<W> + Send + Sync + 'static,

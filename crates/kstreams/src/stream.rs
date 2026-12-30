@@ -166,7 +166,7 @@ enum Upstream<'t, V> {
     Taken,
 }
 
-impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
+impl<K, V: Clone + Send + 'static> Clone for Stream<'_, K, V> {
     #[track_caller]
     fn clone(&self) -> Self {
         let mut upstream = self.upstream.borrow_mut();
@@ -193,7 +193,7 @@ impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     #[track_caller]
     pub(crate) fn new(
         topology: &'t Topology,
@@ -256,7 +256,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// A step that turns the consumer of its output into a consumer of its input.
-    pub(crate) fn then<W: 'static>(
+    pub(crate) fn then<W: Send + 'static>(
         mut self,
         step: impl FnOnce(Consumer<W>) -> Consumer<V> + 't,
     ) -> Stream<'t, K, W> {
@@ -315,7 +315,10 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Changes the value. The key stays the same, so this never moves records.
-    pub fn map<W: 'static>(self, f: impl Fn(V) -> W + Send + Sync + 'static) -> Stream<'t, K, W> {
+    pub fn map<W: Send + 'static>(
+        self,
+        f: impl Fn(V) -> W + Send + Sync + 'static,
+    ) -> Stream<'t, K, W> {
         self.then(move |next| Arc::new(move |cx, item| next(cx, item.map(&f))))
     }
 
@@ -394,7 +397,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Changes the value, and drops the record if there is no new one.
-    pub fn filter_map<W: 'static>(
+    pub fn filter_map<W: Send + 'static>(
         self,
         f: impl Fn(V) -> Option<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
@@ -402,7 +405,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Turns each record into any number of records with the same key.
-    pub fn flat_map<I: IntoIterator<Item: 'static>>(
+    pub fn flat_map<I: IntoIterator<Item: Send + 'static>>(
         self,
         f: impl Fn(V) -> I + Send + Sync + 'static,
     ) -> Stream<'t, K, I::Item> {
@@ -410,7 +413,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
                 let mut all = f(value).into_iter();
-                all.try_for_each(|w| next(cx, rest.with(w)))
+                all.try_for_each(|w| cx.pass(&next, rest.with(w)))
             })
         })
     }
@@ -425,7 +428,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// # let t = Topology::new("app");
     /// t.stream(TEXT).try_map(|s| Ok(s.parse()?)).to(NUMBERS);
     /// ```
-    pub fn try_map<W: 'static>(
+    pub fn try_map<W: Send + 'static>(
         self,
         f: impl Fn(V) -> Result<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
@@ -681,7 +684,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// `show` and `own` make the result from the state: one to look at, or one to keep.
-    pub(crate) fn fold<A: Value, O: 'static>(
+    pub(crate) fn fold<A: Value, O: Send + 'static>(
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
@@ -796,7 +799,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     ///     .to(JUMPS);
     /// ```
     #[track_caller]
-    pub fn process<S: Value, W: 'static>(
+    pub fn process<S: Value, W: Send + 'static>(
         self,
         store: impl Into<Store<K, S>>,
         f: impl Fn(&mut State<S>, Record<K, V>, &mut SyncContext<'_, W>) -> Result<()>
@@ -823,7 +826,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let mut sent = Ok(());
                 let mut send = |w| {
                     if sent.is_ok() {
-                        sent = next(cx, rest.with(w));
+                        sent = cx.pass(&next, rest.with(w));
                     }
                 };
                 let result = f(
@@ -842,7 +845,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// A step with state of any shape. See [`Processor`](crate::Processor) for an example.
     #[track_caller]
     pub fn process_with<P>(self, processor: P) -> Stream<'t, K, P::Out>
@@ -946,7 +949,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, Windowed<K>, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, Record<K, V>> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, Record<K, V>> {
     /// Turns records back into values, with the timestamps and headers that the records have now. One that was
     /// made without a time gets that of the record it replaces.
     pub fn values(self) -> Stream<'t, K, V> {

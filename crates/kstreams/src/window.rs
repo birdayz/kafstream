@@ -460,7 +460,7 @@ struct Steps<V, A, O> {
     own: Own<A, O>,
 }
 
-impl<V, A: 'static> Steps<V, A, A> {
+impl<V, A: Send + 'static> Steps<V, A, A> {
     /// The state is the result.
     fn plain(
         add: impl Fn(&mut Option<A>, V) -> Result<()> + Send + Sync + 'static,
@@ -1171,6 +1171,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
         // All at once.
         let entries: SmallVec<[_; 4]> = open.iter().map(entry).collect();
         cx.load(self.store, entries.iter().map(|e| &e[..])).await;
+        let mut done = Ok(());
         for (i, window) in open.into_iter().enumerate() {
             let entry = entry(&window);
             if window.1.saturating_add(self.after()) <= now && self.closed.is_used() {
@@ -1189,15 +1190,16 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
                 .filter(|_| self.changes.is_used())
                 .map(|state| (self.steps.own)(state, &self.changes));
             drop(store);
-            if let Some(value) = change {
-                self.send_change(cx, &rest, window, value).await?;
+            // After an error the other windows still get the record, but nobody hears of it.
+            if let Some(value) = change.filter(|_| done.is_ok()) {
+                done = self.send_change(cx, &rest, window, value).await;
             }
             self.later.note(cx, &entry);
         }
         if corrects {
             self.corrects(cx).await;
         }
-        Ok(())
+        done
     }
 
     /// The same for a key of the topic, if its last record was taken back at some time. A window that is not there was
@@ -1766,13 +1768,14 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
         let at = all.list.partition_point(|s| s.start < start);
         all.list.insert(at, new);
         result?;
+        let mut done = Ok(());
         if let Some(value) = change {
-            self.send_change(cx, rest, window, value).await?;
+            done = self.send_change(cx, rest, window, value).await;
         }
         if used && sent {
             self.corrects(cx).await;
         }
-        Ok(true)
+        done.map(|()| true)
     }
 
     /// Leaves a note to look at the sessions when the first of them has to be closed or deleted. If that time only
