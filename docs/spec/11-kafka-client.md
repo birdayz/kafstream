@@ -17,8 +17,10 @@ Checked by `records.rs::aborted_transactions_are_hidden`.
 Checked by `records.rs::malformed_records_do_not_panic`,
 `records.rs::partial_batch_is_ignored_and_corruption_is_not`.
 
-**K-4** (done) Headers are read and written, and cost nothing if there are none or nobody looks at them.
-Checked by `records.rs::headers_survive`.
+**K-4** (done) Header framing is checked with the record. Header names and values are decoded only when somebody
+looks at them. Records without headers take the fast path, with no header decoding or allocation.
+Checked by `records.rs::headers_survive`, `records.rs::malformed_headers_invalidate_record` and
+`records.rs::duplicate_and_nullable_headers`.
 
 **K-5** (done) Consumer groups use the classic protocol, with our own assignor for tasks.
 Checked by `assign.rs::more_instances_than_tasks`.
