@@ -1,0 +1,48 @@
+# Client formats; broker compaction, Java-specific API and utilities are outside the Rust surface.
+SerializationTest.* | The Kafka client takes and returns bytes, not Java application serializers.
+ErrorsTest.testExceptionName | Rust does not expose Java exception class names.
+ErrorsTest.testExceptionsAreNotGeneric | Rust has wire error variants, not a hierarchy of Java exception classes.
+ErrorsTest.testForException* | Rust does not turn Java exception types into broker error codes.
+ErrorsTest.testUniqueExceptions | Rust uses a single error type and keeps distinct wire error variants.
+ChecksumsTest.* | Java checksum adapter and ByteBuffer position semantics; Rust uses crc32c on slices.
+ByteUtilsTest.test*Unsigned* | The client has no general ByteUtils API; request fields use kafka-protocol and the record reader uses signed ZigZag integers.
+ByteUtilsTest.testDouble | No floating-point numbers in record batches.
+ByteUtilsTest.testReadInt | Reads of fixed-width primitive integers are provided by bytes.
+DefaultRecordBatchTest.testSetNoTimestampTypeNotAllowed | The v2 writer has no configurable timestamp type; it always writes CreateTime.
+DefaultRecordBatchTest.testSetPartitionLeaderEpoch | Clients do not change the partition leader epoch in a produced batch.
+DefaultRecordBatchTest.testBufferReuseInSkipKeyValueIterator | Rust has no broker-side partial record iterator; its regular iterator already borrows key and value slices.
+DefaultRecordBatchTest.testSkipKeyValueIteratorCorrectness | The client reads whole records, not the broker's metadata-only iterator.
+DefaultRecordBatchTest.testZstdJniForSkipKeyValueIterator | Java JNI and broker-side metadata-only iteration are not part of this client.
+DefaultRecordTest.*Partial | The client uses its normal borrowing iterator, not the broker's metadata-only iterator.
+MemoryRecordsTest.testFilterTo* | Log compaction and writing rewritten batches are broker work.
+MemoryRecordsTest.testEmptyBatch* | Log compaction retention and deletion are broker work.
+MemoryRecordsTest.testBaseTimestampToDeleteHorizonConversion | This client reads the delete horizon but never rewrites batches during compaction.
+MemoryRecordsTest.testBuildLeaderChangeMessage | The client does not write KRaft control records.
+MemoryRecordsTest.testBuildEndTxnMarker | Transaction marker records are written by brokers, not the application producer.
+MemoryRecordsTest.testSlice* | Java MemoryRecords slice API; callers pass ordinary byte slices in Rust.
+MemoryRecordsTest.testHasRoomForMethod* | Rust has no Java builder buffer capacity API; the producer handles its own batch thresholds.
+MemoryRecordsBuilderTest.should* | Java MemoryRecordsBuilder close and abort lifecycle has no Rust counterpart; finish starts a fresh batch.
+MemoryRecordsBuilderTest.writePastLimit | Rust's client builder does not model writes into a caller-owned ByteBuffer with a position and limit.
+MemoryRecordsBuilderTest.testAppendAtInvalidOffset | The client assigns relative offsets itself; callers cannot supply arbitrary offsets.
+MemoryRecordsBuilderTest.testSmallWriteLimit | The client does not take a caller-supplied ByteBuffer size limit.
+MemoryRecordsBuilderTest.testWriteEndTxnMarker* | The application producer does not write end-transaction marker records.
+MemoryRecordsBuilderTest.testWriteLeaderChangeControlBatch* | The application producer does not write KRaft leader change records.
+MemoryRecordsBuilderTest.testLegacyCompressionRate | The client does not write legacy batches or report compression statistics per builder.
+ControlRecordUtilsTest.* | KRaft control record payloads are for brokers and ignored by application consumers.
+EndTransactionMarkerTest.* | The coordinator epoch and marker value schema are for brokers; the consumer recognizes abort and commit from the record key alone.
+RecordHeadersTest.shouldThrowNpe* | A header itself cannot be null in the Rust API; its value can be null.
+RecordHeadersTest.testReadOnly | Rust shared references are immutable; Java needs a separate mutable read-only mode.
+Lz4CompressionTest.testArrayBackedBuffer* | Java heap vs direct ByteBuffer backing and sliced-array offsets are not a Rust decoder API distinction.
+Lz4CompressionTest.testDirectBuffer | Java direct and heap ByteBuffer decoding paths are not separate in Rust.
+Lz4CompressionTest.testSkip | Java InputStream skip API; Rust decompresses record data into a reusable buffer and then borrows it.
+ScramCredentialUtilsTest.* | SCRAM credential administration, storage and parsing are not part of client authentication.
+ScramMessagesTest.invalidClient* | Java parses these client-generated messages on the server; this client does not implement a SCRAM server.
+ScramSaslServerTest.* | Server-side SCRAM authentication behavior.
+OAuthBearerClientInitialResponseTest.testBuildServerResponseToBytes | Parses a client initial response on the server.
+OAuthBearerClientInitialResponseTest.testToken | Parses a client initial response on the server.
+OAuthBearerClientInitialResponseTest.testAuthorizationId | Parses a client initial response on the server.
+OAuthBearerClientInitialResponseTest.testExtensions | Parses a client initial response on the server.
+OAuthBearerClientInitialResponseTest.testRfc7688Example | Parses a client initial response on the server.
+OAuthBearerClientInitialResponseTest.testCharSupportForRfc6750Token | Java tests parsing tokens on the server; this client tests emitting the full token character set on the wire.
+OAuthBearerClientInitialResponseTest.testNoExtensionsFromByteArray | Parses a client initial response on the server.
+OAuthBearerClientInitialResponseTest.test*NullExtensions | Rust's token callback does not have a nullable extensions object.

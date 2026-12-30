@@ -106,39 +106,52 @@ impl Batch {
 
 /// Offset after the last complete batch, from the headers alone.
 pub fn next_offset(data: &[u8]) -> Option<i64> {
-    let mut rest = data;
+    checked_next_offset(data).ok().flatten()
+}
+
+pub(crate) fn checked_next_offset(mut data: &[u8]) -> Result<Option<i64>> {
     let mut next = None;
-    while rest.len() >= HEADER {
-        let len = PREFIX + (&rest[8..]).get_i32().max(0) as usize;
-        if len < HEADER || rest.len() < len || rest[16] != 2 {
-            break;
-        }
-        let delta = i64::from((&rest[23..]).get_i32());
-        next = Some((&rest[..]).get_i64().checked_add(delta + 1)?);
-        rest = &rest[len..];
+    while let Some(len) = complete_batch_len(data)? {
+        let delta = i64::from((&data[23..]).get_i32());
+        let offset = (&data[..8])
+            .get_i64()
+            .checked_add(delta + 1)
+            .ok_or_else(|| Error::protocol("record batch offsets overflow"))?;
+        next = Some(offset);
+        data = &data[len..];
     }
-    next
+    Ok(next)
+}
+
+fn complete_batch_len(data: &[u8]) -> Result<Option<usize>> {
+    if data.len() < PREFIX {
+        return Ok(None);
+    }
+    let len = (&data[8..]).get_i32();
+    if len < 14 {
+        return Err(Error::protocol("record batch too short"));
+    }
+    let Some(&magic) = data.get(16) else {
+        return Ok(None);
+    };
+    if magic != 2 {
+        return Err(Error::protocol(format!(
+            "unsupported message format {magic}"
+        )));
+    }
+    let len = len as usize + PREFIX;
+    if len < HEADER {
+        return Err(Error::protocol("record batch too short"));
+    }
+    Ok((len <= data.len()).then_some(len))
 }
 
 /// Splits fetched data into batches and checks their CRC. Brokers may cut off the last batch, which is
 /// ignored.
 pub fn batches(mut data: Bytes) -> Result<Vec<Batch>> {
     let mut out = Vec::new();
-    while data.len() >= PREFIX {
-        let len = PREFIX + (&data[8..]).get_i32().max(0) as usize;
-        if data.len() < len {
-            break;
-        }
-        if len < HEADER {
-            return Err(Error::protocol("record batch too short"));
-        }
+    while let Some(len) = complete_batch_len(&data)? {
         let batch = data.split_to(len);
-        let magic = batch[16];
-        if magic != 2 {
-            return Err(Error::protocol(format!(
-                "unsupported message format {magic}"
-            )));
-        }
         if crc32c::crc32c(&batch[CRC_END..]) != (&batch[17..]).get_u32() {
             return Err(Error::protocol("record batch has a bad CRC"));
         }
@@ -764,6 +777,7 @@ mod tests {
         assert_eq!(trace.unwrap().1.as_deref(), Some(&b"xyz"[..]));
     }
 
+    /// Java: DefaultRecordBatchTest.testInvalidCrc
     #[test]
     fn partial_batch_is_ignored_and_corruption_is_not() {
         let one = encode(&rows(), KafkaCompression::Lz4, Stamp::NONE);
@@ -996,6 +1010,18 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_fetch_header_is_not_a_dry_fetch() {
+        let data = encode(&rows()[..1], KafkaCompression::None, Stamp::NONE);
+        assert_eq!(checked_next_offset(&data[..HEADER]).unwrap(), None);
+        for (index, bad) in [(16, 10), (11, 0)] {
+            let mut corrupted = BytesMut::from(data.as_ref());
+            corrupted[index] = bad;
+            assert!(checked_next_offset(&corrupted).is_err());
+        }
+        assert_eq!(checked_next_offset(&data).unwrap(), Some(1));
+    }
+
+    #[test]
     fn network_offsets_do_not_overflow() {
         let data = patch_batch(
             encode(&rows(), KafkaCompression::None, Stamp::NONE),
@@ -1004,6 +1030,7 @@ mod tests {
             },
         );
         assert_eq!(next_offset(&data), None);
+        assert!(checked_next_offset(&data).is_err());
         assert!(batches(data).is_err());
     }
 

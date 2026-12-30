@@ -15,6 +15,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
 
 use crate::conn::Conn;
 use crate::error::check;
@@ -282,8 +283,7 @@ impl Security {
             }
             Login::OAuthBearer(token) => {
                 let token = token().await?;
-                let message = format!("n,,\u{1}auth=Bearer {token}\u{1}\u{1}");
-                let (answer, lifetime) = send(conn, message.into()).await?;
+                let (answer, lifetime) = send(conn, oauth_initial_response(&token)?).await?;
                 match answer.is_empty() {
                     true => Ok(lifetime),
                     // Then it is a reason in JSON.
@@ -292,6 +292,18 @@ impl Security {
             }
         }
     }
+}
+
+fn oauth_initial_response(token: &str) -> Result<Bytes> {
+    let body = token.trim_end_matches('=');
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+    {
+        return Err(Error::Login("OAUTHBEARER: invalid token characters".into()));
+    }
+    Ok(format!("n,,\u{1}auth=Bearer {token}\u{1}\u{1}").into())
 }
 
 async fn send(conn: &Conn, message: Bytes) -> Result<(Bytes, Option<Duration>)> {
@@ -349,15 +361,49 @@ async fn scram<H: Hash>(
     let (answer, _) = send(conn, first.message()).await?;
     let (last, signature) = first.answer::<H>(password, &answer)?;
     let (answer, lifetime) = send(conn, last).await?;
-    // Otherwise it does not know the password either, and is somebody else.
-    let expected = format!("v={signature}");
-    let actual = String::from_utf8_lossy(&answer).into_owned();
-    match actual.split(',').any(|part| part == expected) {
-        true => Ok(lifetime),
-        false => Err(Error::Login(format!(
-            "the broker could not show that it knows the password: {actual}"
-        ))),
+    verify_scram_server(&answer, &signature)?;
+    Ok(lifetime)
+}
+
+fn scram_error(what: &str) -> Error {
+    Error::Login(format!("SCRAM: {what}"))
+}
+
+fn scram_value(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| (1..=0x7f).contains(&b) && b != b',')
+}
+
+fn scram_extension(part: &str) -> bool {
+    part.split_once('=').is_some_and(|(key, value)| {
+        !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic()) && scram_value(value)
+    })
+}
+
+fn verify_scram_server(message: &[u8], expected: &[u8]) -> Result<()> {
+    let message = str::from_utf8(message).map_err(|_| scram_error("the answer is not text"))?;
+    if let Some(reason) = message.strip_prefix("e=") {
+        if scram_value(reason) && !reason.contains('=') {
+            return Err(scram_error(&format!(
+                "the broker rejected authentication ({reason:?})"
+            )));
+        }
+        return Err(scram_error("malformed error"));
     }
+    let mut parts = message.split(',');
+    let signature = parts
+        .next()
+        .and_then(|part| part.strip_prefix("v="))
+        .and_then(|sig| BASE64.decode(sig).ok())
+        .ok_or_else(|| scram_error("malformed verifier"))?;
+    if !parts.all(scram_extension) {
+        return Err(scram_error("malformed extension"));
+    }
+    if !bool::from(signature.as_slice().ct_eq(expected)) {
+        return Err(scram_error(
+            "the broker could not show that it knows the password",
+        ));
+    }
+    Ok(())
 }
 
 /// The messages of the client, without the network.
@@ -381,23 +427,42 @@ impl Scram {
     }
 
     /// The last message, and what the broker has to answer if it knows the password.
-    fn answer<H: Hash>(&self, password: &str, server: &[u8]) -> Result<(Bytes, String)> {
-        let wrong = |what: &str| Error::Login(format!("SCRAM: {what}"));
-        let server = str::from_utf8(server).map_err(|_| wrong("the answer is not text"))?;
-        let part = |name: &str| {
-            let mut parts = server.split(',');
-            parts.find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
-        };
-        let nonce = part("r").ok_or_else(|| wrong("no nonce"))?;
-        if !nonce.starts_with(&self.nonce) || nonce.len() == self.nonce.len() {
-            return Err(wrong("the nonce is not ours"));
+    fn answer<H: Hash>(&self, password: &str, server: &[u8]) -> Result<(Bytes, Vec<u8>)> {
+        let server = str::from_utf8(server).map_err(|_| scram_error("the answer is not text"))?;
+        let mut parts = server.split(',');
+        let mut first = parts.next().unwrap_or_default();
+        if let Some(reserved) = first.strip_prefix("m=") {
+            if !scram_value(reserved) {
+                return Err(scram_error("malformed reserved field"));
+            }
+            first = parts.next().unwrap_or_default();
         }
-        let salt = part("s").and_then(|s| BASE64.decode(s).ok());
-        let salt = salt.ok_or_else(|| wrong("no salt"))?;
-        let rounds = part("i").and_then(|i| i.parse::<u32>().ok());
-        // Fewer would make it easy to guess the password from the proof, and more would keep us busy forever.
-        let rounds = rounds.filter(|i| (4096..=1_000_000).contains(i));
-        let rounds = rounds.ok_or_else(|| wrong("not 4096 to 1000000 iterations"))?;
+        let nonce = first
+            .strip_prefix("r=")
+            .ok_or_else(|| scram_error("no nonce"))?;
+        if !nonce.starts_with(&self.nonce)
+            || nonce.len() == self.nonce.len()
+            || !nonce.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(scram_error("the nonce is not ours"));
+        }
+        let salt = parts
+            .next()
+            .and_then(|p| p.strip_prefix("s="))
+            .and_then(|s| BASE64.decode(s).ok())
+            .ok_or_else(|| scram_error("no salt"))?;
+        let rounds = parts
+            .next()
+            .and_then(|p| p.strip_prefix("i="))
+            .filter(|i| i.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|i| i.parse::<u32>().ok());
+        // Do not accept weak parameters or let the broker tie up this runtime.
+        let rounds = rounds
+            .filter(|i| (4096..=1_000_000).contains(i))
+            .ok_or_else(|| scram_error("not 4096 to 1000000 iterations"))?;
+        if !parts.all(scram_extension) {
+            return Err(scram_error("malformed extension"));
+        }
         let salted = H::salted(password, &salt, rounds);
         let client_key = H::hmac(&salted, b"Client Key");
         let stored_key = H::hash(&client_key);
@@ -411,7 +476,7 @@ impl Scram {
             .map(|(a, b)| a ^ b)
             .collect();
         let server_key = H::hmac(&salted, b"Server Key");
-        let expected = BASE64.encode(H::hmac(&server_key, all.as_bytes()));
+        let expected = H::hmac(&server_key, all.as_bytes());
         Ok((
             format!("{last},p={}", BASE64.encode(proof)).into(),
             expected,
@@ -423,7 +488,7 @@ impl Scram {
 mod tests {
     use super::*;
 
-    /// The example of RFC 7677.
+    /// Java: ScramFormatterTest.rfc7677Example
     #[test]
     fn scram_messages_are_those_of_the_rfc() {
         let first = Scram::new("user", "rOprNGfwEbeRWgbNEkqO");
@@ -435,7 +500,10 @@ mod tests {
             "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
              p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
         );
-        assert_eq!(signature, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+        let expected = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        assert_eq!(BASE64.encode(&signature), expected);
+        let server_final = format!("v={expected}");
+        assert!(verify_scram_server(server_final.as_bytes(), &signature).is_ok());
     }
 
     #[test]
@@ -451,6 +519,95 @@ mod tests {
         ] {
             let e = first.answer::<Sha512>("x", server.as_bytes()).unwrap_err();
             assert!(e.to_string().contains(why), "{e}");
+        }
+    }
+
+    /// Java: ScramMessagesTest.validServerFirstMessage, ScramMessagesTest.invalidServerFirstMessage
+    #[test]
+    fn scram_server_first_message_grammar() {
+        let first = Scram::new("user", "abcd");
+        let base = "r=abcdef,s=AAE=,i=4096";
+        for valid in [
+            base.into(),
+            format!("m=one=two,{base}"),
+            format!("{base},ext=one=two,second=123"),
+        ] {
+            let (last, _) = first.answer::<Sha256>("pencil", valid.as_bytes()).unwrap();
+            assert!(last.starts_with(b"c=biws,r=abcdef,p="));
+        }
+        for invalid in [
+            "r=abcdef,s==123,i=4096".into(),
+            "r=abcdef,s=AAE=,i=0".into(),
+            "r=abcdef,invalid,s=AAE=,i=4096".into(),
+            "r=abcdef,s=AAE=,i=+4096".into(),
+            format!("m=,{base}"),
+            format!("m=one,two,{base}"),
+            format!("m,{base}"),
+            format!("{base},ext1=value"),
+            format!("{base},ext"),
+            format!("{base},ext=one,two"),
+            format!("{base},ext=,"),
+            format!("{base},ext =value"),
+        ] {
+            assert!(
+                first
+                    .answer::<Sha256>("pencil", invalid.as_bytes())
+                    .is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    /// Java: ScramMessagesTest.validServerFinalMessage
+    #[test]
+    fn scram_accepts_valid_verifiers_and_reports_server_errors() {
+        let expected = &[0, 1];
+        for valid in [
+            "v=AAE=",
+            "v=AAE=,ext=val1",
+            "v=AAE=,first=val1,second=name1 = value ,third=123",
+        ] {
+            assert!(verify_scram_server(valid.as_bytes(), expected).is_ok());
+        }
+        for reason in ["unknown-user", "other-error"] {
+            let message = format!("e={reason}");
+            let error = verify_scram_server(message.as_bytes(), expected).unwrap_err();
+            assert!(error.to_string().contains(reason));
+        }
+    }
+
+    /// Java: ScramMessagesTest.invalidServerFinalMessage
+    #[test]
+    fn scram_rejects_bad_server_final_messages() {
+        for invalid in [
+            "e=error1,error2",
+            "v=1=23",
+            "v=AAE=,ext1=value",
+            "v=AAE=,ext",
+            "v=AAE=,ext=one,two",
+            "v=AAE=,ext=,",
+            "v=AAE=,ext =value",
+            "e=failed,v=AAE=",
+        ] {
+            assert!(
+                verify_scram_server(invalid.as_bytes(), &[0, 1]).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(verify_scram_server(b"v=AAE=", &[0, 2]).is_err());
+        assert!(verify_scram_server(b"v=AAE=,ext=one=two,second=123", &[0, 1]).is_ok());
+    }
+
+    #[test]
+    fn oauth_sends_a_token_without_extensions() {
+        assert_eq!(
+            oauth_initial_response("vF-9.df_t4qm~Tc2Nvb3RlckBhbHR+hdmlzdGEuY29/tCg==").unwrap(),
+            Bytes::from_static(
+                b"n,,\x01auth=Bearer vF-9.df_t4qm~Tc2Nvb3RlckBhbHR+hdmlzdGEuY29/tCg==\x01\x01"
+            )
+        );
+        for token in ["", "=", "a=b", "abc\u{1}ext=one"] {
+            assert!(oauth_initial_response(token).is_err());
         }
     }
 
