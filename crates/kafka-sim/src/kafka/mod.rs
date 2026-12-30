@@ -10,6 +10,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -69,6 +70,7 @@ pub struct Cluster {
     watcher: Option<Arc<dyn Watcher>>,
     sim: Arc<Sim>,
     era: Era,
+    throttle_ms: AtomicI32,
     state: Mutex<State>,
     /// Changes with everything that somebody may wait for.
     changed: watch::Sender<u64>,
@@ -169,6 +171,7 @@ impl Cluster {
             watcher,
             sim,
             era,
+            throttle_ms: AtomicI32::new(0),
             state: Mutex::new(state),
             changed: watch::Sender::new(0),
             up: watch::Sender::new((0..BROKERS).collect()),
@@ -436,6 +439,12 @@ impl Cluster {
         state.txns.values().all(Txn::is_settled)
     }
 
+    /// Delay reading the next request on a connection after each answer.
+    pub fn set_throttle(&self, delay: Duration) {
+        self.throttle_ms
+            .store(delay.as_millis().min(i32::MAX as u128) as i32, Relaxed);
+    }
+
     // The protocol.
 
     /// Answers the requests of one connection, one after the other.
@@ -448,11 +457,15 @@ impl Cluster {
                 }
                 let mut frame = vec![0; len as usize];
                 io.read_exact(&mut frame).await?;
-                let answer = self.answer(broker, frame.into()).await?;
+                let (answer, throttle) = self.answer(broker, frame.into()).await?;
+                let resume = Instant::now() + throttle;
                 let mut out = BytesMut::with_capacity(answer.len() + 4);
                 out.put_i32(answer.len() as i32);
                 out.extend_from_slice(&answer);
                 io.write_all(&out).await?;
+                if !throttle.is_zero() {
+                    tokio::time::sleep_until(resume).await;
+                }
             }
         };
         let result: Result<()> = tokio::select! {
@@ -467,7 +480,7 @@ impl Cluster {
         }
     }
 
-    async fn answer(self: &Arc<Self>, broker: i32, mut frame: Bytes) -> Result<Bytes> {
+    async fn answer(self: &Arc<Self>, broker: i32, mut frame: Bytes) -> Result<(Bytes, Duration)> {
         // The fixed prefix is present even when we cannot decode the header or body version.
         let mut prefix = frame.clone();
         let key = prefix.get_i16();
@@ -477,7 +490,8 @@ impl Cluster {
         let api = ApiKey::try_from(key).map_err(|()| unsupported())?;
         if !self.era.accepts(api, version) {
             return match api {
-                ApiKey::ApiVersions => encode::<ApiVersionsRequest>(id, 0, &self.era.unsupported()),
+                ApiKey::ApiVersions => encode::<ApiVersionsRequest>(id, 0, &self.era.unsupported())
+                    .map(|frame| (frame, Duration::ZERO)),
                 _ => Err(unsupported().into()),
             };
         }
@@ -486,8 +500,11 @@ impl Cluster {
         macro_rules! answer {
             ($request:ty, |$req:ident| $f:expr) => {{
                 let $req = <$request>::decode(&mut frame, version)?;
-                let response: <$request as Request>::Response = $f;
+                let mut response: <$request as Request>::Response = $f;
+                let throttle = self.throttle_ms.load(Relaxed);
+                response.throttle_time_ms = throttle;
                 encode::<$request>(id, version, &response)
+                    .map(|frame| (frame, Duration::from_millis(throttle as u64)))
             }};
         }
         match api {

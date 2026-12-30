@@ -12,6 +12,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
+use kafka_client::conn::Conn;
 use kafka_client::fetcher::{FetchConfig, Fetcher, PartitionStream};
 use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::network::{Network, ReadHalf, WriteHalf};
@@ -20,7 +21,7 @@ use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Result, Security};
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::{
-    ApiKey, ApiVersionsRequest, ApiVersionsResponse, RequestHeader, ResponseHeader,
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, MetadataRequest, RequestHeader, ResponseHeader,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
@@ -190,6 +191,83 @@ async fn every_era_has_its_own_range() {
         assert_eq!(version_range(&got, ApiKey::Fetch), (4, fetch));
         assert_eq!(sim.failures(), Vec::<String>::new());
     }
+}
+
+async fn raw_client(env: &Env, client_id: &str) -> Conn {
+    Conn::connect(
+        env.network.as_ref(),
+        env.brokers.split(',').next().unwrap(),
+        client_id,
+        &Security::default(),
+    )
+    .await
+    .unwrap()
+}
+
+/// The two requests are pipelined, so client-side throttling cannot make this check pass.
+pub async fn quota_throttles_the_connection(env: &Env, client_id: &str) {
+    let conn = raw_client(env, client_id).await;
+    let req = MetadataRequest::default()
+        .with_topics(Some(vec![]))
+        .with_allow_auto_topic_creation(false);
+    let (a, b) = (conn.send(&req, 9).unwrap(), conn.send(&req, 9).unwrap());
+    let time = Duration::from_secs(10);
+    let first = tokio::time::timeout(time, a.recv()).await.unwrap().unwrap();
+    let received = Instant::now();
+    assert!(first.throttle_time_ms > 0);
+    tokio::time::timeout(time, b.recv()).await.unwrap().unwrap();
+    let advertised = Duration::from_millis(first.throttle_time_ms as u64);
+    // The timer starts at the broker before the first answer crosses the wire.
+    assert!(received.elapsed() + Duration::from_millis(50) >= advertised);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_requests_do_not_run_early() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+    use kafka_protocol::messages::{CreateTopicsRequest, create_topics_request::CreatableTopic};
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: cluster.clone(),
+            host: Arc::new(Host::new("test".into())),
+            sim: sim.clone(),
+        }),
+        brokers: Cluster::address(),
+        run: "throttle".into(),
+    };
+    let conn = raw_client(&env, "blocked").await;
+    let other = raw_client(&env, "other").await;
+    cluster.set_throttle(Duration::from_secs(2));
+    quota_throttles_the_connection(&env, "pipeline").await;
+
+    let meta = MetadataRequest::default().with_topics(Some(vec![]));
+    let first = conn.send(&meta, 9).unwrap();
+    let create = CreateTopicsRequest::default().with_topics(vec![
+        CreatableTopic::default()
+            .with_name(StrBytes::from_static_str("not-yet").into())
+            .with_num_partitions(1)
+            .with_replication_factor(1),
+    ]);
+    let queued = conn.send(&create, 6).unwrap();
+    assert_eq!(first.recv().await.unwrap().throttle_time_ms, 2000);
+    cluster.set_throttle(Duration::ZERO);
+    let unaffected = tokio::time::timeout(
+        Duration::from_millis(200),
+        other.send(&meta, 9).unwrap().recv(),
+    )
+    .await;
+    assert_eq!(unaffected.unwrap().unwrap().throttle_time_ms, 0);
+    assert_eq!(cluster.partitions("not-yet"), 0);
+    let res = tokio::time::timeout(Duration::from_secs(3), queued.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.topics[0].error_code, 0);
+    assert_eq!(cluster.partitions("not-yet"), 1);
+    assert_eq!(sim.failures(), Vec::<String>::new());
 }
 
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {

@@ -75,7 +75,46 @@ mod real {
             .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
         let broker = broker.start().await.unwrap();
         let port = broker.get_host_port_ipv4(KAFKA_PORT).await.unwrap();
-        check(format!("127.0.0.1:{port}")).await;
+        let brokers = format!("127.0.0.1:{port}");
+        check(brokers.clone()).await;
+        let env = Env {
+            network: Arc::new(Tcp),
+            brokers,
+            run: "quota".into(),
+        };
+        request_quota(&env).await;
+    }
+
+    // Redpanda does not provide Kafka's request-percentage quota.
+    async fn request_quota(env: &Env) {
+        use kafka_client::{Security, conn::Conn};
+        use kafka_protocol::messages::{
+            AlterClientQuotasRequest,
+            alter_client_quotas_request::{EntityData, EntryData, OpData},
+        };
+        use kafka_protocol::protocol::StrBytes;
+
+        let conn = Conn::connect(&Tcp, &env.brokers, "quota-admin", &Security::default())
+            .await
+            .unwrap();
+        let id = "conformance-request-quota";
+        let text = StrBytes::from_static_str;
+        let request = AlterClientQuotasRequest::default().with_entries(vec![
+            EntryData::default()
+                .with_entity(vec![
+                    EntityData::default()
+                        .with_entity_type(text("client-id"))
+                        .with_entity_name(Some(text(id))),
+                ])
+                .with_ops(vec![
+                    OpData::default()
+                        .with_key(text("request_percentage"))
+                        .with_value(0.001),
+                ]),
+        ]);
+        let reply = conn.send(&request, 1).unwrap().recv().await.unwrap();
+        assert_eq!(reply.entries[0].error_code, 0, "{reply:?}");
+        kafka_sim::conformance::quota_throttles_the_connection(env, id).await;
     }
 }
 

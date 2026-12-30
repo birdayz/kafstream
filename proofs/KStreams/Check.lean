@@ -333,4 +333,7 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.unsupported_never_dispatches' does not depend on any axioms -/
 #guard_msgs in #print axioms KafkaVersions.unsupported_never_dispatches
 
+/-- info: 'KStreams.KafkaVersions.muted_never_dispatches' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.muted_never_dispatches
+
 end KStreams

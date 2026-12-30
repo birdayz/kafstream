@@ -74,6 +74,13 @@ with every `cargo test`, and with `--features containers` against Redpanda and A
 its own.
 Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
 
+**D-20** (done) Tests can set a fixed throttle duration; the default is zero. When an answer carries a
+throttle, it is sent immediately and the broker waits that long from when the answer was ready before
+reading another request on that connection (KIP-219). Old wire versions without the field still wait
+before reading again. Other connections are not held up. Stopping the broker still closes the connection.
+Proven by `KafkaVersions.lean::muted_never_dispatches`.
+Checked by `conformance.rs::quota_throttles_the_connection`, `conformance.rs::throttled_requests_do_not_run_early`.
+
 ## Object storage
 
 **D-8** (done) All instances share one store in memory. Every request takes some time, sometimes a lot. It can
