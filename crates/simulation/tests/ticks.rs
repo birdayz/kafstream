@@ -35,7 +35,7 @@ impl Processor for Idle {
     type In = u64;
     type Out = u64;
 
-    fn process(
+    async fn process(
         &self,
         _: &mut Shared,
         _: Record<String, u64>,
@@ -48,7 +48,7 @@ impl Processor for Idle {
         Some(Duration::from_millis(100))
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         s: &mut PartitionOf<Shared>,
         cx: &mut TickContext<'_, String, u64>,
@@ -56,7 +56,7 @@ impl Processor for Idle {
         match self {
             Self::Nothing => (),
             Self::Change => *s.n.get_or_insert_default() += 1,
-            Self::Send => cx.send("report".into(), 1),
+            Self::Send => cx.send("report".into(), 1).await,
         }
         Ok(())
     }
@@ -163,7 +163,7 @@ impl Processor for Remind {
     type In = u64;
     type Out = u64;
 
-    fn process(
+    async fn process(
         &self,
         state: &mut Reminders,
         r: Record<String, u64>,
@@ -177,13 +177,13 @@ impl Processor for Remind {
         Some(Duration::from_hours(1000))
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         state: &mut PartitionOf<Reminders>,
         cx: &mut TickContext<'_, String, u64>,
     ) -> Result<()> {
-        if let Some((n, key)) = state.due.drain(..).next() {
-            cx.send(key, n);
+        if let Some((n, key)) = state.due.drain(..).next().await {
+            cx.send(key, n).await;
             cx.again();
         }
         Ok(())

@@ -18,6 +18,11 @@ pub(crate) struct Segments<T> {
     len: usize,
 }
 
+// SAFETY: it owns its elements, like a `Vec`.
+unsafe impl<T: Send> Send for Segments<T> {}
+// SAFETY: as above.
+unsafe impl<T: Sync> Sync for Segments<T> {}
+
 impl<T> Segments<T> {
     pub fn new() -> Self {
         Segments {

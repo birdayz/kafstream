@@ -1,6 +1,5 @@
 //! Processors: functions with state of any shape.
 
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 use std::panic::Location;
@@ -8,6 +7,8 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::graph::{Cx, Handle, StoreKind, load};
@@ -42,18 +43,18 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 ///     type Out = (String, u64);
 ///     type State = Visitor;
 ///
-///     fn process(
+///     async fn process(
 ///         &self,
 ///         visitor: &mut Visitor,
 ///         visit: Record<String, String>,
 ///         cx: &mut Context<'_, (String, u64)>,
 ///     ) -> Result<()> {
 ///         let page = visit.value;
-///         if visitor.seen.get(&page).is_none() {
+///         if visitor.seen.get(&page).await.is_none() {
 ///             visitor.seen.put(&page, ());
 ///             let pages = visitor.pages.get_or_insert_default();
 ///             *pages += 1;
-///             cx.send((page, *pages));
+///             cx.send((page, *pages)).await;
 ///         }
 ///         Ok(())
 ///     }
@@ -80,15 +81,16 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 ///
 /// State does not have to fit in memory. If an entry is not there, [`Map::get`] and [`Map::range`] wait until it is loaded, and
 /// [`Context::send`] waits if too much is on its way. Meanwhile the thread does something else, such as functions for other
-/// keys. So do not hold anything while you use them that others on this thread could need, such as a lock.
+/// keys. These are ordinary futures: after each `await`, a function can go on on another thread, so what it holds has to be
+/// `Send`. And it must not block.
 ///
-/// A function always stays on its thread. After a crash or an error, it is called again for the records since the last
-/// checkpoint. So it must not have effects of its own, such as calling another service.
+/// It runs once for each record. Only after a crash or an error, it is called again for the records since the last checkpoint.
+/// So it must not have effects of its own, such as calling another service.
 pub trait Processor: Send + Sync + 'static {
     type Key: Key;
-    type In: 'static;
+    type In: Send + 'static;
     /// What it sends. For several outputs, use an enum with [`Split`](trait@crate::Split).
-    type Out: 'static;
+    type Out: Send + 'static;
     type State: Stores;
 
     /// Call `on_tick` on crossing a multiple of this event-time interval (whole milliseconds).
@@ -125,10 +127,10 @@ pub trait Processor: Send + Sync + 'static {
     /// #   type In = String;
     /// #   type Out = String;
     /// #   type State = Reminders;
-    /// #   fn process(&self, _: &mut Reminders, _: Record<String, String>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
+    /// #   async fn process(&self, _: &mut Reminders, _: Record<String, String>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
     /// #   fn tick_every(&self) -> Option<Duration> { Some(Duration::from_secs(1)) }
     ///     // ...
-    ///     fn on_tick(
+    ///     async fn on_tick(
     ///         &self,
     ///         state: &mut PartitionOf<Reminders>,
     ///         cx: &mut TickContext<'_, String, String>,
@@ -136,12 +138,14 @@ pub trait Processor: Send + Sync + 'static {
     ///         const SOME: usize = 1000;
     ///         let end = Due { time: cx.time().as_millis() + 1, user: String::new() };
     ///         let mut sent = 0;
-    ///         for (due, text) in state.due.drain(..end).take(SOME) {
-    ///             cx.send(due.user, text);
+    ///         let mut due = state.due.drain(..end);
+    ///         while let Some((due, text)) = due.next().await {
+    ///             cx.send(due.user, text).await;
     ///             sent += 1;
-    ///         }
-    ///         if sent == SOME {
-    ///             cx.again();
+    ///             if sent == SOME {
+    ///                 cx.again();
+    ///                 break;
+    ///             }
     ///         }
     ///         Ok(())
     ///     }
@@ -151,8 +155,8 @@ pub trait Processor: Send + Sync + 'static {
         &self,
         _state: &mut PartitionOf<Self::State>,
         _cx: &mut TickContext<'_, Self::Key, Self::Out>,
-    ) -> Result<()> {
-        Ok(())
+    ) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn process(
@@ -160,7 +164,7 @@ pub trait Processor: Send + Sync + 'static {
         state: &mut Self::State,
         record: Record<Self::Key, Self::In>,
         cx: &mut Context<'_, Self::Out>,
-    ) -> Result<()>;
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// The state of a [`Processor`]: a struct whose fields are [`State`] for a single value and [`Map`] for many entries.
@@ -187,9 +191,9 @@ pub trait Processor: Send + Sync + 'static {
 ///
 /// If you forget it, the application does not start and says so. `#[store(new)]` tells it that a field really is
 /// new.
-pub trait Stores: Sized + 'static {
+pub trait Stores: Sized + Send + 'static {
     /// Only the fields marked `#[store(per_partition)]`.
-    type Partition;
+    type Partition: Send;
     #[doc(hidden)]
     fn take_partition(from: &mut Access<'_, '_>) -> Self::Partition;
     #[doc(hidden)]
@@ -216,7 +220,11 @@ pub type PartitionOf<S> = <S as Stores>::Partition;
 pub struct TickContext<'a, K, V> {
     pub(crate) time: crate::Timestamp,
     pub(crate) again: bool,
-    pub(crate) send: &'a mut dyn FnMut(K, V),
+    pub(crate) out: &'a mut dyn SendWithKey<K, V>,
+}
+
+pub(crate) trait SendWithKey<K, V>: Send {
+    fn send(&mut self, key: K, value: V) -> BoxFuture<'_, ()>;
 }
 
 impl<K, V> TickContext<'_, K, V> {
@@ -232,9 +240,10 @@ impl<K, V> TickContext<'_, K, V> {
         self.again = true;
     }
 
-    /// Forwards a value at the new time, without headers. A key outside this partition fails the task.
-    pub fn send(&mut self, key: K, value: V) {
-        (self.send)(key, value);
+    /// Forwards a value at the new time, without headers. A key outside this partition fails the task. Waits if too much is on
+    /// its way.
+    pub async fn send(&mut self, key: K, value: V) {
+        self.out.send(key, value).await;
     }
 }
 
@@ -245,16 +254,17 @@ pub struct Map<K, V> {
     store: Handle<V>,
     /// The key of the record, unless all keys share the entries.
     prefix: SmallVec<[u8; 32]>,
-    buf: RefCell<BytesMut>,
+    buf: Mutex<BytesMut>,
     key: PhantomData<fn() -> K>,
 }
 
 impl<K: Key, V: Value> Map<K, V> {
     /// The value of an entry, if there is one. Waits if it is not in memory.
-    pub fn get(&self, key: &K) -> Option<&V> {
+    pub async fn get(&self, key: &K) -> Option<&V> {
+        let Handle { cache, loader } = &self.store;
+        self.with_key(key, |key| load(&**cache, loader, [key]))
+            .await;
         self.with_key(key, |key| {
-            let Handle { cache, loader } = &self.store;
-            load(&**cache, loader, [key]);
             let value = NonNull::from(cache.borrow().find(key)?);
             // SAFETY: entries stay where they are while a function runs, and only this map can change those that it has, which
             // it cannot do as long as it is borrowed.
@@ -271,16 +281,17 @@ impl<K: Key, V: Value> Map<K, V> {
         self.set(key, None);
     }
 
-    /// The entries with keys in this range, in their order, or backwards with `rev`. They are loaded in pieces when they are
-    /// needed, and forgotten again if there are many. So it can be any number of them.
+    /// The entries with keys in this range, in their order, or from the end with [`next_back`](Range::next_back). They are loaded
+    /// in pieces when they are needed, and forgotten again if there are many. So it can be any number of them.
     ///
     /// ```
     /// # use kstreams::Map;
-    /// # fn example(events: &Map<u64, String>, now: u64) {
-    /// for (time, event) in events.range(now - 60..now) {
+    /// # async fn example(events: &Map<u64, String>, now: u64) {
+    /// let mut hour = events.range(now - 60..now);
+    /// while let Some((time, event)) = hour.next().await {
     ///     println!("{time}: {}", *event);
     /// }
-    /// let last = events.range(..).next_back();
+    /// let last = events.range(..).next_back().await;
     /// # }
     /// ```
     pub fn range(&self, range: impl RangeBounds<K>) -> Range<'_, K, V> {
@@ -291,8 +302,9 @@ impl<K: Key, V: Value> Map<K, V> {
     ///
     /// ```
     /// # use kstreams::Map;
-    /// # fn example(open: &mut Map<u64, String>, now: u64) {
-    /// for (time, what) in open.drain(..now) {
+    /// # async fn example(open: &mut Map<u64, String>, now: u64) {
+    /// let mut late = open.drain(..now);
+    /// while let Some((time, what)) = late.next().await {
     ///     println!("{what} since {time}");
     /// }
     /// # }
@@ -320,14 +332,11 @@ impl<K: Key, V: Value> Map<K, V> {
     }
 
     fn set(&mut self, key: &K, value: Option<V>) {
-        let mut buf = self.buf.take();
-        self.write_key(key, &mut buf);
-        self.store.cache.borrow_mut().put(&buf, value);
-        self.buf.replace(buf);
+        self.with_key(key, |key| self.store.cache.borrow_mut().put(key, value));
     }
 
     fn with_key<T>(&self, key: &K, f: impl FnOnce(&[u8]) -> T) -> T {
-        let mut buf = self.buf.borrow_mut();
+        let mut buf = self.buf.lock();
         self.write_key(key, &mut buf);
         f(&buf)
     }
@@ -485,7 +494,7 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
         Map {
             store: from.cx.handle(store),
             prefix,
-            buf: RefCell::default(),
+            buf: Mutex::default(),
             key: PhantomData,
         }
     }

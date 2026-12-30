@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(feature = "simulation")]
 use std::sync::atomic::AtomicI64;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -15,12 +15,9 @@ use kafka_client::network::{Network, Tcp};
 use parking_lot::Mutex;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
 use crate::Result;
 use crate::activity::{Bell, Spent};
-use crate::fiber::Stays;
 use crate::machine::Machine;
 use crate::output::BATCH_BYTES;
 use crate::task::EARLY_REQUESTS;
@@ -326,31 +323,6 @@ impl World {
         }
     }
 
-    /// Threads for the tasks.
-    pub(crate) fn workers(&self, count: usize) -> Result<(Workers, Ends)> {
-        let worker = |handle| Worker {
-            handle,
-            tasks: Arc::default(),
-        };
-        if self.seeds.is_some() {
-            return Ok((Workers(vec![worker(Handle::current())]), Ends(Vec::new())));
-        }
-        let (mut workers, mut ends) = (Vec::new(), Vec::new());
-        for _ in 0..count {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            workers.push(worker(runtime.handle().clone()));
-            let (end, ended) = oneshot::channel();
-            ends.push(end);
-            let run = move || drop(runtime.block_on(ended));
-            std::thread::Builder::new()
-                .name("kstreams-work".into())
-                .spawn(run)?;
-        }
-        Ok((Workers(workers), Ends(ends)))
-    }
-
     /// Threads for work that must not get in the way of others.
     pub(crate) fn threads(&self, name: &str, threads: usize) -> Result<Background> {
         if self.seeds.is_some() {
@@ -367,42 +339,6 @@ impl World {
         Ok(Background {
             handle: runtime.handle().clone(),
             runtime: Some(runtime),
-        })
-    }
-}
-
-/// Threads that run the tasks. Each of them keeps those that it was given (F-8).
-pub(crate) struct Workers(Vec<Worker>);
-
-struct Worker {
-    handle: Handle,
-    tasks: Arc<AtomicUsize>,
-}
-
-/// The threads end with it, and drop whatever still runs there.
-pub(crate) struct Ends(
-    #[expect(dead_code, reason = "only to be dropped")] Vec<oneshot::Sender<()>>,
-);
-
-impl Workers {
-    /// `make` runs on the thread that has the fewest tasks right now, and so does what it returns.
-    pub fn spawn<T: Send + 'static, F: Future<Output = T> + 'static>(
-        &self,
-        make: impl FnOnce() -> F + Send + 'static,
-    ) -> JoinHandle<T> {
-        struct One(Arc<AtomicUsize>);
-        impl Drop for One {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
-            }
-        }
-        let least = self.0.iter().min_by_key(|w| w.tasks.load(Relaxed));
-        let worker = least.expect("there is at least one");
-        worker.tasks.fetch_add(1, Relaxed);
-        let one = One(worker.tasks.clone());
-        worker.handle.spawn(async move {
-            let _one = one;
-            Stays::new(make()).await
         })
     }
 }

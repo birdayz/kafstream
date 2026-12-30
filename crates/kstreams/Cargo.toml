@@ -12,7 +12,7 @@ simulation = []
 
 [dependencies]
 anyhow = "1"
-corosensei = "0.3"
+atomic_refcell = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 apache-avro = "0.23"
 async-trait = "0.1"

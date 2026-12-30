@@ -88,7 +88,6 @@ mod compression;
 mod dedupe;
 mod every;
 mod exit;
-mod fiber;
 mod gate;
 mod graph;
 mod groups;
@@ -150,7 +149,7 @@ pub use sink::{
 };
 pub use split::Split;
 pub use state::SinkStorage;
-pub use stream::{Context, IntoTopic, State, Stream};
+pub use stream::{Context, IntoTopic, State, Stream, SyncContext};
 pub use table::Table;
 pub use topic::{Keyed, Store, Topic};
 pub use topology::{OnError, Topology};

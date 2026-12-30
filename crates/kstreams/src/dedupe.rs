@@ -1,12 +1,13 @@
 //! Dropping what came twice (A-34 in `docs/spec`).
 
+use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
 
-use crate::graph::{Consumer, Cx};
+use crate::graph::{Consumer, Cx, Item, Step, waiting};
 use crate::record::possible;
 use crate::stream::Stream;
 use crate::tick::{Fired, Tick};
@@ -14,7 +15,7 @@ use crate::topology::StoreInfo;
 use crate::window::{NOTES, SHARED, millis};
 use crate::{Key, KeySchema, Result, Value};
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Drops a record if there was one with the same key and the same ID in the last `keep`. The first one stays.
     ///
     /// For producers that write something again if they do not know whether it has worked. The time counts from the first
@@ -69,27 +70,50 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             scope: flow.scopes[0],
             call: {
                 let ids = ids.clone();
-                Arc::new(move |cx, _, _| ids.forget(cx))
+                Arc::new(move |cx, _, _| {
+                    let ids = ids.clone();
+                    Box::pin(async move { ids.forget(cx).await })
+                })
             },
         };
         topology.tick(topology.tick_order(), flow.source(), tick);
         self.then(move |next: Consumer<V>| {
-            Arc::new(move |cx, item| {
-                let mut entry = BytesMut::new();
-                let key = item.key;
-                anyhow::ensure!(
-                    key.is_some(),
-                    "the record has no key, so there is no state for it; use `key_by` first"
-                );
-                possible(item.timestamp)?;
-                K::read(key.unwrap_or_default())?.write_part(&mut entry);
-                id(&item.value).write_part(&mut entry);
-                match ids.is_new(cx, &entry, item.timestamp) {
-                    true => next(cx, item),
-                    false => Ok(()),
-                }
+            waiting(Dedupe {
+                ids,
+                id,
+                next,
+                key: PhantomData::<fn(K) -> Id>,
             })
         })
+    }
+}
+
+struct Dedupe<K, Id, V, F> {
+    ids: Arc<Ids>,
+    id: F,
+    next: Consumer<V>,
+    key: PhantomData<fn(K) -> Id>,
+}
+
+impl<K: Key, Id: Key, V, F> Step<V> for Dedupe<K, Id, V, F>
+where
+    V: Send + 'static,
+    F: Fn(&V) -> Id + Send + Sync + 'static,
+{
+    async fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()> {
+        let mut entry = BytesMut::new();
+        let key = item.key;
+        anyhow::ensure!(
+            key.is_some(),
+            "the record has no key, so there is no state for it; use `key_by` first"
+        );
+        possible(item.timestamp)?;
+        K::read(key.unwrap_or_default())?.write_part(&mut entry);
+        (self.id)(&item.value).write_part(&mut entry);
+        match self.ids.is_new(cx, &entry, item.timestamp).await {
+            true => (self.next)(cx, item),
+            false => Ok(()),
+        }
     }
 }
 
@@ -112,9 +136,9 @@ impl Ids {
         time.saturating_add(self.keep) <= now
     }
 
-    fn is_new(&self, cx: &mut Cx<'_>, entry: &[u8], timestamp: i64) -> bool {
+    async fn is_new(&self, cx: &mut Cx<'_>, entry: &[u8], timestamp: i64) -> bool {
         let now = cx.time();
-        let slot = cx.slot(self.seen, entry);
+        let slot = cx.slot(self.seen, entry).await;
         let mut seen = cx.whole::<i64>(self.seen);
         let before = seen.value(slot).copied();
         if before.is_some_and(|time| !self.is_old(time, now)) {
@@ -132,10 +156,10 @@ impl Ids {
         true
     }
 
-    fn forget(&self, cx: &mut Cx<'_>) -> Result<Fired> {
+    async fn forget(&self, cx: &mut Cx<'_>) -> Result<Fired> {
         let (now, n) = (cx.time(), cx.round);
         let to = place(now.saturating_sub(self.keep).saturating_add(1), &[]);
-        let old = cx.first_keys::<()>(self.order, &[], &to, n);
+        let old = cx.first_keys::<()>(self.order, &[], &to, n).await;
         for place in &old {
             cx.whole::<()>(self.order).put(place, None);
             cx.whole::<i64>(self.seen).put(&place[8..], None);

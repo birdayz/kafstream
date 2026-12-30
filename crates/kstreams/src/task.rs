@@ -1,7 +1,6 @@
 //! Runs one task: reads its partitions, processes, and takes checkpoints.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::Poll;
@@ -158,7 +157,7 @@ struct Task {
     flush: Option<JoinHandle<Result<u64>>>,
     /// Everything in the database is also in memory, so a missing key does not exist.
     complete: bool,
-    waits: Rc<Waits>,
+    waits: Arc<Waits>,
     /// As long as the state is still being loaded.
     preload: Option<Preload>,
     /// Nothing of it was left out because the memory is full.
@@ -307,7 +306,7 @@ async fn run_with(
         processor.track_tables();
     }
     let store_ids = stores.ids;
-    let waits = Rc::<Waits>::default();
+    let waits = Arc::<Waits>::default();
     let counts = cx.stats.task(&id, &sub.sources);
     let parallel = cx.config.parallel_loads;
     let loader = |id: &u8| Loader::new(db.clone(), *id, parallel, waits.clone(), counts.clone());
@@ -408,7 +407,7 @@ async fn run_with(
             + (cx.world.files.flush_every).mul_f64((id.partition as f64 * 0.618).fract()),
         flush: None,
         complete: preload.is_none(),
-        waits,
+        waits: waits.clone(),
         preload,
         has_room: true,
         share: Share::new(cx.memory.clone()),
@@ -437,8 +436,11 @@ async fn run_with(
     task.count_positions();
     let (shared, counts) = (task.cx.clone(), task.counts.clone());
     let _running = Running::new(&shared, &counts);
-    task.repair(&sub.own_sinks).await?;
-    let result = match task.run(&mut stop).await {
+    let work = async {
+        task.repair(&sub.own_sinks).await?;
+        task.run(&mut stop).await
+    };
+    let result = match waits.unless_failed(work).await {
         Ok(()) => task.finish().await,
         Err(e) => Err(e),
     };
@@ -607,7 +609,7 @@ impl Task {
 
     /// Tells the others how much this task holds.
     fn count_memory(&mut self) {
-        let loaded = self.waits.loaded.take() as u64;
+        let loaded = self.waits.take_loaded() as u64;
         self.cx.stats.loaded.fetch_add(loaded, Relaxed);
         let held = self.processor.stores().iter().map(|s| s.held()).sum();
         self.share.set(held);
@@ -761,7 +763,7 @@ impl Task {
             tracing::info!("{}: repairs {} keys of {topic}", self.id, keys.len());
             self.set_complete();
             for key in &keys {
-                self.processor.repair(sink, key, &mut self.output)?;
+                self.processor.repair(sink, key, &mut self.output).await?;
             }
         }
         // Readers of committed records have never seen anything wrong, and must not see this either.
@@ -829,7 +831,7 @@ impl Task {
     /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
-        let before = (self.waits.loaded.get(), self.waits.time.get());
+        let before = (self.waits.loaded(), self.waits.time());
         self.limit_calls();
         let wall = self.cx.world.now();
         let end = self.clock.sources[source].end();
@@ -893,16 +895,16 @@ impl Task {
         self.rest = next.map(|_| (source, fetched));
         let more = self.rest.is_some();
         if let Some(preload) = &mut self.preload {
-            preload.processed(count, self.waits.loaded.get() - before.0);
+            preload.processed(count, self.waits.loaded() - before.0);
         }
-        let waited = self.waits.time.get() - before.1;
+        let waited = self.waits.time() - before.1;
         self.slice_done(source, count, started, waited, more).await
     }
 
     /// The same for several sources: the oldest record of all of them comes first (T-6).
     async fn process_merged(&mut self) -> Result<()> {
         let started = Instant::now();
-        let before = (self.waits.loaded.get(), self.waits.time.get());
+        let before = (self.waits.loaded(), self.waits.time());
         self.limit_calls();
         let wall = self.cx.world.now();
         let chunks: Vec<_> = self.sources.iter_mut().map(|s| s.chunk.take()).collect();
@@ -1005,9 +1007,9 @@ impl Task {
         }
         let more = self.sources.iter().any(|s| s.chunk.is_some());
         if let Some(preload) = &mut self.preload {
-            preload.processed(count, self.waits.loaded.get() - before.0);
+            preload.processed(count, self.waits.loaded() - before.0);
         }
-        let waited = self.waits.time.get() - before.1;
+        let waited = self.waits.time() - before.1;
         self.slice_done(0, count, started, waited, more).await
     }
 
@@ -1031,11 +1033,9 @@ impl Task {
         Ok(())
     }
 
-    fn set_complete(&self) {
+    fn set_complete(&mut self) {
         let complete = self.complete || self.cx.world.has(Bug::IgnoreMissing);
-        for s in self.processor.stores() {
-            s.set_complete(complete);
-        }
+        self.processor.set_complete(complete);
     }
 
     /// Processes records that are prefetched.
@@ -1057,14 +1057,14 @@ impl Task {
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
                 all += self.db.load_wanted(*id, store, parallel).await?;
             }
-            self.waits.loaded(all as usize);
+            self.waits.add_loaded(all as usize);
             self.waits.add(started);
         }
         self.set_complete();
         if !self.complete && self.processor.may_wait() {
-            self.waits.overlap.set(true);
+            self.waits.overlap.store(true, Relaxed);
             let result = self.overlapping::<_, MERGED>(records, of, wall).await;
-            self.waits.overlap.set(false);
+            self.waits.overlap.store(false, Relaxed);
             result?;
         } else if self.processor.has_ticks() {
             self.records::<_, true, MERGED>(records, of, wall).await?;
@@ -1101,10 +1101,10 @@ impl Task {
         for (i, s) in self.sources.iter().enumerate() {
             self.clock.reached(i, s.position);
         }
-        let since = self.waits.time.get();
+        let since = self.waits.time();
         self.idle_advance(before).await?;
         self.finish_ticks().await?;
-        let waited = waited + self.waits.time.get() - since;
+        let waited = waited + self.waits.time() - since;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
             Some(c) => slice_with_calls(self.slice, count, started.elapsed(), c.parallel()),
@@ -1168,7 +1168,7 @@ impl Task {
             self.limit_calls();
         }
         while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
-            self.tick(i)?;
+            self.tick(i).await?;
             // The steps behind it have to see everything before their own time goes on.
             self.calls().await?;
             start = i + 1;
@@ -1177,14 +1177,14 @@ impl Task {
     }
 
     /// Runs a tick once. If there is more to do, it is remembered.
-    fn tick(&mut self, i: usize) -> Result<()> {
+    async fn tick(&mut self, i: usize) -> Result<()> {
         let partitions = self.cx.partitions[&self.sources[0].topic];
         self.set_complete();
         let Ticked {
             changed,
             again,
             counts,
-        } = self.processor.tick(i, partitions, &mut self.output)?;
+        } = (self.processor.tick(i, partitions, &mut self.output)).await?;
         let was_open = match again {
             true => !self.unfinished.insert(i),
             false => self.unfinished.remove(&i),
@@ -1201,7 +1201,7 @@ impl Task {
             self.output.slice.time = self.clock.now;
             self.limit_calls();
             for i in self.unfinished.clone() {
-                self.tick(i)?;
+                self.tick(i).await?;
                 self.calls().await?;
             }
             // Now the time can go on for those behind them.
@@ -1257,7 +1257,7 @@ impl Task {
             let Some(answered) = answered else {
                 return Ok(());
             };
-            self.processor.finish(answered, &mut self.output)?;
+            self.processor.finish(answered, &mut self.output).await?;
         }
     }
 
@@ -1280,9 +1280,12 @@ impl Task {
                     self.ticks(before).await?;
                 }
             }
-            self.processor.process(source, &r, &mut self.output)?;
+            if self.processor.process(source, &r, &mut self.output)? {
+                self.counts.waits_for(Activity::Calls);
+                (self.processor.settle(source, &r, &mut self.output)).await?;
+            }
             if self.output.has_much() {
-                self.output.leave();
+                self.output.leave().await;
             }
             self.observe_record(source, &r);
             if MERGED {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kafka_client::records::HeadersRef;
 
 use crate::every::Sending;
-use crate::graph::{Consumer, Cx, Out, Outputs, Parts, Tee, both, flush};
+use crate::graph::{Consumer, Cx, Out, Outputs, Parts, Repair, Tee, both, flush};
 use crate::output::Output;
 use crate::stream::{Flow, Rest, Stream};
 use crate::topology::Topology;
@@ -140,6 +140,21 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
     }
 }
 
+/// Writes the value that a key has now.
+fn send_now<A: 'static>(scope: usize, out: Arc<Out<A>>, look: Arc<Look<A>>) -> Repair {
+    Arc::new(move |cx, key| {
+        let (out, look) = (out.clone(), look.clone());
+        Box::pin(async move {
+            cx.with_key(scope, Some(key), |cx| {
+                let now = cx.time();
+                cx.send_found(&out, key, now, |cx, send| look(cx, send));
+                Ok(())
+            })
+            .await
+        })
+    })
+}
+
 impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     /// Writes the current value of each key that changed to a topic, once per second or once per checkpoint, whichever is
     /// more often. If a key is deleted, it writes a record without a value.
@@ -158,14 +173,8 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     {
         let sink = self.topology.sink::<K, A>(topic.name(), &self.flow);
         let (look, scope, out) = (self.view.look.clone(), self.flow.scopes[0], to_topic(sink));
-        let repair = move |cx: &mut Cx<'_>, key: &[u8]| {
-            cx.with_key(scope, Some(key), |cx| {
-                let now = cx.time();
-                cx.send_found(&out, key, now, |cx, send| look(cx, send));
-                Ok(())
-            })
-        };
-        self.topology.repair(sink, scope, Arc::new(repair));
+        let repair = send_now(scope, Arc::new(out), look);
+        self.topology.repair(sink, scope, repair);
         let name = format!("{}.topic", topic.name());
         self.sending(name, to_topic(sink), Location::caller())
     }
@@ -205,14 +214,8 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
                     Ok(())
                 }));
             }
-            let (scope, out) = (flow.scopes[0], to.out.clone());
-            to.tick(topology, &flow, every, move |cx, key| {
-                cx.with_key(scope, Some(key), |cx| {
-                    let now = cx.time();
-                    cx.send_found(&out, key, now, |cx, send| (view.look)(cx, send));
-                    Ok(())
-                })
-            });
+            let send = send_now(flow.scopes[0], to.out.clone(), view.look.clone());
+            to.tick(topology, &flow, every, send);
         };
         Sending::new(self.topology, topic, Some(Box::new(later)), at)
     }

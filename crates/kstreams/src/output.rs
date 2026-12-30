@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -14,7 +13,6 @@ use tokio::time::Instant;
 
 use crate::activity::Activity;
 use crate::exit::Exit;
-use crate::fiber;
 use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
 use crate::state::Waits;
@@ -36,7 +34,7 @@ pub struct Output {
     full: Vec<(Topic, i32, BatchBuilder)>,
     full_bytes: usize,
     /// Where they go. `None` in tests, which look at them.
-    exit: Option<Rc<Way>>,
+    exit: Option<Arc<Way>>,
     scratch: BytesMut,
     marked: BytesMut,
     outbox: Vec<BytesMut>,
@@ -75,20 +73,22 @@ struct Newest {
 /// How results get out in the middle of a function.
 pub(crate) struct Way {
     pub exit: Arc<Exit>,
-    pub waits: Rc<Waits>,
+    pub waits: Arc<Waits>,
     pub counts: Arc<TaskStats>,
 }
 
 impl Way {
-    pub fn wait(&self, batches: Batches) {
+    pub async fn wait(&self, batches: Batches) {
         if batches.is_empty() {
             return;
         }
         self.counts.waits_for(Activity::Output);
         let started = Instant::now();
-        let result = fiber::wait(self.exit.send(batches));
+        let result = self.exit.send(batches).await;
         self.waits.add(started);
-        result.unwrap_or_else(|e| fiber::fail(e));
+        if let Err(e) = result {
+            self.waits.fail(e).await
+        }
     }
 }
 
@@ -197,7 +197,7 @@ impl Output {
     }
 
     pub(crate) fn with_exit(mut self, exit: Way) -> Self {
-        self.exit = Some(Rc::new(exit));
+        self.exit = Some(Arc::new(exit));
         self
     }
 
@@ -503,14 +503,14 @@ impl Output {
     }
 
     /// Waits until what is complete is on its way to the brokers, in the middle of a function.
-    pub(crate) fn leave(&mut self) {
+    pub(crate) async fn leave(&mut self) {
         if let Some(way) = self.exit.clone() {
-            way.wait(self.take_full());
+            way.wait(self.take_full()).await;
         }
     }
 
     /// The same for whoever must not hold this while it waits.
-    pub(crate) fn way_out(&mut self) -> Option<(Rc<Way>, Batches)> {
+    pub(crate) fn way_out(&mut self) -> Option<(Arc<Way>, Batches)> {
         let way = self.exit.clone().filter(|_| self.has_much())?;
         Some((way, self.take_full()))
     }

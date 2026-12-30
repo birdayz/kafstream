@@ -19,7 +19,7 @@ pub(crate) enum Activity {
     Cpu,
     /// Loads entries that are not in memory.
     State,
-    /// Calls of `map_async` are open.
+    /// Calls of `map_async` are open, or a function waits for something of its own.
     Calls,
     /// Kafka or another system has not taken what it sends.
     Output,

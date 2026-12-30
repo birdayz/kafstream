@@ -12,13 +12,12 @@
 //! After a crash, SlateDB gets the changes that it does not have in a file from the places that Kafka has committed
 //! (`replay.rs`). So the database only ever contains committed state, also for a [`Reader`].
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
-use std::pin::Pin;
-use std::rc::Rc;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -44,7 +43,6 @@ use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use crate::activity::Activity;
-use crate::fiber;
 use crate::layout::{Layout, SubInfo};
 use crate::registry::{OpenStores, Registry};
 use crate::replay::{Claim, Committed, Outside, Recovered, Replay};
@@ -55,7 +53,7 @@ use crate::telemetry::TaskStats;
 use crate::topology::StoreInfo;
 use crate::wal::{Entry, Place, Wal};
 use crate::world::World;
-use crate::{Codec, Result, Value};
+use crate::{Codec, Error, Result, Value};
 
 /// First byte of every key: 0 for the runtime, then one number per store.
 const META: u8 = 0;
@@ -575,7 +573,7 @@ pub struct Loader {
     id: u8,
     /// Reads at the same time.
     parallel: usize,
-    waits: Rc<Waits>,
+    waits: Arc<Waits>,
     counts: Arc<TaskStats>,
 }
 
@@ -583,19 +581,55 @@ pub struct Loader {
 #[derive(Default)]
 pub(crate) struct Waits {
     /// Entries of its state that were loaded one by one.
-    pub loaded: Cell<usize>,
-    pub time: Cell<Duration>,
+    loaded: AtomicUsize,
+    nanos: AtomicU64,
     /// Several wait at the same time, so the time of each of them says nothing.
-    pub overlap: Cell<bool>,
+    pub overlap: AtomicBool,
+    /// Why one of them will never go on.
+    failed: Mutex<Option<Error>>,
 }
 
 impl Waits {
     pub fn add(&self, since: Instant) {
-        self.time.set(self.time.get() + since.elapsed());
+        self.nanos
+            .fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
     }
 
-    pub fn loaded(&self, entries: usize) {
-        self.loaded.set(self.loaded.get() + entries);
+    pub fn time(&self) -> Duration {
+        Duration::from_nanos(self.nanos.load(Relaxed))
+    }
+
+    pub fn add_loaded(&self, entries: usize) {
+        self.loaded.fetch_add(entries, Relaxed);
+    }
+
+    /// And starts to count from zero.
+    pub fn take_loaded(&self) -> usize {
+        self.loaded.swap(0, Relaxed)
+    }
+
+    pub fn loaded(&self) -> usize {
+        self.loaded.load(Relaxed)
+    }
+
+    /// For errors that no function can do anything about: the one that waits for this does not go on, and
+    /// `unless_failed` ends the task.
+    pub async fn fail(&self, e: Error) -> ! {
+        self.failed.lock().get_or_insert(e);
+        std::future::pending().await
+    }
+
+    /// Does the work of a task, or as much of it as there is until something fails.
+    pub async fn unless_failed<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut work = pin!(work);
+        std::future::poll_fn(|cx| match work.as_mut().poll(cx) {
+            Poll::Pending => match self.failed.lock().take() {
+                Some(e) => Poll::Ready(Err(e)),
+                None => Poll::Pending,
+            },
+            done => done,
+        })
+        .await
     }
 }
 
@@ -604,7 +638,7 @@ impl Loader {
         db: TaskDb,
         id: u8,
         parallel: usize,
-        waits: Rc<Waits>,
+        waits: Arc<Waits>,
         counts: Arc<TaskStats>,
     ) -> Self {
         Loader {
@@ -618,22 +652,26 @@ impl Loader {
 
     /// Waits for something from the database in the middle of a function. If that fails, the function does not go on, and the
     /// task starts again: nobody could do anything about it.
-    pub(crate) fn wait<T>(&self, work: impl Future<Output = Result<T>>) -> T {
+    pub(crate) async fn wait<T>(&self, work: impl Future<Output = Result<T>>) -> T {
         self.counts.waits_for(Activity::State);
         let started = Instant::now();
-        let result = fiber::wait(work);
-        if !self.waits.overlap.get() {
+        let result = work.await;
+        if !self.waits.overlap.load(Relaxed) {
             self.waits.add(started);
         }
         match result {
             Ok(done) => done,
-            Err(e) => fiber::fail(e.context("cannot read the state")),
+            Err(e) => self.fail(e.context("cannot read the state")).await,
         }
+    }
+
+    pub(crate) async fn fail(&self, e: Error) -> ! {
+        self.waits.fail(e).await
     }
 
     /// The values of these keys.
     pub(crate) async fn get(&self, keys: Vec<Bytes>) -> Result<Vec<(Bytes, Option<Bytes>)>> {
-        self.waits.loaded(keys.len());
+        self.waits.add_loaded(keys.len());
         let get = async |key: Bytes| {
             let value = self.db.get(&store_key(self.id, &key)).await?;
             Ok((key, value))
@@ -675,7 +713,7 @@ impl Loader {
                 break;
             }
         }
-        self.waits.loaded(entries.len());
+        self.waits.add_loaded(entries.len());
         Ok((entries, range))
     }
 }

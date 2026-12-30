@@ -2,11 +2,12 @@
 
 use std::cell::RefCell;
 use std::panic::Location;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use anyhow::bail;
+use atomic_refcell::AtomicRefCell;
+use futures::future::BoxFuture;
 use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
@@ -446,7 +447,7 @@ impl Topology {
             part: StorePart {
                 kind,
                 scopes: flow.scopes.clone(),
-                new: || Rc::new(RefCell::new(Cache::<V>::new())),
+                new: || Arc::new(AtomicRefCell::new(Cache::<V>::new())),
                 flush: None,
             },
             at,
@@ -808,7 +809,7 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
 }
 
 /// The work of one task. Each task has its own instance, so there is no need for locks.
-pub trait TaskProcessor {
+pub trait TaskProcessor: Send {
     #[doc(hidden)]
     fn set_schemas(&mut self, _schemas: &Arc<Schemas>) {}
 
@@ -849,9 +850,32 @@ pub trait TaskProcessor {
         record.timestamp
     }
 
-    /// Called for the same records in the same order. It waits for state that is not in memory.
-    fn process(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output)
-    -> Result<()>;
+    /// Called for the same records in the same order. Returns whether something is left to do that may wait. Then
+    /// `settle` does it, before anything else happens.
+    fn process(
+        &mut self,
+        source: usize,
+        record: &RawRecord<'_>,
+        output: &mut Output,
+    ) -> Result<bool>;
+
+    #[doc(hidden)]
+    fn settle<'x>(
+        &'x mut self,
+        _source: usize,
+        _record: &'x RawRecord<'x>,
+        _output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<()>> {
+        unreachable!()
+    }
+
+    /// Whether all state is in memory, so that nobody has to wait for it.
+    #[doc(hidden)]
+    fn set_complete(&mut self, complete: bool) {
+        for s in self.stores() {
+            s.set_complete(complete);
+        }
+    }
 
     /// Whether functions may have to wait for state that `prefetch` has not named. Then those for other keys can go on
     /// meanwhile (F-6): instead of `process`, there is `note_time` and `start` for each record, and `poll_next` until all
@@ -894,7 +918,11 @@ pub trait TaskProcessor {
 
     /// Goes on with a result.
     #[doc(hidden)]
-    fn finish(&mut self, _answered: crate::calls::Answered, _output: &mut Output) -> Result<()> {
+    fn finish<'x>(
+        &'x mut self,
+        _answered: crate::calls::Answered,
+        _output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<()>> {
         unreachable!()
     }
 
@@ -931,7 +959,12 @@ pub trait TaskProcessor {
 
     /// Writes the value again that a key of a table has now.
     #[doc(hidden)]
-    fn repair(&mut self, _sink: usize, _key: &[u8], _output: &mut Output) -> Result<()> {
+    fn repair<'x>(
+        &'x mut self,
+        _sink: usize,
+        _key: &'x [u8],
+        _output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<()>> {
         unreachable!()
     }
 
@@ -944,7 +977,12 @@ pub trait TaskProcessor {
     fn set_round(&mut self, _windows: usize, _bug: Option<crate::runtime::Bug>) {}
 
     #[doc(hidden)]
-    fn tick(&mut self, _i: usize, _partitions: i32, _output: &mut Output) -> Result<Ticked> {
+    fn tick<'x>(
+        &'x mut self,
+        _i: usize,
+        _partitions: i32,
+        _output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<Ticked>> {
         unreachable!()
     }
 

@@ -1,11 +1,13 @@
 //! Typed state, held in memory and written to the task's database at each checkpoint.
 
 use std::any::Any;
-use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::ops::Bound;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 
+use atomic_refcell::AtomicRefCell;
 use bytes::{Bytes, BytesMut};
 use opentelemetry::trace::SpanContext;
 use smallvec::SmallVec;
@@ -48,7 +50,7 @@ struct Entry<V> {
     unapplied: bool,
     free: bool,
     /// When it was used last, in ticks (`Memory::tick`). This starts again from zero after two hours.
-    used: Cell<u16>,
+    used: AtomicU16,
 }
 
 /// One entry of many, to find out how old they are.
@@ -88,7 +90,7 @@ pub struct Cache<V> {
     /// Ranges of keys for which this is the case, by their first key.
     known: BTreeMap<Bytes, Option<Bytes>>,
     /// The entries by key, once somebody has asked for a range.
-    order: OnceCell<BTreeMap<ShortKey, u32>>,
+    order: OnceLock<BTreeMap<ShortKey, u32>>,
     /// `None` if none of the changes since the last checkpoint comes from a record with a trace.
     traced: Option<Box<ChangedBy>>,
 }
@@ -151,7 +153,7 @@ impl<V: Value> Cache<V> {
             hand: 0,
             complete: true,
             known: BTreeMap::new(),
-            order: OnceCell::new(),
+            order: OnceLock::new(),
             traced: None,
         }
     }
@@ -172,7 +174,7 @@ impl<V: Value> Cache<V> {
     fn want_with(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entries = &mut self.entries;
         if let Some(i) = self.index.find(hash, |i| *entries[i as usize].key == *key) {
-            entries[i as usize].used.set(self.now);
+            entries[i as usize].used.store(self.now, Relaxed);
             return Slot(i);
         }
         self.add(hash, key)
@@ -188,7 +190,7 @@ impl<V: Value> Cache<V> {
             unsent: false,
             unapplied: false,
             free: false,
-            used: Cell::new(self.now),
+            used: AtomicU16::new(self.now),
         };
         let i = match self.free.pop() {
             Some(i) => {
@@ -225,7 +227,7 @@ impl<V: Value> Cache<V> {
     /// Whether it is certain which value the key has, or that it has none. Whoever asks is about to use it.
     fn knows(&self, key: &[u8]) -> bool {
         if let Some(i) = self.position(key) {
-            self.entries[i as usize].used.set(self.now);
+            self.entries[i as usize].used.store(self.now, Relaxed);
             return true;
         }
         self.complete || self.known_from(key).is_some()
@@ -274,11 +276,11 @@ impl<V: Value> Cache<V> {
     }
 
     /// What is in memory of a range.
-    pub(crate) fn entries_of<'a>(
+    pub(crate) fn places_of<'a>(
         &'a self,
         from: &[u8],
         to: Option<&[u8]>,
-    ) -> impl DoubleEndedIterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
+    ) -> impl DoubleEndedIterator<Item = (&'a [u8], Slot)> + use<'a, V> {
         let order = self.order.get_or_init(|| {
             let used = self.entries.iter().enumerate().filter(|(_, e)| !e.free);
             used.map(|(i, e)| (e.key.clone(), i as u32)).collect()
@@ -287,10 +289,20 @@ impl<V: Value> Cache<V> {
         let empty = to.is_some_and(|to| to <= from);
         let to = to.map_or(Bound::Unbounded, Bound::Excluded);
         let entries = (!empty).then(|| order.range::<[u8], _>((Bound::Included(from), to)));
-        entries.into_iter().flatten().filter_map(|(k, i)| {
-            let value = self.entries[*i as usize].value.as_ref()?;
-            Some((&k[..], value))
-        })
+        let exists = |i: &u32| self.entries[*i as usize].value.is_some();
+        (entries.into_iter().flatten())
+            .filter(move |(_, i)| exists(i))
+            .map(|(k, i)| (&k[..], Slot(*i)))
+    }
+
+    /// The same with their values.
+    pub(crate) fn entries_of<'a>(
+        &'a self,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> impl DoubleEndedIterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
+        let all = self.places_of(from, to);
+        all.map(|(k, slot)| (k, self.value(slot).expect("only those that exist")))
     }
 
     /// The keys of the first `n` entries in a range. If they are not in memory, not more than those are needed.
@@ -480,7 +492,7 @@ fn entry_soon<V>(e: &Entry<V>) {
 /// What the runtime needs from a store, whatever its value type is.
 ///
 /// Several functions of a task can use it, one after the other. So nobody holds it while a function waits.
-pub trait StateStore: Any {
+pub trait StateStore: Any + Send + Sync {
     /// Makes sure that the key is loaded before processing starts.
     fn want(&self, key: &[u8]) -> Slot;
     /// The same for many of them, which is faster.
@@ -543,7 +555,7 @@ pub trait StateStore: Any {
     fn len(&self) -> usize;
 }
 
-impl<V: Value> StateStore for RefCell<Cache<V>> {
+impl<V: Value> StateStore for AtomicRefCell<Cache<V>> {
     #[inline]
     fn want(&self, key: &[u8]) -> Slot {
         self.borrow_mut().want(key)
@@ -712,7 +724,7 @@ impl<V: Value> Cache<V> {
                 value.write(&mut buf);
                 elsewhere += buf.len();
             }
-            let age = self.now.wrapping_sub(e.used.get());
+            let age = self.now.wrapping_sub(e.used.load(Relaxed));
             samples.push(Sample { age, bytes: 0 });
             if samples.len() == from + SAMPLES || elsewhere > ENOUGH {
                 break;
@@ -820,10 +832,10 @@ impl<V: Value> Cache<V> {
             if e.free {
                 continue;
             }
-            let not_used = self.now.wrapping_sub(e.used.get());
+            let not_used = self.now.wrapping_sub(e.used.load(Relaxed));
             if not_used > OLDEST {
                 // Otherwise it would look new again after another hour.
-                e.used.set(self.now.wrapping_sub(OLDEST));
+                e.used.store(self.now.wrapping_sub(OLDEST), Relaxed);
             }
             if not_used < age || e.dirty || e.unapplied || e.epoch > applied {
                 continue;
@@ -867,7 +879,7 @@ impl<V: Value> Cache<V> {
                 unsent: false,
                 unapplied: false,
                 free: true,
-                used: Cell::new(0),
+                used: AtomicU16::new(0),
             };
             let e = std::mem::replace(e, gone);
             let new = self

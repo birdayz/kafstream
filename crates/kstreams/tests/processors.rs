@@ -53,7 +53,7 @@ impl Processor for Carts {
     type Out = Out;
     type State = Cart;
 
-    fn process(
+    async fn process(
         &self,
         cart: &mut Cart,
         event: Record<User, Event>,
@@ -65,21 +65,24 @@ impl Processor for Carts {
         match event.value {
             Event::Add(item, price) => {
                 total += price;
-                if let Some(old) = cart.items.get(&item) {
+                if let Some(old) = cart.items.get(&item).await {
                     total -= old;
                 }
                 cart.items.put(&item, price);
             }
             Event::Remove(item) => {
-                total -= cart.items.get(&item).unwrap_or(&0);
+                total -= cart.items.get(&item).await.unwrap_or(&0);
                 cart.items.remove(&item);
             }
             Event::Show => {
-                let items = cart.items.range(..).map(|(k, v)| format!("{k}={}", *v));
-                cx.send(Out::Contents(items.collect::<Vec<_>>().join(" ")));
-                let largest = cart.ranking.range(..).next_back();
+                let (mut items, mut all) = (cart.items.range(..), Vec::new());
+                while let Some((item, price)) = items.next().await {
+                    all.push(format!("{item}={}", *price));
+                }
+                cx.send(Out::Contents(all.join(" "))).await;
+                let largest = cart.ranking.range(..).next_back().await;
                 let ((total, user), _) = largest.expect("at least this one");
-                cx.send(Out::Largest(format!("{user} {total}")));
+                cx.send(Out::Largest(format!("{user} {total}"))).await;
                 return Ok(());
             }
         }
@@ -170,7 +173,7 @@ fn ranges_of_a_map() {
         type In = i64;
         type Out = String;
         type State = Log;
-        fn process(
+        async fn process(
             &self,
             log: &mut Log,
             r: Record<String, i64>,
@@ -178,15 +181,25 @@ fn ranges_of_a_map() {
         ) -> Result<()> {
             log.lines.put(&r.value, format!("{}", r.value));
             if r.value == 9 {
-                let mut show = |lines: Vec<(i64, kstreams::Ref<'_, String>)>| {
-                    let lines: Vec<_> = lines.iter().map(|l| &l.1[..]).collect();
-                    cx.send(lines.join(" "));
-                };
-                show(log.lines.range(..).collect());
-                show(log.lines.range(-5..3).collect());
-                show(log.lines.range(-5..=3).collect());
-                show(log.lines.range(3..).rev().collect());
-                show(log.lines.range(r.value..2).collect());
+                let lines = &log.lines;
+                let ranges = [
+                    lines.range(..),
+                    lines.range(-5..3),
+                    lines.range(-5..=3),
+                    lines.range(r.value..2),
+                ];
+                for mut range in ranges {
+                    let mut all = Vec::new();
+                    while let Some((_, line)) = range.next().await {
+                        all.push(line.clone());
+                    }
+                    cx.send(all.join(" ")).await;
+                }
+                let (mut range, mut all) = (lines.range(3..), Vec::new());
+                while let Some((_, line)) = range.next_back().await {
+                    all.push(line.clone());
+                }
+                cx.send(all.join(" ")).await;
             }
             Ok(())
         }
@@ -204,7 +217,7 @@ fn ranges_of_a_map() {
     }
     app.send(IN, "a", 9);
     let got: Vec<_> = app.received(OUT).into_iter().map(|r| r.1).collect();
-    assert_eq!(got, ["-7 -5 0 3 5 9", "-5 0", "-5 0 3", "9 5 3", ""]);
+    assert_eq!(got, ["-7 -5 0 3 5 9", "-5 0", "-5 0 3", "", "9 5 3"]);
 }
 
 #[derive(Stores)]
@@ -221,13 +234,13 @@ impl Processor for Difference {
     type Out = u64;
     type State = Last;
 
-    fn process(
+    async fn process(
         &self,
         last: &mut Last,
         r: Record<String, u64>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
-        cx.send(r.value - last.value.unwrap_or(0));
+        cx.send(r.value - last.value.unwrap_or(0)).await;
         *last.value = Some(r.value);
         Ok(())
     }

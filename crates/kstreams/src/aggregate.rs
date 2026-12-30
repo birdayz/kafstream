@@ -69,7 +69,7 @@ pub trait Aggregate<In>: Send + Sync + 'static {
     /// What is kept for each key.
     type State: Value + Default;
     /// What comes out. It has to be a [`Value`] only if it goes to a topic.
-    type Out: 'static;
+    type Out: Send + 'static;
 
     /// An error is an error of the record, see [`OnError`](crate::OnError).
     fn add(&self, state: &mut Self::State, value: In) -> Result<()>;

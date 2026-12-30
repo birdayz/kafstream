@@ -3,7 +3,6 @@
 //! This only uses the API, which does nothing until the application installs an SDK, for example with `kstreams-otel`. Logs
 //! are written with `tracing`, and get to OpenTelemetry through a bridge.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
@@ -351,50 +350,19 @@ pub(crate) enum Cause {
     Changes(Vec<SpanContext>),
 }
 
-thread_local! {
-    /// The context of the record that is being processed on this thread.
-    static ACTIVE: RefCell<Option<(Context, ContextGuard)>> = const { RefCell::new(None) };
-}
-
-/// The same while its function waits. What functions have activated themselves is not part of it.
-pub(crate) struct Active(Option<Context>);
-
-impl Active {
-    pub fn leave() -> Self {
-        let active = ACTIVE.with(|a| a.borrow_mut().take());
-        Active(active.map(|(context, _)| context))
-    }
-
-    pub fn enter(self) {
-        if let Some(context) = self.0 {
-            let active = (context.clone(), context.attach());
-            ACTIVE.with(|a| *a.borrow_mut() = Some(active));
-        }
-    }
-}
-
-pub(crate) struct Entered;
-
-impl Drop for Entered {
-    fn drop(&mut self) {
-        Active::leave();
-    }
-}
-
 impl Cause {
     pub fn changes(by: Vec<SpanContext>) -> Option<Self> {
         (!by.is_empty()).then_some(Cause::Changes(by))
     }
 
     /// Until this is dropped, spans and logs belong to it.
-    pub fn enter(&self) -> Entered {
-        let context = match self {
+    pub fn enter(&self) -> ContextGuard {
+        match self {
             Cause::Record(record) => record.context.clone(),
             Cause::Unseen(context) => context.clone(),
             Cause::Changes(_) => Context::new(),
-        };
-        Active(Some(context)).enter();
-        Entered
+        }
+        .attach()
     }
 
     /// Of the record.

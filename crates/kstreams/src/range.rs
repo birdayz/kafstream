@@ -9,8 +9,8 @@ use bytes::Bytes;
 use slatedb::IterationOrder;
 
 use crate::graph::{Handle, load_range};
-use crate::store::{KeyRange, Needed};
-use crate::{Key, Value, fiber};
+use crate::store::{KeyRange, Needed, Slot};
+use crate::{Key, Result, Value};
 
 /// Tests have only a few entries.
 const SMALL: bool = cfg!(any(test, feature = "simulation"));
@@ -45,7 +45,7 @@ impl<V> Deref for Ref<'_, V> {
 
 enum Found<V> {
     /// It stays there as long as the map is not changed, see `Cache`.
-    InMemory(NonNull<V>),
+    InMemory(Slot),
     Loaded(V),
 }
 
@@ -74,22 +74,22 @@ impl<V: Value> Walk<V> {
         }
     }
 
-    fn next(&mut self) -> Option<(Bytes, Found<V>)> {
+    async fn next(&mut self) -> Option<(Bytes, Found<V>)> {
         if self.front.is_empty() {
-            self.front = self.piece(IterationOrder::Ascending);
+            self.front = self.piece(IterationOrder::Ascending).await;
         }
         self.front.pop_front().or_else(|| self.back.pop_front())
     }
 
-    fn next_back(&mut self) -> Option<(Bytes, Found<V>)> {
+    async fn next_back(&mut self) -> Option<(Bytes, Found<V>)> {
         if self.back.is_empty() {
-            self.back = self.piece(IterationOrder::Descending);
+            self.back = self.piece(IterationOrder::Descending).await;
         }
         self.back.pop_back().or_else(|| self.front.pop_back())
     }
 
     /// The next entries from one end, in the order of their keys. Only empty if there are no others.
-    fn piece(&mut self, order: IterationOrder) -> Piece<V> {
+    async fn piece(&mut self, order: IterationOrder) -> Piece<V> {
         loop {
             let KeyRange { from, to } = &self.left;
             if to.as_ref().is_some_and(|to| to <= from) {
@@ -97,7 +97,7 @@ impl<V: Value> Walk<V> {
             }
             let piece = match self.known(order) {
                 Some(known) => self.in_memory(known, order),
-                None => self.load_piece(order),
+                None => self.load_piece(order).await,
             };
             self.step = (self.step * 4).min(MOST);
             if !piece.is_empty() {
@@ -147,11 +147,9 @@ impl<V: Value> Walk<V> {
 
     fn in_memory(&mut self, mut known: KeyRange, order: IterationOrder) -> Piece<V> {
         let cache = self.store.cache.borrow();
-        let entries = cache.entries_of(&known.from, known.to.as_deref());
-        let found = |(key, value): (&[u8], &V)| {
-            let value = Found::InMemory(NonNull::from(value));
-            (Bytes::copy_from_slice(key), value)
-        };
+        let entries = cache.places_of(&known.from, known.to.as_deref());
+        let found =
+            |(key, slot): (&[u8], Slot)| (Bytes::copy_from_slice(key), Found::InMemory(slot));
         let mut piece = Piece::new();
         match order {
             IterationOrder::Ascending => {
@@ -173,7 +171,7 @@ impl<V: Value> Walk<V> {
         piece
     }
 
-    fn load_piece(&mut self, order: IterationOrder) -> Piece<V> {
+    async fn load_piece(&mut self, order: IterationOrder) -> Piece<V> {
         let Handle { cache, loader } = &self.store;
         let needed = Needed {
             range: self.left.clone(),
@@ -182,35 +180,44 @@ impl<V: Value> Walk<V> {
         if self.loaded < KEEP {
             self.loaded += self.step;
             // Now it is known.
-            load_range(&**cache, loader, needed, order);
+            load_range(&**cache, loader, needed, order).await;
             return Piece::new();
         }
-        let loader = loader.as_ref().expect("everything is in memory");
-        let (mut entries, part) = loader.wait(loader.piece(needed, order));
+        let from = loader.as_ref().expect("everything is in memory");
+        let (mut entries, part) = from.wait(from.piece(needed, order)).await;
         if matches!(order, IterationOrder::Descending) {
             entries.reverse();
         }
-        let cache = cache.borrow();
-        // What is in memory is newer, also if it says that there is nothing.
-        let mut loaded = (entries.into_iter())
-            .filter(|(key, _)| cache.position(key).is_none())
-            .map(|(key, value)| {
-                let value = V::read(&value).unwrap_or_else(|e| fiber::fail(e));
-                (key, Found::Loaded(value))
-            })
-            .peekable();
+        let piece = self.merge(entries, &part);
+        match piece {
+            Ok(piece) => {
+                self.done(part, order);
+                piece
+            }
+            Err(e) => self.store.fail(e).await,
+        }
+    }
+
+    /// What was loaded, and what is in memory of the same part.
+    fn merge(&self, entries: Vec<(Bytes, Bytes)>, part: &KeyRange) -> Result<Piece<V>> {
+        let cache = self.store.cache.borrow();
+        let mut loaded = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            // What is in memory is newer, also if it says that there is nothing.
+            if cache.position(&key).is_none() {
+                loaded.push((key, Found::Loaded(V::read(&value)?)));
+            }
+        }
+        let mut loaded = loaded.into_iter().peekable();
         let mut piece = Piece::new();
-        for (key, value) in cache.entries_of(&part.from, part.to.as_deref()) {
+        for (key, slot) in cache.places_of(&part.from, part.to.as_deref()) {
             while let Some(before) = loaded.next_if(|(other, _)| other[..] < *key) {
                 piece.push_back(before);
             }
-            let value = Found::InMemory(NonNull::from(value));
-            piece.push_back((Bytes::copy_from_slice(key), value));
+            piece.push_back((Bytes::copy_from_slice(key), Found::InMemory(slot)));
         }
         piece.extend(loaded);
-        drop(cache);
-        self.done(part, order);
-        piece
+        Ok(piece)
     }
 }
 
@@ -220,6 +227,7 @@ fn after(key: &[u8]) -> Bytes {
 }
 
 /// The entries of a [`Map`](crate::Map) with keys in a range, see [`Map::range`](crate::Map::range).
+#[must_use = "it reads nothing until `next` is called"]
 pub struct Range<'a, K, V> {
     walk: Walk<V>,
     /// How many bytes come before the key of an entry.
@@ -239,39 +247,44 @@ impl<K: Key, V: Value> Range<'_, K, V> {
     }
 }
 
-fn read_key<K: Key>(key: &[u8]) -> K {
-    K::read_part(&mut &*key).unwrap_or_else(|e| fiber::fail(e))
+fn read_key<K: Key>(key: &[u8]) -> Result<K> {
+    K::read_part(&mut &*key)
 }
 
 impl<'a, K: Key, V: Value> Range<'a, K, V> {
-    fn show(&self, (key, value): (Bytes, Found<V>)) -> (K, Ref<'a, V>) {
+    /// The next entry, from the start. Waits if it is not in memory.
+    pub async fn next(&mut self) -> Option<(K, Ref<'a, V>)> {
+        let next = self.walk.next().await?;
+        Some(self.show(next).await)
+    }
+
+    /// The next entry from the end.
+    pub async fn next_back(&mut self) -> Option<(K, Ref<'a, V>)> {
+        let next = self.walk.next_back().await?;
+        Some(self.show(next).await)
+    }
+
+    async fn show(&self, (key, value): (Bytes, Found<V>)) -> (K, Ref<'a, V>) {
+        let store = &self.walk.store;
         let value = match value {
-            // SAFETY: entries stay where they are while a function runs, and this one cannot be changed as long as the map is
-            // borrowed.
-            Found::InMemory(value) => Where::InMemory(unsafe { value.as_ref() }),
+            Found::InMemory(slot) => {
+                let cache = store.cache.borrow();
+                let value = NonNull::from(cache.value(slot).expect("nobody else can change it"));
+                // SAFETY: entries stay where they are while a function runs, and this one cannot be changed as long as the
+                // map is borrowed.
+                Where::InMemory(unsafe { value.as_ref() })
+            }
             Found::Loaded(value) => Where::Loaded(value),
         };
-        (read_key(&key[self.prefix..]), Ref(value))
-    }
-}
-
-impl<'a, K: Key, V: Value> Iterator for Range<'a, K, V> {
-    type Item = (K, Ref<'a, V>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let next = self.walk.next()?;
-        Some(self.show(next))
-    }
-}
-
-impl<K: Key, V: Value> DoubleEndedIterator for Range<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        let next = self.walk.next_back()?;
-        Some(self.show(next))
+        match read_key(&key[self.prefix..]) {
+            Ok(key) => (key, Ref(value)),
+            Err(e) => store.fail(e).await,
+        }
     }
 }
 
 /// The same, and each entry that comes out is removed, see [`Map::drain`](crate::Map::drain).
+#[must_use = "it removes nothing until `next` is called"]
 pub struct Drain<'a, K, V> {
     walk: Walk<V>,
     prefix: usize,
@@ -289,53 +302,53 @@ impl<K: Key, V: Value> Drain<'_, K, V> {
         }
     }
 
-    fn remove(&self, (key, value): (Bytes, Found<V>)) -> (K, V) {
-        let mut cache = self.walk.store.cache.borrow_mut();
-        let slot = cache.place(&key);
-        let before = cache.get_mut(slot).take();
+    /// The next entry, from the start. Waits if it is not in memory.
+    pub async fn next(&mut self) -> Option<(K, V)> {
+        let next = self.walk.next().await?;
+        Some(self.remove(next).await)
+    }
+
+    /// The next entry from the end.
+    pub async fn next_back(&mut self) -> Option<(K, V)> {
+        let next = self.walk.next_back().await?;
+        Some(self.remove(next).await)
+    }
+
+    async fn remove(&self, (key, value): (Bytes, Found<V>)) -> (K, V) {
+        let store = &self.walk.store;
+        let before = {
+            let mut cache = store.cache.borrow_mut();
+            let slot = cache.place(&key);
+            cache.get_mut(slot).take()
+        };
         let value = match value {
             Found::InMemory(_) => before.expect("nobody else can change it"),
             Found::Loaded(value) => value,
         };
-        (read_key(&key[self.prefix..]), value)
-    }
-}
-
-impl<K: Key, V: Value> Iterator for Drain<'_, K, V> {
-    type Item = (K, V);
-
-    fn next(&mut self) -> Option<(K, V)> {
-        let next = self.walk.next()?;
-        Some(self.remove(next))
-    }
-}
-
-impl<K: Key, V: Value> DoubleEndedIterator for Drain<'_, K, V> {
-    fn next_back(&mut self) -> Option<(K, V)> {
-        let next = self.walk.next_back()?;
-        Some(self.remove(next))
+        match read_key(&key[self.prefix..]) {
+            Ok(key) => (key, value),
+            Err(e) => store.fail(e).await,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::rc::Rc;
     use std::sync::Arc;
 
+    use atomic_refcell::AtomicRefCell;
     use slatedb::object_store::ObjectStore;
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
-    use crate::fiber::Fiber;
-    use crate::state::{Changes, FIRST_STORE, Loader};
+    use crate::state::{Changes, FIRST_STORE, Loader, Waits};
     use crate::store::{Cache, StateStore};
 
     type Model = BTreeMap<Vec<u8>, u64>;
 
     /// The rest of some range, as in the model, from both ends in any order.
-    fn read(store: &Handle<u64>, model: &mut Model, random: &mut fastrand::Rng) {
+    async fn read(store: &Handle<u64>, model: &mut Model, random: &mut fastrand::Rng) {
         let mut bound = || vec![random.u8(..60)];
         let (from, to) = (bound(), bound());
         let to = random.bool().then_some(to);
@@ -363,10 +376,13 @@ mod tests {
             for _ in 0..most {
                 match random.u8(..3) {
                     0 => check(
-                        entries.next_back().map(|(k, v)| (own(k), v)),
+                        entries.next_back().await.map(|(k, v)| (own(k), v)),
                         want.pop_back(),
                     ),
-                    _ => check(entries.next().map(|(k, v)| (own(k), v)), want.pop_front()),
+                    _ => check(
+                        entries.next().await.map(|(k, v)| (own(k), v)),
+                        want.pop_front(),
+                    ),
                 }
             }
         } else {
@@ -374,10 +390,13 @@ mod tests {
             for _ in 0..most {
                 match random.u8(..3) {
                     0 => check(
-                        entries.next_back().map(|(k, v)| (own(k), *v)),
+                        entries.next_back().await.map(|(k, v)| (own(k), *v)),
                         want.pop_back(),
                     ),
-                    _ => check(entries.next().map(|(k, v)| (own(k), *v)), want.pop_front()),
+                    _ => check(
+                        entries.next().await.map(|(k, v)| (own(k), *v)),
+                        want.pop_front(),
+                    ),
                 }
             }
         }
@@ -414,13 +433,14 @@ mod tests {
         for seed in 0..200 {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let db = crate::state::tests::open(&store).await;
-            Fiber::new(async move {
+            let waits = Arc::<Waits>::default();
+            let work = async {
                 let mut random = fastrand::Rng::with_seed(seed);
-                let cache = Rc::new(RefCell::new(Cache::<u64>::new()));
-                let loader = Loader::new(db.clone(), FIRST_STORE, 4, Rc::default(), counts());
+                let cache = Arc::new(AtomicRefCell::new(Cache::<u64>::new()));
+                let loader = Loader::new(db.clone(), FIRST_STORE, 4, waits.clone(), counts());
                 let handle = Handle {
                     cache: cache.clone(),
-                    loader: Some(Rc::new(loader)),
+                    loader: Some(Arc::new(loader)),
                 };
                 let mut model = Model::new();
                 for epoch in 1..6 {
@@ -434,7 +454,7 @@ mod tests {
                         };
                     }
                     for _ in 0..random.usize(..8) {
-                        read(&handle, &mut model, &mut random);
+                        read(&handle, &mut model, &mut random).await;
                     }
                     let (mut new, mut all) = (Changes::default(), Changes::default());
                     cache.collect_changes(epoch, FIRST_STORE, &mut new);
@@ -447,9 +467,9 @@ mod tests {
                     }
                 }
                 Ok(())
-            })
-            .await
-            .unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+            };
+            let done = waits.unless_failed(work).await;
+            done.unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
         }
     }
 }

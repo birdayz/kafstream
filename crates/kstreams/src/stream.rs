@@ -6,11 +6,12 @@ use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use kafka_client::records::HeadersRef;
 
 use crate::calls::{Finish, repeat};
 use crate::gate::Gate;
-use crate::graph::{Consumer, Cx, Item, Tee, both, flush};
+use crate::graph::{Consumer, Cx, Item, Step, Tee, both, flush, waiting};
 use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
@@ -408,11 +409,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         self.then(move |next| {
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
-                f(value).into_iter().try_for_each(|w| {
-                    next(cx, rest.with(w))?;
-                    cx.breathe();
-                    Ok(())
-                })
+                let mut all = f(value).into_iter();
+                all.try_for_each(|w| next(cx, rest.with(w)))
             })
         })
     }
@@ -769,7 +767,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     #[track_caller]
     pub fn window<W: crate::Window>(self, window: W) -> crate::WindowedStream<'t, K, V, W::Merges>
     where
-        V: Clone,
+        V: Clone + Send,
         W::Merges: 'static,
     {
         crate::WindowedStream::new(self, window, Location::caller())
@@ -801,7 +799,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn process<S: Value, W: 'static>(
         self,
         store: impl Into<Store<K, S>>,
-        f: impl Fn(&mut State<S>, Record<K, V>, &mut Context<'_, W>) -> Result<()>
+        f: impl Fn(&mut State<S>, Record<K, V>, &mut SyncContext<'_, W>) -> Result<()>
         + Send
         + Sync
         + 'static,
@@ -826,13 +824,12 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let mut send = |w| {
                     if sent.is_ok() {
                         sent = next(cx, rest.with(w));
-                        cx.breathe();
                     }
                 };
                 let result = f(
                     &mut state,
                     record,
-                    &mut Context {
+                    &mut SyncContext {
                         send: &mut send,
                         time,
                     },
@@ -851,6 +848,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn process_with<P>(self, processor: P) -> Stream<'t, K, P::Out>
     where
         P: Processor<Key = K, In = V>,
+        V: Send,
     {
         self.processor(None, processor, Location::caller())
     }
@@ -861,6 +859,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn process_as<P>(self, name: &str, processor: P) -> Stream<'t, K, P::Out>
     where
         P: Processor<Key = K, In = V>,
+        V: Send,
     {
         self.processor(Some(name), processor, Location::caller())
     }
@@ -873,6 +872,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     ) -> Stream<'t, K, P::Out>
     where
         P: Processor<Key = K, In = V>,
+        V: Send,
     {
         let stores = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
         let (topology, source) = (self.topology, self.flow.source());
@@ -888,36 +888,17 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                     schedule.bind(processor.clone(), stores.clone(), scope, next.clone()),
                 );
             }
+            let step = Arc::new(Processing {
+                processor,
+                stores,
+                shares,
+                next,
+            });
             Arc::new(move |cx, item| {
-                let (value, rest) = item.split();
-                rest.require_key()?;
-                let record = rest.record::<K, V>(value)?;
-                if shares {
-                    cx.take_turn();
-                }
-                let mut key = std::mem::take(cx.scratch());
-                key.clear();
-                record.key().write_part(&mut key);
-                let mut state = P::State::take(&mut Access::new(cx, &stores, &key));
-                *cx.scratch() = key;
-                let time = Timestamp::from_millis(cx.time());
-                let mut sent = Ok(());
-                let mut send = |w| {
-                    if sent.is_ok() {
-                        sent = next(cx, rest.with(w));
-                        cx.breathe();
-                    }
-                };
-                let result = processor.process(
-                    &mut state,
-                    record,
-                    &mut Context {
-                        send: &mut send,
-                        time,
-                    },
-                );
-                state.give_back(&mut Access::new(cx, &stores, &[]));
-                result.and(sent)
+                let (value, kept) = item.keep();
+                let step = step.clone();
+                cx.later(move |cx| Box::pin(async move { step.run(cx, kept.rest(), value).await }));
+                Ok(())
             })
         })
     }
@@ -932,7 +913,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, Windowed<K>, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, Windowed<K>, V> {
     /// Goes on with the key alone. No records are moved, because all windows of a key are in the task of the key.
     ///
     /// The time of the records stays. That of a [closed](crate::WindowTable::closed) window is the last moment of it,
@@ -960,14 +941,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, Windowed<K>, V> {
         let flow = self.flow.with_other_keys(topology);
         let (scope, end) = (flow.scopes[0], self.end.take());
         Stream::with_end(topology, flow, end, move |next: Consumer<V>| {
-            self.attach(Arc::new(move |cx, item| {
-                let (key, _) = split_window(item.key.unwrap_or_default())?;
-                let item = Item {
-                    key: Some(key),
-                    ..item
-                };
-                cx.with_key(scope, Some(key), |cx| next(cx, item))
-            }))
+            self.attach(waiting(WithoutWindow { scope, next }))
         })
     }
 }
@@ -988,6 +962,93 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, Record<K, V>> {
                 next(cx, item.with(record.value))
             })
         })
+    }
+}
+
+/// Calls a [`Processor`] for a record.
+struct Processing<P: Processor> {
+    processor: Arc<P>,
+    stores: Vec<usize>,
+    /// Some of its state belongs to no key.
+    shares: bool,
+    next: Consumer<P::Out>,
+}
+
+impl<P: Processor> Processing<P> {
+    async fn run(&self, cx: &mut Cx<'_>, rest: Rest<'_>, value: P::In) -> Result<()> {
+        rest.require_key()?;
+        let record = rest.record::<P::Key, P::In>(value)?;
+        if self.shares {
+            cx.take_turn().await;
+        }
+        let mut state = {
+            let mut key = std::mem::take(cx.scratch());
+            key.clear();
+            record.key().write_part(&mut key);
+            let state = P::State::take(&mut Access::new(cx, &self.stores, &key));
+            *cx.scratch() = key;
+            state
+        };
+        let time = Timestamp::from_millis(cx.time());
+        let mut out = Sending {
+            cx,
+            rest,
+            next: &self.next,
+            sent: Ok(()),
+        };
+        let mut context = Context {
+            out: &mut out,
+            time,
+        };
+        let result = (self.processor)
+            .process(&mut state, record, &mut context)
+            .await;
+        let Sending { cx, sent, .. } = out;
+        state.give_back(&mut Access::new(cx, &self.stores, &[]));
+        result.and(sent)
+    }
+}
+
+/// Where a [`Processor`] sends.
+struct Sending<'a, 'c, W> {
+    cx: &'a mut Cx<'c>,
+    rest: Rest<'a>,
+    next: &'a Consumer<W>,
+    /// Whether all of it was right so far. If not, nothing else is sent.
+    sent: Result<()>,
+}
+
+impl<W> SendOn<W> for Sending<'_, '_, W> {
+    fn send(&mut self, value: W) -> bool {
+        if self.sent.is_ok() {
+            self.sent = (self.next)(self.cx, self.rest.with(value));
+        }
+        self.cx.is_unsettled()
+    }
+
+    fn settle(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let settled = self.cx.settle().await;
+            let sent = std::mem::replace(&mut self.sent, Ok(()));
+            self.sent = both(sent, settled);
+        })
+    }
+}
+
+struct WithoutWindow<V> {
+    scope: usize,
+    next: Consumer<V>,
+}
+
+impl<V: Send + 'static> Step<V> for WithoutWindow<V> {
+    async fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()> {
+        let (key, _) = split_window(item.key.unwrap_or_default())?;
+        let item = Item {
+            key: Some(key),
+            ..item
+        };
+        let next = |cx: &mut Cx<'_>| (self.next)(cx, item);
+        cx.with_key(self.scope, Some(key), next).await
     }
 }
 
@@ -1015,8 +1076,33 @@ impl<S> DerefMut for State<S> {
 }
 
 /// What a function in [`Stream::process`] can do besides changing its state.
+pub struct SyncContext<'a, W> {
+    send: &'a mut dyn FnMut(W),
+    time: Timestamp,
+}
+
+impl<W> SyncContext<'_, W> {
+    /// Event time of this task, advanced before the current record is processed.
+    pub fn time(&self) -> Timestamp {
+        self.time
+    }
+
+    /// Sends a value on, with the key, time and headers of the current record. What a call sends has to fit in memory. If it
+    /// can be a lot, use a [`Processor`](crate::Processor).
+    pub fn send(&mut self, value: W) {
+        (self.send)(value);
+    }
+}
+
+pub(crate) trait SendOn<W>: Send {
+    /// Returns whether `settle` has something to do.
+    fn send(&mut self, value: W) -> bool;
+    fn settle(&mut self) -> BoxFuture<'_, ()>;
+}
+
+/// What a [`Processor`](crate::Processor) can do besides changing its state.
 pub struct Context<'a, W> {
-    pub(crate) send: &'a mut dyn FnMut(W),
+    out: &'a mut dyn SendOn<W>,
     time: Timestamp,
 }
 
@@ -1026,9 +1112,11 @@ impl<W> Context<'_, W> {
         self.time
     }
 
-    /// Sends a value on, with the key, time and headers of the current record.
-    pub fn send(&mut self, value: W) {
-        (self.send)(value);
+    /// Sends a value on, with the key, time and headers of the current record. Waits if too much is on its way.
+    pub async fn send(&mut self, value: W) {
+        if self.out.send(value) {
+            self.out.settle().await;
+        }
     }
 }
 

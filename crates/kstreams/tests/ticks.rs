@@ -43,7 +43,7 @@ impl Processor for Flush {
     type In = i64;
     type Out = i64;
 
-    fn process(
+    async fn process(
         &self,
         batch: &mut Batch,
         r: Record<String, i64>,
@@ -59,14 +59,14 @@ impl Processor for Flush {
         Some(self.0)
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         batch: &mut PartitionOf<Batch>,
         cx: &mut TickContext<'_, String, i64>,
     ) -> Result<()> {
         let total = batch.total.take().unwrap_or_default();
         batch.sent.put(&cx.time().as_millis(), total);
-        cx.send("report".into(), total);
+        cx.send("report".into(), total).await;
         Ok(())
     }
 }
@@ -183,7 +183,7 @@ impl Processor for Portions {
     type In = i64;
     type Out = i64;
 
-    fn process(
+    async fn process(
         &self,
         later: &mut Later,
         r: Record<String, i64>,
@@ -197,19 +197,21 @@ impl Processor for Portions {
         Some(TEN)
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         later: &mut PartitionOf<Later>,
         cx: &mut TickContext<'_, String, i64>,
     ) -> Result<()> {
         let now = cx.time().as_millis();
         let mut sent = 0;
-        for (time, key) in later.due.drain(..=now).take(3) {
-            cx.send(key, time);
+        let mut due = later.due.drain(..=now);
+        while let Some((time, key)) = due.next().await {
+            cx.send(key, time).await;
             sent += 1;
-        }
-        if sent == 3 {
-            cx.again();
+            if sent == 3 {
+                cx.again();
+                break;
+            }
         }
         Ok(())
     }
