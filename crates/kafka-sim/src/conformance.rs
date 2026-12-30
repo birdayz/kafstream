@@ -761,6 +761,414 @@ async fn an_old_marker_skips_a_recreated_topic() {
     assert!(cluster.raw(&topic, 0).unwrap().is_empty());
 }
 
+fn fetch_part(
+    topic: &str,
+    offset: i64,
+    max_bytes: i32,
+) -> kafka_protocol::messages::fetch_request::FetchTopic {
+    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+    FetchTopic::default()
+        .with_topic(StrBytes::from_string(topic.into()).into())
+        .with_partitions(vec![
+            FetchPartition::default()
+                .with_fetch_offset(offset)
+                .with_partition_max_bytes(max_bytes),
+        ])
+}
+
+async fn fetch_reply(
+    conn: &Conn,
+    req: &kafka_protocol::messages::FetchRequest,
+    version: i16,
+) -> kafka_protocol::messages::FetchResponse {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.send(req, version).unwrap().recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+pub async fn fetch_sessions_keep_requests(env: &Env, check_topic_id_error: bool) {
+    use kafka_client::client::Lane;
+    use kafka_protocol::messages::{FetchRequest, fetch_request::ForgottenTopic};
+
+    let topic: Arc<str> = env.unique("incremental-fetch").into();
+    let c = env.client().await;
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let boot = c.any_conn().await.unwrap();
+    let leader = named_topic(&boot, &topic, 9).await.partitions[0]
+        .leader_id
+        .0;
+    let first = c.conn(leader, Lane::Control).await.unwrap();
+    let open = FetchRequest::default()
+        .with_session_epoch(0)
+        .with_max_bytes(1 << 20)
+        .with_topics(vec![fetch_part(&topic, 0, 1 << 20)]);
+    let full = fetch_reply(&first, &open, 12).await;
+    assert_eq!(full.error_code, 0);
+    assert!(full.session_id > 0);
+    assert_eq!(full.responses.len(), 1);
+    let id = full.session_id;
+    let delta = |epoch| {
+        FetchRequest::default()
+            .with_session_id(id)
+            .with_session_epoch(epoch)
+            .with_max_bytes(1 << 20)
+    };
+    // The session belongs to the broker, not the original TCP connection.
+    let second = c.conn(leader, Lane::Group).await.unwrap();
+    if check_topic_id_error {
+        let wrong_mode = fetch_reply(&second, &delta(1), 13).await;
+        assert_eq!(
+            wrong_mode.error_code,
+            ResponseError::FetchSessionTopicIdError.code()
+        );
+        assert_eq!(wrong_mode.session_id, 0);
+    }
+    let wrong = fetch_reply(&second, &delta(2), 12).await;
+    assert_eq!(
+        wrong.error_code,
+        ResponseError::InvalidFetchSessionEpoch.code()
+    );
+    assert_eq!(wrong.session_id, 0);
+    let same = fetch_reply(&second, &delta(1), 12).await;
+    assert_eq!((same.error_code, same.session_id), (0, id));
+    assert!(same.responses.is_empty());
+
+    let mut producer = Producer::idempotent(c.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    send(&mut producer, &topic, 0, &["kept request"])
+        .await
+        .unwrap();
+    producer.flush().await.unwrap();
+    let changed = fetch_reply(&second, &delta(2), 12).await;
+    assert_eq!((changed.error_code, changed.session_id), (0, id));
+    assert!(
+        changed.responses[0].partitions[0]
+            .records
+            .as_ref()
+            .is_some_and(|b| !b.is_empty())
+    );
+
+    let forget = delta(3).with_forgotten_topics_data(vec![
+        ForgottenTopic::default()
+            .with_topic(StrBytes::from_string(topic.to_string()).into())
+            .with_partitions(vec![0]),
+    ]);
+    let forgot = fetch_reply(&second, &forget, 12).await;
+    assert_eq!((forgot.error_code, forgot.session_id), (0, 0));
+    assert!(forgot.responses.is_empty());
+    let lost = fetch_reply(&second, &delta(4), 12).await;
+    assert_eq!(
+        lost.error_code,
+        ResponseError::FetchSessionIdNotFound.code()
+    );
+    assert_eq!(lost.session_id, 0);
+}
+
+pub async fn a_fetch_respects_the_shared_byte_limit(env: &Env, moves_after_full: bool) {
+    use kafka_client::client::Lane;
+    use kafka_protocol::messages::FetchRequest;
+
+    let c = env.client().await;
+    let a: Arc<str> = env.unique("fetch-limit-a").into();
+    let b: Arc<str> = env.unique("fetch-limit-b").into();
+    let mut producer = Producer::idempotent(c.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    for topic in [&a, &b] {
+        c.create_topic(topic, 1, 1, &[]).await.unwrap();
+        send(&mut producer, topic, 0, &["one whole batch"])
+            .await
+            .unwrap();
+    }
+    producer.flush().await.unwrap();
+    let boot = c.any_conn().await.unwrap();
+    let leader = named_topic(&boot, &a, 9).await.partitions[0].leader_id.0;
+    assert_eq!(
+        named_topic(&boot, &b, 9).await.partitions[0].leader_id.0,
+        leader
+    );
+    let conn = c.conn(leader, Lane::Control).await.unwrap();
+    let request = FetchRequest::default()
+        .with_session_epoch(-1)
+        .with_max_bytes(1)
+        .with_topics(vec![fetch_part(&a, 0, 1), fetch_part(&b, 0, 1)]);
+    let answer = fetch_reply(&conn, &request, 12).await;
+    let sizes: Vec<_> = answer
+        .responses
+        .iter()
+        .map(|t| t.partitions[0].records.as_ref().map_or(0, Bytes::len))
+        .collect();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes[0] > 1, "the first batch is always complete");
+    assert_eq!(sizes[1], 0, "the other partition has no byte budget left");
+
+    let full = fetch_reply(&conn, &request.with_session_epoch(0), 12).await;
+    assert!(full.session_id > 0);
+    let winner = async |epoch| {
+        let next = FetchRequest::default()
+            .with_session_id(full.session_id)
+            .with_session_epoch(epoch)
+            .with_max_bytes(1);
+        let next = fetch_reply(&conn, &next, 12).await;
+        assert_eq!(next.error_code, 0);
+        next.responses
+            .into_iter()
+            .find(|t| {
+                t.partitions[0]
+                    .records
+                    .as_ref()
+                    .is_some_and(|b| !b.is_empty())
+            })
+            .unwrap()
+            .topic
+    };
+    // Kafka keeps the full-response order until the first incremental reply; Redpanda moves it immediately.
+    let (first, second) = if moves_after_full { (&b, &a) } else { (&a, &b) };
+    assert_eq!(winner(1).await.0.as_str(), first.as_ref());
+    assert_eq!(
+        winner(2).await.0.as_str(),
+        second.as_ref(),
+        "the prior incremental winner should go to the back of the session"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn evicted_fetch_sessions_are_not_reused() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+    use kafka_protocol::messages::FetchRequest;
+
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    cluster.create_topic("evict", 1);
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster: cluster.clone(),
+            host: Arc::new(Host::new("test".into())),
+            sim,
+        }),
+        brokers: Cluster::address(),
+        run: "evict".into(),
+    };
+    let conn = raw_client(&env, "evict").await;
+    let open = FetchRequest::default()
+        .with_session_epoch(0)
+        .with_max_bytes(1024)
+        .with_topics(vec![fetch_part("evict", 0, 1024)]);
+    let a = fetch_reply(&conn, &open, 12).await.session_id;
+    assert!(a > 0);
+    cluster.evict_fetch_sessions(0);
+    let b = fetch_reply(&conn, &open, 12).await.session_id;
+    assert_ne!(a, b);
+    let delta = FetchRequest::default()
+        .with_session_id(a)
+        .with_session_epoch(1);
+    assert_eq!(
+        fetch_reply(&conn, &delta, 12).await.error_code,
+        ResponseError::FetchSessionIdNotFound.code()
+    );
+}
+
+pub async fn deleted_records_are_not_fetchable(env: &Env) {
+    use kafka_client::client::Lane;
+    use kafka_protocol::messages::{
+        DeleteRecordsRequest,
+        delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic},
+    };
+
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("delete-records").into();
+    c.create_topic(&topic, 1, 1, &[]).await.unwrap();
+    let mut producer = Producer::idempotent(c.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    send(&mut producer, &topic, 0, &["one", "two", "three"])
+        .await
+        .unwrap();
+    producer.flush().await.unwrap();
+    let boot = c.any_conn().await.unwrap();
+    let leader = named_topic(&boot, &topic, 9).await.partitions[0]
+        .leader_id
+        .0;
+    let conn = c.conn(leader, Lane::Control).await.unwrap();
+    let trim = async |offset| {
+        let req = DeleteRecordsRequest::default()
+            .with_timeout_ms(5000)
+            .with_topics(vec![
+                DeleteRecordsTopic::default()
+                    .with_name(StrBytes::from_string(topic.to_string()).into())
+                    .with_partitions(vec![DeleteRecordsPartition::default().with_offset(offset)]),
+            ]);
+        conn.send(&req, 2)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap()
+            .topics
+            .remove(0)
+            .partitions
+            .remove(0)
+    };
+    assert_eq!(trim(1).await.low_watermark, 1);
+    assert_eq!(trim(0).await.low_watermark, 1);
+    assert_eq!(
+        trim(4).await.error_code,
+        ResponseError::OffsetOutOfRange.code()
+    );
+    assert_eq!(c.list_offset(&topic, 0, EARLIEST, true).await.unwrap(), 1);
+    let gone = fetch_epoch(&conn, &topic, -1, -1, 0).await;
+    assert_eq!(gone.error_code, ResponseError::OffsetOutOfRange.code());
+    let at = fetch_epoch(&conn, &topic, -1, -1, 1).await;
+    assert_eq!(
+        (at.error_code, at.log_start_offset, at.high_watermark),
+        (0, 1, 3)
+    );
+    assert_eq!(trim(-1).await.low_watermark, 3);
+    assert_eq!(c.list_offset(&topic, 0, LATEST, true).await.unwrap(), 3);
+}
+
+pub async fn rack_locals_serve_fetches(env: &Env) {
+    use kafka_client::client::Lane;
+    use kafka_protocol::messages::FetchRequest;
+
+    let c = env.client().await;
+    let topic: Arc<str> = env.unique("nearby-replica").into();
+    c.create_topic(&topic, 1, 2, &[]).await.unwrap();
+    let boot = c.any_conn().await.unwrap();
+    let meta = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let meta = named_topic(&boot, &topic, 10).await;
+            if let Some(p) = meta.partitions.first()
+                && p.isr_nodes.len() == 2
+            {
+                return meta;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let p = &meta.partitions[0];
+    let follower = p
+        .replica_nodes
+        .iter()
+        .find(|id| **id != p.leader_id)
+        .unwrap()
+        .0;
+    let no_topics = MetadataRequest::default().with_topics(Some(vec![]));
+    let brokers = boot
+        .send(&no_topics, 9)
+        .unwrap()
+        .recv()
+        .await
+        .unwrap()
+        .brokers;
+    let rack = brokers
+        .iter()
+        .find(|b| b.node_id.0 == follower)
+        .unwrap()
+        .rack
+        .clone()
+        .unwrap();
+    let outside = brokers
+        .iter()
+        .find(|b| !p.replica_nodes.contains(&b.node_id))
+        .unwrap()
+        .node_id
+        .0;
+    let mut producer = Producer::idempotent(c.clone(), KafkaCompression::None)
+        .await
+        .unwrap();
+    send(&mut producer, &topic, 0, &["rack-local"])
+        .await
+        .unwrap();
+    producer.flush().await.unwrap();
+    let leader = c.conn(p.leader_id.0, Lane::Control).await.unwrap();
+    let near = FetchRequest::default()
+        .with_session_epoch(-1)
+        .with_rack_id(rack)
+        .with_max_bytes(1024)
+        .with_topics(vec![fetch_part(&topic, 0, 1024)]);
+    let redirect = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let answer = fetch_reply(&leader, &near, 11)
+                .await
+                .responses
+                .remove(0)
+                .partitions
+                .remove(0);
+            assert_eq!(answer.error_code, 0);
+            if answer.preferred_read_replica.0 == follower {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(redirect.records.is_none_or(|b| b.is_empty()));
+    let follower = c.conn(follower, Lane::Control).await.unwrap();
+    let wait = near.clone().with_min_bytes(1).with_max_wait_ms(500);
+    // The follower's high water mark can lag the leader's even after acks=all.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got = fetch_reply(&follower, &wait, 11)
+                .await
+                .responses
+                .remove(0)
+                .partitions
+                .remove(0);
+            assert_eq!(got.error_code, 0);
+            if got.records.is_some_and(|b| !b.is_empty()) {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let outside = c.conn(outside, Lane::Control).await.unwrap();
+    let mut part = fetch_part(&topic, 0, 1024);
+    part.topic_id = meta.topic_id;
+    let redirected = fetch_reply(&outside, &near.with_topics(vec![part]), 16).await;
+    let wrong = &redirected.responses[0].partitions[0];
+    assert_eq!(wrong.error_code, ResponseError::NotLeaderOrFollower.code());
+    assert_eq!(
+        (
+            wrong.current_leader.leader_id,
+            wrong.current_leader.leader_epoch
+        ),
+        (p.leader_id, p.leader_epoch)
+    );
+    assert_eq!(redirected.node_endpoints[0].node_id, p.leader_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn simulated_racks_read_from_the_nearest_replica() {
+    use crate::{Cluster, Host, Sim, network::Wire};
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    for (id, rack) in ["north", "east", "west"].into_iter().enumerate() {
+        cluster.set_broker_rack(id as i32, rack);
+    }
+    cluster.set_rack_aware_reads(true);
+    let env = Env {
+        network: Arc::new(Wire {
+            cluster,
+            host: Arc::new(Host::new("test".into())),
+            sim,
+        }),
+        brokers: Cluster::address(),
+        run: "racks".into(),
+    };
+    rack_locals_serve_fetches(&env).await;
+}
+
 async fn send(p: &mut Producer, topic: &Arc<str>, partition: i32, values: &[&str]) -> Result<()> {
     let mut b = BatchBuilder::default();
     for v in values {

@@ -8,7 +8,10 @@ use kafka_client::client::{LATEST, Lane};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
-use kafka_sim::conformance::{Env, all, leaders_fence_epochs, topic_ids_survive_no_name_reuse};
+use kafka_sim::conformance::{
+    Env, a_fetch_respects_the_shared_byte_limit, all, deleted_records_are_not_fetchable,
+    fetch_sessions_keep_requests, leaders_fence_epochs, topic_ids_survive_no_name_reuse,
+};
 use kafka_sim::network::Wire;
 use kafka_sim::{Cluster, Host, Sim};
 
@@ -36,6 +39,9 @@ fn simulated_kafka() {
             };
             leaders_fence_epochs(&env, true).await;
             topic_ids_survive_no_name_reuse(&env, true).await;
+            fetch_sessions_keep_requests(&env, true).await;
+            a_fetch_respects_the_shared_byte_limit(&env, false).await;
+            deleted_records_are_not_fetchable(&env).await;
             all(env).await;
             assert_eq!(sim.failures(), Vec::<String>::new());
         });
@@ -61,6 +67,9 @@ mod real {
         };
         leaders_fence_epochs(&env, diverging_fetch).await;
         topic_ids_survive_no_name_reuse(&env, diverging_fetch).await;
+        fetch_sessions_keep_requests(&env, diverging_fetch).await;
+        a_fetch_respects_the_shared_byte_limit(&env, !diverging_fetch).await;
+        deleted_records_are_not_fetchable(&env).await;
         all(env).await;
     }
 

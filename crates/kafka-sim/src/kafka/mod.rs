@@ -1,6 +1,7 @@
 //! A Kafka cluster, as far as our client uses one.
 
 mod decided;
+mod fetch;
 mod group;
 mod log;
 mod sasl;
@@ -23,10 +24,10 @@ use kafka_protocol::messages::add_partitions_to_txn_response::{
     AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult,
 };
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
-use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
-use kafka_protocol::messages::fetch_response::{
-    AbortedTransaction, EpochEndOffset, FetchableTopicResponse, PartitionData,
+use kafka_protocol::messages::delete_records_response::{
+    DeleteRecordsPartitionResult, DeleteRecordsTopicResult,
 };
+use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::list_offsets_response::{
     ListOffsetsPartitionResponse, ListOffsetsTopicResponse,
 };
@@ -90,6 +91,9 @@ pub struct Cluster {
 pub struct State {
     topics: BTreeMap<String, Topic>,
     names_by_id: BTreeMap<Uuid, String>,
+    fetch_sessions: BTreeMap<i32, fetch::Sessions>,
+    racks: BTreeMap<i32, StrBytes>,
+    rack_aware: bool,
     next_topic_id: u128,
     txns: BTreeMap<String, Txn>,
     groups: BTreeMap<String, Group>,
@@ -315,10 +319,13 @@ impl Cluster {
             return;
         }
         state.alive.retain(|b| *b != broker);
+        if let Some(cache) = state.fetch_sessions.get_mut(&broker) {
+            cache.evict();
+        }
         let alive = state.alive.clone();
         for p in state.topics.values_mut().flat_map(|t| &mut t.partitions) {
             if p.leader == broker {
-                p.elect(alive[self.sim.dice().usize(..alive.len())]);
+                self.move_partition(p, &alive);
             }
         }
         drop(state);
@@ -339,7 +346,7 @@ impl Cluster {
         let alive = state.alive.clone();
         for p in state.topics.values_mut().flat_map(|t| &mut t.partitions) {
             if self.sim.dice().u8(..3) == 0 {
-                p.elect(alive[self.sim.dice().usize(..alive.len())]);
+                self.move_partition(p, &alive);
             }
         }
         state.shift += self.sim.dice().i32(0..3);
@@ -348,7 +355,27 @@ impl Cluster {
         self.touch();
     }
 
+    fn move_partition(&self, log: &mut Partition, alive: &[i32]) {
+        let eligible: Vec<_> = alive
+            .iter()
+            .copied()
+            .filter(|id| log.has_replica(*id))
+            .collect();
+        if !eligible.is_empty() {
+            log.elect(eligible[self.sim.dice().usize(..eligible.len())]);
+        }
+    }
+
     // For the test itself, without any connection.
+
+    pub fn set_broker_rack(&self, broker: i32, rack: &str) {
+        self.state().racks.insert(broker, text(rack));
+    }
+
+    /// Enables rack-aware reads and honors replication assignments for topics created over the wire.
+    pub fn set_rack_aware_reads(&self, enabled: bool) {
+        self.state().rack_aware = enabled;
+    }
 
     /// Use Apache Kafka’s diverging Fetch replies (the default), or ignore the
     /// last-fetched epoch like Redpanda.
@@ -380,7 +407,10 @@ impl Cluster {
         let Some(log) = state.partition(topic, partition) else {
             return false;
         };
-        if log.leader == leader || truncate.is_some_and(|o| o < 0 || o > log.end) {
+        if log.leader == leader
+            || !log.has_replica(leader)
+            || truncate.is_some_and(|o| o < log.start || o > log.end)
+        {
             return false;
         }
         if let Some(offset) = truncate {
@@ -448,8 +478,10 @@ impl Cluster {
             .partition(topic, partition)
             .context("no such partition")?;
         let mut data = BytesMut::new();
+        let start = p.start;
         p.batches
             .iter()
+            .filter(|b| b.last >= start)
             .for_each(|b| data.extend_from_slice(&b.data));
         drop(state);
         let (mut all, mut buf) = (Vec::new(), Vec::new());
@@ -459,7 +491,10 @@ impl Cluster {
                 continue;
             }
             for r in b.records(&mut buf)? {
-                all.push(Raw::Record(b.producer_id, seen(r?)));
+                let r = r?;
+                if r.offset >= start {
+                    all.push(Raw::Record(b.producer_id, seen(r)));
+                }
             }
         }
         Ok(all)
@@ -484,17 +519,24 @@ impl Cluster {
         let p = state
             .partition(topic, partition)
             .context("no such partition")?;
-        let stable = p.stable_end();
+        let (start, stable) = (p.start, p.stable_end());
         let mut data = BytesMut::new();
-        for b in p.batches.iter().filter(|b| b.last < stable) {
+        for b in p
+            .batches
+            .iter()
+            .filter(|b| b.last >= start && b.last < stable)
+        {
             data.extend_from_slice(&b.data);
         }
-        let aborted = p.aborted(0, stable);
+        let aborted = p.aborted(start, stable);
         drop(state);
         let (mut all, mut buf) = (Vec::new(), Vec::new());
         for b in committed(batches(data.freeze())?, &aborted)? {
             for r in b.records(&mut buf)? {
-                all.push(map(r?));
+                let r = r?;
+                if r.offset >= start {
+                    all.push(map(r));
+                }
             }
         }
         Ok(all)
@@ -657,6 +699,9 @@ impl Cluster {
             }
             ApiKey::Metadata => answer!(MetadataRequest, |req| self.metadata(version, req)),
             ApiKey::CreateTopics => answer!(CreateTopicsRequest, |req| self.create_topics(req)),
+            ApiKey::DeleteRecords => {
+                answer!(DeleteRecordsRequest, |req| self.delete_records(broker, req))
+            }
             ApiKey::DeleteTopics => {
                 answer!(DeleteTopicsRequest, |req| self.delete_topics(version, req))
             }
@@ -747,6 +792,7 @@ impl Cluster {
                 .with_node_id((*b).into())
                 .with_host(text(&format!("kafka-{b}")))
                 .with_port(9092)
+                .with_rack(state.racks.get(b).cloned())
         };
         let topic = |name: &str| {
             let t = MetadataResponseTopic::default().with_name(Some(TopicName(text(name))));
@@ -758,6 +804,31 @@ impl Cluster {
                     .with_partition_index(i as i32)
                     .with_leader_id(p.leader.into())
                     .with_leader_epoch(p.epoch)
+                    .with_replica_nodes(
+                        (0..BROKERS)
+                            .filter(|id| p.has_replica(*id))
+                            .map(Into::into)
+                            .collect(),
+                    )
+                    .with_isr_nodes(
+                        state
+                            .alive
+                            .iter()
+                            .filter(|id| p.has_replica(**id))
+                            .map(|&id| id.into())
+                            .collect(),
+                    )
+                    .with_offline_replicas(
+                        (0..BROKERS)
+                            .filter(|id| p.has_replica(*id) && !state.alive.contains(id))
+                            .map(Into::into)
+                            .collect(),
+                    )
+                    .with_error_code(if state.alive.contains(&p.leader) {
+                        0
+                    } else {
+                        E::LeaderNotAvailable.code()
+                    })
             });
             t.with_topic_id(topic.id).with_partitions(parts.collect())
         };
@@ -803,10 +874,45 @@ impl Cluster {
             if req.validate_only {
                 return result;
             }
-            let count = t.num_partitions.max(1);
-            self.create_topic(&t.name.0, count);
-            // Metadata has the leaders before they know it themselves.
             let mut state = self.state();
+            let alive = state.alive.clone();
+            let count = if t.assignments.is_empty() {
+                t.num_partitions.max(1)
+            } else {
+                t.assignments.len() as i32
+            };
+            let explicit = state.rack_aware;
+            let rf = t.replication_factor.max(1) as usize;
+            if explicit && t.assignments.is_empty() && rf > alive.len() {
+                return result.with_error_code(E::InvalidReplicationFactor.code());
+            }
+            let mut parts = Vec::new();
+            for i in 0..count {
+                let leader = alive[i as usize % alive.len()];
+                let mut p = Partition::new(leader);
+                if explicit {
+                    let replicas: Vec<_> = if t.assignments.is_empty() {
+                        (0..rf)
+                            .map(|j| alive[(i as usize + j) % alive.len()])
+                            .collect()
+                    } else {
+                        let Some(assignment) =
+                            t.assignments.iter().find(|a| a.partition_index == i)
+                        else {
+                            return result.with_error_code(E::InvalidReplicaAssignment.code());
+                        };
+                        assignment.broker_ids.iter().map(|b| b.0).collect()
+                    };
+                    if replicas.is_empty() || replicas.iter().any(|b| !(0..BROKERS).contains(b)) {
+                        return result.with_error_code(E::InvalidReplicaAssignment.code());
+                    }
+                    p.leader = replicas[0];
+                    p.replicas = Some(replicas.into_iter().collect());
+                }
+                parts.push(p);
+            }
+            state.create_topic(&t.name.0, parts);
+            // Metadata has the leaders before they know it themselves.
             let Some(topic) = state.topics.get_mut(&*t.name.0) else {
                 return result;
             };
@@ -861,6 +967,43 @@ impl Cluster {
         DeleteTopicsResponse::default().with_responses(responses)
     }
 
+    fn delete_records(&self, broker: i32, req: DeleteRecordsRequest) -> DeleteRecordsResponse {
+        let mut state = self.state();
+        let topics = req
+            .topics
+            .into_iter()
+            .map(|t| {
+                let partitions = t
+                    .partitions
+                    .into_iter()
+                    .map(|p| {
+                        let answer = DeleteRecordsPartitionResult::default()
+                            .with_partition_index(p.partition_index);
+                        let low = state
+                            .partition(&t.name, p.partition_index)
+                            .ok_or(E::UnknownTopicOrPartition)
+                            .and_then(|log| {
+                                log.check_leader(broker, -1)?;
+                                log.delete_records(p.offset)
+                            });
+                        match low {
+                            Ok(offset) => answer.with_low_watermark(offset),
+                            Err(error) => {
+                                answer.with_low_watermark(-1).with_error_code(error.code())
+                            }
+                        }
+                    })
+                    .collect();
+                DeleteRecordsTopicResult::default()
+                    .with_name(t.name)
+                    .with_partitions(partitions)
+            })
+            .collect();
+        drop(state);
+        self.touch();
+        DeleteRecordsResponse::default().with_topics(topics)
+    }
+
     fn list_offsets(&self, broker: i32, req: ListOffsetsRequest) -> ListOffsetsResponse {
         let mut state = self.state();
         let mut topics = Vec::new();
@@ -877,7 +1020,7 @@ impl Cluster {
                         let offset = match (p.timestamp, req.isolation_level) {
                             (-1, 0) => log.end,
                             (-1, _) => log.stable_end(),
-                            _ => 0,
+                            _ => log.start,
                         };
                         Ok((offset, log.epoch_at(offset)))
                     });
@@ -1016,167 +1159,6 @@ impl Cluster {
         Ok(ProduceResponse::default()
             .with_responses(topics)
             .with_node_endpoints(endpoints))
-    }
-
-    async fn fetch(&self, broker: i32, version: i16, req: FetchRequest) -> FetchResponse {
-        let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
-        let mut changed = self.changed.subscribe();
-        loop {
-            changed.mark_unchanged();
-            let (response, bytes) = self.fetch_now(broker, version, &req);
-            if bytes >= req.min_bytes.max(0) as usize {
-                return response;
-            }
-            tokio::select! {
-                biased;
-                _ = changed.changed() => {}
-                () = tokio::time::sleep_until(deadline) => return self.fetch_now(broker, version, &req).0,
-            }
-        }
-    }
-
-    /// What is there now, and how much. An error counts as something.
-    fn fetch_now(&self, broker: i32, version: i16, req: &FetchRequest) -> (FetchResponse, usize) {
-        let state = self.state();
-        let (mut topics, mut total) = (Vec::new(), 0);
-        let mut hinted = BTreeSet::new();
-        for t in &req.topics {
-            let name = if version >= 13 {
-                state.topic_name(t.topic_id).ok_or(E::UnknownTopicId)
-            } else {
-                Ok(t.topic.0.as_str())
-            };
-            let mut parts = Vec::new();
-            for p in &t.partitions {
-                let answer = PartitionData::default()
-                    .with_partition_index(p.partition)
-                    .with_high_watermark(-1);
-                let local = name.and_then(|name| {
-                    state
-                        .partition_view(name, p.partition)
-                        .ok_or(E::UnknownTopicOrPartition)
-                });
-                let leader = local.and_then(|log| {
-                    log.check_leader(broker, p.current_leader_epoch.max(-1))?;
-                    Ok(log)
-                });
-                let log = match leader {
-                    Ok(log) => log,
-                    Err(error) => {
-                        total += 1 << 20;
-                        let mut answer = answer.with_error_code(error.code());
-                        if version >= 16
-                            && error == E::NotLeaderOrFollower
-                            && let Ok(log) = local
-                        {
-                            hinted.insert(log.leader);
-                            answer = answer.with_current_leader(
-                                fetch_response::LeaderIdAndEpoch::default()
-                                    .with_leader_id(log.leader.into())
-                                    .with_leader_epoch(log.epoch),
-                            );
-                        }
-                        parts.push(answer);
-                        continue;
-                    }
-                };
-                let mut divergence = None;
-                let mut out_of_range = p.fetch_offset < 0;
-                if version >= 12
-                    && p.last_fetched_epoch >= 0
-                    && !out_of_range
-                    && self.diverging_fetch.load(Relaxed)
-                {
-                    let (epoch, end) = log.epoch_end(p.last_fetched_epoch);
-                    if epoch == -1 {
-                        out_of_range = true;
-                    } else if epoch < p.last_fetched_epoch || end < p.fetch_offset {
-                        divergence = Some(
-                            EpochEndOffset::default()
-                                .with_epoch(epoch)
-                                .with_end_offset(end),
-                        );
-                    }
-                }
-                let stable = log.stable_end();
-                let answer = answer
-                    .with_high_watermark(log.end)
-                    .with_last_stable_offset(stable)
-                    .with_log_start_offset(0);
-                if let Some(epoch) = divergence {
-                    total += 1 << 20;
-                    parts.push(answer.with_diverging_epoch(epoch));
-                    continue;
-                }
-                if out_of_range || p.fetch_offset > log.end {
-                    total += 1 << 20;
-                    parts.push(answer.with_error_code(E::OffsetOutOfRange.code()));
-                    continue;
-                }
-                let end = if req.isolation_level == 0 {
-                    log.end
-                } else {
-                    stable
-                };
-                let mut data = BytesMut::new();
-                let first = log.batches.partition_point(|b| b.last < p.fetch_offset);
-                let mut upto = p.fetch_offset;
-                // Not always as much as possible, so that tasks see chunks of all sizes.
-                let most = self.sim.dice().usize(1..40);
-                for b in log.batches[first..]
-                    .iter()
-                    .take(most)
-                    .take_while(|b| b.last < end)
-                {
-                    if !data.is_empty()
-                        && data.len() + b.data.len() > p.partition_max_bytes as usize
-                    {
-                        break;
-                    }
-                    data.extend_from_slice(&b.data);
-                    upto = b.last + 1;
-                }
-                total += data.len();
-                let aborted = log
-                    .aborted(p.fetch_offset, upto)
-                    .into_iter()
-                    .map(|(id, first)| {
-                        AbortedTransaction::default()
-                            .with_producer_id(id.into())
-                            .with_first_offset(first)
-                    });
-                parts.push(
-                    answer
-                        .with_high_watermark(log.end)
-                        .with_last_stable_offset(stable)
-                        .with_aborted_transactions(
-                            (req.isolation_level != 0).then(|| aborted.collect()),
-                        )
-                        .with_records(Some(data.freeze())),
-                );
-            }
-            topics.push(
-                FetchableTopicResponse::default()
-                    .with_topic(t.topic.clone())
-                    .with_topic_id(t.topic_id)
-                    .with_partitions(parts),
-            );
-        }
-        let endpoints = hinted
-            .into_iter()
-            .map(|id| {
-                fetch_response::NodeEndpoint::default()
-                    .with_node_id(id.into())
-                    .with_host(text(&format!("kafka-{id}")))
-                    .with_port(9092)
-            })
-            .collect();
-        (
-            FetchResponse::default()
-                .with_responses(topics)
-                .with_node_endpoints(endpoints),
-            total,
-        )
     }
 
     fn init_producer_id(

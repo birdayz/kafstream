@@ -111,6 +111,29 @@ marker also belongs to the old identity, and must not go into a new incarnation 
 Proven by `KafkaVersions.lean::recreated_topic_rejects_old_id`.
 Checked by `conformance.rs::topic_ids_survive_no_name_reuse`, `conformance.rs::an_old_marker_skips_a_recreated_topic`.
 
+**D-24** (done) Fetch v7 and later can open a broker-local incremental session (KIP-227). The session
+remembers the last request for each partition, across TCP connections. A matching epoch applies its additions,
+updates and forgets once, and advances the epoch. An unknown session or wrong epoch or topic-ID mode gets its
+own error, without a change. A response sends only partitions with data, errors, a redirect or changed log
+bounds. Partitions returning bytes to an incremental fetch go to the end of the session order. The request-wide byte ceiling can be
+exceeded only by the first nonempty batch. Broker restarts lose their sessions; tests can also evict them.
+Proven by `KafkaVersions.lean::stale_fetch_does_not_change_session`.
+Checked by `conformance.rs::fetch_sessions_keep_requests`, `conformance.rs::a_fetch_respects_the_shared_byte_limit`,
+`conformance.rs::evicted_fetch_sessions_are_not_reused`.
+
+**D-25** (done) A test can set broker racks and turn on a rack-aware replica selector (KIP-392). When using
+that topology, the requested replication factor limits the replicas; otherwise the existing simulated topics
+have all brokers available for leadership moves. Fetch v11 and later can read a hosted follower. From a
+leader in another rack, an in-sync hosted follower in the requested rack may be named as the preferred read
+replica. That reply contains offsets but no records. With no suitable follower the leader serves the data.
+Checked by `conformance.rs::rack_locals_serve_fetches`.
+
+**D-26** (done) DeleteRecords advances the log start, never the log end. Existing records below that
+start are no longer available; Fetch there returns `OFFSET_OUT_OF_RANGE` and ListOffsets earliest reports the
+new start. A request to delete at a past start is a no-op, and one beyond the high water mark is refused.
+Proven by `KafkaVersions.lean::deleting_keeps_the_log_end`.
+Checked by `conformance.rs::deleted_records_are_not_fetchable`.
+
 ## Object storage
 
 **D-8** (done) All instances share one store in memory. Every request takes some time, sometimes a lot. It can

@@ -61,6 +61,7 @@ const APIS: &[Versions] = &[
     Versions::new::<ApiVersionsRequest>(4, [(0, 2), (0, 3), (0, 4), (0, 4)]),
     Versions::new::<CreateTopicsRequest>(7, [(0, 3), (0, 7), (0, 7), (2, 7)]),
     Versions::new::<DeleteTopicsRequest>(6, [(0, 3), (0, 6), (0, 6), (1, 6)]),
+    Versions::new::<DeleteRecordsRequest>(2, [(0, 1), (0, 2), (0, 2), (0, 2)]),
     Versions::new::<InitProducerIdRequest>(5, [(0, 1), (0, 4), (0, 5), (0, 5)]),
     Versions::new::<OffsetForLeaderEpochRequest>(4, [(0, 2), (0, 4), (0, 4), (2, 4)]),
     Versions::new::<AddPartitionsToTxnRequest>(3, [(0, 1), (0, 3), (0, 4), (0, 5)]),

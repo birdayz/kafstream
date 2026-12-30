@@ -1,6 +1,6 @@
 //! Partitions.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use kafka_client::compression::KafkaCompression;
@@ -81,6 +81,8 @@ const REMEMBERED: usize = 5;
 #[derive(Default)]
 pub struct Partition {
     pub leader: i32,
+    pub replicas: Option<BTreeSet<i32>>,
+    pub start: i64,
     pub epoch: i32,
     /// A leader epoch and the offset it started at, oldest first.
     epochs: Vec<(i32, i64)>,
@@ -131,8 +133,19 @@ impl Partition {
     }
 
     pub fn check_leader(&self, broker: i32, current: i32) -> Result<(), E> {
+        self.check_read(broker, current, false)
+    }
+
+    pub fn has_replica(&self, broker: i32) -> bool {
+        self.replicas.as_ref().is_none_or(|r| r.contains(&broker))
+    }
+
+    pub fn check_read(&self, broker: i32, current: i32, follows: bool) -> Result<(), E> {
+        if !self.has_replica(broker) {
+            return Err(E::NotLeaderOrFollower);
+        }
         self.check_epoch(current)?;
-        if self.is_led_by(broker) {
+        if self.is_led_by(broker) || follows && broker != self.leader {
             Ok(())
         } else {
             Err(E::NotLeaderOrFollower)
@@ -166,7 +179,7 @@ impl Partition {
         let Some(first_lost) = self.batches.get(keep) else {
             return;
         };
-        self.end = first_lost.base;
+        self.end = first_lost.base.max(self.start);
         self.batches.truncate(keep);
         self.epochs.retain(|(_, start)| *start < self.end);
         self.producers.clear();
@@ -204,7 +217,28 @@ impl Partition {
 
     /// Records before this offset are committed or aborted.
     pub fn stable_end(&self) -> i64 {
-        self.open.values().copied().min().unwrap_or(self.end)
+        self.open
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(self.end)
+            .max(self.start)
+    }
+
+    pub fn delete_records(&mut self, offset: i64) -> Result<i64, E> {
+        let offset = if offset == -1 { self.end } else { offset };
+        if offset < 0 || offset > self.end {
+            return Err(E::OffsetOutOfRange);
+        }
+        if offset > self.start {
+            self.start = offset;
+            let n = self.epochs.partition_point(|(_, start)| *start <= offset);
+            self.epochs.drain(..n.saturating_sub(1));
+            if let Some((_, start)) = self.epochs.first_mut() {
+                *start = offset;
+            }
+        }
+        Ok(self.start)
     }
 
     fn store(&mut self, data: &[u8], last_offset_delta: i32, marker: Option<bool>) -> i64 {
