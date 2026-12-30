@@ -26,6 +26,7 @@ use tokio::time::Instant;
 
 use crate::assign::assign_tasks;
 use crate::avro::Schemas;
+use crate::fiber::Fiber;
 use crate::layout::{AppInfo, Layout, open_store};
 use crate::machine::{self, Container, Machine};
 use crate::memory::{self, Control, Memory};
@@ -35,7 +36,7 @@ use crate::telemetry::{self, Meters, Observed, TaskStats};
 use crate::time::{Poller, places};
 use crate::topology::{SubTopology, Topology};
 use crate::wal::Wal;
-use crate::world::{Bug, Cpus, World};
+use crate::world::{Bug, Cpus, Workers, World};
 use crate::{Compression, Result, SchemaRegistry, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
@@ -202,6 +203,8 @@ pub(crate) struct Shared {
     /// How many tasks this instance has, running or not.
     pub assigned: AtomicU32,
     pub memory: Arc<Memory>,
+    /// Where tasks run.
+    pub workers: Workers,
     /// Tasks have a turn there before they process something.
     pub cpus: Arc<Cpus>,
 }
@@ -344,10 +347,11 @@ impl App {
     /// rest of the application, such as an HTTP server.
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
         let count = self.config.threads.max(1);
-        let threads = self.world.threads("kstreams-work", count)?;
-        let cpus = Cpus::new(count);
+        let main = self.world.threads("kstreams-main", 2)?;
+        let (workers, _end) = self.world.workers(count)?;
         let (stopping, asked) = watch::channel(false);
-        let mut run = Aborted(threads.handle.spawn(self.run_here(asked, cpus)));
+        let run = self.run_here(asked, workers, Cpus::new(count));
+        let mut run = Aborted(main.handle.spawn(run));
         let mut stop = std::pin::pin!(stop);
         let result = tokio::select! {
             biased;
@@ -366,7 +370,12 @@ impl App {
         }
     }
 
-    async fn run_here(self, mut stop: watch::Receiver<bool>, cpus: Arc<Cpus>) -> Result<()> {
+    async fn run_here(
+        self,
+        mut stop: watch::Receiver<bool>,
+        workers: Workers,
+        cpus: Arc<Cpus>,
+    ) -> Result<()> {
         let App {
             topology,
             config,
@@ -488,6 +497,7 @@ impl App {
             running: tasks_running,
             assigned: AtomicU32::new(0),
             memory: memory.clone(),
+            workers,
             cpus,
         });
         // On threads that never wait for the functions of the user.
@@ -793,15 +803,15 @@ async fn supervise(
     while !*stop.borrow() {
         let got_on = Arc::new(AtomicBool::new(false));
         let run = {
-            let (shared, sub) = (shared.clone(), sub.clone());
+            let (cx, sub) = (shared.clone(), sub.clone());
             let (id, stop, got_on) = (id.clone(), stop.clone(), got_on.clone());
             let cpus = shared.cpus.clone();
             let spent = shared.stats.task(&id, &sub.sources).spent.clone();
-            // A task of its own turns a panic in user code into an error.
-            tokio::spawn(cpus.share(
-                telemetry::untraced(async move { task::run(shared, &sub, id, stop, got_on).await }),
-                spent,
-            ))
+            // A panic in user code becomes an error here.
+            shared.workers.spawn(move || {
+                let run = Fiber::new(async move { task::run(cx, &sub, id, stop, got_on).await });
+                cpus.share(telemetry::untraced(run), spent)
+            })
         };
         let error = match run.await {
             Ok(Ok(())) => return,
