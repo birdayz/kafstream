@@ -1,6 +1,7 @@
 //! Runs one task: reads its partitions, processes, and takes checkpoints.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::Poll;
@@ -29,7 +30,7 @@ use crate::preload::{self, Loaded, Preload};
 use crate::repair;
 use crate::replay::{Claim, Committed, Recovered};
 use crate::sink::{Pending, Writer};
-use crate::state::{Changes, DbOptions, TaskDb};
+use crate::state::{Changes, DbOptions, Loader, TaskDb, Waits};
 use crate::telemetry::{Spans, TaskStats};
 use crate::tick::Ticked;
 use crate::time::{Clock, Partition, Saved, metadata, parse};
@@ -156,6 +157,7 @@ struct Task {
     flush: Option<JoinHandle<Result<u64>>>,
     /// Everything in the database is also in memory, so a missing key does not exist.
     complete: bool,
+    waits: Rc<Waits>,
     /// As long as the state is still being loaded.
     preload: Option<Preload>,
     /// Nothing of it was left out because the memory is full.
@@ -304,6 +306,11 @@ async fn run_with(
         processor.track_tables();
     }
     let store_ids = stores.ids;
+    let waits = Rc::<Waits>::default();
+    let counts = cx.stats.task(&id, &sub.sources);
+    let parallel = cx.config.parallel_loads;
+    let loader = |id: &u8| Loader::new(db.clone(), *id, parallel, waits.clone(), counts.clone());
+    processor.connect(store_ids.iter().map(loader).collect());
     let mut orders = Vec::new();
     let infos = store_ids.iter().zip(&sub.stores);
     for (id, info) in infos {
@@ -393,6 +400,7 @@ async fn run_with(
             + (cx.world.files.flush_every).mul_f64((id.partition as f64 * 0.618).fract()),
         flush: None,
         complete: preload.is_none(),
+        waits,
         preload,
         has_room: true,
         share: Share::new(cx.memory.clone()),
@@ -414,7 +422,7 @@ async fn run_with(
         warned: false,
         stop: stop.clone(),
         got_on,
-        counts: cx.stats.task(&id, &sub.sources),
+        counts,
         cx,
         id,
     };
@@ -592,6 +600,8 @@ impl Task {
 
     /// Tells the others how much this task holds.
     fn count_memory(&mut self) {
+        let loaded = self.waits.loaded.take() as u64;
+        self.cx.stats.loaded.fetch_add(loaded, Relaxed);
         let held = self.processor.stores().iter().map(|s| s.held()).sum();
         self.share.set(held);
         let unsaved: u64 = self.processor.stores().iter().map(|s| s.unsaved()).sum();
@@ -684,7 +694,7 @@ impl Task {
             Loaded::Some(i, entries) => {
                 preload.scanned += entries.len();
                 let entries: Vec<_> = entries.iter().collect();
-                let store = &mut self.processor.stores()[i];
+                let store = self.processor.stores()[i];
                 if self.cx.world.has(Bug::LoadOver) {
                     for (key, value) in &entries {
                         let slot = store.want(key);
@@ -742,20 +752,9 @@ impl Task {
                 continue;
             }
             tracing::info!("{}: repairs {} keys of {topic}", self.id, keys.len());
-            for s in self.processor.stores() {
-                s.set_complete(self.complete);
-            }
+            self.set_complete();
             for key in &keys {
-                while !self.processor.try_repair(sink, key, &mut self.output)? {
-                    load_missing(
-                        &self.cx,
-                        &self.db,
-                        &mut *self.processor,
-                        &self.store_ids,
-                        &mut self.preload,
-                    )
-                    .await?;
-                }
+                self.processor.repair(sink, key, &mut self.output)?;
             }
         }
         // Readers of committed records have never seen anything wrong, and must not see this either.
@@ -823,7 +822,7 @@ impl Task {
     /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
-        let loads = self.preload.as_ref().map_or(0, |p| p.loads);
+        let before = (self.waits.loaded.get(), self.waits.time.get());
         self.limit_calls();
         let wall = self.cx.world.now();
         let end = self.clock.sources[source].end();
@@ -838,12 +837,13 @@ impl Task {
         for (batch, buf) in batches.iter().zip(&mut buffers) {
             records.push(batch.records(buf)?);
         }
-        let mut loading = Duration::ZERO;
         if self.processor.needs_schemas(source) {
             self.counts.waits_for(Activity::State);
             let new = records.iter().flat_map(Clone::clone);
             let source = &mut self.sources[source];
-            loading = load_schemas(&self.cx, source, fetched.next_offset, new).await?;
+            let since = Instant::now();
+            load_schemas(&self.cx, source, fetched.next_offset, new).await?;
+            self.waits.add(since);
         }
         // A batch may start before the position, if we continue in the middle of it.
         let (mut skip, mut count) = (0, 0);
@@ -876,7 +876,7 @@ impl Task {
             .take(count);
         self.output.slice = self.clock.slice(source, wall);
         let of = move |r| (source, r);
-        let waited = loading + self.run_slice::<_, false>(records, of, wall).await?;
+        self.run_slice::<_, false>(records, of, wall).await?;
         self.clock.finish(source, self.output.slice);
         self.buffers = buffers;
         self.sources[source].position = next.unwrap_or(fetched.next_offset);
@@ -886,15 +886,16 @@ impl Task {
         self.rest = next.map(|_| (source, fetched));
         let more = self.rest.is_some();
         if let Some(preload) = &mut self.preload {
-            preload.processed(count, loads);
+            preload.processed(count, self.waits.loaded.get() - before.0);
         }
+        let waited = self.waits.time.get() - before.1;
         self.slice_done(source, count, started, waited, more).await
     }
 
     /// The same for several sources: the oldest record of all of them comes first (T-6).
     async fn process_merged(&mut self) -> Result<()> {
         let started = Instant::now();
-        let loads = self.preload.as_ref().map_or(0, |p| p.loads);
+        let before = (self.waits.loaded.get(), self.waits.time.get());
         self.limit_calls();
         let wall = self.cx.world.now();
         let chunks: Vec<_> = self.sources.iter_mut().map(|s| s.chunk.take()).collect();
@@ -907,7 +908,6 @@ impl Task {
         buffers.resize_with(n.max(buffers.len()), Vec::new);
         let mut buffer = buffers.iter_mut();
         let mut heads = Vec::with_capacity(batches.len());
-        let mut loading = Duration::ZERO;
         for (i, batches) in batches.iter().enumerate() {
             if let Some(chunk) = &chunks[i] {
                 let end = &self.counts.sources[i].end;
@@ -925,7 +925,9 @@ impl Task {
                 self.counts.waits_for(Activity::State);
                 let new = records.iter().flat_map(Clone::clone);
                 let source = &mut self.sources[i];
-                loading += load_schemas(&self.cx, source, chunk.next_offset, new).await?;
+                let since = Instant::now();
+                load_schemas(&self.cx, source, chunk.next_offset, new).await?;
+                self.waits.add(since);
             }
             let new = move |r: &kafka_client::Result<RawRecord<'_>>| {
                 r.as_ref().is_ok_and(|r| r.offset < position)
@@ -979,7 +981,7 @@ impl Task {
             })
             .collect();
         let records = slice.iter().map(|r| Ok(*r));
-        let waited = loading + self.run_slice::<_, true>(records, |r| r, wall).await?;
+        self.run_slice::<_, true>(records, |r| r, wall).await?;
         let count = slice.len();
         for (i, r) in &slice {
             self.counts.sources[*i].time.store(r.timestamp, Relaxed);
@@ -996,8 +998,9 @@ impl Task {
         }
         let more = self.sources.iter().any(|s| s.chunk.is_some());
         if let Some(preload) = &mut self.preload {
-            preload.processed(count, loads);
+            preload.processed(count, self.waits.loaded.get() - before.0);
         }
+        let waited = self.waits.time.get() - before.1;
         self.slice_done(0, count, started, waited, more).await
     }
 
@@ -1021,76 +1024,44 @@ impl Task {
         Ok(())
     }
 
-    /// Processes records that are prefetched. Returns how long it has waited.
+    fn set_complete(&self) {
+        let complete = self.complete || self.cx.world.has(Bug::IgnoreMissing);
+        for s in self.processor.stores() {
+            s.set_complete(complete);
+        }
+    }
+
+    /// Processes records that are prefetched.
     async fn run_slice<'a, R, const MERGED: bool>(
         &mut self,
-        records: impl Iterator<Item = kafka_client::Result<R>> + Clone,
+        records: impl Iterator<Item = kafka_client::Result<R>>,
         of: impl Fn(R) -> (usize, RawRecord<'a>) + Copy,
         wall: i64,
-    ) -> Result<Duration> {
-        // Waiting for the state says nothing about how much work a record is.
-        let before = Instant::now();
+    ) -> Result<()> {
         if self.complete {
-            self.processor
-                .stores()
-                .into_iter()
-                .for_each(|s| drop(s.take_wanted()));
+            for s in self.processor.stores() {
+                s.take_wanted();
+            }
         } else {
             self.counts.waits_for(Activity::State);
+            let started = Instant::now();
             let parallel = self.cx.config.parallel_loads;
             let mut all = 0;
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
                 all += self.db.load_wanted(*id, store, parallel).await?;
             }
-            self.cx.stats.loaded.fetch_add(all, Relaxed);
-            if let Some(preload) = &mut self.preload {
-                preload.loads += all as usize;
-            }
+            self.waits.loaded(all as usize);
+            self.waits.add(started);
         }
-        let mut waited = before.elapsed();
-        let careful = self.processor.may_miss() && !self.complete;
-        for store in self.processor.stores() {
-            store.set_complete(!careful || self.cx.world.has(Bug::IgnoreMissing));
+        self.set_complete();
+        match self.processor.has_ticks() {
+            true => self.records::<_, true, MERGED>(records, of, wall).await?,
+            false => self.records::<_, false, MERGED>(records, of, wall).await?,
         }
-        if careful {
-            // Most of what is missing can be loaded at once.
-            let (slice, clock) = (self.output.slice, self.clock.clone());
-            for r in records.clone() {
-                let (source, r) = of(r?);
-                if MERGED {
-                    self.output.slice = self.clock.slice(source, wall);
-                }
-                let output = &mut self.output;
-                self.processor.try_process(source, &r, output, true)?;
-                if MERGED {
-                    self.clock.finish(source, self.output.slice);
-                }
-            }
-            self.processor.rewind();
-            (self.output.slice, self.clock) = (slice, clock);
-            let before = Instant::now();
-            self.counts.waits_for(Activity::State);
-            load_missing(
-                &self.cx,
-                &self.db,
-                &mut *self.processor,
-                &self.store_ids,
-                &mut self.preload,
-            )
-            .await?;
-            waited += before.elapsed();
-        }
-        waited += if self.processor.has_ticks() {
-            self.records::<_, true, MERGED>(records, of, careful, wall)
-                .await?
-        } else {
-            self.records::<_, false, MERGED>(records, of, careful, wall)
-                .await?
-        };
         if !self.cx.world.has(Bug::OpenCalls) {
-            waited += self.calls().await?;
+            self.calls().await?;
         }
-        Ok(waited)
+        Ok(())
     }
 
     /// `more` says that there are records which could be processed right away.
@@ -1099,7 +1070,7 @@ impl Task {
         source: usize,
         count: usize,
         started: Instant,
-        mut waited: Duration,
+        waited: Duration,
         more: bool,
     ) -> Result<()> {
         if !self.warned && blocks(started.elapsed().saturating_sub(waited), count) {
@@ -1117,8 +1088,10 @@ impl Task {
         for (i, s) in self.sources.iter().enumerate() {
             self.clock.reached(i, s.position);
         }
-        waited += self.idle_advance(before).await?;
-        waited += self.finish_ticks().await?;
+        let since = self.waits.time.get();
+        self.idle_advance(before).await?;
+        self.finish_ticks().await?;
+        let waited = waited + self.waits.time.get() - since;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
             Some(c) => slice_with_calls(self.slice, count, started.elapsed(), c.parallel()),
@@ -1154,96 +1127,74 @@ impl Task {
         Ok(())
     }
 
-    async fn idle_advance(&mut self, before: i64) -> Result<Duration> {
+    async fn idle_advance(&mut self, before: i64) -> Result<()> {
         self.observe();
         if self.clock.now == before {
-            return Ok(Duration::ZERO);
+            return Ok(());
         }
         #[cfg(feature = "simulation")]
         if self.cx.world.observe_checkpoint.is_some() {
             self.advances.push((self.clock.now, None));
         }
         if !self.processor.has_ticks() || self.cx.world.has(Bug::ForgetIdleTick) {
-            return Ok(Duration::ZERO);
+            return Ok(());
         }
         self.output.slice.time = self.clock.now;
         self.ticks(before).await
     }
 
-    async fn ticks(&mut self, before: i64) -> Result<Duration> {
+    async fn ticks(&mut self, before: i64) -> Result<()> {
         let mut start = 0;
-        let mut waited = Duration::ZERO;
         // What came before the tick has to be finished first.
         if self
             .processor
             .due(0, before, self.output.slice.time)
             .is_some()
         {
-            waited += self.calls().await?;
+            self.calls().await?;
             self.limit_calls();
         }
         while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
-            waited += self.tick(i).await?;
+            self.tick(i)?;
             // The steps behind it have to see everything before their own time goes on.
-            waited += self.calls().await?;
+            self.calls().await?;
             start = i + 1;
         }
-        Ok(waited)
+        Ok(())
     }
 
     /// Runs a tick once. If there is more to do, it is remembered.
-    async fn tick(&mut self, i: usize) -> Result<Duration> {
+    fn tick(&mut self, i: usize) -> Result<()> {
         let partitions = self.cx.partitions[&self.sources[0].topic];
-        // A tick can introduce a non-prefetched key even when there are no maps.
-        for s in self.processor.stores() {
-            s.set_complete(self.complete);
-        }
-        let mut waited = Duration::ZERO;
-        loop {
-            let ticked = self.processor.try_tick(i, partitions, &mut self.output)?;
-            if let Some(Ticked {
-                changed,
-                again,
-                counts,
-            }) = ticked
-            {
-                let was_open = match again {
-                    true => !self.unfinished.insert(i),
-                    false => self.unfinished.remove(&i),
-                };
-                // Otherwise it would be called once more after a restart.
-                self.progressed |= changed || counts && was_open && !again;
-                self.cx.stats.ticks.fetch_add(counts.into(), Relaxed);
-                return Ok(waited);
-            }
-            let at = Instant::now();
-            self.counts.waits_for(Activity::State);
-            load_missing(
-                &self.cx,
-                &self.db,
-                &mut *self.processor,
-                &self.store_ids,
-                &mut self.preload,
-            )
-            .await?;
-            waited += at.elapsed();
-        }
+        self.set_complete();
+        let Ticked {
+            changed,
+            again,
+            counts,
+        } = self.processor.tick(i, partitions, &mut self.output)?;
+        let was_open = match again {
+            true => !self.unfinished.insert(i),
+            false => self.unfinished.remove(&i),
+        };
+        // Otherwise it would be called once more after a restart.
+        self.progressed |= changed || counts && was_open && !again;
+        self.cx.stats.ticks.fetch_add(counts.into(), Relaxed);
+        Ok(())
     }
 
     /// Goes on with ticks that have more to do. One round only, because records do not have to wait for all of it.
-    async fn finish_ticks(&mut self) -> Result<Duration> {
-        let mut waited = Duration::ZERO;
+    async fn finish_ticks(&mut self) -> Result<()> {
         if !self.unfinished.is_empty() {
             self.output.slice.time = self.clock.now;
             self.limit_calls();
             for i in self.unfinished.clone() {
-                waited += self.tick(i).await?;
-                waited += self.calls().await?;
+                self.tick(i)?;
+                self.calls().await?;
             }
             // Now the time can go on for those behind them.
-            waited += self.ticks(self.clock.now).await?;
+            self.ticks(self.clock.now).await?;
         }
-        Ok(waited)
+        Ok(())
     }
 
     /// After ticks without records.
@@ -1266,16 +1217,12 @@ impl Task {
         }
     }
 
-    /// Waits for all open calls and goes on with their results (A-52). Returns how long that took.
-    async fn calls(&mut self) -> Result<Duration> {
+    /// Waits for all open calls and goes on with their results (A-52).
+    async fn calls(&mut self) -> Result<()> {
         if self.processor.calls().is_none_or(|c| c.is_empty()) {
-            return Ok(Duration::ZERO);
+            return Ok(());
         }
-        let started = Instant::now();
-        let careful = self.processor.may_miss() && !self.complete;
-        for s in self.processor.stores() {
-            s.set_complete(self.complete);
-        }
+        self.set_complete();
         let mut stop = self.stop.clone();
         let mut too_late = std::pin::pin!(async {
             stopped(&mut stop).await;
@@ -1283,6 +1230,7 @@ impl Task {
         });
         loop {
             self.counts.waits_for(Activity::Calls);
+            let started = Instant::now();
             let answered = tokio::select! {
                 biased;
                 a = std::future::poll_fn(|cx| match self.processor.calls() {
@@ -1292,21 +1240,11 @@ impl Task {
                 // Whoever has the task next begins again after the last checkpoint.
                 () = &mut too_late => bail!("asked to stop, and calls of map_async are still open"),
             };
-            let Some(mut answered) = answered else {
-                return Ok(started.elapsed());
+            self.waits.add(started);
+            let Some(answered) = answered else {
+                return Ok(());
             };
-            let output = &mut self.output;
-            while !(self.processor).try_finish(&mut answered, output, careful)? {
-                self.counts.waits_for(Activity::State);
-                load_missing(
-                    &self.cx,
-                    &self.db,
-                    &mut *self.processor,
-                    &self.store_ids,
-                    &mut self.preload,
-                )
-                .await?;
-            }
+            self.processor.finish(answered, &mut self.output)?;
         }
     }
 
@@ -1315,10 +1253,8 @@ impl Task {
         &mut self,
         records: impl Iterator<Item = kafka_client::Result<R>>,
         of: impl Fn(R) -> (usize, RawRecord<'a>),
-        careful: bool,
         wall: i64,
-    ) -> Result<Duration> {
-        let mut waited = Duration::ZERO;
+    ) -> Result<()> {
         for r in records {
             let (source, r) = of(r?);
             if MERGED {
@@ -1328,27 +1264,11 @@ impl Task {
                 let before = self.output.slice.time;
                 self.processor.advance_record(source, &r, &mut self.output);
                 if before != self.output.slice.time {
-                    waited += self.ticks(before).await?;
+                    self.ticks(before).await?;
                 }
             }
             let output = &mut self.output;
-            if careful {
-                while !self.processor.try_process(source, &r, output, false)? {
-                    let before = Instant::now();
-                    self.counts.waits_for(Activity::State);
-                    load_missing(
-                        &self.cx,
-                        &self.db,
-                        &mut *self.processor,
-                        &self.store_ids,
-                        &mut self.preload,
-                    )
-                    .await?;
-                    waited += before.elapsed();
-                }
-            } else {
-                self.processor.process(source, &r, output)?;
-            }
+            self.processor.process(source, &r, output)?;
             #[cfg(feature = "simulation")]
             if self.cx.world.observe_checkpoint.is_some() {
                 // Those of tables are not in any stream.
@@ -1368,7 +1288,7 @@ impl Task {
                 self.sources[source].position = r.offset + 1;
             }
         }
-        Ok(waited)
+        Ok(())
     }
 
     fn count_positions(&self) {
@@ -1688,42 +1608,17 @@ fn blocks(took: Duration, records: usize) -> bool {
     records > 0 && took / records as u32 >= SLICE
 }
 
-/// Loads the state that functions have asked for in vain.
-async fn load_missing(
-    cx: &Shared,
-    db: &TaskDb,
-    processor: &mut dyn TaskProcessor,
-    ids: &[u8],
-    preload: &mut Option<Preload>,
-) -> Result<()> {
-    let mut all = 0;
-    for (store, id) in processor.stores().into_iter().zip(ids) {
-        if store.is_missing() {
-            all += db
-                .load_missing(*id, store, cx.config.parallel_loads)
-                .await?;
-        }
-    }
-    cx.stats.loaded.fetch_add(all, Relaxed);
-    if let Some(preload) = preload {
-        preload.loads += all as usize;
-    }
-    Ok(())
-}
-
-/// Gets the schemas that these records have and that nobody has asked for yet. Returns how long that took, which says nothing
-/// about how much work a record is. Records of a chunk come here with each of its
+/// Gets the schemas that these records have and that nobody has asked for yet. Records of a chunk come here with each of its
 /// slices, and are only looked at once.
 async fn load_schemas(
     cx: &Shared,
     source: &mut Source,
     end: i64,
     records: impl Iterator<Item = kafka_client::Result<RawRecord<'_>>>,
-) -> Result<Duration> {
+) -> Result<()> {
     if source.schemas_to >= end {
-        return Ok(Duration::ZERO);
+        return Ok(());
     }
-    let started = Instant::now();
     let mut ids = BTreeSet::new();
     for r in records {
         let r = r?;
@@ -1735,7 +1630,7 @@ async fn load_schemas(
     }
     cx.schemas.load(&source.topic, ids, cx.world.bug).await?;
     source.schemas_to = end;
-    Ok(started.elapsed())
+    Ok(())
 }
 
 async fn step(producer: &mut Option<Producer>) -> Result<()> {

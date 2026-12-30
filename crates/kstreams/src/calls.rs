@@ -16,8 +16,8 @@ use crate::graph::{Cx, Item};
 use crate::telemetry::Cause;
 use crate::{Headers, Result};
 
-/// Passes the result on to the next step. If it may be needed again, it is copied.
-pub(crate) type Finish = Box<dyn FnMut(&mut Cx<'_>, Item<'_, ()>, bool) -> Result<()> + Send>;
+/// Passes the result on to the next step.
+pub(crate) type Finish = Box<dyn FnOnce(&mut Cx<'_>, Item<'_, ()>) -> Result<()> + Send>;
 
 pub(crate) type Work = BoxFuture<'static, Result<Finish>>;
 
@@ -84,8 +84,7 @@ pub(crate) struct Call {
 
 pub(crate) struct Answered {
     pub call: Call,
-    /// An error is taken out when it is handled.
-    pub result: Result<Finish, Option<crate::Error>>,
+    pub result: Result<Finish>,
 }
 
 type Open = BoxFuture<'static, Answered>;
@@ -135,20 +134,10 @@ impl Calls {
 
     pub fn add(&mut self, step: usize, call: Call, work: Work) {
         let open = async move {
-            let result = work.await.map_err(Some);
+            let result = work.await;
             Answered { call, result }
         };
         self.steps[step].waiting.push_back(Box::pin(open));
-    }
-
-    /// Calls that are added from here on can be forgotten again, until the next `poll_next`.
-    pub fn mark(&self) -> Vec<usize> {
-        self.steps.iter().map(|s| s.waiting.len()).collect()
-    }
-
-    pub fn forget(&mut self, mark: &[usize]) {
-        let steps = self.steps.iter_mut().zip(mark);
-        steps.for_each(|(s, len)| s.waiting.truncate(*len));
     }
 
     /// The next result. Those of each step are in order. `None` if there are no calls.
@@ -234,13 +223,10 @@ mod tests {
                 // The first ones take longest.
                 tokio::time::sleep(Duration::from_millis(100 - 5 * n)).await;
                 now.fetch_sub(1, SeqCst);
-                Ok(Box::new(|_: &mut Cx<'_>, _: Item<'_, ()>, _: bool| Ok(())) as Finish)
+                Ok(Box::new(|_: &mut Cx<'_>, _: Item<'_, ()>| Ok(())) as Finish)
             });
             calls.add(0, call(n as i64), work);
         }
-        let mark = calls.mark();
-        calls.add(0, call(99), Box::pin(std::future::pending()));
-        calls.forget(&mark);
         let mut seen = Vec::new();
         while let Some(a) = std::future::poll_fn(|cx| calls.poll_next(cx)).await {
             seen.push(a.call.origin.unwrap().offset);

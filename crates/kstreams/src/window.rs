@@ -3,6 +3,7 @@
 //! Every decision looks only at the record, the time of the task and the state. So it does not matter how much of the
 //! work that is due has been done already: whoever needs a window that should be closed closes it first.
 
+use std::cell::{RefCell, RefMut};
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -17,7 +18,7 @@ use smallvec::SmallVec;
 use crate::aggregate::{take_with_len, write_with_len};
 use crate::every::{Later, Sending, Start};
 use crate::gate::{Gate, time_behind};
-use crate::graph::{Consumer, Cx, HeldBack, Item, Out, Outputs, StoreKind, Tee};
+use crate::graph::{Consumer, Cx, HeldBack, Item, Out, Outputs, StoreKind, Tee, cache_of};
 use crate::key::split_window;
 use crate::output::When;
 use crate::processor::end_of;
@@ -900,22 +901,32 @@ fn topic_key(key: &[u8], (start, end): (i64, i64)) -> SmallVec<[u8; 48]> {
     out
 }
 
-/// Goes through all of them even after an error. Each one that finds something missing asks for it, so that everything
-/// can be loaded at once. An error means that nothing of this counts.
-pub(crate) fn all_of(steps: impl Iterator<Item = Result<()>>) -> Result<()> {
-    let mut all = Ok(());
-    for step in steps {
-        all = all.and(step);
-    }
-    all
-}
-
-pub(crate) fn add_to_counter(notes: &mut Cache<Vec<u8>>, counter: &[u8]) -> Result<()> {
-    let slot = notes.slot(counter)?;
+pub(crate) fn add_to_counter(cx: &mut Cx<'_>, notes: usize, counter: &[u8]) {
+    let slot = cx.slot(notes, counter);
+    let mut notes = cx.whole::<Vec<u8>>(notes);
     let n = notes.get_mut(slot);
     let old = n.as_deref().and_then(|b| b.try_into().ok());
     let new = old.map_or(0, u64::from_be_bytes) + 1;
     *n = Some(new.to_be_bytes().to_vec());
+}
+
+/// State of another kind would be wrong without anybody noticing. `what` comes before the old kind in the error.
+pub(crate) fn check_kind(
+    cx: &mut Cx<'_>,
+    notes: usize,
+    name: &str,
+    what: &str,
+    kind: &str,
+) -> Result<()> {
+    let old = cx.read::<Vec<u8>>(notes, KIND).map(|k| k.clone());
+    match old {
+        None => cx.whole(notes).put(KIND, Some(kind.as_bytes().to_vec())),
+        Some(old) => ensure!(
+            old == kind.as_bytes(),
+            "the store {name:?} has {what}{}, and now {kind}. Give it a new name to start with an empty one",
+            String::from_utf8_lossy(&old)
+        ),
+    }
     Ok(())
 }
 
@@ -932,53 +943,42 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         cx.time_behind(&self.gate.before)
     }
 
-    fn notes<'a>(&self, cx: &'a mut Cx<'_>) -> &'a mut Cache<Vec<u8>> {
+    fn notes<'a>(&self, cx: &'a Cx<'_>) -> RefMut<'a, Cache<Vec<u8>>> {
         cx.whole(self.notes)
     }
 
-    fn late(&self, cx: &mut Cx<'_>) -> Result<()> {
-        add_to_counter(self.notes(cx), LATE)?;
+    fn late(&self, cx: &mut Cx<'_>) {
+        add_to_counter(cx, self.notes, LATE);
         cx.late(&self.name);
-        Ok(())
     }
 
-    fn corrects(&self, cx: &mut Cx<'_>) -> Result<()> {
-        add_to_counter(self.notes(cx), CORRECTIONS)?;
+    fn corrects(&self, cx: &mut Cx<'_>) {
+        add_to_counter(cx, self.notes, CORRECTIONS);
         cx.corrects();
-        Ok(())
     }
 
     /// Right before something is deleted because of its age. The results stay in the outputs.
-    fn forget(&self, cx: &mut Cx<'_>, now: i64) -> Result<()> {
+    fn forget(&self, cx: &mut Cx<'_>, now: i64) {
         let upto = now.saturating_sub(self.keep);
-        if self.outputs.is_used() && self.forgotten(cx)?.is_none_or(|before| before < upto) {
+        if self.outputs.is_used() && self.forgotten(cx).is_none_or(|before| before < upto) {
             let upto = upto.to_be_bytes().to_vec();
             self.notes(cx).put(FORGOTTEN, Some(upto));
         }
-        Ok(())
     }
 
-    fn forgotten(&self, cx: &mut Cx<'_>) -> Result<Option<i64>> {
-        let note = self.notes(cx).read(FORGOTTEN)?;
-        Ok(note
-            .and_then(|b| b[..].try_into().ok())
-            .map(i64::from_be_bytes))
+    fn forgotten(&self, cx: &mut Cx<'_>) -> Option<i64> {
+        let note = cx.read::<Vec<u8>>(self.notes, FORGOTTEN)?;
+        note[..].try_into().ok().map(i64::from_be_bytes)
     }
 
-    /// State from other windows would be wrong without anybody noticing.
     fn check_kind(&self, cx: &mut Cx<'_>, kind: &str) -> Result<()> {
-        let notes = self.notes(cx);
-        match notes.read(KIND)? {
-            None => notes.put(KIND, Some(kind.as_bytes().to_vec())),
-            Some(old) => ensure!(
-                old == kind.as_bytes(),
-                "the store {:?} has windows of another kind: {}, and now {kind}. Give it a new name to start with an \
-                 empty one",
-                self.name,
-                String::from_utf8_lossy(old)
-            ),
-        }
-        Ok(())
+        check_kind(
+            cx,
+            self.notes,
+            &self.name,
+            "windows of another kind: ",
+            kind,
+        )
     }
 
     /// To the steps behind `changes`.
@@ -1046,8 +1046,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 let Some(outputs) = of.outputs.of(parts, out, when) else {
                     return;
                 };
-                let store = (store as &mut dyn std::any::Any).downcast_mut::<Cache<A>>();
-                for (key, value) in store.expect("made for this type").changed(when) {
+                for (key, value) in cache_of::<A>(store).borrow().changed(when) {
                     // Deleting it from the state does not take back the result.
                     let Some(value) = value else { continue };
                     let key = Windowed::<K>::read_part(&mut &key[..]).expect("written by us");
@@ -1086,7 +1085,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             let (run, out) = (run.clone(), to.out.clone());
             to.tick(topology, &flow, every, move |cx, entry| {
                 // It has to be in memory.
-                cx.whole::<A>(run.store).read(entry)?;
+                cx.load(run.store, [entry]);
                 run.send_later(cx, entry, &out)
             });
         });
@@ -1110,7 +1109,8 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             }
         });
         let Some(last) = open.len().checked_sub(1) else {
-            return self.late(cx);
+            self.late(cx);
+            return Ok(());
         };
         let key = K::read(rest.key.unwrap_or_default())?;
         let (mut value, mut corrects) = (Some(value), false);
@@ -1121,9 +1121,9 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             key.write_part(&mut entry);
             entry
         };
-        // All that is missing can be loaded at once.
-        let store = cx.whole::<A>(self.store);
-        all_of(open.iter().map(|w| store.slot(&entry(w)).map(drop)))?;
+        // All at once.
+        let entries: SmallVec<[_; 4]> = open.iter().map(entry).collect();
+        cx.load(self.store, entries.iter().map(|e| &e[..]));
         for (i, window) in open.into_iter().enumerate() {
             let entry = entry(&window);
             if window.1.saturating_add(self.after()) <= now && self.closed.is_used() {
@@ -1134,22 +1134,23 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 true => value.take(),
                 false => value.clone(),
             };
-            let store = cx.whole::<A>(self.store);
-            let slot = store.slot(&entry)?;
+            let slot = cx.slot(self.store, &entry);
+            let mut store = cx.whole::<A>(self.store);
             let state = store.get_mut(slot);
             (self.steps.add)(state, value.expect("only taken for the last one"))?;
-            if let Some(state) = state
-                && self.changes.is_used()
-            {
-                let value = (self.steps.own)(state, &self.changes);
+            let change = (state.as_ref())
+                .filter(|_| self.changes.is_used())
+                .map(|state| (self.steps.own)(state, &self.changes));
+            drop(store);
+            if let Some(value) = change {
                 self.send_change(cx, &rest, window, value)?;
             }
             self.later.note(cx, &entry);
         }
-        match corrects {
-            true => self.corrects(cx),
-            false => Ok(()),
+        if corrects {
+            self.corrects(cx);
         }
+        Ok(())
     }
 
     /// The same for a key of the topic, if its last record was taken back at some time. A window that is not there was
@@ -1158,15 +1159,15 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         let mut entry = BytesMut::new();
         let window = Windowed::<K>::read(key)?;
         window.write_part(&mut entry);
-        let is_there = cx.whole::<A>(self.store).read(&entry)?.is_some();
-        let forgotten = self.forgotten(cx)?;
+        let is_there = cx.read::<A>(self.store, &entry).is_some();
+        let forgotten = self.forgotten(cx);
         if !is_there && forgotten.is_some_and(|upto| window.end.as_millis() <= upto) {
             return Ok(());
         }
         let now = cx.time();
         cx.send_found(out, key, now, |cx, send| {
             match cx.find::<A>(self.store, &entry) {
-                Some(state) => (self.steps.show)(state, &mut |value| send(Some(value))),
+                Some(state) => (self.steps.show)(&state, &mut |value| send(Some(value))),
                 None => send(None),
             }
         });
@@ -1179,13 +1180,13 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             .split_at_checked(topic_key.len().saturating_sub(16))
             .context("no session")?;
         let window = get_window(&mut window)?;
-        let forgotten = self.forgotten(cx)?;
+        let forgotten = self.forgotten(cx);
         cx.with_key(0, Some(key), |cx| {
             let now = cx.time();
             cx.send_found(out, topic_key, now, |cx, send| {
                 let all = cx.peek::<Sessions<A>>(self.store);
                 let shown = |s: &&One<A>| s.shown == Some(window);
-                match all.and_then(|all| all.list.iter().find(shown)) {
+                match all.as_ref().and_then(|all| all.list.iter().find(shown)) {
                     Some(s) => (self.steps.show)(&s.state, &mut |value| send(Some(value))),
                     None if forgotten.is_some_and(|upto| window.1 <= upto) => {}
                     None => send(None),
@@ -1202,7 +1203,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         let now = cx.time();
         cx.send_found(out, &key, now, |cx, send| {
             if let Some(state) = cx.find::<A>(self.store, entry) {
-                (self.steps.show)(state, &mut |value| send(Some(value)));
+                (self.steps.show)(&state, &mut |value| send(Some(value)));
             }
         });
         Ok(())
@@ -1221,15 +1222,16 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             return Ok(());
         }
         let early = note(EARLY, entry);
-        let notes = self.notes(cx);
-        let done = notes.read(CLOSED)?.is_some_and(|upto| entry < &upto[..]);
-        if done || notes.read(&early)?.is_some() {
+        cx.load(self.notes, [CLOSED, &early]);
+        let closed = cx.find::<Vec<u8>>(self.notes, CLOSED);
+        let done = closed.is_some_and(|upto| entry < &upto[..]);
+        if done || cx.find::<Vec<u8>>(self.notes, &early).is_some() {
             return Ok(());
         }
-        notes.put(&early, Some(Vec::new()));
+        self.notes(cx).put(&early, Some(Vec::new()));
         // If there is none, the window had no records in time, and has no result.
-        let state = cx.whole::<A>(self.store).read(entry)?;
-        let value = state.map(|state| (self.steps.own)(state, &self.closed));
+        let state = cx.read::<A>(self.store, entry);
+        let value = state.map(|state| (self.steps.own)(&state, &self.closed));
         match value {
             Some(value) => {
                 let key = rest.key.unwrap_or_default();
@@ -1251,14 +1253,14 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             end.write_part(&mut entry);
             end_of(&entry)
         };
-        let closed = self.notes(cx).read(CLOSED)?.cloned().unwrap_or_default();
-        let mut closed = Bytes::from(closed);
+        let closed = cx.read::<Vec<u8>>(self.notes, CLOSED).map(|c| c.clone());
+        let mut closed = Bytes::from(closed.unwrap_or_default());
         if let Some(upto) = behind(now.saturating_sub(self.after()))
             && closed < upto
         {
             let mut next = upto.clone();
             if self.closed.is_used() {
-                let entries = cx.whole::<A>(self.store).first_keys(&closed, &upto, n)?;
+                let entries = cx.first_keys::<A>(self.store, &closed, &upto, n);
                 if entries.len() == n {
                     let last = entries.last().expect("a round has at least one");
                     let end = Windowed::<K>::read_part(&mut &last[..])?.end;
@@ -1266,16 +1268,11 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                     (again, open) = (true, Some(end.as_millis() - 1));
                 }
                 // Loads those that there are, which are only a few.
-                let early = self.notes(cx).first_keys(
-                    &note(EARLY, &closed),
-                    &note(EARLY, &next),
-                    usize::MAX,
-                )?;
-                all_of(entries.iter().map(|entry| {
-                    let closed = self.close(cx, entry, &early)?;
-                    sent |= closed;
-                    Ok(())
-                }))?;
+                let (from, to) = (note(EARLY, &closed), note(EARLY, &next));
+                let early = cx.first_keys::<Vec<u8>>(self.notes, &from, &to, usize::MAX);
+                for entry in &entries {
+                    sent |= self.close(cx, entry, &early)?;
+                }
             }
             self.notes(cx).put(CLOSED, Some(next.to_vec()));
             closed = next;
@@ -1283,12 +1280,11 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         if let Some(upto) = behind(now.saturating_sub(self.keep)) {
             // Not before its result is sent.
             let upto = upto.min(closed);
-            self.later.load(cx, &upto)?;
-            let store = cx.whole::<A>(self.store);
-            let entries = store.first_keys(&[], &upto, n)?;
+            self.later.load(cx, &upto);
+            let entries = cx.first_keys::<A>(self.store, &[], &upto, n);
             again |= entries.len() == n;
             if !entries.is_empty() {
-                self.forget(cx, now)?;
+                self.forget(cx, now);
             }
             for entry in entries {
                 self.delete(cx, &entry, now)?;
@@ -1303,10 +1299,10 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             self.notes(cx).put(&early[i], None);
             return Ok(false);
         }
-        let Some(state) = cx.whole::<A>(self.store).read(entry)? else {
+        let state = cx.read::<A>(self.store, entry);
+        let Some(value) = state.map(|state| (self.steps.own)(&state, &self.closed)) else {
             return Ok(false);
         };
-        let value = (self.steps.own)(state, &self.closed);
         let Windowed { key, start, end } = Windowed::<K>::read_part(&mut &entry[..])?;
         let mut bytes = BytesMut::new();
         key.write(&mut bytes);
@@ -1316,13 +1312,14 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
     }
 
     fn delete(&self, cx: &mut Cx<'_>, entry: &[u8], now: i64) -> Result<()> {
-        for out in self.later.take(cx, entry)? {
+        for out in self.later.take(cx, entry) {
             self.send_later(cx, entry, &out)?;
         }
-        let store = cx.whole::<A>(self.store);
-        let slot = store.slot(entry)?;
+        let slot = cx.slot(self.store, entry);
+        let mut store = cx.whole::<A>(self.store);
         let is_dirty = store.is_dirty(slot);
         let state = store.get_mut(slot).take();
+        drop(store);
         // Its last change has not been written yet.
         if let Some(state) = state
             && is_dirty
@@ -1456,7 +1453,9 @@ pub(crate) fn session<A: Value>(
     key: &[u8],
     (start, end): (i64, i64),
 ) -> Option<Option<A>> {
-    let store = store.downcast_ref::<Cache<Sessions<A>>>()?;
+    let store = store
+        .downcast_ref::<RefCell<Cache<Sessions<A>>>>()?
+        .borrow();
     let found = store.find(key).and_then(|all| {
         let mut list = all.list.iter();
         list.find(|s| s.window() == (start, end))
@@ -1487,8 +1486,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
                 if when == When::Early {
                     return;
                 }
-                let store = (store as &mut dyn std::any::Any).downcast_mut::<Cache<Sessions<A>>>();
-                let store = store.expect("made for this type");
+                let mut store = cache_of::<Sessions<A>>(store).borrow_mut();
                 store.changed_mut(when, |key, all| {
                     if let Some(all) = all {
                         of.show(key, all, &mut |key, value| {
@@ -1545,9 +1543,10 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         rest.require_time()?;
         let key = rest.key.unwrap_or_default();
         let now = self.time(cx);
-        let (store, slot) = cx.store::<Sessions<A>>(self.store);
         // Others may need the stores meanwhile.
+        let (mut store, slot) = cx.store::<Sessions<A>>(self.store);
         let mut all = store.take(slot).unwrap_or_default();
+        drop(store);
         let result = self.update(cx, key, &mut all, now, None);
         let result = result.and_then(|changed| {
             let added = self.add_session(cx, &rest, &mut all, (now, gap), value)?;
@@ -1556,7 +1555,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         // After an error, something may have changed before.
         let changed = *result.as_ref().unwrap_or(&true);
         self.plan(cx, key, &mut all);
-        let (store, slot) = cx.store::<Sessions<A>>(self.store);
+        let (mut store, slot) = cx.store::<Sessions<A>>(self.store);
         store.restore(slot, (!all.list.is_empty()).then_some(all), changed);
         result.map(drop)
     }
@@ -1585,7 +1584,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         }
         let is_old = |s: &One<A>| s.end.saturating_add(self.keep) <= now;
         if all.list.iter().any(is_old) {
-            self.forget(cx, now)?;
+            self.forget(cx, now);
             changed = true;
             // The last changes have not been written yet.
             let at = cx.time();
@@ -1634,7 +1633,8 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             found = find(&near);
         }
         if found.is_empty() && end.saturating_add(self.keep) <= now {
-            return self.late(cx).map(|()| false);
+            self.late(cx);
+            return Ok(false);
         }
         let mut new = One {
             start,
@@ -1706,7 +1706,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
             self.send_change(cx, rest, window, value)?;
         }
         if used && sent {
-            self.corrects(cx)?;
+            self.corrects(cx);
         }
         Ok(true)
     }
@@ -1722,7 +1722,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         if all.check == next || matches!((all.check, next), (Some(a), Some(b)) if a < b) {
             return;
         }
-        let notes = self.notes(cx);
+        let mut notes = self.notes(cx);
         if let Some(old) = std::mem::replace(&mut all.check, next) {
             notes.put(&check(old, key), None);
         }
@@ -1735,7 +1735,7 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         self.check_kind(cx, &format!("sessions with a gap of {gap} ms"))?;
         let (now, n) = (self.time(cx), cx.round);
         let to = check(now.saturating_add(1), &[]);
-        let due = self.notes(cx).first_keys(&[CHECK], &to, n)?;
+        let due = cx.first_keys::<Vec<u8>>(self.notes, &[CHECK], &to, n);
         let mut keys = Vec::new();
         for note in &due {
             let mut key = &note[1..];
@@ -1744,21 +1744,19 @@ impl<K: Key, V: Clone + 'static, A: Value, O: 'static> Run<K, V, A, O> {
         // Whatever is not closed yet ends after that.
         let lowest = |of: Option<&(i64, &[u8])>| of.map(|(time, _)| time - self.after() - 1);
         let behind = lowest(keys.first());
-        let store = cx.whole::<Sessions<A>>(self.store);
-        all_of(keys.iter().map(|(_, key)| store.slot(key).map(drop)))?;
+        cx.load(self.store, keys.iter().map(|(_, key)| *key));
         let mut sent = false;
-        all_of(keys.iter().zip(&due).map(|((_, key), note)| {
+        for ((_, key), note) in keys.iter().zip(&due) {
             self.notes(cx).put(note, None);
-            let store = cx.whole::<Sessions<A>>(self.store);
-            let slot = store.slot(key)?;
-            let mut all = store.get_mut(slot).take().unwrap_or_default();
+            let slot = cx.slot(self.store, key);
+            let all = cx.whole::<Sessions<A>>(self.store).get_mut(slot).take();
+            let mut all = all.unwrap_or_default();
             all.check = None;
             sent |= self.update(cx, key, &mut all, now, behind)?;
             self.plan(cx, key, &mut all);
-            let store = cx.whole::<Sessions<A>>(self.store);
+            let mut store = cx.whole::<Sessions<A>>(self.store);
             store.restore(slot, (!all.list.is_empty()).then_some(all), true);
-            Ok(())
-        }))?;
+        }
         let again = due.len() == n;
         let open = if again { lowest(keys.last()) } else { None };
         Ok(Fired { sent, again, open })

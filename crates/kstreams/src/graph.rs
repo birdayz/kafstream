@@ -1,21 +1,26 @@
 //! The operators of a sub-topology, as functions that call each other.
 
 use std::any::Any;
+use std::cell::{Ref, RefCell, RefMut};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context as _;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use kafka_client::records::{Headers, HeadersRef, Record as RawRecord};
 use opentelemetry::trace::SpanContext;
 use schema_registry::wire::{KEY_HEADER, VALUE_HEADER};
+use slatedb::IterationOrder;
 use smallvec::SmallVec;
 
 use crate::avro::Schemas;
-use crate::calls::{Answered, Call, Calls, Origin, Work};
+use crate::calls::{Answered, Call, Calls, Limits, Origin, Work};
+use crate::fiber;
 use crate::gate::{Gate, Gates, time_behind};
 use crate::output::{Output, When};
 use crate::sink::Binding;
-use crate::store::{AHEAD, Cache, Slot, StateStore, not_loaded};
+use crate::state::Loader;
+use crate::store::{AHEAD, Cache, KeyRange, Needed, Slot, StateStore};
 use crate::stream::Rest;
 use crate::telemetry::{Cause, Spans, Tracing};
 use crate::tick::{Fired, Ticked};
@@ -214,16 +219,13 @@ impl<V> Tee<V> {
 
 /// What the operators of a task work with.
 pub(crate) struct Cx<'c> {
-    stores: &'c mut [StoreSlot],
+    stores: &'c [StoreSlot],
     parts: &'c Parts,
     output: &'c mut Output,
     /// Position of the current record in the chunk.
     at: usize,
-    scratch: &'c mut BytesMut,
-    /// Only to find out which state is needed. So nothing may leave the task.
-    pub look_ahead: bool,
-    extracted: &'c mut Option<i64>,
-    calls: &'c mut Calls,
+    own: &'c mut Own,
+    limits: Limits,
     /// Where the key comes from, see `Flow`.
     scope: usize,
     partition: i32,
@@ -235,6 +237,18 @@ pub(crate) struct Cx<'c> {
     behind: Option<i64>,
     /// The record that everything here comes from, and its source. There is none for a tick.
     record: Option<(usize, &'c RawRecord<'c>)>,
+}
+
+/// What belongs to the function that is running.
+#[derive(Default)]
+struct Own {
+    scratch: BytesMut,
+    /// Where the other keys are, one inside of the other: one place for each store.
+    frames: Vec<Slot>,
+    /// The time of the record.
+    extracted: Option<i64>,
+    /// For which step.
+    calls: Vec<(usize, Call, Work)>,
 }
 
 impl Cx<'_> {
@@ -267,9 +281,6 @@ impl Cx<'_> {
 
     /// Goes on with this item when `work` is done. All of them are done before the next checkpoint.
     pub fn call(&mut self, step: usize, item: Item<'_, ()>, work: Work) {
-        if self.look_ahead {
-            return;
-        }
         let keep = matches!(self.parts.on_error, Policy::DeadLetters(_));
         let origin = self.record.map(|(source, r)| Origin::new(source, r, keep));
         let call = Call {
@@ -284,85 +295,147 @@ impl Cx<'_> {
             origin,
             cause: self.output.cause.clone(),
         };
-        self.calls.add(self.parts.call_at[step], call, work);
+        self.own.calls.push((self.parts.call_at[step], call, work));
     }
 
     /// How long calls may take.
-    pub fn call_limits(&self) -> crate::calls::Limits {
-        self.calls.limits
+    pub fn call_limits(&self) -> Limits {
+        self.limits
     }
 
     pub fn timestamp_by(&mut self, f: impl FnOnce() -> i64) -> i64 {
-        // If a key has to be loaded, the retry sees exactly the same timestamp.
-        let timestamp = *self.extracted.get_or_insert_with(f);
+        // It can be known already, if there are ticks before it.
+        let timestamp = *self.own.extracted.get_or_insert_with(f);
         self.output.slice.record(timestamp);
         timestamp
     }
 
     /// The store with that number in the topology, and the place of the current key.
     #[inline]
-    pub fn store<S: Value>(&mut self, store: usize) -> (&mut Cache<S>, Slot) {
-        let s = &mut self.stores[self.parts.store_at[store]];
-        let any = &mut *s.store as &mut dyn Any;
-        let store = any.downcast_mut().expect("the topology knows the type");
-        let slot = match self.at.checked_sub(FRAMES) {
-            None => s.slots[self.at],
-            Some(frame) => s.frames[frame],
-        };
-        (store, slot)
+    pub fn store<S: Value>(&self, store: usize) -> (RefMut<'_, Cache<S>>, Slot) {
+        let i = self.parts.store_at[store];
+        (self.cache(i).borrow_mut(), self.slot_of(i))
+    }
+
+    /// Where the entry of the current key is.
+    #[inline]
+    fn slot_of(&self, i: usize) -> Slot {
+        match self.at.checked_sub(FRAMES) {
+            None => self.stores[i].slots[self.at],
+            Some(frame) => self.own.frames[frame + i],
+        }
+    }
+
+    #[inline]
+    fn cache<S: Value>(&self, i: usize) -> &RefCell<Cache<S>> {
+        let any = &*self.stores[i].store as &dyn Any;
+        any.downcast_ref().expect("the topology knows the type")
     }
 
     /// The value of the current key in that store, without changing it.
-    pub fn peek<S: Value>(&self, store: usize) -> Option<&S> {
-        let s = &self.stores[self.parts.store_at[store]];
-        let store: &Cache<S> = (&*s.store as &dyn Any)
-            .downcast_ref()
-            .expect("the topology knows the type");
-        store.value(match self.at.checked_sub(FRAMES) {
-            None => s.slots[self.at],
-            Some(frame) => s.frames[frame],
-        })
+    pub fn peek<S: Value>(&self, store: usize) -> Option<Ref<'_, S>> {
+        let i = self.parts.store_at[store];
+        let slot = self.slot_of(i);
+        Ref::filter_map(self.cache(i).borrow(), |s| s.value(slot)).ok()
     }
 
     /// The same for any key, as far as it is in memory.
-    pub fn find<S: Value>(&self, store: usize, key: &[u8]) -> Option<&S> {
-        let s = &self.stores[self.parts.store_at[store]];
-        let store: Option<&Cache<S>> = (&*s.store as &dyn Any).downcast_ref();
-        store.expect("the topology knows the type").find(key)
+    pub fn find<S: Value>(&self, store: usize, key: &[u8]) -> Option<Ref<'_, S>> {
+        let store = self.whole_ref(store);
+        Ref::filter_map(store, |s| s.find(key)).ok()
     }
 
-    /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that
-    /// key. If it is not in memory, this is an error like for a `Map`, and everything is done again.
+    fn whole_ref<S: Value>(&self, store: usize) -> Ref<'_, Cache<S>> {
+        self.cache(self.parts.store_at[store]).borrow()
+    }
+
+    pub fn whole<S: Value>(&self, store: usize) -> RefMut<'_, Cache<S>> {
+        self.cache(self.parts.store_at[store]).borrow_mut()
+    }
+
+    /// Makes sure that the entries of these keys are in memory, and waits if they are not. For several of them, this is much
+    /// faster than one after the other.
+    pub fn load<'k>(&mut self, store: usize, keys: impl IntoIterator<Item = &'k [u8]>) {
+        self.stores[self.parts.store_at[store]].load(keys);
+    }
+
+    /// The value of a key, which it may have to wait for.
+    pub fn read<S: Value>(&mut self, store: usize, key: &[u8]) -> Option<Ref<'_, S>> {
+        self.load(store, [key]);
+        self.find(store, key)
+    }
+
+    /// The place of a key for changing its value, after it was loaded.
+    pub fn slot(&mut self, store: usize, key: &[u8]) -> Slot {
+        self.load(store, [key]);
+        self.stores[self.parts.store_at[store]].store.place(key)
+    }
+
+    /// The keys of the first `n` entries in a range. Not more than those are loaded.
+    pub fn first_keys<S: Value>(
+        &mut self,
+        store: usize,
+        from: &[u8],
+        to: &[u8],
+        n: usize,
+    ) -> Vec<Bytes> {
+        loop {
+            let found = self.whole_ref::<S>(store).first_keys(from, to, n);
+            match found {
+                Ok(keys) => return keys,
+                Err(needed) => self.load_range(store, needed),
+            }
+        }
+    }
+
+    /// Calls `f` for the entries of a range, when all of them are there.
+    pub fn read_range<S: Value>(
+        &mut self,
+        store: usize,
+        range: &KeyRange,
+        mut f: impl FnMut(&[u8], &S) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let needed = match self.whole_ref::<S>(store).range(range) {
+                Ok(mut entries) => return entries.try_for_each(|(key, value)| f(key, value)),
+                Err(needed) => needed,
+            };
+            self.load_range(store, needed);
+        }
+    }
+
+    fn load_range(&mut self, store: usize, needed: Needed) {
+        self.stores[self.parts.store_at[store]].load_range(needed);
+    }
+
+    /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that key.
     pub fn with_key<T>(
         &mut self,
         scope: usize,
         key: Option<&[u8]>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let mut missing = false;
-        let mut frame = 0;
-        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
-            let slot = match (part.kind, key) {
-                (StoreKind::Single, _) => s.store.tick_slot(&[]),
-                (StoreKind::Keyed, Some(key)) if part.scopes.contains(&scope) => {
-                    s.store.tick_slot(key)
-                }
-                _ => Slot::UNUSED,
-            };
-            missing |= s.store.is_missing();
-            frame = s.frames.len();
-            s.frames.push(slot);
+        let (stores, parts) = (self.stores, self.parts);
+        let of = |part: &StorePart| match (part.kind, key) {
+            (StoreKind::Single, _) => Some(&[][..]),
+            (StoreKind::Keyed, Some(key)) if part.scopes.contains(&scope) => Some(key),
+            _ => None,
+        };
+        let frame = self.own.frames.len();
+        for (s, part) in stores.iter().zip(&parts.stores) {
+            if let Some(key) = of(part) {
+                s.load([key]);
+            }
+        }
+        for (s, part) in stores.iter().zip(&parts.stores) {
+            let slot = of(part).map_or(Slot::UNUSED, |key| s.store.place(key));
+            self.own.frames.push(slot);
         }
         let before = (self.at, self.scope);
         (self.at, self.scope) = (FRAMES + frame, scope);
-        let result = match missing {
-            true => Err(not_loaded()),
-            false => f(self),
-        };
+        let result = f(self);
         (self.at, self.scope) = before;
-        self.stores
-            .iter_mut()
-            .for_each(|s| s.frames.truncate(frame));
+        self.own.frames.truncate(frame);
         result
     }
 
@@ -422,23 +495,19 @@ impl Cx<'_> {
         self.parts.stores[self.parts.store_at[store]].kind
     }
 
-    /// The store itself, for a function that must not borrow anything from here. It has to come back.
-    pub fn lend<S: Value>(&mut self, store: usize) -> Cache<S> {
-        std::mem::take(self.whole(store))
-    }
-
-    pub fn give_back<S: Value>(&mut self, store: usize, lent: Cache<S>) {
-        *self.whole(store) = lent;
-    }
-
-    pub fn whole<S: Value>(&mut self, store: usize) -> &mut Cache<S> {
-        let any = &mut *self.stores[self.parts.store_at[store]].store as &mut dyn Any;
-        any.downcast_mut().expect("the topology knows the type")
+    /// The store itself, for a function that must not borrow anything from here.
+    pub fn handle<S: Value>(&self, store: usize) -> Handle<S> {
+        let s = &self.stores[self.parts.store_at[store]];
+        let any = s.store.clone() as Rc<dyn Any>;
+        Handle {
+            cache: any.downcast().expect("the topology knows the type"),
+            loader: s.loader.clone(),
+        }
     }
 
     /// A buffer that can be used until it is given back.
     pub fn scratch(&mut self) -> &mut BytesMut {
-        self.scratch
+        &mut self.own.scratch
     }
 
     #[inline]
@@ -483,7 +552,7 @@ impl Cx<'_> {
 
     #[inline]
     pub fn send_to<V: Value>(&mut self, sink: usize, key: &impl Key, item: Item<'_, V>) {
-        let mut buf = std::mem::take(self.scratch);
+        let mut buf = std::mem::take(&mut self.own.scratch);
         buf.clear();
         key.write(&mut buf);
         // It is about the key that the record had.
@@ -499,8 +568,59 @@ impl Cx<'_> {
                 ..item
             },
         );
-        *self.scratch = buf;
+        self.own.scratch = buf;
     }
+}
+
+/// A store for a function that only knows its own entries.
+pub(crate) struct Handle<S> {
+    pub cache: Rc<RefCell<Cache<S>>>,
+    /// `None` in tests without a database, where everything is in memory.
+    pub loader: Option<Rc<Loader>>,
+}
+
+impl<S> Clone for Handle<S> {
+    fn clone(&self) -> Self {
+        Handle {
+            cache: self.cache.clone(),
+            loader: self.loader.clone(),
+        }
+    }
+}
+
+/// Waits for entries that are not in memory.
+pub(crate) fn load<'k>(
+    store: &dyn StateStore,
+    loader: &Option<Rc<Loader>>,
+    keys: impl IntoIterator<Item = &'k [u8]>,
+) {
+    let missing = keys.into_iter().filter(|key| !store.knows(key));
+    let missing: Vec<_> = missing.map(Bytes::copy_from_slice).collect();
+    if missing.is_empty() {
+        return;
+    }
+    let loader = loader.as_ref().expect("everything is in memory");
+    let loaded = loader.wait(loader.get(missing));
+    for (key, value) in loaded {
+        let added = store.add_loaded(&key, value.as_deref());
+        added.unwrap_or_else(|e| fiber::fail(e));
+    }
+}
+
+/// The same for a range, or for a part of it. Now that part is known.
+pub(crate) fn load_range(
+    store: &dyn StateStore,
+    loader: &Option<Rc<Loader>>,
+    needed: Needed,
+    order: IterationOrder,
+) {
+    let loader = loader.as_ref().expect("everything is in memory");
+    let (entries, range) = loader.wait(loader.piece(needed, order));
+    for (key, value) in entries {
+        let added = store.add_loaded(&key, Some(&value));
+        added.unwrap_or_else(|e| fiber::fail(e));
+    }
+    store.loaded_range(range);
 }
 
 /// A sub-topology that is ready to run, the same for all tasks.
@@ -561,14 +681,13 @@ pub(crate) struct StorePart {
     pub kind: StoreKind,
     /// Where the keys come from, see `Flow`.
     pub scopes: Vec<usize>,
-    pub new: fn() -> Box<dyn StateStore>,
+    pub new: fn() -> Rc<dyn StateStore>,
     /// Writes what has changed to the sinks of a table: to those that are written early what has changed since the last
     /// time, and to the others what has changed since the last checkpoint.
     pub flush: Option<Flush>,
 }
 
-pub(crate) type Flush =
-    Arc<dyn Fn(&Parts, &mut dyn StateStore, &mut Output, When, i64) + Send + Sync>;
+pub(crate) type Flush = Arc<dyn Fn(&Parts, &dyn StateStore, &mut Output, When, i64) + Send + Sync>;
 
 /// Writes the value that a key of a table has now to its topic.
 pub(crate) type Repair = Arc<dyn Fn(&mut Cx<'_>, &[u8]) -> Result<()> + Send + Sync>;
@@ -672,9 +791,7 @@ pub(crate) fn flush<A: Value, O: 'static>(
         let Some(outputs) = outputs.of(parts, out, when) else {
             return;
         };
-        let store: &Cache<A> = (store as &dyn Any)
-            .downcast_ref()
-            .expect("made for this type");
+        let store = cache_of::<A>(store).borrow();
         for (key, value) in store.changed(when) {
             out.cause = store.cause(when, key);
             match value {
@@ -688,15 +805,35 @@ pub(crate) fn flush<A: Value, O: 'static>(
     })
 }
 
+pub(crate) fn cache_of<S: Value>(store: &dyn StateStore) -> &RefCell<Cache<S>> {
+    let any = store as &dyn Any;
+    any.downcast_ref().expect("made for this type")
+}
+
 /// Places from here on are those of `with_key`.
 const FRAMES: usize = 1 << 40;
 
 struct StoreSlot {
-    store: Box<dyn StateStore>,
+    store: Rc<dyn StateStore>,
+    /// See `Handle`.
+    loader: Option<Rc<Loader>>,
     /// Where the key of each record of the chunk is.
     slots: Vec<Slot>,
-    /// The same for other keys, one inside of the other.
-    frames: Vec<Slot>,
+}
+
+impl StoreSlot {
+    fn load<'k>(&self, keys: impl IntoIterator<Item = &'k [u8]>) {
+        load(&*self.store, &self.loader, keys);
+    }
+
+    fn load_range(&self, needed: Needed) {
+        load_range(
+            &*self.store,
+            &self.loader,
+            needed,
+            IterationOrder::Ascending,
+        );
+    }
 }
 
 /// A task of a sub-topology.
@@ -708,8 +845,7 @@ pub(crate) struct Graph {
     /// The next one that is prefetched begins another. Not when `at` is 0, because there are chunks without records.
     chunk_is_over: bool,
     timestamp: i64,
-    extracted: Option<i64>,
-    scratch: BytesMut,
+    own: Own,
     calls: Calls,
     round: usize,
     gates: Gates,
@@ -721,8 +857,8 @@ impl Graph {
     pub fn new(parts: Arc<Parts>, partition: i32) -> Self {
         let store = |s: &StorePart| StoreSlot {
             store: (s.new)(),
+            loader: None,
             slots: Vec::new(),
-            frames: Vec::new(),
         };
         Graph {
             stores: parts.stores.iter().map(store).collect(),
@@ -734,8 +870,7 @@ impl Graph {
             at: 0,
             chunk_is_over: false,
             timestamp: 0,
-            extracted: None,
-            scratch: BytesMut::new(),
+            own: Own::default(),
             round: 1000,
             tracing: Tracing::default(),
         }
@@ -818,30 +953,14 @@ pub(crate) fn both(a: Result<()>, b: Result<()>) -> Result<()> {
     }
 }
 
-/// What has happened to a record.
-#[derive(PartialEq, Eq)]
-enum Outcome {
-    Done,
-    /// Something was not in memory.
-    Missing,
-}
-
 impl Graph {
     #[inline]
-    fn run(
-        &mut self,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        (careful, look_ahead): (bool, bool),
-    ) -> Result<Outcome> {
+    fn run(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
         let from = &self.parts.sources[source];
-        if !look_ahead
-            && let Some(cause) = self.tracing.start(self.at, source, from, self.partition, r)
-        {
-            return self.run_traced(cause, source, r, output, careful);
+        match self.tracing.start(self.at, source, from, self.partition, r) {
+            Some(cause) => self.run_traced(cause, source, r, output),
+            None => self.run_plain(source, r, output),
         }
-        self.run_plain(source, r, output, (careful, look_ahead))
     }
 
     fn changes_come_from(&mut self, span: Option<SpanContext>) {
@@ -858,8 +977,7 @@ impl Graph {
         source: usize,
         r: &RawRecord<'_>,
         output: &mut Output,
-        careful: bool,
-    ) -> Result<Outcome> {
+    ) -> Result<()> {
         let _active = cause.enter();
         let span = cause.span();
         let is_seen = span.is_some();
@@ -867,26 +985,16 @@ impl Graph {
             self.changes_come_from(span);
         }
         output.cause = Some(cause);
-        let result = self.run_plain(source, r, output, (careful, false));
-        let cause = output.cause.take();
+        let result = self.run_plain(source, r, output);
+        output.cause = None;
         if is_seen {
             self.changes_come_from(None);
-        }
-        if matches!(result, Ok(Outcome::Missing)) {
-            // It comes again, and that is still the same span.
-            self.tracing.again = cause.map(|c| (source, r.offset, c));
         }
         result
     }
 
     #[inline]
-    fn run_plain(
-        &mut self,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        (careful, look_ahead): (bool, bool),
-    ) -> Result<Outcome> {
+    fn run_plain(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
         let from = &self.parts.sources[source];
         for &i in &from.stores {
             let s = &self.stores[i];
@@ -897,14 +1005,12 @@ impl Graph {
             }
         }
         let mut cx = Cx {
-            extracted: &mut self.extracted,
-            stores: &mut self.stores,
+            stores: &self.stores,
             parts: &self.parts,
             output,
             at: self.at,
-            scratch: &mut self.scratch,
-            look_ahead,
-            calls: &mut self.calls,
+            own: &mut self.own,
+            limits: self.calls.limits,
             scope: 0,
             partition: self.partition,
             round: self.round,
@@ -914,31 +1020,32 @@ impl Graph {
             record: Some((source, r)),
         };
         for root in &from.roots {
-            let result = root(&mut cx, r);
-            // Not whether there was an error: a function can ignore it, and then do something wrong. There is a
-            // proof in `Loading.lean`.
-            if careful && cx.stores.iter().any(|s| s.store.is_missing()) {
-                return Ok(Outcome::Missing);
-            }
-            let Err(e) = result else { continue };
-            if look_ahead {
-                break;
-            }
+            let Err(e) = root(&mut cx, r) else { continue };
             let (partition, output) = (self.partition, &mut *cx.output);
             if self.parts.failed(partition, source, r, e, output)? {
                 // Once is enough, even if other branches fail as well.
                 break;
             }
         }
-        Ok(Outcome::Done)
+        Ok(())
     }
 
     fn done_with(&mut self) {
-        if let Some(timestamp) = self.extracted.take() {
+        if let Some(timestamp) = self.own.extracted.take() {
             self.timestamp = self.timestamp.max(timestamp);
         }
+        self.start_calls();
         self.at += 1;
         self.chunk_is_over = true;
+    }
+}
+
+impl Graph {
+    /// Those that functions have asked for.
+    fn start_calls(&mut self) {
+        for (step, call, work) in self.own.calls.drain(..) {
+            self.calls.add(step, call, work);
+        }
     }
 }
 
@@ -963,8 +1070,14 @@ impl TaskProcessor for Graph {
         &self.parts.external
     }
 
-    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
-        self.stores.iter_mut().map(|s| &mut *s.store).collect()
+    fn stores(&self) -> Vec<&dyn StateStore> {
+        self.stores.iter().map(|s| &*s.store).collect()
+    }
+
+    fn connect(&mut self, loaders: Vec<Loader>) {
+        for (s, loader) in self.stores.iter_mut().zip(loaders) {
+            s.loader = Some(Rc::new(loader));
+        }
     }
 
     #[inline]
@@ -1007,7 +1120,7 @@ impl TaskProcessor for Graph {
 
     #[inline]
     fn process(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
-        self.run(source, r, output, (false, false))?;
+        self.run(source, r, output)?;
         self.done_with();
         Ok(())
     }
@@ -1020,46 +1133,6 @@ impl TaskProcessor for Graph {
             Some(_) if from.extracts_time => read().unwrap_or(r.timestamp),
             _ => r.timestamp,
         }
-    }
-
-    fn may_miss(&self) -> bool {
-        // Other keys than that of the record are not known before.
-        let may_miss = |s: &StorePart| {
-            matches!(s.kind, StoreKind::Map { .. }) || s.scopes.iter().any(|scope| *scope != 0)
-        };
-        self.parts.stores.iter().any(may_miss)
-    }
-
-    fn try_process(
-        &mut self,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        look_ahead: bool,
-    ) -> Result<bool> {
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let before = self.calls.mark();
-        let outcome = self.run(source, r, output, (true, look_ahead))?;
-        if look_ahead || outcome == Outcome::Missing {
-            output.discard();
-            self.calls.forget(&before);
-            for s in &mut self.stores {
-                s.store.rollback()?;
-            }
-        } else {
-            output.release();
-            self.stores.iter_mut().for_each(|s| s.store.commit());
-        }
-        if look_ahead {
-            self.extracted = None;
-            self.at += 1;
-            return Ok(true);
-        }
-        if outcome == Outcome::Done {
-            self.done_with();
-        }
-        Ok(outcome == Outcome::Done)
     }
 
     fn has_ticks(&self) -> bool {
@@ -1086,11 +1159,11 @@ impl TaskProcessor for Graph {
             output.slice.record(record.timestamp);
         } else if record.value.is_some() {
             let origins = self.parts.origins();
-            self.extracted = self.parts.sources[source]
+            self.own.extracted = self.parts.sources[source]
                 .times
                 .iter()
                 .find_map(|read| read(&origins, record));
-            if let Some(time) = self.extracted {
+            if let Some(time) = self.own.extracted {
                 output.slice.record(time);
             }
         }
@@ -1116,26 +1189,16 @@ impl TaskProcessor for Graph {
         (self.round, self.bug) = (windows, bug);
     }
 
-    fn try_tick(
-        &mut self,
-        i: usize,
-        partitions: i32,
-        output: &mut Output,
-    ) -> Result<Option<Ticked>> {
+    fn tick(&mut self, i: usize, partitions: i32, output: &mut Output) -> Result<Ticked> {
         let tick = &self.parts.ticks[i];
         let now = output.slice.time;
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let before = self.calls.mark();
         let mut cx = Cx {
-            stores: &mut self.stores,
+            stores: &self.stores,
             parts: &self.parts,
             output,
             at: 0,
-            scratch: &mut self.scratch,
-            look_ahead: false,
-            extracted: &mut None,
-            calls: &mut self.calls,
+            own: &mut self.own,
+            limits: self.calls.limits,
             scope: tick.scope,
             partition: self.partition,
             round: self.round,
@@ -1144,18 +1207,9 @@ impl TaskProcessor for Graph {
             behind: None,
             record: None,
         };
-        // A missing single value is not None. So this does not even enter user code until it is loaded.
         let result = cx.with_key(tick.scope, None, |cx| {
             (tick.call)(cx, self.partition, partitions)
         });
-        if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.discard();
-            self.calls.forget(&before);
-            for s in &mut self.stores {
-                s.store.rollback()?;
-            }
-            return Ok(None);
-        }
         let Fired { sent, again, open } = result.with_context(|| {
             format!(
                 "tick of {} at {now} ms, partition {} of {partitions} (no current key)",
@@ -1165,37 +1219,33 @@ impl TaskProcessor for Graph {
         if let Some(gate) = &tick.gate {
             self.gates.ticked(gate, now, open);
         }
-        output.release();
-        self.stores.iter_mut().for_each(|s| s.store.commit());
         if sent {
             self.timestamp = self.timestamp.max(now);
         }
         let changed = sent || self.stores.iter().any(|s| s.store.dirty());
-        Ok(Some(Ticked {
+        let counts = tick.id.is_some();
+        self.start_calls();
+        Ok(Ticked {
             changed,
             again,
-            counts: tick.id.is_some(),
-        }))
+            counts,
+        })
     }
 
     fn repairs(&self) -> Vec<usize> {
         self.parts.repairs.iter().map(|(sink, ..)| *sink).collect()
     }
 
-    fn try_repair(&mut self, sink: usize, key: &[u8], output: &mut Output) -> Result<bool> {
+    fn repair(&mut self, sink: usize, key: &[u8], output: &mut Output) -> Result<()> {
         let of = |(s, ..): &&(usize, usize, Repair)| *s == sink;
         let (_, scope, repair) = self.parts.repairs.iter().find(of).expect("one of them");
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
         let mut cx = Cx {
-            stores: &mut self.stores,
+            stores: &self.stores,
             parts: &self.parts,
             output,
             at: 0,
-            scratch: &mut self.scratch,
-            look_ahead: false,
-            extracted: &mut None,
-            calls: &mut self.calls,
+            own: &mut self.own,
+            limits: self.calls.limits,
             scope: *scope,
             partition: self.partition,
             round: self.round,
@@ -1204,34 +1254,15 @@ impl TaskProcessor for Graph {
             behind: None,
             record: None,
         };
-        let result = cx.with_key(*scope, None, |cx| repair(cx, key));
-        if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.discard();
-            for s in &mut self.stores {
-                s.store.rollback()?;
-            }
-            return Ok(false);
-        }
-        result?;
-        output.release();
-        self.stores.iter_mut().for_each(|s| s.store.commit());
-        Ok(true)
+        cx.with_key(*scope, None, |cx| repair(cx, key))
     }
 
     fn calls(&mut self) -> Option<&mut Calls> {
         Some(&mut self.calls).filter(|c| c.has_steps())
     }
 
-    fn try_finish(
-        &mut self,
-        answered: &mut Answered,
-        output: &mut Output,
-        careful: bool,
-    ) -> Result<bool> {
+    fn finish(&mut self, answered: Answered, output: &mut Output) -> Result<()> {
         let Answered { call, result } = answered;
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let before = self.calls.mark();
         // The next steps belong to the trace of the record too.
         let active = call.cause.as_ref().map(Cause::enter);
         output.cause = call.cause.clone();
@@ -1239,14 +1270,12 @@ impl TaskProcessor for Graph {
         // As if there had been no waiting.
         let now = std::mem::replace(&mut output.slice.time, call.time);
         let mut cx = Cx {
-            stores: &mut self.stores,
+            stores: &self.stores,
             parts: &self.parts,
             output,
             at: call.at,
-            scratch: &mut self.scratch,
-            look_ahead: false,
-            extracted: &mut None,
-            calls: &mut self.calls,
+            own: &mut self.own,
+            limits: self.calls.limits,
             scope: 0,
             partition: self.partition,
             round: self.round,
@@ -1268,23 +1297,14 @@ impl TaskProcessor for Graph {
                     headers: call.headers.as_ref(),
                 };
                 match call.scope {
-                    None => finish(&mut cx, item, careful),
-                    Some(scope) => cx.with_key(scope, key, |cx| finish(cx, item, careful)),
+                    None => finish(&mut cx, item),
+                    Some(scope) => cx.with_key(scope, key, |cx| finish(cx, item)),
                 }
             }
-            Err(e) => Err(e.take().context("the error was handled already")?),
+            Err(e) => Err(e),
         };
         output.slice.time = now;
         self.changes_come_from(None);
-        if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.cause = None;
-            output.discard();
-            self.calls.forget(&before);
-            for s in &mut self.stores {
-                s.store.rollback()?;
-            }
-            return Ok(false);
-        }
         if let Err(e) = done {
             let (Some(origin), Some(raw)) = (&call.origin, &raw) else {
                 return Err(e.context("after a tick"));
@@ -1293,14 +1313,10 @@ impl TaskProcessor for Graph {
             parts.failed(partition, origin.source, raw, e, output)?;
         }
         drop(active);
-        output.release();
-        self.stores.iter_mut().for_each(|s| s.store.commit());
+        output.cause = None;
         self.timestamp = self.timestamp.max(call.timestamp);
-        Ok(true)
-    }
-
-    fn rewind(&mut self) {
-        self.at = 0;
+        self.start_calls();
+        Ok(())
     }
 
     fn track_tables(&mut self) {
@@ -1318,7 +1334,7 @@ impl TaskProcessor for Graph {
     fn send_tables(&mut self, output: &mut Output, when: When) {
         for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
             if let Some(flush) = &part.flush {
-                flush(&self.parts, &mut *s.store, output, when, self.timestamp);
+                flush(&self.parts, &*s.store, output, when, self.timestamp);
             }
             if when == When::Early {
                 s.store.sent();
@@ -1356,9 +1372,8 @@ mod tests {
         t
     }
 
-    /// Processes chunks of a certain size, like a task does. `careful` is what it does if not all state is in
-    /// memory.
-    fn run(chunk: usize, careful: bool) -> Vec<(String, u64)> {
+    /// Processes chunks of a certain size, like a task does. After each one, there can be one `without` records.
+    fn run(chunk: usize, without: bool) -> Vec<(String, u64)> {
         let subs = topology().subs().unwrap();
         let mut p = (subs[0].processor)(0);
         p.set_schemas(&Arc::new(Schemas::own()));
@@ -1383,20 +1398,12 @@ mod tests {
                     p.prefetch(source, r).unwrap();
                 }
                 p.stores().into_iter().for_each(|s| drop(s.take_wanted()));
-                if careful {
-                    for r in &records {
-                        p.try_process(source, r, &mut out, true).unwrap();
-                    }
-                    p.rewind();
-                    for r in &records {
-                        assert!(p.try_process(source, r, &mut out, false).unwrap());
-                    }
-                    // One without records, such as the end of a transaction, comes right after it.
-                    p.rewind();
-                    continue;
-                }
                 for r in &records {
                     p.process(source, r, &mut out).unwrap();
+                }
+                if without {
+                    // Such as the end of a transaction.
+                    p.prefetch_all(source, &[]).unwrap();
                 }
             }
         }

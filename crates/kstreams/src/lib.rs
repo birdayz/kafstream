@@ -104,6 +104,7 @@ mod preload;
 mod processor;
 #[cfg(test)]
 mod protocol;
+mod range;
 mod record;
 mod registry;
 mod repair;
@@ -139,6 +140,7 @@ pub use kstreams_derive::{Avro, Json, Key, Row, Split, Stores};
 pub use loose::Delivering;
 pub use near::Near;
 pub use processor::{Map, PartitionOf, Processor, Stores, TickContext};
+pub use range::{Drain, Range, Ref};
 pub use record::{Headers, Record, Timestamp};
 pub use row::Row;
 pub use sink::{

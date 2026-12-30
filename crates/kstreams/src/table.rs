@@ -79,7 +79,7 @@ impl<A: 'static> View<A> {
         View {
             stores: vec![Base { store, touched }],
             look: Arc::new(move |cx, f| match cx.peek::<S>(store) {
-                Some(state) => show(state, &mut |value| f(Some(value))),
+                Some(state) => show(&state, &mut |value| f(Some(value))),
                 None => f(None),
             }),
             has: Arc::new(move |cx, before| match before.store == store {
@@ -120,7 +120,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
         let step: Consumer<Option<A>> = Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
-            let (store, slot) = cx.store::<A>(store);
+            let (mut store, slot) = cx.store::<A>(store);
             let was = store.value(slot).is_some();
             if !was && value.is_none() {
                 return Ok(());
@@ -129,6 +129,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
             let copy = value.as_ref().filter(|_| changes.is_used());
             let copy = copy.map(|v| changes.copy(v));
             *store.get_mut(slot) = value;
+            drop(store);
             let sent = match copy {
                 Some(value) => changes.push(cx, rest.with(value)),
                 None => Ok(()),

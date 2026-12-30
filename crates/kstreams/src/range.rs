@@ -1,0 +1,455 @@
+//! Ranges of a [`Map`](crate::Map) that are loaded in pieces (F-3 in `docs/spec`).
+
+use std::collections::VecDeque;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::ptr::NonNull;
+
+use bytes::Bytes;
+use slatedb::IterationOrder;
+
+use crate::graph::{Handle, load_range};
+use crate::store::{KeyRange, Needed};
+use crate::{Key, Value, fiber};
+
+/// Tests have only a few entries.
+const SMALL: bool = cfg!(any(test, feature = "simulation"));
+/// How many entries a piece has: few at first, because most ranges are short.
+const FIRST: usize = if SMALL { 2 } else { 32 };
+const MOST: usize = if SMALL { 5 } else { 1024 };
+/// So many entries of a range stay in memory, because they may be needed again. If there are more, they are forgotten as soon
+/// as the function has seen them.
+const KEEP: usize = if SMALL { 6 } else { 1000 };
+
+/// A value in a range. Use it like a reference.
+#[derive(Debug)]
+pub struct Ref<'a, V>(Where<'a, V>);
+
+#[derive(Debug)]
+enum Where<'a, V> {
+    InMemory(&'a V),
+    /// It is only here.
+    Loaded(V),
+}
+
+impl<V> Deref for Ref<'_, V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        match &self.0 {
+            Where::InMemory(value) => value,
+            Where::Loaded(value) => value,
+        }
+    }
+}
+
+enum Found<V> {
+    /// It stays there as long as the map is not changed, see `Cache`.
+    InMemory(NonNull<V>),
+    Loaded(V),
+}
+
+type Piece<V> = VecDeque<(Bytes, Found<V>)>;
+
+/// What is left of a range.
+struct Walk<V> {
+    store: Handle<V>,
+    left: KeyRange,
+    step: usize,
+    loaded: usize,
+    /// What was found at both ends, and not given out yet.
+    front: Piece<V>,
+    back: Piece<V>,
+}
+
+impl<V: Value> Walk<V> {
+    fn new(store: Handle<V>, left: KeyRange) -> Self {
+        Walk {
+            store,
+            left,
+            step: FIRST,
+            loaded: 0,
+            front: VecDeque::new(),
+            back: VecDeque::new(),
+        }
+    }
+
+    fn next(&mut self) -> Option<(Bytes, Found<V>)> {
+        if self.front.is_empty() {
+            self.front = self.piece(IterationOrder::Ascending);
+        }
+        self.front.pop_front().or_else(|| self.back.pop_front())
+    }
+
+    fn next_back(&mut self) -> Option<(Bytes, Found<V>)> {
+        if self.back.is_empty() {
+            self.back = self.piece(IterationOrder::Descending);
+        }
+        self.back.pop_back().or_else(|| self.front.pop_back())
+    }
+
+    /// The next entries from one end, in the order of their keys. Only empty if there are no others.
+    fn piece(&mut self, order: IterationOrder) -> Piece<V> {
+        loop {
+            let KeyRange { from, to } = &self.left;
+            if to.as_ref().is_some_and(|to| to <= from) {
+                return Piece::new();
+            }
+            let piece = match self.known(order) {
+                Some(known) => self.in_memory(known, order),
+                None => self.load_piece(order),
+            };
+            self.step = (self.step * 4).min(MOST);
+            if !piece.is_empty() {
+                return piece;
+            }
+        }
+    }
+
+    /// The part at that end of which everything is in memory, if there is one.
+    fn known(&self, order: IterationOrder) -> Option<KeyRange> {
+        let cache = self.store.cache.borrow();
+        let KeyRange { from, to } = self.left.clone();
+        match order {
+            IterationOrder::Ascending => match cache.known_to(&from) {
+                None => Some(KeyRange { from, to }),
+                Some(end) if end == from => None,
+                Some(end) => {
+                    let to = Some(to.map_or(end.clone(), |to| to.min(end)));
+                    Some(KeyRange { from, to })
+                }
+            },
+            IterationOrder::Descending => {
+                let start = cache.known_before(to.as_deref());
+                if start == to {
+                    return None;
+                }
+                let from = start.map_or(from.clone(), |start| start.max(from));
+                Some(KeyRange { from, to })
+            }
+        }
+    }
+
+    /// Takes the part off that end.
+    fn done(&mut self, part: KeyRange, order: IterationOrder) {
+        match order {
+            // At the end of the store, nothing is left.
+            IterationOrder::Ascending => {
+                let left = part.to.unwrap_or_else(|| self.left.from.clone());
+                if self.left.to.is_none() && left == self.left.from {
+                    self.left.to = Some(left.clone());
+                }
+                self.left.from = left;
+            }
+            IterationOrder::Descending => self.left.to = Some(part.from),
+        }
+    }
+
+    fn in_memory(&mut self, mut known: KeyRange, order: IterationOrder) -> Piece<V> {
+        let cache = self.store.cache.borrow();
+        let entries = cache.entries_of(&known.from, known.to.as_deref());
+        let found = |(key, value): (&[u8], &V)| {
+            let value = Found::InMemory(NonNull::from(value));
+            (Bytes::copy_from_slice(key), value)
+        };
+        let mut piece = Piece::new();
+        match order {
+            IterationOrder::Ascending => {
+                piece.extend(entries.take(self.step).map(found));
+                if piece.len() == self.step {
+                    known.to = piece.back().map(|(key, _)| after(key));
+                }
+            }
+            IterationOrder::Descending => {
+                let last = entries.rev().take(self.step);
+                last.for_each(|e| piece.push_front(found(e)));
+                if piece.len() == self.step {
+                    known.from = piece[0].0.clone();
+                }
+            }
+        }
+        drop(cache);
+        self.done(known, order);
+        piece
+    }
+
+    fn load_piece(&mut self, order: IterationOrder) -> Piece<V> {
+        let Handle { cache, loader } = &self.store;
+        let needed = Needed {
+            range: self.left.clone(),
+            limit: self.step,
+        };
+        if self.loaded < KEEP {
+            self.loaded += self.step;
+            // Now it is known.
+            load_range(&**cache, loader, needed, order);
+            return Piece::new();
+        }
+        let loader = loader.as_ref().expect("everything is in memory");
+        let (mut entries, part) = loader.wait(loader.piece(needed, order));
+        if matches!(order, IterationOrder::Descending) {
+            entries.reverse();
+        }
+        let cache = cache.borrow();
+        // What is in memory is newer, also if it says that there is nothing.
+        let mut loaded = (entries.into_iter())
+            .filter(|(key, _)| cache.position(key).is_none())
+            .map(|(key, value)| {
+                let value = V::read(&value).unwrap_or_else(|e| fiber::fail(e));
+                (key, Found::Loaded(value))
+            })
+            .peekable();
+        let mut piece = Piece::new();
+        for (key, value) in cache.entries_of(&part.from, part.to.as_deref()) {
+            while let Some(before) = loaded.next_if(|(other, _)| other[..] < *key) {
+                piece.push_back(before);
+            }
+            let value = Found::InMemory(NonNull::from(value));
+            piece.push_back((Bytes::copy_from_slice(key), value));
+        }
+        piece.extend(loaded);
+        drop(cache);
+        self.done(part, order);
+        piece
+    }
+}
+
+/// The key that comes right after another one.
+fn after(key: &[u8]) -> Bytes {
+    [key, &[0]].concat().into()
+}
+
+/// The entries of a [`Map`](crate::Map) with keys in a range, see [`Map::range`](crate::Map::range).
+pub struct Range<'a, K, V> {
+    walk: Walk<V>,
+    /// How many bytes come before the key of an entry.
+    prefix: usize,
+    map: PhantomData<&'a V>,
+    key: PhantomData<fn() -> K>,
+}
+
+impl<K: Key, V: Value> Range<'_, K, V> {
+    pub(crate) fn new(store: Handle<V>, range: KeyRange, prefix: usize) -> Self {
+        Range {
+            walk: Walk::new(store, range),
+            prefix,
+            map: PhantomData,
+            key: PhantomData,
+        }
+    }
+}
+
+fn read_key<K: Key>(key: &[u8]) -> K {
+    K::read_part(&mut &*key).unwrap_or_else(|e| fiber::fail(e))
+}
+
+impl<'a, K: Key, V: Value> Range<'a, K, V> {
+    fn show(&self, (key, value): (Bytes, Found<V>)) -> (K, Ref<'a, V>) {
+        let value = match value {
+            // SAFETY: entries stay where they are while a function runs, and this one cannot be changed as long as the map is
+            // borrowed.
+            Found::InMemory(value) => Where::InMemory(unsafe { value.as_ref() }),
+            Found::Loaded(value) => Where::Loaded(value),
+        };
+        (read_key(&key[self.prefix..]), Ref(value))
+    }
+}
+
+impl<'a, K: Key, V: Value> Iterator for Range<'a, K, V> {
+    type Item = (K, Ref<'a, V>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.walk.next()?;
+        Some(self.show(next))
+    }
+}
+
+impl<K: Key, V: Value> DoubleEndedIterator for Range<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let next = self.walk.next_back()?;
+        Some(self.show(next))
+    }
+}
+
+/// The same, and each entry that comes out is removed, see [`Map::drain`](crate::Map::drain).
+pub struct Drain<'a, K, V> {
+    walk: Walk<V>,
+    prefix: usize,
+    map: PhantomData<&'a mut V>,
+    key: PhantomData<fn() -> K>,
+}
+
+impl<K: Key, V: Value> Drain<'_, K, V> {
+    pub(crate) fn new(store: Handle<V>, range: KeyRange, prefix: usize) -> Self {
+        Drain {
+            walk: Walk::new(store, range),
+            prefix,
+            map: PhantomData,
+            key: PhantomData,
+        }
+    }
+
+    fn remove(&self, (key, value): (Bytes, Found<V>)) -> (K, V) {
+        let mut cache = self.walk.store.cache.borrow_mut();
+        let slot = cache.place(&key);
+        let before = cache.get_mut(slot).take();
+        let value = match value {
+            Found::InMemory(_) => before.expect("nobody else can change it"),
+            Found::Loaded(value) => value,
+        };
+        (read_key(&key[self.prefix..]), value)
+    }
+}
+
+impl<K: Key, V: Value> Iterator for Drain<'_, K, V> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        let next = self.walk.next()?;
+        Some(self.remove(next))
+    }
+}
+
+impl<K: Key, V: Value> DoubleEndedIterator for Drain<'_, K, V> {
+    fn next_back(&mut self) -> Option<(K, V)> {
+        let next = self.walk.next_back()?;
+        Some(self.remove(next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use slatedb::object_store::ObjectStore;
+    use slatedb::object_store::memory::InMemory;
+
+    use super::*;
+    use crate::fiber::Fiber;
+    use crate::state::{Changes, FIRST_STORE, Loader};
+    use crate::store::{Cache, StateStore};
+
+    type Model = BTreeMap<Vec<u8>, u64>;
+
+    /// The rest of some range, as in the model, from both ends in any order.
+    fn read(store: &Handle<u64>, model: &mut Model, random: &mut fastrand::Rng) {
+        let mut bound = || vec![random.u8(..60)];
+        let (from, to) = (bound(), bound());
+        let to = random.bool().then_some(to);
+        let range = KeyRange {
+            from: from.clone().into(),
+            to: to.clone().map(Into::into),
+        };
+        let inside = |k: &Vec<u8>| *k >= from && to.as_ref().is_none_or(|t| k < t);
+        let mut want: VecDeque<_> = (model.iter())
+            .filter(|(k, _)| inside(k))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let drains = random.bool();
+        // Sometimes the loop ends early.
+        let most = random.usize(..want.len() + 5);
+        let mut check = |got: Option<(Vec<u8>, u64)>, want: Option<(Vec<u8>, u64)>| {
+            assert_eq!(got, want);
+            if drains && let Some((key, _)) = &want {
+                model.remove(key);
+            }
+        };
+        let own = |key: Raw| key.0;
+        if drains {
+            let mut entries = Drain::<Raw, u64>::new(store.clone(), range, 0);
+            for _ in 0..most {
+                match random.u8(..3) {
+                    0 => check(
+                        entries.next_back().map(|(k, v)| (own(k), v)),
+                        want.pop_back(),
+                    ),
+                    _ => check(entries.next().map(|(k, v)| (own(k), v)), want.pop_front()),
+                }
+            }
+        } else {
+            let mut entries = Range::<Raw, u64>::new(store.clone(), range, 0);
+            for _ in 0..most {
+                match random.u8(..3) {
+                    0 => check(
+                        entries.next_back().map(|(k, v)| (own(k), *v)),
+                        want.pop_back(),
+                    ),
+                    _ => check(entries.next().map(|(k, v)| (own(k), *v)), want.pop_front()),
+                }
+            }
+        }
+    }
+
+    /// A key that is just its bytes.
+    struct Raw(Vec<u8>);
+
+    impl Key for Raw {
+        fn schema() -> crate::KeySchema {
+            crate::KeySchema::Bytes
+        }
+
+        fn write_part(&self, out: &mut bytes::BytesMut) {
+            out.extend_from_slice(&self.0);
+        }
+
+        fn read_part(input: &mut &[u8]) -> crate::Result<Self> {
+            Ok(Raw(std::mem::take(input).to_vec()))
+        }
+    }
+
+    fn counts() -> Arc<crate::telemetry::TaskStats> {
+        let id = crate::TaskId {
+            sub: "in".into(),
+            partition: 0,
+        };
+        crate::Stats::default().task(&id, &[])
+    }
+
+    /// Whatever is in memory, in the database, or newer than there.
+    #[tokio::test(start_paused = true)]
+    async fn ranges_are_like_those_of_a_plain_map() {
+        for seed in 0..200 {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let db = crate::state::tests::open(&store).await;
+            Fiber::new(async move {
+                let mut random = fastrand::Rng::with_seed(seed);
+                let cache = Rc::new(RefCell::new(Cache::<u64>::new()));
+                let loader = Loader::new(db.clone(), FIRST_STORE, 4, Rc::default(), counts());
+                let handle = Handle {
+                    cache: cache.clone(),
+                    loader: Some(Rc::new(loader)),
+                };
+                let mut model = Model::new();
+                for epoch in 1..6 {
+                    for _ in 0..random.usize(..40) {
+                        let key = vec![random.u8(..60)];
+                        let value = random.bool().then(|| random.u64(..100));
+                        cache.borrow_mut().put(&key, value);
+                        match value {
+                            Some(value) => model.insert(key, value),
+                            None => model.remove(&key),
+                        };
+                    }
+                    for _ in 0..random.usize(..8) {
+                        read(&handle, &mut model, &mut random);
+                    }
+                    let (mut new, mut all) = (Changes::default(), Changes::default());
+                    cache.collect_changes(epoch, FIRST_STORE, &mut new);
+                    cache.collect_unapplied(FIRST_STORE, &mut all);
+                    db.apply(epoch, &all.freeze()).await?;
+                    if random.bool() {
+                        cache.set_complete(false);
+                        let some = random.usize(1..60);
+                        cache.drop_old(epoch, 0, some, &mut |_| true);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|e| panic!("seed {seed}: {e:#}"));
+        }
+    }
+}

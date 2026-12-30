@@ -73,7 +73,7 @@ pub(crate) struct Preload {
     pub started: Instant,
     /// Entries that the scan has read, and keys that were loaded one by one.
     pub scanned: usize,
-    pub loads: usize,
+    loads: usize,
     /// Of the last slice: how many keys were loaded before it, and for how many records.
     last: (usize, usize),
 }
@@ -128,9 +128,10 @@ impl Preload {
         }
     }
 
-    /// After a slice. `before` is what `loads` was then.
-    pub fn processed(&mut self, records: usize, before: usize) {
-        self.last = (self.loads - before, records);
+    /// After a slice that has loaded so many keys.
+    pub fn processed(&mut self, records: usize, loads: usize) {
+        self.loads += loads;
+        self.last = (loads, records);
     }
 }
 

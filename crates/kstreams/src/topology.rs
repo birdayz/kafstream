@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::panic::Location;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::bail;
@@ -18,6 +19,7 @@ use crate::graph::{
 use crate::output::{Output, When};
 use crate::schemas::{self, TopicSchema};
 use crate::sink::Binding;
+use crate::state::Loader;
 use crate::store::{Cache, StateStore};
 use crate::stream::{Flow, Stream};
 use crate::table::Table;
@@ -436,7 +438,7 @@ impl Topology {
             part: StorePart {
                 kind,
                 scopes: flow.scopes.clone(),
-                new: || Box::new(Cache::<V>::new()),
+                new: || Rc::new(RefCell::new(Cache::<V>::new())),
                 flush: None,
             },
             at,
@@ -798,7 +800,7 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
 }
 
 /// The work of one task. Each task has its own instance, so there is no need for locks.
-pub trait TaskProcessor: Send {
+pub trait TaskProcessor {
     #[doc(hidden)]
     fn set_schemas(&mut self, _schemas: &Arc<Schemas>) {}
 
@@ -813,9 +815,13 @@ pub trait TaskProcessor: Send {
         &[]
     }
 
-    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
+    fn stores(&self) -> Vec<&dyn StateStore> {
         Vec::new()
     }
+
+    /// Where each of the stores gets what is not in memory.
+    #[doc(hidden)]
+    fn connect(&mut self, _loaders: Vec<Loader>) {}
 
     /// Called for each record of a chunk before `process`, to name the keys it will need with
     /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
@@ -835,28 +841,9 @@ pub trait TaskProcessor: Send {
         record.timestamp
     }
 
-    /// Called for the same records in the same order.
+    /// Called for the same records in the same order. It waits for state that is not in memory.
     fn process(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output)
     -> Result<()>;
-
-    /// Whether [`process`](Self::process) may ask for state that `prefetch` has not named. Then `try_process` is used
-    /// instead, unless everything is in memory.
-    fn may_miss(&self) -> bool {
-        false
-    }
-
-    /// Like `process`. Returns false if state was missing: then nothing has happened, and the record has to be
-    /// processed again when the state is loaded. With `look_ahead`, nothing happens in any case, and there are no
-    /// errors.
-    fn try_process(
-        &mut self,
-        source: usize,
-        record: &RawRecord<'_>,
-        output: &mut Output,
-        _look_ahead: bool,
-    ) -> Result<bool> {
-        self.process(source, record, output).map(|()| true)
-    }
 
     /// Calls that have to be finished before the next checkpoint, if there can be any.
     #[doc(hidden)]
@@ -864,14 +851,9 @@ pub trait TaskProcessor: Send {
         None
     }
 
-    /// Goes on with a result. Returns false if state was missing, like `try_process`.
+    /// Goes on with a result.
     #[doc(hidden)]
-    fn try_finish(
-        &mut self,
-        _answered: &mut crate::calls::Answered,
-        _output: &mut Output,
-        _careful: bool,
-    ) -> Result<bool> {
+    fn finish(&mut self, _answered: crate::calls::Answered, _output: &mut Output) -> Result<()> {
         unreachable!()
     }
 
@@ -900,15 +882,15 @@ pub trait TaskProcessor: Send {
         None
     }
 
-    /// The sinks with values that can be written again, see `try_repair`.
+    /// The sinks with values that can be written again, see `repair`.
     #[doc(hidden)]
     fn repairs(&self) -> Vec<usize> {
         Vec::new()
     }
 
-    /// Writes the value again that a key of a table has now. Returns false if state is missing, like `try_process`.
+    /// Writes the value again that a key of a table has now.
     #[doc(hidden)]
-    fn try_repair(&mut self, _sink: usize, _key: &[u8], _output: &mut Output) -> Result<bool> {
+    fn repair(&mut self, _sink: usize, _key: &[u8], _output: &mut Output) -> Result<()> {
         unreachable!()
     }
 
@@ -920,19 +902,10 @@ pub trait TaskProcessor: Send {
     #[doc(hidden)]
     fn set_round(&mut self, _windows: usize, _bug: Option<crate::runtime::Bug>) {}
 
-    /// `None` means missing state.
     #[doc(hidden)]
-    fn try_tick(
-        &mut self,
-        _i: usize,
-        _partitions: i32,
-        _output: &mut Output,
-    ) -> Result<Option<Ticked>> {
+    fn tick(&mut self, _i: usize, _partitions: i32, _output: &mut Output) -> Result<Ticked> {
         unreachable!()
     }
-
-    /// Back to the first record of the chunk, after looking ahead.
-    fn rewind(&mut self) {}
 
     /// Tables are also written between two checkpoints.
     #[doc(hidden)]

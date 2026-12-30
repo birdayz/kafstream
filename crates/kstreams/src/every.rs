@@ -11,7 +11,7 @@ use crate::graph::{Cx, Out};
 use crate::stream::Flow;
 use crate::tick::{Fired, Tick};
 use crate::topology::{StoreInfo, Topology};
-use crate::window::{NOTES, SHARED, all_of, millis};
+use crate::window::{NOTES, SHARED, millis};
 use crate::{KeySchema, Result, SchemaId, Value};
 
 pub(crate) type Start = Box<dyn FnOnce(&Topology, i64)>;
@@ -227,25 +227,22 @@ impl<O: 'static> Later<O> {
     }
 
     /// Makes sure that `take` finds what there is in this range.
-    pub fn load(&self, cx: &mut Cx<'_>, to: &[u8]) -> Result<()> {
-        let all = self.all.get().into_iter().flatten();
-        all_of(all.map(|out| {
-            let changed = cx.whole::<()>(out.changed);
-            changed.first_keys(&[0], &entry(to), usize::MAX).map(drop)
-        }))
+    pub fn load(&self, cx: &mut Cx<'_>, to: &[u8]) {
+        for out in self.all.get().into_iter().flatten() {
+            cx.first_keys::<()>(out.changed, &[0], &entry(to), usize::MAX);
+        }
     }
 
     /// Those that do not have the value of the key yet. From here on, they count as if they had.
-    pub fn take(&self, cx: &mut Cx<'_>, key: &[u8]) -> Result<Vec<Arc<Out<O>>>> {
+    pub fn take(&self, cx: &mut Cx<'_>, key: &[u8]) -> Vec<Arc<Out<O>>> {
         let mut outs = Vec::new();
         for out in self.all.get().into_iter().flatten() {
-            let changed = cx.whole::<()>(out.changed);
-            if changed.read(&entry(key))?.is_some() {
-                changed.put(&entry(key), None);
+            if cx.read::<()>(out.changed, &entry(key)).is_some() {
+                cx.whole::<()>(out.changed).put(&entry(key), None);
                 outs.push(out.out.clone());
             }
         }
-        Ok(outs)
+        outs
     }
 }
 
@@ -264,11 +261,11 @@ impl<O: 'static> LaterOut<O> {
     ) {
         let call = move |cx: &mut Cx<'_>, _, _| {
             let n = cx.round;
-            let keys = cx.whole::<()>(self.changed).first_keys(&[0], &[1], n)?;
-            all_of(keys.iter().map(|key| {
+            let keys = cx.first_keys::<()>(self.changed, &[0], &[1], n);
+            for key in &keys {
                 cx.whole::<()>(self.changed).put(key, None);
-                send(cx, &key[1..])
-            }))?;
+                send(cx, &key[1..])?;
+            }
             Ok(Fired {
                 sent: !keys.is_empty(),
                 again: keys.len() == n,

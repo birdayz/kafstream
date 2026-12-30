@@ -182,9 +182,7 @@ impl Processor for Remind {
         state: &mut PartitionOf<Reminders>,
         cx: &mut TickContext<'_, String, u64>,
     ) -> Result<()> {
-        let next = state.due.first(.., 1)?.next();
-        if let Some((n, key)) = next.map(|(n, key)| (n, key.clone())) {
-            state.due.remove(&n);
+        if let Some((n, key)) = state.due.drain(..).next() {
             cx.send(key, n);
             cx.again();
         }

@@ -203,15 +203,13 @@ impl Processor for Portions {
         cx: &mut TickContext<'_, String, i64>,
     ) -> Result<()> {
         let now = cx.time().as_millis();
-        let due: Vec<_> = (later.due.first(..=now, 3)?)
-            .map(|(time, key)| (time, key.clone()))
-            .collect();
-        if due.len() == 3 {
-            cx.again();
-        }
-        for (time, key) in due {
-            later.due.remove(&time);
+        let mut sent = 0;
+        for (time, key) in later.due.drain(..=now).take(3) {
             cx.send(key, time);
+            sent += 1;
+        }
+        if sent == 3 {
+            cx.again();
         }
         Ok(())
     }

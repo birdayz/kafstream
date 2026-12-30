@@ -65,20 +65,20 @@ impl Processor for Carts {
         match event.value {
             Event::Add(item, price) => {
                 total += price;
-                if let Some(old) = cart.items.get(&item)? {
+                if let Some(old) = cart.items.get(&item) {
                     total -= old;
                 }
                 cart.items.put(&item, price);
             }
             Event::Remove(item) => {
-                total -= cart.items.get(&item)?.unwrap_or(&0);
+                total -= cart.items.get(&item).unwrap_or(&0);
                 cart.items.remove(&item);
             }
             Event::Show => {
-                let items = cart.items.range(..)?.map(|(k, v)| format!("{k}={v}"));
+                let items = cart.items.range(..).map(|(k, v)| format!("{k}={}", *v));
                 cx.send(Out::Contents(items.collect::<Vec<_>>().join(" ")));
-                let largest = cart.ranking.range(..)?.next_back();
-                let ((total, user), ()) = largest.expect("at least this one");
+                let largest = cart.ranking.range(..).next_back();
+                let ((total, user), _) = largest.expect("at least this one");
                 cx.send(Out::Largest(format!("{user} {total}")));
                 return Ok(());
             }
@@ -178,15 +178,15 @@ fn ranges_of_a_map() {
         ) -> Result<()> {
             log.lines.put(&r.value, format!("{}", r.value));
             if r.value == 9 {
-                let mut show = |lines: Vec<(i64, &String)>| {
+                let mut show = |lines: Vec<(i64, kstreams::Ref<'_, String>)>| {
                     let lines: Vec<_> = lines.iter().map(|l| &l.1[..]).collect();
                     cx.send(lines.join(" "));
                 };
-                show(log.lines.range(..)?.collect());
-                show(log.lines.range(-5..3)?.collect());
-                show(log.lines.range(-5..=3)?.collect());
-                show(log.lines.range(3..)?.rev().collect());
-                show(log.lines.range(r.value..2)?.collect());
+                show(log.lines.range(..).collect());
+                show(log.lines.range(-5..3).collect());
+                show(log.lines.range(-5..=3).collect());
+                show(log.lines.range(3..).rev().collect());
+                show(log.lines.range(r.value..2).collect());
             }
             Ok(())
         }

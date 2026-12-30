@@ -11,7 +11,7 @@ use crate::record::possible;
 use crate::stream::Stream;
 use crate::tick::{Fired, Tick};
 use crate::topology::StoreInfo;
-use crate::window::{NOTES, SHARED, all_of, millis};
+use crate::window::{NOTES, SHARED, millis};
 use crate::{Key, KeySchema, Result, Value};
 
 impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
@@ -84,7 +84,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 possible(item.timestamp)?;
                 K::read(key.unwrap_or_default())?.write_part(&mut entry);
                 id(&item.value).write_part(&mut entry);
-                match ids.is_new(cx, &entry, item.timestamp)? {
+                match ids.is_new(cx, &entry, item.timestamp) {
                     true => next(cx, item),
                     false => Ok(()),
                 }
@@ -112,35 +112,34 @@ impl Ids {
         time.saturating_add(self.keep) <= now
     }
 
-    fn is_new(&self, cx: &mut Cx<'_>, entry: &[u8], timestamp: i64) -> Result<bool> {
+    fn is_new(&self, cx: &mut Cx<'_>, entry: &[u8], timestamp: i64) -> bool {
         let now = cx.time();
-        let seen = cx.whole::<i64>(self.seen);
-        let slot = seen.slot(entry)?;
+        let slot = cx.slot(self.seen, entry);
+        let mut seen = cx.whole::<i64>(self.seen);
         let before = seen.value(slot).copied();
         if before.is_some_and(|time| !self.is_old(time, now)) {
-            return Ok(false);
+            return false;
         }
         // The time of a task is zero until it knows something about each of its topics. If that was the time when the
         // record came, it would be too old right after that.
         let from = now.max(timestamp);
         *seen.get_mut(slot) = Some(from);
-        let order = cx.whole::<()>(self.order);
+        let mut order = cx.whole::<()>(self.order);
         if let Some(before) = before {
             order.put(&place(before, entry), None);
         }
         order.put(&place(from, entry), Some(()));
-        Ok(true)
+        true
     }
 
     fn forget(&self, cx: &mut Cx<'_>) -> Result<Fired> {
         let (now, n) = (cx.time(), cx.round);
         let to = place(now.saturating_sub(self.keep).saturating_add(1), &[]);
-        let old = cx.whole::<()>(self.order).first_keys(&[], &to, n)?;
-        all_of(old.iter().map(|place| {
+        let old = cx.first_keys::<()>(self.order, &[], &to, n);
+        for place in &old {
             cx.whole::<()>(self.order).put(place, None);
             cx.whole::<i64>(self.seen).put(&place[8..], None);
-            Ok(())
-        }))?;
+        }
         Ok(Fired {
             sent: false,
             again: old.len() == n,

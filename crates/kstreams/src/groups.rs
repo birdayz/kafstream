@@ -70,13 +70,14 @@ impl<'t, K: Key, V: Value> Table<'t, K, V> {
             look(cx, &mut |value| {
                 new = value.map(|value| Member::new(&group(&key, value), value));
             });
-            let (store, slot) = cx.store::<Member<G, V>>(members);
+            let (mut store, slot) = cx.store::<Member<G, V>>(members);
             let parts = |m: &Member<G, V>| (m.group.clone(), m.value.clone());
             let (old, new_value) = (store.value(slot).map(parts), new.as_ref().map(parts));
             if old == new_value {
                 return Ok(());
             }
             *store.get_mut(slot) = new;
+            drop(store);
             let old = old.filter(|_| !cx.has(Bug::KeepOld));
             match (old, new_value) {
                 // One message, so that nobody sees what is in between.

@@ -12,9 +12,11 @@
 //! After a crash, SlateDB gets the changes that it does not have in a file from the places that Kafka has committed
 //! (`replay.rs`). So the database only ever contains committed state, also for a [`Reader`].
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -22,7 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use kafka_client::Client;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
@@ -39,13 +41,17 @@ use slatedb::{
 };
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
+use tokio::time::Instant;
 
+use crate::activity::Activity;
+use crate::fiber;
 use crate::layout::{Layout, SubInfo};
 use crate::registry::{OpenStores, Registry};
 use crate::replay::{Claim, Committed, Outside, Recovered, Replay};
 use crate::sink::Pending;
-use crate::store::{KeyRange, StateStore};
+use crate::store::{KeyRange, Needed, StateStore};
 use crate::task::{Checkpoint, last_checkpoint};
+use crate::telemetry::TaskStats;
 use crate::topology::StoreInfo;
 use crate::wal::{Entry, Place, Wal};
 use crate::world::World;
@@ -510,7 +516,7 @@ impl TaskDb {
     pub async fn load_wanted(
         &self,
         id: u8,
-        store: &mut dyn StateStore,
+        store: &dyn StateStore,
         parallel: usize,
     ) -> Result<u64> {
         let wanted = store.take_wanted();
@@ -522,39 +528,6 @@ impl TaskDb {
             store.loaded(slot, value?.as_deref())?;
         }
         Ok(count)
-    }
-
-    /// Loads everything that somebody has asked for in vain. Returns how many entries there were.
-    pub async fn load_missing(
-        &self,
-        id: u8,
-        store: &mut dyn StateStore,
-        parallel: usize,
-    ) -> Result<u64> {
-        let mut count = 0;
-        for mut range in store.want_missing() {
-            let KeyRange { from, to, limit } = &range;
-            let mut left = limit.unwrap_or(usize::MAX);
-            let from = Bound::Included(store_key(id, from));
-            let to = match to {
-                Some(to) => Bound::Excluded(store_key(id, to)),
-                // The registry never gives out the last ID.
-                None => Bound::Excluded(Bytes::copy_from_slice(&[id + 1])),
-            };
-            let mut entries = self.db.scan((from, to)).await?;
-            while let Some(kv) = entries.next().await? {
-                store.loaded_entry(&kv.key[1..], &kv.value)?;
-                count += 1;
-                left -= 1;
-                if left == 0 {
-                    // Up to here, and not further.
-                    range.to = Some([&kv.key[1..], &[0]].concat().into());
-                    break;
-                }
-            }
-            store.loaded_range(range);
-        }
-        Ok(count + self.load_wanted(id, store, parallel).await?)
     }
 
     /// Reads a whole store in large pieces, which is much faster than one key at a time.
@@ -593,6 +566,113 @@ impl TaskDb {
 
     pub async fn close(self) -> Result<()> {
         Ok(self.db.close().await?)
+    }
+}
+
+/// Gets for a store what it does not have in memory.
+pub struct Loader {
+    db: TaskDb,
+    id: u8,
+    /// Reads at the same time.
+    parallel: usize,
+    waits: Rc<Waits>,
+    counts: Arc<TaskStats>,
+}
+
+/// What the functions of a task have waited for, all together.
+#[derive(Default)]
+pub(crate) struct Waits {
+    /// Entries of its state that were loaded one by one.
+    pub loaded: Cell<usize>,
+    pub time: Cell<Duration>,
+}
+
+impl Waits {
+    pub fn add(&self, since: Instant) {
+        self.time.set(self.time.get() + since.elapsed());
+    }
+
+    pub fn loaded(&self, entries: usize) {
+        self.loaded.set(self.loaded.get() + entries);
+    }
+}
+
+impl Loader {
+    pub(crate) fn new(
+        db: TaskDb,
+        id: u8,
+        parallel: usize,
+        waits: Rc<Waits>,
+        counts: Arc<TaskStats>,
+    ) -> Self {
+        Loader {
+            db,
+            id,
+            parallel,
+            waits,
+            counts,
+        }
+    }
+
+    /// Waits for something from the database in the middle of a function. If that fails, the function does not go on, and the
+    /// task starts again: nobody could do anything about it.
+    pub(crate) fn wait<T>(&self, work: impl Future<Output = Result<T>>) -> T {
+        self.counts.waits_for(Activity::State);
+        let started = Instant::now();
+        let result = fiber::wait(work);
+        self.waits.add(started);
+        match result {
+            Ok(done) => done,
+            Err(e) => fiber::fail(e.context("cannot read the state")),
+        }
+    }
+
+    /// The values of these keys.
+    pub(crate) async fn get(&self, keys: Vec<Bytes>) -> Result<Vec<(Bytes, Option<Bytes>)>> {
+        self.waits.loaded(keys.len());
+        let get = async |key: Bytes| {
+            let value = self.db.get(&store_key(self.id, &key)).await?;
+            Ok((key, value))
+        };
+        let all = futures::stream::iter(keys).map(get);
+        all.buffer_unordered(self.parallel).try_collect().await
+    }
+
+    /// The first entries of a range, or the last ones, and the part of the range that has no others.
+    pub(crate) async fn piece(
+        &self,
+        Needed { mut range, limit }: Needed,
+        order: IterationOrder,
+    ) -> Result<(Vec<(Bytes, Bytes)>, KeyRange)> {
+        /// Of keys and values.
+        const ENOUGH: usize = 1 << 20;
+        let from = Bound::Included(store_key(self.id, &range.from));
+        let to = match &range.to {
+            Some(to) => Bound::Excluded(store_key(self.id, to)),
+            // The registry never gives out the last ID.
+            None => Bound::Excluded(Bytes::copy_from_slice(&[self.id + 1])),
+        };
+        let options = ScanOptions {
+            order,
+            ..Default::default()
+        };
+        let mut found = self.db.db.scan_with_options((from, to), &options).await?;
+        let (mut entries, mut bytes) = (Vec::new(), 0);
+        while let Some(kv) = found.next().await? {
+            let key = kv.key.slice(1..);
+            bytes += key.len() + kv.value.len();
+            entries.push((key.clone(), kv.value));
+            if entries.len() == limit || bytes >= ENOUGH {
+                match order {
+                    // Up to here, and not further.
+                    IterationOrder::Ascending => range.to = Some([&key[..], &[0]].concat().into()),
+                    IterationOrder::Descending => range.from = key,
+                }
+                break;
+            }
+        }
+        self.waits.loaded(entries.len());
+        Ok((entries, range))
     }
 }
 
@@ -858,7 +938,7 @@ impl Scan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use anyhow::ensure;
     use slatedb::db_cache::foyer::FoyerCache;
     use slatedb::object_store::memory::InMemory;
@@ -869,7 +949,7 @@ mod tests {
     /// Where the last try of each checkpoint is. A commit names those up to its own.
     type Places = Mutex<BTreeMap<u64, Place>>;
 
-    async fn open(store: &Arc<dyn ObjectStore>) -> TaskDb {
+    pub(crate) async fn open(store: &Arc<dyn ObjectStore>) -> TaskDb {
         open_at(store, &Places::default(), 0).await.unwrap().0
     }
 

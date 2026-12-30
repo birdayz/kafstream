@@ -83,8 +83,8 @@ impl Processor for Steps {
         cx: &mut kstreams::Context<'_, u64>,
     ) -> Result<()> {
         let last = seen.last.unwrap_or(0);
-        let next = seen.entries.get(&last)?.copied().unwrap_or(0) + 1;
-        seen.entries.get(&next)?;
+        let next = seen.entries.get(&last).copied().unwrap_or(0) + 1;
+        seen.entries.get(&next);
         seen.entries.put(&last, next);
         *seen.last = Some(last);
         cx.send(r.value);

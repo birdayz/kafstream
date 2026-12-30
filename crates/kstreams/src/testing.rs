@@ -2,6 +2,7 @@
 //!
 //! See the [crate documentation](crate) for an example.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
@@ -325,9 +326,9 @@ impl Sub {
     }
 
     fn tick(&mut self, i: usize) {
-        let ticked = self.processor.try_tick(i, 1, &mut self.output);
+        let ticked = self.processor.tick(i, 1, &mut self.output);
         let ticked = ticked.unwrap_or_else(|e| panic!("{e:#}"));
-        match ticked.expect("everything is in memory").again {
+        match ticked.again {
             true => self.unfinished.insert(i),
             false => self.unfinished.remove(&i),
         };
@@ -345,7 +346,7 @@ impl Sub {
         }
     }
 
-    /// Runs the functions of `map_async`. Elsewhere, because a test may be async itself.
+    /// Runs the functions of `map_async`. The test may be async itself, so what they wait for has a runtime of its own.
     fn calls(&mut self) {
         let Some(calls) = self.processor.calls() else {
             return;
@@ -360,25 +361,23 @@ impl Sub {
                     Some(calls) => calls.poll_next(cx),
                     None => std::task::Poll::Ready(None),
                 });
-                let Some(mut answered) = next.await else {
+                let Some(answered) = next.await else {
                     return;
                 };
-                let done = processor.try_finish(&mut answered, output, false);
-                let done = done.unwrap_or_else(|e| panic!("{e:#}"));
-                assert!(done, "everything is in memory");
+                let done = processor.finish(answered, output);
+                done.unwrap_or_else(|e| panic!("{e:#}"));
             }
         };
-        let run = || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime for map_async");
-            runtime.block_on(run);
-        };
-        std::thread::scope(|s| {
-            let result = s.spawn(run).join();
-            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime for map_async");
+        {
+            let _here = runtime.enter();
+            futures::executor::block_on(run);
+        }
+        runtime.shutdown_background();
     }
 }
 
@@ -647,7 +646,7 @@ impl TestDriver {
                 continue;
             };
             let info = &sub.stores[i];
-            let any = sub.processor.stores().swap_remove(i) as &mut dyn std::any::Any;
+            let any = sub.processor.stores().swap_remove(i) as &dyn std::any::Any;
             if let KeySchema::Windowed(of) = &schema {
                 if info.key == **of {
                     let (key, window) = split_window(&bytes).expect("written right here");
@@ -660,10 +659,10 @@ impl TestDriver {
             } else {
                 assert_eq!(info.key, schema, "{store:?} has other keys");
             }
-            let Some(store) = any.downcast_mut::<Cache<V>>() else {
+            let Some(store) = any.downcast_ref::<RefCell<Cache<V>>>() else {
                 panic!("the values of {store:?} are of type {}", info.value);
             };
-            return store.find(&bytes).cloned();
+            return store.borrow().find(&bytes).cloned();
         }
         panic!("there is no store {store:?}");
     }

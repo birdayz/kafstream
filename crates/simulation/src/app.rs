@@ -93,11 +93,11 @@ impl Processor for Buckets {
         let bucket = r.value % 20;
         // Which entry this is depends on the state, so it can only be loaded when that is known.
         if let Some(last) = *counts.last {
-            let shared = counts.by_bucket.get(&(last, r.key().clone()))?;
-            let own = counts.entries.get(&last)?;
+            let shared = counts.by_bucket.get(&(last, r.key().clone()));
+            let own = counts.entries.get(&last);
             ensure!(shared == own, "bucket {last}: {shared:?} and {own:?}");
         }
-        let n = counts.entries.get(&bucket)?.copied().unwrap_or(0) + 1;
+        let n = counts.entries.get(&bucket).copied().unwrap_or(0) + 1;
         let shared = (bucket, r.key().clone());
         let total = counts.total.unwrap_or(0) + 1;
         *counts.last = Some(bucket);
@@ -114,15 +114,15 @@ impl Processor for Buckets {
             cx.send(bucket);
         }
         if r.value.is_multiple_of(5) {
-            let sum: u64 = counts.entries.range(..)?.map(|(_, n)| n).sum();
+            let sum: u64 = counts.entries.range(..).map(|(_, n)| *n).sum();
             ensure!(Some(sum) == *counts.total, "{sum} and {:?}", counts.total);
-            let some = counts.entries.range(5..15)?.map(|(b, n)| (b, *n));
+            let some = counts.entries.range(5..15).map(|(b, n)| (b, *n));
             for (b, n) in some.collect::<Vec<_>>() {
-                ensure!(counts.entries.get(&b)? == Some(&n), "bucket {b}");
+                ensure!(counts.entries.get(&b) == Some(&n), "bucket {b}");
             }
         }
         if r.value.is_multiple_of(50) {
-            let sum: u64 = counts.by_bucket.range(..)?.map(|(_, n)| n).sum();
+            let sum: u64 = counts.by_bucket.range(..).rev().map(|(_, n)| *n).sum();
             ensure!(Some(sum) == *counts.all, "{sum} and {:?}", counts.all);
         }
         Ok(())

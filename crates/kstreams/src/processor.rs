@@ -4,13 +4,15 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 use std::panic::Location;
+use std::ptr::NonNull;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 
-use crate::graph::{Cx, StoreKind};
-use crate::store::{Cache, KeyRange};
+use crate::graph::{Cx, Handle, StoreKind, load};
+use crate::range::{Drain, Range};
+use crate::store::KeyRange;
 use crate::stream::Flow;
 use crate::topology::{StoreInfo, Topology};
 use crate::{Context, Key, KeySchema, Record, Result, State, Value};
@@ -47,7 +49,7 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 ///         cx: &mut Context<'_, (String, u64)>,
 ///     ) -> Result<()> {
 ///         let page = visit.value;
-///         if visitor.seen.get(&page)?.is_none() {
+///         if visitor.seen.get(&page).is_none() {
 ///             visitor.seen.put(&page, ());
 ///             let pages = visitor.pages.get_or_insert_default();
 ///             *pages += 1;
@@ -74,12 +76,14 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// assert_eq!(new, ["1: /", "2: /cart"]);
 /// ```
 ///
-/// # Functions may run more than once
+/// # Functions wait
 ///
-/// State does not have to fit in memory. If something is missing, [`Map::get`] and [`Map::range`] return an error.
-/// Pass it on with `?`: all that the function has done is dropped, the state is loaded, and the function is called
-/// again with the same record. In the end it counts once. So functions must not have effects of their own, such as
-/// calling another service.
+/// State does not have to fit in memory. If an entry is not there, [`Map::get`] and [`Map::range`] wait until it is loaded, and
+/// [`Context::send`] waits if too much is on its way. Meanwhile the thread does something else, such as functions for other
+/// keys. So do not hold anything while you use them that others on this thread could need, such as a lock.
+///
+/// A function always stays on its thread. After a crash or an error, it is called again for the records since the last
+/// checkpoint. So it must not have effects of its own, such as calling another service.
 pub trait Processor: Send + Sync + 'static {
     type Key: Key;
     type In: 'static;
@@ -92,11 +96,11 @@ pub trait Processor: Send + Sync + 'static {
         None
     }
 
-    /// Called once per jump before the triggering record, also when a quiet task advances.
-    /// Like `process`, this may be retried and must have no outside effects.
+    /// Called once per jump before the triggering record, also when a quiet task advances. Like `process`, it must have no
+    /// outside effects.
     ///
-    /// If there can be a lot to do, do a part of it and say [`again`](TickContext::again). So neither the memory nor the
-    /// records have to wait for all of it:
+    /// What it reads and sends can be any amount. But all that it changes has to fit in memory, and records and checkpoints wait
+    /// until it is done. So if there can be a lot, do a part of it and say [`again`](TickContext::again):
     ///
     /// ```
     /// # use kstreams::{Context, Key, Map, PartitionOf, Processor, Record, Result, Stores, TickContext};
@@ -131,13 +135,13 @@ pub trait Processor: Send + Sync + 'static {
     ///     ) -> Result<()> {
     ///         const SOME: usize = 1000;
     ///         let end = Due { time: cx.time().as_millis() + 1, user: String::new() };
-    ///         let due: Vec<_> = state.due.first(..end, SOME)?.map(|(due, text)| (due, text.clone())).collect();
-    ///         if due.len() == SOME {
-    ///             cx.again();
-    ///         }
-    ///         for (due, text) in due {
-    ///             state.due.remove(&due);
+    ///         let mut sent = 0;
+    ///         for (due, text) in state.due.drain(..end).take(SOME) {
     ///             cx.send(due.user, text);
+    ///             sent += 1;
+    ///         }
+    ///         if sent == SOME {
+    ///             cx.again();
     ///         }
     ///         Ok(())
     ///     }
@@ -236,11 +240,9 @@ impl<K, V> TickContext<'_, K, V> {
 
 /// Many entries for each key, in the order of their own keys `K`. They are loaded one by one when they are needed, so
 /// there can be more of them than fit in memory.
-///
-/// See [`Processor`] for what happens if an entry is not in memory.
 pub struct Map<K, V> {
-    /// The whole store, as long as the function runs.
-    cache: Cache<V>,
+    /// The whole store. Nobody else uses the entries of this map while the function runs.
+    store: Handle<V>,
     /// The key of the record, unless all keys share the entries.
     prefix: SmallVec<[u8; 32]>,
     buf: RefCell<BytesMut>,
@@ -248,8 +250,16 @@ pub struct Map<K, V> {
 }
 
 impl<K: Key, V: Value> Map<K, V> {
-    pub fn get(&self, key: &K) -> Result<Option<&V>> {
-        self.with_key(key, |key| self.cache.read(key))
+    /// The value of an entry, if there is one. Waits if it is not in memory.
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.with_key(key, |key| {
+            let Handle { cache, loader } = &self.store;
+            load(&**cache, loader, [key]);
+            let value = NonNull::from(cache.borrow().find(key)?);
+            // SAFETY: entries stay where they are while a function runs, and only this map can change those that it has, which
+            // it cannot do as long as it is borrowed.
+            Some(unsafe { value.as_ref() })
+        })
     }
 
     /// Does not need the old value, so nothing has to be loaded.
@@ -261,62 +271,38 @@ impl<K: Key, V: Value> Map<K, V> {
         self.set(key, None);
     }
 
-    /// The entries with keys in this range, in their order. All of them are loaded, so use a range that is not too
-    /// large, or [`first`](Self::first).
+    /// The entries with keys in this range, in their order, or backwards with `rev`. They are loaded in pieces when they are
+    /// needed, and forgotten again if there are many. So it can be any number of them.
     ///
     /// ```
-    /// # use kstreams::{Map, Result};
-    /// # fn example(events: &Map<u64, String>, now: u64) -> Result<()> {
-    /// for (time, event) in events.range(now - 60..now)? {
-    ///     println!("{time}: {event}");
+    /// # use kstreams::Map;
+    /// # fn example(events: &Map<u64, String>, now: u64) {
+    /// for (time, event) in events.range(now - 60..now) {
+    ///     println!("{time}: {}", *event);
     /// }
-    /// # Ok(())
+    /// let last = events.range(..).next_back();
     /// # }
     /// ```
-    pub fn range(
-        &self,
-        range: impl RangeBounds<K>,
-    ) -> Result<impl DoubleEndedIterator<Item = (K, &V)>> {
-        let (from, to) = self.bounds(range);
-        let entries = self.cache.read_range(KeyRange {
-            from,
-            to,
-            limit: None,
-        })?;
-        self.read(entries)
+    pub fn range(&self, range: impl RangeBounds<K>) -> Range<'_, K, V> {
+        Range::new(self.store.clone(), self.bounds(range), self.prefix.len())
     }
 
-    /// The same for the first `most` entries of a range. The others are not loaded, however many there are.
+    /// The same, and removes each entry when it comes out. What the loop does not get to stays.
     ///
     /// ```
-    /// # use kstreams::{Map, Result};
-    /// # fn example(events: &Map<u64, String>, now: u64) -> Result<()> {
-    /// let next = events.first(now.., 1)?.next();
-    /// # Ok(())
+    /// # use kstreams::Map;
+    /// # fn example(open: &mut Map<u64, String>, now: u64) {
+    /// for (time, what) in open.drain(..now) {
+    ///     println!("{what} since {time}");
+    /// }
     /// # }
     /// ```
-    pub fn first(
-        &self,
-        range: impl RangeBounds<K>,
-        most: usize,
-    ) -> Result<impl DoubleEndedIterator<Item = (K, &V)>> {
-        let (from, to) = self.bounds(range);
-        self.read(self.cache.first(&from, to.as_ref(), most)?.into_iter())
+    pub fn drain(&mut self, range: impl RangeBounds<K>) -> Drain<'_, K, V> {
+        Drain::new(self.store.clone(), self.bounds(range), self.prefix.len())
     }
 
-    fn read<'a>(
-        &self,
-        entries: impl Iterator<Item = (&'a [u8], &'a V)>,
-    ) -> Result<impl DoubleEndedIterator<Item = (K, &'a V)>> {
-        let read = |(key, value): (&[u8], _)| {
-            let mut key = &key[self.prefix.len()..];
-            Ok((K::read_part(&mut key)?, value))
-        };
-        Ok(entries.map(read).collect::<Result<Vec<_>>>()?.into_iter())
-    }
-
-    /// As keys of the store. The end is not part of it.
-    fn bounds(&self, range: impl RangeBounds<K>) -> (Bytes, Option<Bytes>) {
+    /// As keys of the store.
+    fn bounds(&self, range: impl RangeBounds<K>) -> KeyRange {
         let bytes = |key: &K| self.with_key(key, Bytes::copy_from_slice);
         // The key that comes right after another one.
         let after = |key: &K| self.with_key(key, |key| Bytes::from([key, &[0]].concat()));
@@ -330,13 +316,13 @@ impl<K: Key, V: Value> Map<K, V> {
             Bound::Excluded(key) => Some(bytes(key)),
             Bound::Unbounded => end_of(&self.prefix),
         };
-        (from, to)
+        KeyRange { from, to }
     }
 
     fn set(&mut self, key: &K, value: Option<V>) {
         let mut buf = self.buf.take();
         self.write_key(key, &mut buf);
-        self.cache.put(&buf, value);
+        self.store.cache.borrow_mut().put(&buf, value);
         self.buf.replace(buf);
     }
 
@@ -466,7 +452,7 @@ impl<S: Value> Field for State<S> {
 
     fn take(from: &mut Access<'_, '_>) -> Self {
         let store = from.next();
-        let (states, slot) = from.cx.store::<S>(store);
+        let (mut states, slot) = from.cx.store::<S>(store);
         State {
             value: states.take(slot),
             changed: false,
@@ -475,7 +461,7 @@ impl<S: Value> Field for State<S> {
 
     fn give_back(self, to: &mut Access<'_, '_>) {
         let store = to.next();
-        let (states, slot) = to.cx.store::<S>(store);
+        let (mut states, slot) = to.cx.store::<S>(store);
         states.restore(slot, self.value, self.changed);
     }
 }
@@ -497,7 +483,7 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
             _ => SmallVec::from_slice(from.key),
         };
         Map {
-            cache: from.cx.lend(store),
+            store: from.cx.handle(store),
             prefix,
             buf: RefCell::default(),
             key: PhantomData,
@@ -505,8 +491,7 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
     }
 
     fn give_back(self, to: &mut Access<'_, '_>) {
-        let store = to.next();
-        to.cx.give_back(store, self.cache);
+        to.next();
     }
 }
 

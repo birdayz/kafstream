@@ -61,7 +61,7 @@ impl Processor for Pulse {
         }
         // Force misses after both a state change and a send.
         ensure!(
-            beats.check.get(&0)?.copied().unwrap_or(0) + 1 == *count,
+            beats.check.get(&0).copied().unwrap_or(0) + 1 == *count,
             "tick state differs"
         );
         beats.check.put(&0, *count);
@@ -105,15 +105,15 @@ impl Processor for Portions {
         waiting: &mut PartitionOf<Waiting>,
         cx: &mut TickContext<'_, String, u64>,
     ) -> Result<()> {
-        const SOME: usize = 3;
-        let some = waiting.keys.first(.., SOME)?;
-        let some: Vec<_> = some.map(|(n, key)| (n, key.clone())).collect();
-        if some.len() == SOME {
-            cx.again();
-        }
-        for (n, key) in some {
-            waiting.keys.remove(&n);
+        // More than the pieces in which they are loaded.
+        const SOME: usize = 20;
+        let mut sent = 0;
+        for (n, key) in waiting.keys.drain(..).take(SOME) {
             cx.send(key, n);
+            sent += 1;
+        }
+        if sent == SOME {
+            cx.again();
         }
         Ok(())
     }

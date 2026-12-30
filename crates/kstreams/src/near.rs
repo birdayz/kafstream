@@ -4,6 +4,7 @@
 //! the time in steps of the distance, so that old ones are next to each other, and the partners of a record are in three
 //! of these steps at most.
 
+use std::cell::RefMut;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::store::{Cache, KeyRange};
 use crate::stream::{Rest, Stream};
 use crate::tick::{Fired, Tick};
 use crate::topology::StoreInfo;
-use crate::window::{KIND, LATE, NOTES, add_to_counter, all_of, millis, note};
+use crate::window::{LATE, NOTES, add_to_counter, check_kind, millis, note};
 use crate::world::Bug;
 use crate::{Key, KeySchema, Result, Value, ValueSchema};
 
@@ -251,7 +252,7 @@ where
         time.div_euclid(self.distance.max(1))
     }
 
-    fn notes<'a>(&self, cx: &'a mut Cx<'_>) -> &'a mut Cache<Vec<u8>> {
+    fn notes<'a>(&self, cx: &'a Cx<'_>) -> RefMut<'a, Cache<Vec<u8>>> {
         cx.whole(self.notes)
     }
 
@@ -275,7 +276,7 @@ where
         let now = cx.time_behind(&self.gate.before);
         let time = rest.timestamp;
         if time.saturating_add(self.grace) < now {
-            add_to_counter(self.notes(cx), LATE)?;
+            add_to_counter(cx, self.notes, LATE);
             cx.late(&self.name);
             return Ok(());
         }
@@ -298,25 +299,23 @@ where
             time.saturating_add(self.distance),
         );
         let (mut found, mut results) = (Vec::new(), Vec::new());
-        let others = cx.whole::<Y>(to.store);
-        all_of((self.step(first)..=self.step(last)).map(|step| {
+        for step in self.step(first)..=self.step(last) {
             let start = step.saturating_mul(self.distance.max(1));
             let end = start.saturating_add(self.distance.max(1) - 1);
             let range = KeyRange {
                 from: entry(first.max(start), None),
                 to: end_of(&entry(last.min(end), None)),
-                limit: None,
             };
-            for (at, partner) in others.read_range(range)? {
+            cx.read_range::<Y>(to.store, &range, |at, partner| {
                 let (other, _) = times_of(at)?;
                 results.push((time.max(other), make(&value, partner)));
                 found.push((other, Bytes::copy_from_slice(at)));
-            }
-            Ok(())
-        }))?;
+                Ok(())
+            })?;
+        }
 
-        let notes = self.notes(cx);
-        let slot = notes.slot(NEXT)?;
+        let slot = cx.slot(self.notes, NEXT);
+        let mut notes = self.notes(cx);
         let next = notes.get_mut(slot);
         let id = match next.as_deref() {
             Some(bytes) => u64::from_be_bytes(bytes.try_into()?),
@@ -332,6 +331,7 @@ where
                 notes.put(&self.is_alone(to, *time, at), None);
             }
         }
+        drop(notes);
         cx.whole::<X>(from.store).put(&at, Some(value));
         for (time, result) in results {
             self.send(cx, &rest, time, result)?;
@@ -380,38 +380,28 @@ where
     /// Sends records that stayed alone, and deletes those that nothing can belong to any more.
     fn forget(&self, cx: &mut Cx<'_>) -> Result<Fired> {
         let kind = format!("pairs up to {} ms apart", self.distance);
-        let notes = self.notes(cx);
-        match notes.read(KIND)? {
-            None => notes.put(KIND, Some(kind.into_bytes())),
-            Some(old) => ensure!(
-                old == kind.as_bytes(),
-                "the store {:?} has {}, and now {kind}. Give it a new name to start with an empty one",
-                self.name,
-                String::from_utf8_lossy(old)
-            ),
-        }
+        check_kind(cx, self.notes, &self.name, "", &kind)?;
         let (now, n) = (cx.time_behind(&self.gate.before), cx.round);
         let mut to = BytesMut::new();
         now.saturating_add(1).write_part(&mut to);
-        let due = self.notes(cx).first_keys(&[ALONE], &note(ALONE, &to), n)?;
-        all_of(due.iter().map(|note| {
+        let due = cx.first_keys::<Vec<u8>>(self.notes, &[ALONE], &note(ALONE, &to), n);
+        // All at once.
+        for (store, left) in [(self.stores.0, true), (self.stores.1, false)] {
+            let of = |note: &&Bytes| (note[9] == 0) == left;
+            cx.load(store, due.iter().filter(of).map(|note| &note[10..]));
+        }
+        for note in &due {
             let (side, at) = (note[9] == 0, &note[10..]);
             let (time, key) = times_of(at)?;
             let Side { store, alone, .. } = self.side(side);
             if !alone {
                 // It was another kind of join before.
                 self.notes(cx).put(note, None);
-                return Ok(());
+                continue;
             }
             let value = match side {
-                true => cx
-                    .whole::<V>(store)
-                    .read(at)?
-                    .map(|v| (self.f)(Some(v), None)),
-                false => cx
-                    .whole::<W>(store)
-                    .read(at)?
-                    .map(|w| (self.f)(None, Some(w))),
+                true => (cx.read::<V>(store, at)).map(|v| (self.f)(Some(&*v), None)),
+                false => (cx.read::<W>(store, at)).map(|w| (self.f)(None, Some(&*w))),
             };
             self.notes(cx).put(note, None);
             let mut bytes = BytesMut::new();
@@ -426,8 +416,8 @@ where
             };
             cx.sending(time, |cx| {
                 cx.with_key(self.scope, rest.key, |cx| self.send(cx, &rest, time, value))
-            })
-        }))?;
+            })?;
+        }
         if due.len() == n {
             // The other ones are not older than the last one.
             let last = times_of(&due.last().expect("a round has at least one")[10..])?.0;
@@ -446,13 +436,15 @@ where
         self.step(limit).write_part(&mut to);
         let mut again = false;
         let old = |keys: &[Bytes]| keys.len() == n;
-        let store = cx.whole::<V>(self.stores.0);
-        let left = store.first_keys(&[], &to, n)?;
+        let left = cx.first_keys::<V>(self.stores.0, &[], &to, n);
+        let mut store = cx.whole::<V>(self.stores.0);
         left.iter().for_each(|key| store.put(key, None));
+        drop(store);
         again |= old(&left);
-        let store = cx.whole::<W>(self.stores.1);
-        let right = store.first_keys(&[], &to, n)?;
+        let right = cx.first_keys::<W>(self.stores.1, &[], &to, n);
+        let mut store = cx.whole::<W>(self.stores.1);
         right.iter().for_each(|key| store.put(key, None));
+        drop(store);
         again |= old(&right);
         Ok(Fired {
             sent: !due.is_empty(),

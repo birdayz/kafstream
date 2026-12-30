@@ -362,7 +362,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn map_async<C, W, F, Fut>(self, max: usize, with: C, f: F) -> Stream<'t, K, W>
     where
         V: Clone + Send,
-        W: Clone + Send + 'static,
+        W: Send + 'static,
         C: Clone + Send + Sync + 'static,
         F: Fn(C, V) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<W>> + Send + 'static,
@@ -382,15 +382,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let work = Box::pin(async move {
                     let call = move || (shared.1)(shared.0.clone(), value.clone());
                     let result = repeat(limits, call).await?;
-                    let mut result = Some(result);
-                    let finish = move |cx: &mut Cx<'_>, item: Item<'_, ()>, again: bool| {
-                        let value = match again {
-                            true => result.clone(),
-                            false => result.take(),
-                        };
-                        let value = value.expect("only taken the last time");
-                        next(cx, item.map(|()| value))
-                    };
+                    let finish =
+                        move |cx: &mut Cx<'_>, item: Item<'_, ()>| next(cx, item.map(|()| result));
                     Ok(Box::new(finish) as Finish)
                 });
                 cx.call(step, rest.with(()), telemetry::follow(work));
@@ -448,9 +441,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn inspect(self, f: impl Fn(&V) + Send + Sync + 'static) -> Self {
         self.then(move |next| {
             Arc::new(move |cx, item| {
-                if !cx.look_ahead {
-                    f(&item.value);
-                }
+                f(&item.value);
                 next(cx, item)
             })
         })
@@ -601,10 +592,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// Unlike the results in topics and tables, this can happen more than once per record: again after a
     /// crash, for everything since the last checkpoint.
     pub fn for_each(self, f: impl Fn(V) + Send + Sync + 'static) {
-        self.attach(Arc::new(move |cx, item| {
-            if !cx.look_ahead {
-                f(item.value);
-            }
+        self.attach(Arc::new(move |_, item| {
+            f(item.value);
             Ok(())
         }));
     }
@@ -719,19 +708,20 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         self.attach(Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
-            let (store, slot) = cx.store::<A>(store);
+            let (mut store, slot) = cx.store::<A>(store);
             let state = store.get_mut(slot);
             let was = state.is_some();
             add(state, value)?;
             // The headers belong to one record, and the state to many.
             let rest = rest.without_headers();
-            let mut sent = Ok(());
-            if let Some(state) = state
-                && all.is_used()
-            {
-                let result = own(state, &all);
-                sent = all.push(cx, rest.with(result));
-            }
+            let result = (state.as_ref())
+                .filter(|_| all.is_used())
+                .map(|state| own(state, &all));
+            drop(store);
+            let sent = match result {
+                Some(result) => all.push(cx, rest.with(result)),
+                None => Ok(()),
+            };
             both(sent, touched.push_to_all(cx, rest.with(was)))
         }));
         table
@@ -823,11 +813,12 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 rest.require_key()?;
                 let record = rest.record(value)?;
                 // Others may need the stores while `f` runs, so it gets the state itself.
-                let (states, slot) = cx.store::<S>(store);
+                let (mut states, slot) = cx.store::<S>(store);
                 let mut state = State {
                     value: states.take(slot),
                     changed: false,
                 };
+                drop(states);
                 let time = Timestamp::from_millis(cx.time());
                 let mut sent = Ok(());
                 let mut send = |w| {
@@ -843,7 +834,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                         time,
                     },
                 );
-                let (states, slot) = cx.store::<S>(store);
+                let (mut states, slot) = cx.store::<S>(store);
                 states.restore(slot, state.value, state.changed);
                 result.and(sent)
             })
