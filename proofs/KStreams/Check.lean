@@ -349,4 +349,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.recreated_topic_rejects_old_id' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.recreated_topic_rejects_old_id
 
+/-- info: 'KStreams.KafkaVersions.stale_fetch_does_not_change_session' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.stale_fetch_does_not_change_session
+/-- info: 'KStreams.KafkaVersions.deleting_keeps_the_log_end' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.deleting_keeps_the_log_end
+
 end KStreams

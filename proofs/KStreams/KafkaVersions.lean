@@ -72,4 +72,25 @@ theorem recreated_topic_rejects_old_id (current old : Nat) (fresh : current ≠ 
     topicById current old = none := by
   simp [topicById, fresh]
 
+structure FetchSession where
+  nextEpoch : Nat
+  partitions : List Nat
+
+def incremental (s : FetchSession) (epoch : Nat) (parts : List Nat) : FetchSession :=
+  if epoch = s.nextEpoch then ⟨epoch + 1, parts⟩ else s
+
+theorem stale_fetch_does_not_change_session (s : FetchSession) (epoch : Nat) (parts : List Nat)
+    (wrong : epoch ≠ s.nextEpoch) : incremental s epoch parts = s := by
+  simp [incremental, wrong]
+
+structure LogRange where
+  startOffset : Nat
+  endOffset : Nat
+
+def deleteRecords (r : LogRange) (offset : Nat) : LogRange :=
+  ⟨max r.startOffset (min offset r.endOffset), r.endOffset⟩
+
+theorem deleting_keeps_the_log_end (r : LogRange) (offset : Nat) :
+    (deleteRecords r offset).endOffset = r.endOffset := rfl
+
 end KStreams.KafkaVersions
