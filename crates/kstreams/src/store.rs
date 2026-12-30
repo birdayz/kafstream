@@ -1,16 +1,16 @@
 //! Typed state, held in memory and written to the task's database at each checkpoint.
 
 use std::any::Any;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 
 use atomic_refcell::AtomicRefCell;
 use bytes::{Bytes, BytesMut};
 use opentelemetry::trace::SpanContext;
-use smallvec::SmallVec;
 
 use crate::index::{Index, soon};
 use crate::memory::OLDEST;
@@ -34,8 +34,59 @@ type Hasher = foldhash::fast::RandomState;
 #[cfg(feature = "simulation")]
 type Hasher = foldhash::fast::FixedState;
 
-/// Short keys are stored inline, which saves a cache miss per lookup.
-type ShortKey = SmallVec<[u8; 16]>;
+/// Room for the key, a length and a tag in the space of a Vec on a 64-bit machine. Unlike a Vec, the key never grows.
+const INLINE: usize = 22;
+
+#[derive(Clone, PartialEq, Eq)]
+enum ShortKey {
+    Inline(u8, [u8; INLINE]),
+    Long(Box<[u8]>),
+}
+
+impl ShortKey {
+    fn new(key: &[u8]) -> Self {
+        if key.len() > INLINE {
+            return Self::Long(key.into());
+        }
+        let mut bytes = [0; INLINE];
+        bytes[..key.len()].copy_from_slice(key);
+        Self::Inline(key.len() as u8, bytes)
+    }
+
+    fn spilled(&self) -> bool {
+        matches!(self, Self::Long(_))
+    }
+}
+
+impl Deref for ShortKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(n, bytes) => &bytes[..*n as usize],
+            Self::Long(bytes) => bytes,
+        }
+    }
+}
+
+// The range index orders by the bytes, not by length or where they are stored.
+impl std::borrow::Borrow<[u8]> for ShortKey {
+    fn borrow(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Ord for ShortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self[..].cmp(&other[..])
+    }
+}
+
+impl PartialOrd for ShortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 struct Entry<V> {
     key: ShortKey,
@@ -182,7 +233,7 @@ impl<V: Value> Cache<V> {
     #[inline(never)]
     fn add(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entry = Entry {
-            key: SmallVec::from_slice(key),
+            key: ShortKey::new(key),
             value: None,
             epoch: 0,
             dirty: false,
@@ -203,7 +254,7 @@ impl<V: Value> Cache<V> {
         };
         self.index.insert(hash, i);
         if let Some(order) = self.order.get_mut() {
-            order.insert(SmallVec::from_slice(key), i);
+            order.insert(ShortKey::new(key), i);
         }
         self.wanted.push(i);
         Slot(i)
@@ -411,7 +462,7 @@ impl<V: Value> Cache<V> {
         if let Some(order) = self.order.get_mut() {
             order.remove(&e.key);
         }
-        (e.free, e.value, e.key) = (true, None, SmallVec::new());
+        (e.free, e.value, e.key) = (true, None, ShortKey::new(&[]));
         self.free.push(i);
     }
 
@@ -877,7 +928,7 @@ impl<V: Value> Cache<V> {
                 continue;
             }
             let gone = Entry {
-                key: SmallVec::new(),
+                key: ShortKey::new(&[]),
                 value: None,
                 epoch: 0,
                 dirty: false,
@@ -942,6 +993,33 @@ mod tests {
                 left = left.saturating_sub(bytes);
                 left > 0
             })
+        }
+    }
+
+    #[test]
+    fn short_keys_stay_in_the_entry() {
+        let mut cache = Cache::<u64>::new();
+        let key = [0x80; 128];
+        for n in (0..=key.len()).rev() {
+            let k = &key[..n];
+            cache.put(k, Some(n as u64));
+            let i = cache.position(k).unwrap();
+            let stored = &cache.entries[i as usize].key;
+            assert_eq!(&**stored, k);
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert!(size_of_val(stored) <= 24);
+                assert_eq!(stored.spilled(), n > 22, "{n} bytes");
+            }
+        }
+        cache.put(&[0x01; 23], Some(999));
+        let mut ordered = cache.entries_of(&[0x01], None);
+        assert_eq!(ordered.next(), Some((&[0x01; 23][..], &999)));
+        assert_eq!(ordered.count(), 128);
+        for (n, (k, v)) in cache.entries_of(&[0x80], None).enumerate() {
+            let n = n + 1;
+            assert_eq!(k, &key[..n]);
+            assert_eq!(*v, n as u64);
         }
     }
 

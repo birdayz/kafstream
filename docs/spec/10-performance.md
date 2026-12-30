@@ -55,8 +55,11 @@ of 0.2 s.
 more keys than fit into the cache of the processor. So the keys of 32 records are looked up at the same time:
 first their hashes, then the places in the index, then the entries, and each step tells the processor what it
 needs next. The same goes for the state of the records that come next, and for the list of what has changed. The
-index has 8 bytes for each key, with the hash, so it can grow without a look at the keys.
-Checked by `index.rs::is_like_a_map`, `store.rs::is_like_a_map_that_is_always_in_memory`.
+index has 8 bytes for each key, with the hash, so it can grow without a look at the keys. Short keys stay in the
+entry. On a 64-bit machine, 22 bytes fit there without making it larger. That includes many map keys with both
+the key of the record and that of the entry.
+Checked by `store.rs::short_keys_stay_in_the_entry`, `index.rs::is_like_a_map`,
+`store.rs::is_like_a_map_that_is_always_in_memory`.
 
 *What it brings:* with 1M customers, 0.92 instead of 1.15 us per record, and 4.3M instead of 3.4M records per
 second (16 partitions, 4 processing threads, four runs each in turns). The number of instructions is almost the
