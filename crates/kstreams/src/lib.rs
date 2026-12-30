@@ -87,6 +87,7 @@ mod calls;
 mod compression;
 mod dedupe;
 mod every;
+mod exit;
 mod fiber;
 mod gate;
 mod graph;

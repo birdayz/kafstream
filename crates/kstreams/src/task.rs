@@ -24,8 +24,9 @@ use tokio::time::Instant;
 use crate::activity::Activity;
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
+use crate::exit::Exit;
 use crate::memory::{OLDEST, Order, Share, Starting, TURN};
-use crate::output::{Output, When, partition_for};
+use crate::output::{Output, Way, When, partition_for};
 use crate::preload::{self, Loaded, Preload};
 use crate::repair;
 use crate::replay::{Claim, Committed, Recovered};
@@ -134,8 +135,8 @@ struct Task {
     last_commit: Instant,
     output: Output,
     writer: Option<Writer>,
-    /// `None` while a checkpoint is using it.
-    producer: Option<Producer>,
+    /// A checkpoint needs it for a while.
+    exit: Arc<Exit>,
     checkpoint: Option<JoinHandle<CheckpointDone>>,
     /// Number of the last checkpoint that was started.
     epoch: u64,
@@ -358,6 +359,12 @@ async fn run_with(
         .times
         .lock()
         .insert(id.clone(), Timestamp::from_millis(clock.now));
+    let exit = Exit::new(producer);
+    let way = Way {
+        exit: exit.clone(),
+        waits: waits.clone(),
+        counts: counts.clone(),
+    };
     let mut task = Task {
         clock,
         committed_time: saved_time.time,
@@ -373,6 +380,7 @@ async fn run_with(
             .with_spans(spans)
             .with_early(id.partition, early.into_iter())
             .with_batch_bytes(cx.world.batch_bytes)
+            .with_exit(way)
             .with_outbox(external_count),
         writer,
         db,
@@ -384,7 +392,7 @@ async fn run_with(
         processor,
         store_ids,
         sources,
-        producer: Some(producer),
+        exit,
         checkpoint: None,
         epoch,
         #[cfg(feature = "simulation")]
@@ -515,7 +523,7 @@ impl Task {
             });
             let room = sink_room_now
                 && may_process
-                && (self.producer.is_some() || self.output.waiting() < MAX_WAITING_OUTPUT);
+                && (self.exit.is_open() || self.output.waiting() < MAX_WAITING_OUTPUT);
             // Otherwise the scan of the state goes on first.
             let may_load = self.preload.as_ref().is_none_or(|p| p.slice().is_some());
             self.counts.waits_for(match () {
@@ -576,17 +584,16 @@ impl Task {
                 }
                 loaded = preload::next(&mut self.preload) => self.preloaded(loaded?)?,
                 // If something has to be sent again, then now and not with the next batch.
-                result = step(&mut self.producer),
-                    if self.producer.as_ref().is_some_and(Producer::is_waiting) => result?,
+                result = step(&self.exit) => result?,
                 chunk = next(&mut self.rest, &mut self.sources, merged), if room && may_load => match chunk? {
                     Some((source, fetched)) => self.process(source, fetched).await?,
                     None => self.process_merged().await?,
                 },
                 // What was too early before.
-                () = tokio::time::sleep_until(self.early.next), if self.producer.is_some() && self.output.has_early() => {}
+                () = tokio::time::sleep_until(self.early.next), if self.exit.is_open() && self.output.has_early() => {}
                 () = tokio::time::sleep_until(self.early.tables.unwrap_or(self.early.next)),
                     if self.early.tables.is_some()
-                        && self.producer.is_some()
+                        && self.exit.is_open()
                         && self.processor.has_unsent_tables(&self.output) => {}
                 // There are no records right now.
                 () = tokio::task::yield_now(), if room && !self.unfinished.is_empty() => {
@@ -761,8 +768,8 @@ impl Task {
         let repairs = self.output.take_all();
         if !repairs.is_empty() {
             self.output.records = 0;
-            let producer = self.producer.as_mut().expect("no checkpoint is running");
-            repairs.send(producer).await?;
+            let mut producer = self.exit.take().expect("no checkpoint is running");
+            repairs.send(&mut producer).await?;
             producer.flush().await?;
             producer.abort().await?;
         }
@@ -771,7 +778,7 @@ impl Task {
 
     /// Sends results before the checkpoint that confirms them (O-41).
     async fn send_early(&mut self) -> Result<()> {
-        let Some(producer) = &mut self.producer else {
+        let Some(mut producer) = self.exit.take() else {
             return Ok(());
         };
         let now = Instant::now();
@@ -794,7 +801,7 @@ impl Task {
         };
         if !batches.is_empty() {
             self.counts.waits_for(Activity::Output);
-            batches.send(producer).await?;
+            batches.send(&mut producer).await?;
         }
         Ok(())
     }
@@ -1274,6 +1281,9 @@ impl Task {
                 }
             }
             self.processor.process(source, &r, &mut self.output)?;
+            if self.output.has_much() {
+                self.output.leave();
+            }
             self.observe_record(source, &r);
             if MERGED {
                 self.clock.finish(source, self.output.slice);
@@ -1387,14 +1397,12 @@ impl Task {
         }
     }
 
-    fn offsets(&mut self) -> Offsets {
+    fn offsets(&mut self, producer: &Producer) -> Offsets {
+        let _ = producer;
         #[cfg(feature = "simulation")]
         if let Some(observe) = &self.cx.world.observe_checkpoint {
             observe(
-                self.producer
-                    .as_ref()
-                    .expect("no checkpoint pending")
-                    .identity(),
+                producer.identity(),
                 self.id.partition,
                 &self.sources[0].topic,
                 std::mem::take(&mut self.advances),
@@ -1439,13 +1447,13 @@ impl Task {
             !self.progressed,
             "cannot commit time alone after processing or a tick effect"
         );
-        let offsets = self.offsets();
-        let mut producer = self.producer.take().context("checkpoint already running")?;
+        let mut producer = self.exit.take().context("checkpoint already running")?;
+        let offsets = self.offsets(&producer);
         self.last_commit = Instant::now();
         let places = self.named();
         self.checkpoint = Some(self.cx.io.spawn(async move {
             offsets.commit(&mut producer, &places).await?;
-            Ok((producer, offsets.time, None))
+            Ok((offsets.time, None))
         }));
         Ok(())
     }
@@ -1545,8 +1553,8 @@ impl Task {
         stats.processed(0, started.elapsed());
 
         self.last_commit = started;
-        let offsets = self.offsets();
-        let mut producer = self.producer.take().context("checkpoint already running")?;
+        let mut producer = self.exit.take().context("checkpoint already running")?;
+        let offsets = self.offsets(&producer);
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
         let mut places = self.named();
@@ -1594,6 +1602,8 @@ impl Task {
                 places = vec!["0-0.0.0".parse()?];
             }
             offsets.commit(&mut producer, &places).await?;
+            // The next transaction can begin.
+            drop(producer);
             sending.arrived();
             if !sink_first {
                 dispatch()?;
@@ -1607,20 +1617,19 @@ impl Task {
                 db.apply(epoch, all).await?;
                 failpoint("applied");
             }
-            Ok((producer, offsets.time, Some((place, all.is_some()))))
+            Ok((offsets.time, Some((place, all.is_some()))))
         }));
         Ok(())
     }
 
     fn checkpoint_done(&mut self, done: CheckpointDone) -> Result<()> {
-        let (producer, time, done) = done?;
+        let (time, done) = done?;
         self.committed_time = time;
         self.cx
             .stats
             .times
             .lock()
             .insert(self.id.clone(), Timestamp::from_millis(time));
-        self.producer = Some(producer);
         self.checkpoint = None;
         self.saving = 0;
         self.count_memory();
@@ -1700,10 +1709,11 @@ async fn load_schemas(
     Ok(())
 }
 
-async fn step(producer: &mut Option<Producer>) -> Result<()> {
-    match producer {
-        Some(p) => Ok(p.step().await?),
-        None => Ok(()),
+/// If something has to be sent again. Never, if there is nothing to wait for.
+async fn step(exit: &Arc<Exit>) -> Result<()> {
+    match exit.take().filter(|p| p.is_waiting()) {
+        Some(mut producer) => Ok(producer.step().await?),
+        None => std::future::pending().await,
     }
 }
 
@@ -1772,7 +1782,7 @@ pub(crate) fn last_checkpoint(
 }
 
 /// For an ordinary checkpoint also where its changes are, and whether the database has them too.
-type CheckpointDone = Result<(Producer, i64, Option<(Place, bool)>)>;
+type CheckpointDone = Result<(i64, Option<(Place, bool)>)>;
 
 async fn writer_done(writer: &mut Option<Writer>) -> Result<()> {
     match writer {

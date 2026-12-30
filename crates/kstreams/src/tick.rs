@@ -140,6 +140,7 @@ impl Schedule {
                         };
                         cx.with_key(scope, Some(&bytes), |cx| next(cx, item))
                             .with_context(|| format!("sending key {bytes:?}"))?;
+                        cx.breathe();
                         Ok(true)
                     });
                 }

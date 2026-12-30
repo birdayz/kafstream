@@ -243,6 +243,8 @@ pub(crate) struct Cx<'c> {
     record: Option<(usize, &'c RawRecord<'c>)>,
     /// If functions for other records can be in the middle at the same time.
     lane: Option<&'c Lane>,
+    /// Where all of them send.
+    main: &'c RefCell<Output>,
 }
 
 /// What belongs to the function that is running.
@@ -274,6 +276,28 @@ impl Cx<'_> {
 
     pub fn has(&self, bug: Bug) -> bool {
         self.bug == Some(bug)
+    }
+
+    /// After a function has sent something: waits if there is much that could not leave yet (F-4).
+    #[inline]
+    pub fn breathe(&mut self) {
+        if self.output.has_much() {
+            self.let_out();
+        }
+    }
+
+    #[cold]
+    fn let_out(&mut self) {
+        let Some(lane) = self.lane else {
+            return self.output.leave();
+        };
+        fiber::wait(lane.turn());
+        let mut main = self.main.borrow_mut();
+        main.release(self.output);
+        if let Some((way, batches)) = main.way_out() {
+            drop(main);
+            way.wait(batches);
+        }
     }
 
     /// Waits until all records before this one are done. From here on, nobody else changes anything.
@@ -857,6 +881,8 @@ struct Core {
     round: usize,
     gates: Gates,
     bug: Option<Bug>,
+    /// The output of the task, while functions for several records run.
+    main: RefCell<Output>,
 }
 
 /// A task of a sub-topology.
@@ -872,7 +898,10 @@ pub(crate) struct Graph {
     /// Records whose functions wait (F-6).
     lanes: Lanes<Box<Apart>>,
     /// To be used again.
-    #[expect(clippy::vec_box, reason = "they are large, and go into a fiber and back")]
+    #[expect(
+        clippy::vec_box,
+        reason = "they are large, and go into a fiber and back"
+    )]
     spare: Vec<Box<Apart>>,
 }
 
@@ -908,6 +937,7 @@ impl Graph {
                 parts,
                 partition,
                 round: 1000,
+                main: RefCell::default(),
             }),
             at: 0,
             chunk_is_over: false,
@@ -1017,6 +1047,7 @@ impl Core {
             behind: None,
             record: None,
             lane: with.lane,
+            main: &self.main,
         }
     }
 
@@ -1279,7 +1310,11 @@ impl TaskProcessor for Graph {
     }
 
     fn poll_next(&mut self, cx: &mut Context<'_>, output: &mut Output) -> Poll<Option<Result<()>>> {
-        let done = match std::task::ready!(self.lanes.poll_next(cx)) {
+        // They may use it when it is their turn.
+        self.core.main.swap(&RefCell::new(std::mem::take(output)));
+        let done = self.lanes.poll_next(cx);
+        *output = self.core.main.take();
+        let done = match std::task::ready!(done) {
             None => return Poll::Ready(None),
             Some(Err(e)) => return Poll::Ready(Some(Err(e))),
             Some(Ok(done)) => done,

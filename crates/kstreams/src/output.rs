@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -9,10 +10,15 @@ use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
 use opentelemetry::trace::SpanContext;
+use tokio::time::Instant;
 
+use crate::activity::Activity;
+use crate::exit::Exit;
+use crate::fiber;
 use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
-use crate::telemetry::{About, Cause, Sending, Spans, Traced, add_cause};
+use crate::state::Waits;
+use crate::telemetry::{About, Cause, Sending, Spans, TaskStats, Traced, add_cause};
 use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
@@ -28,6 +34,9 @@ pub struct Output {
     batch_bytes: usize,
     /// Batches that are complete, in order.
     full: Vec<(Topic, i32, BatchBuilder)>,
+    full_bytes: usize,
+    /// Where they go. `None` in tests, which look at them.
+    exit: Option<Rc<Way>>,
     scratch: BytesMut,
     marked: BytesMut,
     outbox: Vec<BytesMut>,
@@ -61,6 +70,26 @@ struct Newest {
     was: bool,
     /// The records with a trace that it comes from.
     from: Vec<SpanContext>,
+}
+
+/// How results get out in the middle of a function.
+pub(crate) struct Way {
+    pub exit: Arc<Exit>,
+    pub waits: Rc<Waits>,
+    pub counts: Arc<TaskStats>,
+}
+
+impl Way {
+    pub fn wait(&self, batches: Batches) {
+        if batches.is_empty() {
+            return;
+        }
+        self.counts.waits_for(Activity::Output);
+        let started = Instant::now();
+        let result = fiber::wait(self.exit.send(batches));
+        self.waits.add(started);
+        result.unwrap_or_else(|e| fiber::fail(e));
+    }
 }
 
 #[derive(Default)]
@@ -167,6 +196,11 @@ impl Output {
         self.sinks[sink].early
     }
 
+    pub(crate) fn with_exit(mut self, exit: Way) -> Self {
+        self.exit = Some(Rc::new(exit));
+        self
+    }
+
     pub(crate) fn with_batch_bytes(mut self, bytes: usize) -> Self {
         self.batch_bytes = bytes;
         self
@@ -217,7 +251,9 @@ impl Output {
             _ => parts[p].push_with(timestamp, key, value, headers),
         }
         self.records += 1;
-        if parts[p].size() >= self.batch_bytes {
+        let size = parts[p].size();
+        if size >= self.batch_bytes {
+            self.full_bytes += size;
             self.full
                 .push((topic.clone(), p as i32, std::mem::take(&mut parts[p])));
         }
@@ -455,10 +491,32 @@ impl Output {
 
     /// Bytes that wait to be sent, without the batches that are still being filled.
     pub(crate) fn waiting(&self) -> usize {
-        self.full.iter().map(|(_, _, b)| b.size()).sum()
+        self.full_bytes
+    }
+
+    /// Whether there is so much that whoever goes on sending should wait first (F-4).
+    pub(crate) fn has_much(&self) -> bool {
+        match self.held.on {
+            true => self.held.buf.len() >= BATCH_BYTES,
+            false => self.full_bytes >= self.batch_bytes * 4,
+        }
+    }
+
+    /// Waits until what is complete is on its way to the brokers, in the middle of a function.
+    pub(crate) fn leave(&mut self) {
+        if let Some(way) = self.exit.clone() {
+            way.wait(self.take_full());
+        }
+    }
+
+    /// The same for whoever must not hold this while it waits.
+    pub(crate) fn way_out(&mut self) -> Option<(Rc<Way>, Batches)> {
+        let way = self.exit.clone().filter(|_| self.has_much())?;
+        Some((way, self.take_full()))
     }
 
     pub(crate) fn take_full(&mut self) -> Batches {
+        self.full_bytes = 0;
         Batches(std::mem::take(&mut self.full))
     }
 

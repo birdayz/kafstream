@@ -408,9 +408,11 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         self.then(move |next| {
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
-                f(value)
-                    .into_iter()
-                    .try_for_each(|w| next(cx, rest.with(w)))
+                f(value).into_iter().try_for_each(|w| {
+                    next(cx, rest.with(w))?;
+                    cx.breathe();
+                    Ok(())
+                })
             })
         })
     }
@@ -824,6 +826,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let mut send = |w| {
                     if sent.is_ok() {
                         sent = next(cx, rest.with(w));
+                        cx.breathe();
                     }
                 };
                 let result = f(
@@ -902,6 +905,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let mut send = |w| {
                     if sent.is_ok() {
                         sent = next(cx, rest.with(w));
+                        cx.breathe();
                     }
                 };
                 let result = processor.process(
