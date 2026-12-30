@@ -1,49 +1,35 @@
 # Tests of code that only brokers run
-FileRecordsTest.* | the log files of a broker
-FileLogInputStreamTest.* | reads the log files of a broker
-RemoteLogInputStreamTest.* | reads tiered storage of a broker
-UnalignedFileRecordsTest.* | the log files of a broker
-DefaultRecordBatchTest.testSetLastOffset | a broker changes a batch in place
-DefaultRecordBatchTest.testSetLogAppendTime | a broker changes a batch in place
+FileRecordsTest.testAppendProtectsFromOverflow | the log files of a broker
+FileRecordsTest.testConversion | the log files of a broker
+FileRecordsTest.testFileSize | the log files of a broker
+FileRecordsTest.testOpenOversizeFile | the log files of a broker
+FileRecordsTest.testOutOfRangeSlice | the log files of a broker
+FileRecordsTest.testPreallocateClearShutdown | the log files of a broker
+FileRecordsTest.testPreallocateFalse | the log files of a broker
+FileRecordsTest.testPreallocateTrue | the log files of a broker
+FileRecordsTest.testSliceSizeLimitWithConcurrentWrite | the log files of a broker
+FileRecordsTest.testTruncate | the log files of a broker
+FileRecordsTest.testTruncateIfSizeIsDifferentToTargetSize | the log files of a broker
+FileRecordsTest.testTruncateNotCalledIfSizeIsBiggerThanTargetSize | the log files of a broker
+FileRecordsTest.testTruncateNotCalledIfSizeIsSameAsTargetSize | the log files of a broker
+FileLogInputStreamTest.testNextBatchSelectionWithMaxedParams | reads the log files of a broker
+FileLogInputStreamTest.testNextBatchSelectionWithZeroedParams | reads the log files of a broker
 DefaultRecordBatchTest.testSetNoTimestampTypeNotAllowed | a broker changes a batch in place
-DefaultRecordBatchTest.testSetPartitionLeaderEpoch | a broker changes a batch in place
-DefaultRecordBatchTest.testWriteEmptyHeader | a broker changes a batch in place
 DefaultRecordBatchTest.testBufferReuseInSkipKeyValueIterator | iterators with which a broker checks batches without the values
-DefaultRecordBatchTest.testSkipKeyValueIteratorCorrectness | iterators with which a broker checks batches without the values
-DefaultRecordBatchTest.testStreamingIteratorConsistency | iterators with which a broker checks batches without the values
 DefaultRecordBatchTest.testZstdJniForSkipKeyValueIterator | iterators with which a broker checks batches without the values
 AbstractLegacyRecordBatchTest.testSetCreateTimeNotAllowedV0 | a broker changes an old batch in place
-AbstractLegacyRecordBatchTest.testSetCreateTimeV1 | a broker changes an old batch in place
-AbstractLegacyRecordBatchTest.testSetLastOffsetCompressed | a broker changes an old batch in place
 AbstractLegacyRecordBatchTest.testSetLogAppendTimeNotAllowedV0 | a broker changes an old batch in place
-AbstractLegacyRecordBatchTest.testSetLogAppendTimeV1 | a broker changes an old batch in place
 AbstractLegacyRecordBatchTest.testSetNoTimestampTypeNotAllowed | a broker changes an old batch in place
 AbstractLegacyRecordBatchTest.testSetPartitionLeaderEpochNotAllowedV0 | a broker changes an old batch in place
 AbstractLegacyRecordBatchTest.testSetPartitionLeaderEpochNotAllowedV1 | a broker changes an old batch in place
-MemoryRecordsBuilderTest.buildUsingLogAppendTime | batches that only a broker writes: log append time, compaction, markers
-MemoryRecordsBuilderTest.testRecordTimestampsWithDeleteHorizon | batches that only a broker writes: log append time, compaction, markers
 MemoryRecordsBuilderTest.testWriteEndTxnMarkerNonControlBatch | batches that only a broker writes: log append time, compaction, markers
 MemoryRecordsBuilderTest.testWriteEndTxnMarkerNonTransactionalBatch | batches that only a broker writes: log append time, compaction, markers
 MemoryRecordsBuilderTest.testWriteLeaderChangeControlBatch | batches that only a broker writes: log append time, compaction, markers
 MemoryRecordsBuilderTest.testWriteLeaderChangeControlBatchWithoutLeaderEpoch | batches that only a broker writes: log append time, compaction, markers
-MemoryRecordsTest.testBaseTimestampToDeleteHorizonConversion | compaction and control records of a broker
-MemoryRecordsTest.testBuildEndTxnMarker | compaction and control records of a broker
 MemoryRecordsTest.testBuildLeaderChangeMessage | compaction and control records of a broker
 MemoryRecordsTest.testEmptyBatchDeletion | compaction and control records of a broker
-MemoryRecordsTest.testEmptyBatchRetention | compaction and control records of a broker
-MemoryRecordsTest.testFilterTo | compaction and control records of a broker
-MemoryRecordsTest.testFilterToAlreadyCompactedLog | compaction and control records of a broker
 MemoryRecordsTest.testFilterToBatchDiscard | compaction and control records of a broker
-MemoryRecordsTest.testFilterToEmptyBatchRetention | compaction and control records of a broker
-MemoryRecordsTest.testFilterToPreservesLogAppendTime | compaction and control records of a broker
-MemoryRecordsTest.testFilterToPreservesPartitionLeaderEpoch | compaction and control records of a broker
-MemoryRecordsTest.testFilterToPreservesProducerInfo | compaction and control records of a broker
 MemoryRecordsTest.testFilterToWithUndersizedBuffer | compaction and control records of a broker
-MemoryRecordsTest.testSlice | a broker cuts parts out of its log
-MemoryRecordsTest.testSliceEmptyRecords | a broker cuts parts out of its log
-MemoryRecordsTest.testSliceForAlreadySlicedMemoryRecords | a broker cuts parts out of its log
-MemoryRecordsTest.testSliceInvalidPosition | a broker cuts parts out of its log
-MemoryRecordsTest.testSliceInvalidSize | a broker cuts parts out of its log
 ControlRecordUtilsTest.* | control records of the Raft log of brokers
 ReplicaSelectorTest.* | a broker chooses the replica to read from
 AlterConfigPolicyTest.* | a policy plugin of a broker
@@ -77,23 +63,8 @@ ResourcePatternFilterTest.shouldNotMatchPrefixedIfNamePrefixedAnyFilterTypeIsAny
 AclBindingTest.testMatching | how the authorizer of a broker matches ACLs
 AclBindingTest.testMatchesAtMostOne | how the authorizer of a broker matches ACLs
 ServerConnectionIdTest.* | IDs that a broker gives its connections
-ApiVersionsResponseTest.* | builds the answer of a broker to ApiVersions
 AlterPartitionRequestTest.* | a request between brokers and controller
 BrokerRegistrationRequestTest.* | a request between brokers and controller
 EnvelopeRequestTest.* | requests that brokers forward to the controller
 EnvelopeResponseTest.* | requests that brokers forward to the controller
-WriteTxnMarkersRequestTest.* | wrapper class of a request that brokers send; the admin abort is tested by its handler
-WriteTxnMarkersResponseTest.* | wrapper class of the answer to a request that brokers send
-AlterReplicaLogDirsRequestTest.* | helpers with which a broker reads this request
 AlterReplicaLogDirsResponseTest.* | helpers of the Java response wrapper class
-RequestResponseTest.testInvalidApiVersionsRequest | how a broker checks requests
-RequestResponseTest.testValidApiVersionsRequest | how a broker checks requests
-RequestResponseTest.testApiVersionsRequestBeforeV3Validation | how a broker checks requests
-RequestResponseTest.testInvalidSaslHandShakeRequest | how a broker checks requests
-RequestResponseTest.testInvalidSaslAuthenticateRequest | how a broker checks requests
-RequestResponseTest.testInvalidTaggedFieldsWithSaslAuthenticateRequest | how a broker checks requests
-RequestResponseTest.testValidTaggedFieldsWithSaslAuthenticateRequest | how a broker checks requests
-RequestResponseTest.testUnregisterBrokerResponseWithUnknownServerError | how a broker checks requests
-RequestResponseTest.testCreateTopicRequestV0FailsIfValidateOnly | how a broker checks requests
-RequestResponseTest.testCreateTopicRequestV3FailsIfNoPartitionsOrReplicas | how a broker checks requests
-MetadataRequestTest.testTopicIdAndNullTopicNameRequests | how a broker checks requests
