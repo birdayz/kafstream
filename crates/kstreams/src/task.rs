@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use schema_registry::wire::{self, VALUE_HEADER};
 use slatedb::IterationOrder;
 use smallvec::SmallVec;
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -218,6 +219,7 @@ pub(crate) async fn run(
     // final. `TaskDb::open` does it. There is a proof in `proofs/`.
     let (db, recovered, claimed) = open_db(&cx, sub, &id).await?;
     let run = (stop, got_on, turn, backlog);
+    let mut open = Open(Some(db.clone()));
     let result = run_with(cx, sub, id, run, (db.clone(), recovered), claimed, started).await;
     let result = match result {
         // Then the next start has nothing to do. Sinks may have written something at last.
@@ -225,8 +227,20 @@ pub(crate) async fn run(
         e => e,
     };
     // Also after an error, to end its background work.
+    open.0 = None;
     let closed = db.close().await;
     result.and(closed)
+}
+
+/// If the application is dropped in the middle, the database still has to end its background work.
+struct Open(Option<TaskDb>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let (Some(db), Ok(here)) = (self.0.take(), Handle::try_current()) {
+            here.spawn(db.close());
+        }
+    }
 }
 
 type Claimed = (Producer, BTreeMap<(String, i32), CommittedOffset>);
