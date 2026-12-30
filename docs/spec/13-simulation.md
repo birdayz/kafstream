@@ -11,6 +11,11 @@ many runs can go on at once. Inside a run, an instance has four workers (H-3) an
 simulation sets something else.
 Checked by `world.rs::a_simulation_never_asks_the_real_machine`, `sim.rs::the_same_seed_does_the_same`.
 
+When a simulated host or broker changes, it wakes those waiting for that change in the order they started
+waiting. Listen before checking the state, so no change can get lost. The order matters: whoever goes first gets
+the next random delay.
+Checked by `mod.rs::requests_wake_in_order`, `mod.rs::connections_wake_in_order`, `mod.rs::hosts_wake_in_order`.
+
 **D-2** (done) An **instance** is a complete `App` with a **host** of its own. All its connections and all its
 object storage go through the host.
 Checked by `sim.rs::output_is_correct_after_any_faults`.

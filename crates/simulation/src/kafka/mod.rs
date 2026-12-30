@@ -5,7 +5,7 @@ mod group;
 mod log;
 mod txn;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -39,7 +39,7 @@ use kafka_protocol::messages::txn_offset_commit_response::{
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::watch;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::Sim;
@@ -53,9 +53,10 @@ pub struct Cluster {
     pub(crate) histories: crate::ticks::Histories,
     sim: Arc<Sim>,
     state: Mutex<State>,
-    /// Changes with everything that somebody may wait for.
-    changed: watch::Sender<u64>,
-    up: watch::Sender<BTreeSet<i32>>,
+    /// Wake in registration order. A watch channel spreads waiters over random queues.
+    changed: Notify,
+    /// Connections need not wake up for every record.
+    stopped: Notify,
 }
 
 #[derive(Default)]
@@ -138,8 +139,8 @@ impl Cluster {
             histories: Default::default(),
             sim,
             state: Mutex::new(state),
-            changed: watch::Sender::new(0),
-            up: watch::Sender::new((0..BROKERS).collect()),
+            changed: Notify::new(),
+            stopped: Notify::new(),
         });
         let weak = Arc::downgrade(&cluster);
         tokio::spawn(async move {
@@ -181,30 +182,33 @@ impl Cluster {
     }
 
     fn touch(&self) {
-        self.changed.send_modify(|n| *n += 1);
+        self.changed.notify_waiters();
     }
 
     async fn wait_until<T>(&self, mut f: impl FnMut(&mut State) -> Option<T>) -> T {
-        let mut changed = self.changed.subscribe();
         loop {
-            changed.mark_unchanged();
+            let changed = self.changed.notified();
             if let Some(done) = f(&mut self.state()) {
                 return done;
             }
-            // The sender lives as long as `self`.
-            let _ = changed.changed().await;
+            changed.await;
         }
     }
 
     // What happens to the cluster.
 
     pub fn is_up(&self, broker: i32) -> bool {
-        self.up.borrow().contains(&broker)
+        self.state().alive.contains(&broker)
     }
 
     pub async fn down(&self, broker: i32) {
-        let mut up = self.up.subscribe();
-        let _ = up.wait_for(|up| !up.contains(&broker)).await;
+        loop {
+            let stopped = self.stopped.notified();
+            if !self.is_up(broker) {
+                return;
+            }
+            stopped.await;
+        }
     }
 
     /// Its partitions and coordinators move to others.
@@ -222,13 +226,12 @@ impl Cluster {
         }
         drop(state);
         self.log(format_args!("broker {broker} stops"));
-        self.up.send_modify(|up| up.retain(|b| *b != broker));
+        self.stopped.notify_waiters();
         self.touch();
     }
 
     pub fn start_brokers(&self) {
         self.state().alive = (0..BROKERS).collect();
-        self.up.send_modify(|up| up.extend(0..BROKERS));
         self.log(format_args!("all brokers are up"));
         self.touch();
     }
@@ -640,16 +643,15 @@ impl Cluster {
 
     async fn fetch(&self, broker: i32, req: FetchRequest) -> FetchResponse {
         let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms as u64);
-        let mut changed = self.changed.subscribe();
         loop {
-            changed.mark_unchanged();
+            let changed = self.changed.notified();
             let (response, bytes) = self.fetch_now(broker, &req);
             if bytes >= req.min_bytes as usize {
                 return response;
             }
             tokio::select! {
                 biased;
-                _ = changed.changed() => {}
+                () = changed => {}
                 () = tokio::time::sleep_until(deadline) => return self.fetch_now(broker, &req).0,
             }
         }
@@ -911,4 +913,57 @@ fn encode<R: Request>(id: i32, version: i16, response: &R::Response) -> Result<B
         .encode(&mut out, R::Response::header_version(version))?;
     response.encode(&mut out, version)?;
     Ok(out.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Wake, Waker};
+
+    use super::*;
+    use crate::Host;
+    use crate::host::Health;
+
+    fn check_order<F: Future>(wait: impl Fn() -> F, change: impl FnOnce()) {
+        struct Record(usize, Arc<Mutex<Vec<usize>>>);
+
+        impl Wake for Record {
+            fn wake(self: Arc<Self>) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // More than one batch of wakers. Some requests time out before the change.
+        let mut waiting: Vec<_> = (0..80).map(|_| Box::pin(wait())).collect();
+        for (i, pending) in waiting.iter_mut().enumerate() {
+            let wake = Waker::from(Arc::new(Record(i, seen.clone())));
+            let mut cx = Context::from_waker(&wake);
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+        }
+        waiting.drain(5..10);
+        change();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            (0..5).chain(10..80).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_wake_in_order() {
+        let cluster = Cluster::start(Sim::new(1));
+        check_order(|| cluster.wait_until(|_| None::<()>), || cluster.touch());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_wake_in_order() {
+        let cluster = Cluster::start(Sim::new(1));
+        check_order(|| cluster.down(0), || cluster.stop_broker(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hosts_wake_in_order() {
+        let host = Host::new("host".into());
+        host.set(Health::Hanging);
+        check_order(|| host.pass(), || host.set(Health::Up));
+    }
 }
