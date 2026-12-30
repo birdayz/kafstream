@@ -39,6 +39,8 @@ namespace KStreams
 #guard_msgs in #print axioms Ticks.exactly_once
 /-- info: 'KStreams.Ticks.time_only' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Ticks.time_only
+/-- info: 'KStreams.Ticks.one_call_each' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Ticks.one_call_each
 
 /-- info: 'KStreams.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms exactly_once
@@ -280,6 +282,8 @@ namespace KStreams
 #guard_msgs in #print axioms Memory.growing_is_safe
 /-- info: 'KStreams.Memory.arrives' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Memory.arrives
+/-- info: 'KStreams.Memory.small_batches_share_a_turn' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Memory.small_batches_share_a_turn
 /-- info: 'KStreams.Memory.something_can_be_done' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Memory.something_can_be_done
 /-- info: 'KStreams.Memory.everything_is_processed' depends on axioms: [propext, Quot.sound] -/

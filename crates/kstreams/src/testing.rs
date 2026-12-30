@@ -350,9 +350,14 @@ impl Sub {
         next.min().map(|(.., i)| i)
     }
 
-    fn ticks(&mut self, before: i64) {
+    fn ticks(&mut self, before: i64, resume: bool) {
         let mut start = 0;
-        while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
+        while let Some(i) = self
+            .processor
+            .next_tick(start, before, self.output.slice.time, |i| {
+                resume && self.unfinished.contains(&i)
+            })
+        {
             self.tick(i);
             start = i + 1;
         }
@@ -372,10 +377,7 @@ impl Sub {
     fn finish_ticks(&mut self) {
         if !self.unfinished.is_empty() {
             self.output.slice.time = self.clock.now;
-            for i in self.unfinished.clone() {
-                self.tick(i);
-            }
-            self.ticks(self.clock.now);
+            self.ticks(self.clock.now, true);
         }
     }
 
@@ -708,7 +710,7 @@ impl TestDriver {
                     let before = sub.output.slice.time;
                     sub.processor
                         .advance_record(source, &record, &mut sub.output);
-                    sub.ticks(before);
+                    sub.ticks(before, false);
                 }
                 let p = &mut sub.processor;
                 let prefetched = p.prefetch(source, &record);
@@ -732,7 +734,7 @@ impl TestDriver {
                     sub.clock.offer(source, end, Mark { end, time });
                 }
                 sub.output.slice.time = sub.clock.now;
-                sub.ticks(before);
+                sub.ticks(before, true);
                 while !sub.unfinished.is_empty() {
                     sub.finish_ticks();
                 }

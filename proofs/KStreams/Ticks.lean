@@ -90,4 +90,21 @@ theorem exactly_once {d t} (run : Run d t) : t.saved.calls = expected d t.saved 
 theorem time_only {d t l} (run : Run d t) (h : t.pending = some (l, false)) :
     l.effects = t.saved.effects := ((invariant run).2.2.2 l false h).2 rfl
 
+/-! ## A round without input (T-16)
+
+In addition to crossings, a processor can request a continuation. Take the ticks in topology order.
+For a gate, `due` is what the step sees after the steps ahead of it have run.
+-/
+
+def round (steps : List Nat) (due unfinished : Nat → Bool) : List Nat :=
+  steps.filter fun i => due i || unfinished i
+
+/-- Even when time keeps advancing on every turn, nobody who asked for another call misses out.
+A crossing that also continues a tick is one call, not two. -/
+theorem one_call_each (steps : List Nat) (once : steps.Nodup) (due unfinished : Nat → Bool) :
+    (round steps due unfinished).Sublist steps ∧ (round steps due unfinished).Nodup ∧
+    ∀ i ∈ steps, i ∈ round steps due unfinished ↔ due i ∨ unfinished i := by
+  have sub : (round steps due unfinished).Sublist steps := List.filter_sublist
+  exact ⟨sub, once.sublist sub, fun i hi => by simp [round, hi]⟩
+
 end KStreams.Ticks

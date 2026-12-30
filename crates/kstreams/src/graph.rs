@@ -1521,6 +1521,19 @@ impl Graph {
         (&self.core, with)
     }
 
+    /// A step can be due both because time advanced and because it has work left (T-16).
+    pub fn next_tick(
+        &self,
+        start: usize,
+        before: i64,
+        now: i64,
+        unfinished: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let Core { parts, gates, .. } = &*self.core;
+        (start..parts.ticks.len())
+            .find(|&i| unfinished(i) || (parts.ticks[i].due)(gates, before, now))
+    }
+
     /// The rest of what `process` has begun, see there.
     pub async fn settle(
         &mut self,
@@ -1785,8 +1798,7 @@ impl TaskProcessor for Graph {
     }
 
     fn due(&self, start: usize, before: i64, now: i64) -> Option<usize> {
-        let Core { parts, gates, .. } = &*self.core;
-        (start..parts.ticks.len()).find(|&i| (parts.ticks[i].due)(gates, before, now))
+        self.next_tick(start, before, now, |_| false)
     }
 
     fn sent_time(&self, now: i64) -> i64 {

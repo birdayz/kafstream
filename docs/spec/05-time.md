@@ -195,7 +195,9 @@ is called again soon, without waiting for the next multiple, until it does not s
 - A checkpoint also saves which ticks are not through yet. So after a crash the next owner goes on with them.
   They are found again by the name of their first store, also with a new version of the application.
 - Ticks of other processors do not wait for it.
-- Ticks wait for memory like records do (E-7), whoever has caused them.
+- Ticks wait for memory like records do (E-7), whoever has caused them. When time advances without a record,
+  give both newly due and unfinished ticks one call each, upstream first. If a tick is both, call it just once.
+  Otherwise each turn could go to a new time and an unfinished tick could wait forever.
 
 ```rust
 let (mut due, mut sent) = (state.due.drain(..end), 0);
@@ -212,8 +214,9 @@ while let Some((due, text)) = due.next().await {
 *Why:* with a lot of input that was waiting, the time of a task jumps, and everything is due at once, in all
 tasks. A tick that did all of it needed more memory than there was, and so it did after each restart.
 
-Checked by `ticks.rs::a_tick_can_be_done_in_portions`, `ticks.rs::a_tick_in_portions_goes_on_after_a_crash` and
-`sim.rs::output_is_correct_after_any_faults`.
+Proven for one round by `Ticks.lean::one_call_each`.
+Checked by `ticks.rs::a_tick_can_be_done_in_portions`, `ticks.rs::a_tick_in_portions_goes_on_after_a_crash`,
+`ticks.rs::advancing_time_cannot_starve_an_unfinished_tick` and `sim.rs::output_is_correct_after_any_faults`.
 
 **T-14** (done) A tick is a call to a `Processor` for the whole partition, for example to send the current
 ranking every ten seconds. It follows task time, not a timer on the instance. These two methods are optional:

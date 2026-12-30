@@ -523,7 +523,7 @@ impl Task {
         // What was left undone, before anything new.
         if self.processor.has_ticks() {
             self.output.slice.time = self.clock.now;
-            self.ticks(self.clock.now).await?;
+            self.ticks(self.clock.now, false).await?;
         }
         loop {
             self.look_at_memory();
@@ -601,9 +601,9 @@ impl Task {
                         self.clock.offer(i, self.sources[i].position, *mark);
                         self.counts.sources[i].end.fetch_max(mark.end, Relaxed);
                     }
-                    self.idle_advance(before).await?;
+                    self.observe();
                     if self.clock.now > before {
-                        self.ticked();
+                        self.idle_ticks(before).await?;
                     }
                 }
                 loaded = preload::next(&mut self.preload) => self.preloaded(loaded?)?,
@@ -621,8 +621,7 @@ impl Task {
                         && self.processor.has_unsent_tables(&self.output) => {}
                 // There are no records right now.
                 () = tokio::task::yield_now(), if room && !self.unfinished.is_empty() => {
-                    self.finish_ticks().await?;
-                    self.ticked();
+                    self.idle_ticks(self.clock.now).await?;
                 }
             }
             self.send_early().await?;
@@ -1124,8 +1123,8 @@ impl Task {
             self.clock.reached(i, s.position);
         }
         let since = self.waits.time();
-        self.idle_advance(before).await?;
-        self.finish_ticks().await?;
+        self.observe();
+        let ticks = self.between_slices(before).await?;
         let waited = waited + self.waits.time() - since;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
@@ -1148,11 +1147,7 @@ impl Task {
         if size as u64 > self.cx.part_of_target(16) {
             self.buffers = Vec::new();
         }
-        self.turn = self.turn.saturating_sub(count);
-        if self.turn == 0 {
-            self.turn = TURN;
-            self.next_turn = Instant::now() + self.cx.memory.pause();
-        }
+        self.spend(count, ticks);
         self.count_late();
         self.set_backlog(more);
         pass_turn().await;
@@ -1170,44 +1165,56 @@ impl Task {
         self.backlog.set(if is_little { 0 } else { behind.max(1) });
     }
 
-    async fn idle_advance(&mut self, before: i64) -> Result<()> {
-        self.observe();
-        if self.clock.now == before {
-            return Ok(());
-        }
-        #[cfg(feature = "simulation")]
-        if self.cx.world.observe_checkpoint.is_some() {
-            self.advances.push((self.clock.now, None));
-        }
-        if !self.processor.has_ticks() || self.cx.world.has(Bug::ForgetIdleTick) {
-            return Ok(());
-        }
-        self.output.slice.time = self.clock.now;
-        self.ticks(before).await
-    }
-
-    async fn ticks(&mut self, before: i64) -> Result<()> {
-        let mut start = 0;
-        // What came before the tick has to be finished first.
-        if self
-            .processor
-            .due(0, before, self.output.slice.time)
-            .is_some()
-        {
-            self.calls().await?;
-            self.limit_calls();
-        }
-        while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
-            self.tick(i).await?;
-            // The steps behind it have to see everything before their own time goes on.
-            self.calls().await?;
-            start = i + 1;
+    /// A turn without input (E-7).
+    async fn idle_ticks(&mut self, before: i64) -> Result<()> {
+        let work = self.between_slices(before).await?;
+        if work > 0 {
+            self.count_memory();
+            self.spend(0, work);
         }
         Ok(())
     }
 
+    /// One round, whether time has advanced, a tick has work left, or both.
+    async fn between_slices(&mut self, before: i64) -> Result<usize> {
+        if self.clock.now != before {
+            #[cfg(feature = "simulation")]
+            if self.cx.world.observe_checkpoint.is_some() {
+                self.advances.push((self.clock.now, None));
+            }
+            if !self.processor.has_ticks() || self.cx.world.has(Bug::ForgetIdleTick) {
+                return Ok(0);
+            }
+        } else if self.unfinished.is_empty() {
+            return Ok(0);
+        }
+        self.output.slice.time = self.clock.now;
+        self.ticks(before, true).await
+    }
+
+    async fn ticks(&mut self, before: i64, resume: bool) -> Result<usize> {
+        let (mut start, mut work) = (0, 0);
+        while let Some(i) = self
+            .processor
+            .next_tick(start, before, self.output.slice.time, |i| {
+                resume && self.unfinished.contains(&i)
+            })
+        {
+            if start == 0 {
+                // What came before the tick has to be finished first.
+                self.calls().await?;
+                self.limit_calls();
+            }
+            work = work.max(self.tick(i).await?);
+            // The steps behind it have to see everything before their own time goes on.
+            self.calls().await?;
+            start = i + 1;
+        }
+        Ok(work)
+    }
+
     /// Runs a tick once. If there is more to do, it is remembered.
-    async fn tick(&mut self, i: usize) -> Result<()> {
+    async fn tick(&mut self, i: usize) -> Result<usize> {
         let partitions = self.cx.partitions[&self.sources[0].topic];
         self.set_complete();
         let Ticked {
@@ -1222,29 +1229,20 @@ impl Task {
         // Otherwise it would be called once more after a restart.
         self.progressed |= changed || counts && was_open && !again;
         self.cx.stats.ticks.fetch_add(counts.into(), Relaxed);
-        Ok(())
+        // Built-in steps have a batch limit. Only the processor knows how much its on_tick does.
+        Ok(if counts { TURN } else { self.cx.world.round })
     }
 
-    /// Goes on with ticks that have more to do. One round only, because records do not have to wait for all of it.
-    async fn finish_ticks(&mut self) -> Result<()> {
-        if !self.unfinished.is_empty() {
-            self.output.slice.time = self.clock.now;
-            self.limit_calls();
-            for i in self.unfinished.clone() {
-                self.tick(i).await?;
-                self.calls().await?;
-            }
-            // Now the time can go on for those behind them.
-            self.ticks(self.clock.now).await?;
-        }
-        Ok(())
-    }
-
-    /// After ticks without records.
-    fn ticked(&mut self) {
-        self.count_memory();
-        if self.cx.memory.on_hold() {
-            // That was its turn.
+    /// With records, count the slice as usual. A slice of just transaction markers is like no input.
+    fn spend(&mut self, records: usize, ticks: usize) {
+        let count = if records == 0 && ticks > 0 && self.cx.memory.on_hold() {
+            ticks
+        } else {
+            records
+        };
+        self.turn = self.turn.saturating_sub(count);
+        if self.turn == 0 {
+            self.turn = TURN;
             self.next_turn = Instant::now() + self.cx.memory.pause();
         }
     }
@@ -1307,7 +1305,7 @@ impl Task {
                 let before = self.output.slice.time;
                 self.processor.advance_record(source, &r, &mut self.output);
                 if before != self.output.slice.time {
-                    self.ticks(before).await?;
+                    self.ticks(before, false).await?;
                 }
             }
             if self.processor.process(source, &r, &mut self.output)? {
@@ -1344,7 +1342,7 @@ impl Task {
             let now = self.output.slice.time;
             if before != now && self.processor.due(0, before, now).is_some() {
                 while self.next_done(true).await? {}
-                self.ticks(before).await?;
+                self.ticks(before, false).await?;
             }
             while !self.processor.has_room(&r, most) {
                 self.next_done(true).await?;
