@@ -413,6 +413,10 @@ namespace KStreams
 #guard_msgs in #print axioms OffsetLookup.other_groups_cannot_supply_offsets
 /-- info: 'KStreams.OffsetLookup.duplicate_groups_are_ambiguous' depends on axioms: [propext] -/
 #guard_msgs in #print axioms OffsetLookup.duplicate_groups_are_ambiguous
+/-- info: 'KStreams.OffsetLookup.timeout_depends_on_request' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.timeout_depends_on_request
+/-- info: 'KStreams.OffsetLookup.one_attempt_per_reply' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.one_attempt_per_reply
 /-- info: 'KStreams.OffsetLookup.v1_preserves_group_error' depends on axioms: [propext] -/
 #guard_msgs in #print axioms OffsetLookup.v1_preserves_group_error
 

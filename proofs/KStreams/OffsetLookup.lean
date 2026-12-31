@@ -92,4 +92,26 @@ theorem v1_preserves_group_error (before after : List OffsetError) (code : Nat)
   | nil => rfl
   | cons e rest ih => cases e <;> simp_all [firstGroupError]
 
+-- K-24. Broker replies, not a local disconnect. Count one failed send, not one per partition.
+inductive OffsetOperation where
+  | fetch | commit
+
+inductive RetryCause where
+  | wrongCoordinator | timedOut | loading
+
+def rediscover : OffsetOperation → RetryCause → Bool
+  | _, .wrongCoordinator => true
+  | .commit, .timedOut => true
+  | _, _ => false
+
+theorem timeout_depends_on_request :
+    rediscover .fetch .timedOut = false ∧ rediscover .commit .timedOut = true := ⟨rfl, rfl⟩
+
+def attemptsAfter (n : Nat) (errors : List (Option RetryCause)) : Nat :=
+  if errors.any Option.isSome then n + 1 else n
+
+theorem one_attempt_per_reply (n : Nat) (before after : List (Option RetryCause)) (e : RetryCause) :
+    attemptsAfter n (before ++ some e :: after) = n + 1 := by
+  simp [attemptsAfter]
+
 end KStreams.OffsetLookup

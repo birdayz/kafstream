@@ -913,6 +913,64 @@ async fn offset_fetch_request_versions() {
     }
 }
 
+/// Java: CommitRequestManagerTest.testOffsetFetchRequestTimeoutRequests
+/// Java: CommitRequestManagerTest.testOffsetCommitSyncTimeoutNotReturnedOnPollAndFails
+#[tokio::test(start_paused = true)]
+async fn offset_retries_end_at_the_api_timeout() {
+    use ResponseError::*;
+    use kafka_client::consumer::GroupProtocol;
+
+    for commit in [false, true] {
+        let mock = Mock::new();
+        let retry_backoff = Duration::from_secs(1);
+        let client = mock.client_with(|config| {
+            config.request_timeout = Duration::from_millis(500);
+            config.default_api_timeout = Duration::from_millis(1500);
+            config.retry_backoff = retry_backoff;
+            config.retry_backoff_max = config.retry_backoff;
+        });
+        let config = ConsumerConfig {
+            group_protocol: GroupProtocol::Consumer,
+            enable_auto_commit: Some(false),
+            ..ConsumerConfig::group("g")
+        };
+        let mut consumer = Consumer::new(client, config).unwrap();
+        for _ in 0..2 {
+            if commit {
+                mock.on::<OffsetCommitRequest>(|_, _| {
+                    commit_response(&[(0, code(RequestTimedOut))])
+                });
+            } else {
+                mock.on::<OffsetFetchRequest>(|_, _| batched(&[("g", code(RequestTimedOut), &[])]));
+            }
+        }
+        let start = tokio::time::Instant::now();
+        let error = if commit {
+            let offsets = BTreeMap::from([(tp("t", 0), 5.into())]);
+            consumer.commit_offsets(offsets).await.unwrap_err()
+        } else {
+            consumer.committed(&[tp("t", 0)]).await.unwrap_err()
+        };
+        assert!(matches!(error, Error::Timeout(_)), "{error}");
+        assert_eq!(start.elapsed(), Duration::from_millis(1500));
+        // Run through the next retry and the mock broker's delivery timer on the paused clock.
+        tokio::time::sleep(retry_backoff).await;
+        assert_eq!(
+            mock.seen::<OffsetFetchRequest>().len(),
+            if commit { 0 } else { 2 }
+        );
+        assert_eq!(
+            mock.seen::<OffsetCommitRequest>().len(),
+            if commit { 2 } else { 0 }
+        );
+        assert_eq!(
+            mock.seen::<FindCoordinatorRequest>().len(),
+            if commit { 2 } else { 1 }
+        );
+        mock.done();
+    }
+}
+
 fn commit_response(partitions: &[(i32, i16)]) -> OffsetCommitResponse {
     let partitions = partitions.iter().map(|&(p, error)| {
         OffsetCommitResponsePartition::default()

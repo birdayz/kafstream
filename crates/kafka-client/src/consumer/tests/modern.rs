@@ -1369,6 +1369,70 @@ fn commits_wait_for_a_coordinator() {
     assert!(rig.sent.is_empty());
 }
 
+/// Java: CommitRequestManagerTest.testOffsetCommitSingleFailedAttemptPerRequestWhenPartitionErrors
+#[test]
+fn one_failed_commit_even_with_many_partition_errors() {
+    for error in [
+        ResponseError::CoordinatorLoadInProgress,
+        ResponseError::RequestTimedOut,
+        ResponseError::GroupAuthorizationFailed,
+    ] {
+        let mut rig = joined(modern(false));
+        let offsets = (0..3).map(|p| (tp("test1", p), 5.into())).collect();
+        let mut reply = commit_response(&t1p(), Some(error));
+        reply.topics[0].partitions = (0..3)
+            .map(|p| {
+                OffsetCommitResponsePartition::default()
+                    .with_partition_index(p)
+                    .with_error_code(error.code())
+            })
+            .collect();
+        let mut waiting = rig.commit_sync(offsets);
+        rig.respond("Commit", reply.clone());
+        if error == ResponseError::GroupAuthorizationFailed {
+            assert_eq!(waiting.try_recv().unwrap().unwrap_err().code(), Some(error));
+            assert!(rig.core.commits.is_empty());
+            continue;
+        }
+        assert_eq!(rig.core.commits.values().next().unwrap().attempts, 1);
+        rig.sleep(2 * BACKOFF);
+        assert_eq!(
+            rig.sent.contains(&"FindCoordinator"),
+            error == ResponseError::RequestTimedOut
+        );
+        rig.respond("Commit", reply);
+        assert_eq!(rig.core.commits.values().next().unwrap().attempts, 2);
+        assert!(waiting.try_recv().is_err());
+    }
+}
+
+/// Java: CommitRequestManagerTest.testSignalClose
+#[test]
+fn close_still_sends_a_queued_commit() {
+    let mut rig = joined(modern(false));
+    let (tx, mut waiting) = oneshot::channel();
+    rig.core
+        .commit(offset(t1p(), 5), Committer::Async(tx), rig.now);
+    rig.core.close(LeaveGroup::Default, rig.now + BEAT, rig.now);
+    assert!(!rig.core.is_closed(rig.now));
+    rig.check(
+        "Commit",
+        |order| {
+            let Order::Commit(commit) = order else {
+                unreachable!()
+            };
+            assert_eq!(commit.topics[0].name.0.as_str(), "test1");
+            assert_eq!(commit.topics[0].partitions[0].committed_offset, 5);
+        },
+        commit_response(&t1p(), None),
+    );
+    rig.serve();
+    waiting.try_recv().unwrap().unwrap();
+    assert_eq!(rig.sent, ["Commit", "ModernHeartbeat"]);
+    rig.respond("ModernHeartbeat", beat(-1));
+    assert!(rig.core.is_closed(rig.now));
+}
+
 /// Java: CommitRequestManagerTest.testCommitSyncRetriedAfterExpectedRetriableException
 /// Java: CommitRequestManagerTest.testOffsetCommitRequestErroredRequestsNotRetriedForAsyncCommit
 /// Java: CommitRequestManagerTest.testOffsetCommitAsyncFailedWithRetriableThrowsRetriableCommitException
@@ -1521,10 +1585,7 @@ fn questions_for_offsets_and_their_errors() {
             false => assert_eq!(result.unwrap_err().code(), Some(error)),
         }
         assert_eq!(rig.script.len(), !again as usize);
-        let lookup = matches!(
-            error,
-            E::NotCoordinator | E::CoordinatorNotAvailable | E::RequestTimedOut
-        );
+        let lookup = matches!(error, E::NotCoordinator | E::CoordinatorNotAvailable);
         assert_eq!(rig.sent.contains(&"FindCoordinator"), lookup, "{error:?}");
     }
     for (error, again) in [

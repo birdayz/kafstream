@@ -220,6 +220,29 @@ fn a_commit_that_somebody_waits_for_is_tried_again() {
     }
 }
 
+#[test]
+fn unexpected_commit_errors_are_final() {
+    for group_protocol in [GroupProtocol::Classic, GroupProtocol::Consumer] {
+        for error in [
+            ResponseError::NetworkException,
+            ResponseError::NotLeaderOrFollower,
+        ] {
+            let mut rig = alone(ConsumerConfig {
+                group_protocol,
+                enable_auto_commit: Some(false),
+                ..ConsumerConfig::group(GROUP)
+            });
+            rig.prepare("Commit", commit_response(&t1p(), Some(error)));
+            let result = rig.commit_for(offset(t1p(), 100), BACKOFF * 2).unwrap();
+            let failure = result.unwrap_err();
+            assert!(!failure.is_retriable(), "{failure}");
+            assert!(failure.to_string().contains(&format!("{error:?}")));
+            assert!(rig.core.commits.is_empty());
+            assert_eq!(rig.sent, ["FindCoordinator", "Commit"]);
+        }
+    }
+}
+
 /// Java: ConsumerCoordinatorTest.testCommitOffsetSyncWithoutFutureGetsCompleted
 /// Java: CommitRequestManagerTest.testOffsetCommitSyncFailedWithRetriableThrowsTimeoutWhenRetryTimeExpires
 #[test]
@@ -591,7 +614,8 @@ fn a_position_comes_from_the_group() {
 /// Java: ConsumerCoordinatorTest.testRefreshOffsetWithPendingTransactions
 #[test]
 fn positions_are_asked_for_again() {
-    let answers: [(Outcome, bool); 6] = [
+    let answers: [(Outcome, bool); 7] = [
+        (offsets_error(ResponseError::RequestTimedOut).into(), false),
         (offsets_error(ResponseError::NotCoordinator).into(), true),
         (
             offsets_error(ResponseError::CoordinatorNotAvailable).into(),

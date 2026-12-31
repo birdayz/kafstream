@@ -61,6 +61,16 @@ and `OffsetLookup.lean::v1_preserves_group_error`.
 Checked by `groups.rs::offset_fetch_uses_the_requested_group`, `groups.rs::ambiguous_offset_fetch_is_not_empty`,
 `groups.rs::offset_fetch_error_level_depends_on_version` and `groups.rs::offset_fetch_request_versions`.
 
+For both consumer protocols, a broker `REQUEST_TIMED_OUT` on OffsetFetch retries at the **same**
+coordinator. On OffsetCommit it requires rediscovery. `NOT_COORDINATOR` and `COORDINATOR_NOT_AVAILABLE`
+invalidate the coordinator for both, as does losing the connection. For OffsetCommit the only other
+ordinary retryable replies are `COORDINATOR_LOAD_IN_PROGRESS` and `UNKNOWN_TOPIC_OR_PARTITION`.
+Unexpected reply codes such as `NETWORK_EXCEPTION` fail the commit, even if retryable on other APIs.
+A request with multiple failed partitions counts as one attempt. An asynchronous commit is not retried.
+Proven by `OffsetLookup.lean::timeout_depends_on_request` and `OffsetLookup.lean::one_attempt_per_reply`.
+Checked by `commits.rs::positions_are_asked_for_again`, `modern.rs::questions_for_offsets_and_their_errors`,
+`modern.rs::one_failed_commit_even_with_many_partition_errors` and `commits.rs::unexpected_commit_errors_are_final`.
+
 Offset and partition lookups report broker authentication failures instead of retrying them. An offset
 lookup spanning several leaders returns a terminal error as soon as it sees one, without waiting for
 other leaders. Proven by `OffsetLookup.lean::terminal_does_not_wait`.

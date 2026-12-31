@@ -548,7 +548,12 @@ impl Core {
                     Answer::FetchOffsets(resp) => self.check_offsets(resp),
                     _ => Err(Error::protocol("not the answer to a question for offsets")),
                 });
-                self.lost_coordinator_if(&result);
+                // Unlike OffsetCommit, an OffsetFetch timeout reply does not move the coordinator.
+                if let Err(error) = &result
+                    && error.code() != Some(ResponseError::RequestTimedOut)
+                {
+                    self.lost_coordinator(error);
+                }
                 self.got_offsets(question, result, now);
             }
             (Purpose::Ends, Ok(Answer::ListOffsets(found))) => {
@@ -921,7 +926,22 @@ impl Core {
                         let text = "the group does not know this member any more";
                         return Err(ConsumerError::CommitFailed(text).into());
                     }
-                    _ => return Err(Error::broker("OffsetCommit", error)),
+                    ResponseError::CoordinatorNotAvailable
+                    | ResponseError::NotCoordinator
+                    | ResponseError::RequestTimedOut
+                    | ResponseError::CoordinatorLoadInProgress
+                    | ResponseError::UnknownTopicOrPartition => {
+                        return Err(Error::broker("OffsetCommit", error));
+                    }
+                    _ => {
+                        // Both Java coordinators treat unexpected codes as final, even if a
+                        // different request could retry them. Keep ordinary broker errors intact.
+                        let failure = Error::broker("OffsetCommit", error);
+                        if failure.is_retriable() {
+                            return Err(Error::protocol(format!("unexpected {failure}")));
+                        }
+                        return Err(failure);
+                    }
                 }
             }
         }
