@@ -200,8 +200,24 @@ theorem arrives (n now : Nat) (hn : 0 < n) : ∀ old, ∃ i, ∀ j, i ≤ j → 
 
 /-! ## Going on without memory -/
 
+/-- The rest of one turn, with no pause between batches. Stop at the first pause. -/
+def remaining : Nat → List Nat → Nat
+  | left, [] => left
+  | left, n :: more => if left ≤ n then 0 else remaining (left - n) more
+
+/-- The first pause depends on the work, not the number of batches. -/
+theorem small_batches_share_a_turn (left : Nat) (batches : List Nat) :
+    remaining left batches = left - batches.sum := by
+  induction batches generalizing left with
+  | nil => simp [remaining]
+  | cons n more ih =>
+    simp only [remaining, List.sum_cons]
+    split
+    · omega
+    · rw [ih]; omega
+
 structure Work where
-  /-- Records that are not processed yet. -/
+  /-- Records or portions of a tick that are not processed yet. -/
   left : Nat
   /-- Changes that the database does not have. -/
   changed : Nat
@@ -218,14 +234,14 @@ inductive Go : Work → Work → Prop
   | drop (w : Work) : 0 < w.idle → Go w { w with idle := 0 }
   | write (w : Work) : 0 < w.changed → Go w { w with changed := 0, idle := w.idle + w.changed }
   | time (w : Work) : 0 < w.wait → Go w { w with wait := w.wait - 1 }
-  /-- At least one record. -/
-  | process (w : Work) (n : Nat) : w.wait = 0 → 0 < n → n ≤ w.left →
-      Go w { w with left := w.left - n, changed := w.changed + n, wait := pause }
+  /-- The next portion. Only the end of a turn needs a pause. -/
+  | process (w : Work) (n delay : Nat) : w.wait = 0 → 0 < n → n ≤ w.left → delay ≤ pause →
+      Go w { w with left := w.left - n, changed := w.changed + n, wait := delay }
 
 /-- **Nothing waits forever**: as long as there are records, something can be done. -/
 theorem something_can_be_done (w : Work) (h : 0 < w.left) : ∃ t, Go w t := by
   by_cases hw : w.wait = 0
-  · exact ⟨_, .process w 1 hw (by omega) h⟩
+  · exact ⟨_, .process w 1 pause hw (by omega) h (by omega)⟩
   · exact ⟨_, .time w (by omega)⟩
 
 /-- What is left to do, and it gets less with each step. -/
@@ -236,8 +252,9 @@ theorem each_step_counts (w t : Work) (h : Go w t) : todo t < todo w := by
   | drop h => simp [todo]; split <;> omega
   | write h => simp only [todo]; split <;> split <;> omega
   | time h => simp only [todo]; split <;> omega
-  | process n hw hn hl =>
-    simp only [todo, pause]
+  | process n delay hw hn hl hd =>
+    unfold pause at hd
+    simp only [todo]
     have : (w.left - n) * 2000 + n * 2000 = w.left * 2000 := by rw [← Nat.add_mul]; congr 1; omega
     split <;> omega
 
@@ -254,6 +271,6 @@ theorem waiting_for_memory_is_forever (left : Nat) :
   | drop h => simp at h
   | write h => simp at h
   | time h => rfl
-  | process n hw => simp at hw
+  | process n delay hw => simp at hw
 
 end KStreams.Memory

@@ -26,7 +26,9 @@ use crate::Result;
 ///
 /// Strings and integers look the same in Kafka as those of the Java serializers, also in a struct with a
 /// single field. Structs with more fields and tuples are encoded such that they sort by their first field,
-/// then by the second one, and so on.
+/// then by the second one, and so on. For state indexed by a decoded key (keyed maps, `dedupe_by`, aligned windows and
+/// interval joins), reading and writing the key again must give the same bytes as the input. Each `write_part` must
+/// encode distinct keys as distinct, self-delimiting parts.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be a key",
     label = "not a key",

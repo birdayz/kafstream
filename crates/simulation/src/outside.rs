@@ -68,9 +68,8 @@ impl Outside {
             host: self.host.clone(),
             cluster: self.cluster.clone(),
         };
-        let on = tokio::runtime::Handle::current();
         let (brokers, security) = (Cluster::address(), Security::default());
-        let client = Client::connect_on(on, Arc::new(wire), &brokers, "outside", security).await?;
+        let client = Client::connect_on(Arc::new(wire), &brokers, "outside", security).await?;
         let (info, _) = Layout::new("app").load(&*self.objects).await?;
         for sub in &info.subs {
             let partitions = match all {

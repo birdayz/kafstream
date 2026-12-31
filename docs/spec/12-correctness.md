@@ -46,14 +46,16 @@ proof.
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
 | Time of a task | T-1 to T-5 | The minimum is safe, committed time never goes back, and quiet chains can advance | done |
-| Ticks | T-14 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover | done |
+| Ticks | T-14, T-16 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover. A round without input calls each due or unfinished step once | done |
+| Turns under memory pressure | E-7 | Small batches share a turn. A finite amount of work gets done even if the memory stays full | done |
 | Join of streams | J-9 to J-11 | Every pair once, none is lost by forgetting; a record without a partner is sent once, and only when none can come | done |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | done |
 | Aborted transactions | K-2 | Exactly the committed records are returned | done |
 | Stores between versions | S-6, S-7, S-17 | No store sees data of another one; a store has all records since it was added; a version that does nothing destroys nothing | done |
 | Windows | W-3, W-5 to W-10, W-15 | Each window has the records that are not too late; `closed()` sends once; nothing is deleted before its time; it does not matter when the work is done; steps behind `closed()` never get a result too late; the order of records does not change sessions | done |
-| Reading state that is not in memory | A-37 | The same result as if everything were in memory; each call ends | done |
+| Scheduler | H-2, H-4, H-5 | One place in the line per task, no wake lost, finitely many turns ahead of a ready task | done |
+| Functions at the same time | F-6 | The same result as one record after the other, however they take turns; no dead ends | done |
 | Own aggregations | A-28 to A-30, A-32 | For everything that follows A-29: the result does not depend on where it was split | done, without A-32 |
 | Changes without the old state | S-19 | Each change counts once, whatever crashes | missing |
 | Sending less often | A-31 | The newest value of each key is sent whenever it is due, and at most once | done |

@@ -62,7 +62,6 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
 struct Inner {
     seeds: Vec<String>,
     client_id: String,
-    runtime: tokio::runtime::Handle,
     network: Arc<dyn Network>,
     security: Security,
     metadata: Mutex<Metadata>,
@@ -72,6 +71,15 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
+
+/// These tasks must make progress even while their owners are not polled, but not outlive them.
+pub(crate) struct AbortOnDrop(pub tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(crate) fn str_bytes(s: &str) -> StrBytes {
     StrBytes::from_string(s.to_string())
@@ -90,14 +98,11 @@ impl Client {
 
     /// With TLS or a login.
     pub async fn connect_with(brokers: &str, client_id: &str, security: Security) -> Result<Self> {
-        let runtime = tokio::runtime::Handle::current();
-        Self::connect_on(runtime, Arc::new(Tcp), brokers, client_id, security).await
+        Self::connect_on(Arc::new(Tcp), brokers, client_id, security).await
     }
 
-    /// Like [`connect`](Self::connect), with connections on another runtime. So they are not held up
-    /// when the current one is busy. They are made by `network`.
+    /// The same with connections that are made by `network`.
     pub async fn connect_on(
-        runtime: tokio::runtime::Handle,
         network: Arc<dyn Network>,
         brokers: &str,
         client_id: &str,
@@ -106,7 +111,6 @@ impl Client {
         let client = Client(Arc::new(Inner {
             seeds: brokers.split(',').map(|s| s.trim().to_string()).collect(),
             client_id: client_id.to_string(),
-            runtime,
             network,
             security,
             metadata: Mutex::default(),
@@ -145,7 +149,8 @@ impl Client {
             *slot = Some(conn.clone());
             Ok(conn)
         };
-        let connect = self.0.runtime.spawn(connect);
+        let connect = tokio::spawn(connect);
+        let _guard = AbortOnDrop(connect.abort_handle());
         connect.await.map_err(Error::protocol)?
     }
 
@@ -630,7 +635,8 @@ mod tests {
     use super::*;
 
     /// Nobody answers, and connections fail after a second.
-    struct Away;
+    #[derive(Default)]
+    struct Away(std::sync::atomic::AtomicUsize);
 
     impl Network for Away {
         fn connect<'a>(
@@ -641,24 +647,56 @@ mod tests {
             std::io::Result<(crate::network::ReadHalf, crate::network::WriteHalf)>,
         > {
             Box::pin(async {
+                self.0.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 Err(std::io::ErrorKind::ConnectionRefused.into())
             })
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_connection_does_not_depend_on_who_asked_first() {
-        let client = Client(Arc::new(Inner {
-            seeds: Vec::new(),
+    fn unavailable(network: Arc<Away>) -> Client {
+        Client(Arc::new(Inner {
+            seeds: vec!["a".into(), "b".into()],
             client_id: String::new(),
-            runtime: tokio::runtime::Handle::current(),
-            network: Arc::new(Away),
+            network,
             security: Security::default(),
             metadata: Mutex::default(),
             conns: Mutex::default(),
             coordinators: Mutex::default(),
-        }));
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_connections_do_not_start() {
+        let away = Arc::<Away>::default();
+        let client = unavailable(away.clone());
+        let mut connects = [(); 2].map(|_| Box::pin(client.conn_to("a", Lane::Control)));
+        for c in &mut connects {
+            assert!(futures::poll!(c).is_pending());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(away.0.load(Ordering::Relaxed), 1);
+        drop(connects);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(away.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_last_subscription_stops_discovery() {
+        let away = Arc::<Away>::default();
+        let fetcher = crate::fetcher::Fetcher::new(unavailable(away.clone()), Default::default());
+        let stream = fetcher.subscribe("topic", 0, 0);
+        drop(fetcher);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(away.0.load(Ordering::Relaxed), 1);
+        drop(stream);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(away.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_does_not_depend_on_who_asked_first() {
+        let client = unavailable(Arc::default());
         let mut first = Box::pin(client.conn_to("a", Lane::Control));
         assert!(futures::poll!(&mut first).is_pending());
         // From here on, nobody looks at the first one.

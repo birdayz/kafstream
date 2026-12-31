@@ -43,18 +43,23 @@ encoded into the batch. What the user's types allocate is up to them. A test cou
 **P-3** (done) A value that nobody has changed is passed on as it came, without encoding it again.
 No test: it is only faster, the result is the same.
 
-**P-4** (done) Checkpoints and heartbeats have threads and Kafka connections of their own. So has compaction.
-No test: only seen in benchmarks.
+**P-4** (done) Checkpoints share the processing threads (H-1) but do not have to wait for the whole backlog.
+After each slice a worker yields to Tokio, so that a ready checkpoint gets a turn. A long slice can still delay
+a checkpoint.
+No test: see [checkpoint times at the same CPU budget](../../BENCHMARKS.md#same-cpu-budget).
 
-*Why:* on the threads of the processing, a checkpoint took 1.3 s instead of 0.2 s, because each step waited in
-line behind all busy tasks.
+*Why it is a rule:* once, all of it was in one line behind the busy tasks, and a checkpoint took 1.3 s instead
+of 0.2 s.
 
 **P-9** (done) **Waiting for the memory is the most expensive part**, more than any computation, once there are
 more keys than fit into the cache of the processor. So the keys of 32 records are looked up at the same time:
 first their hashes, then the places in the index, then the entries, and each step tells the processor what it
 needs next. The same goes for the state of the records that come next, and for the list of what has changed. The
-index has 8 bytes for each key, with the hash, so it can grow without a look at the keys.
-Checked by `index.rs::is_like_a_map`, `store.rs::is_like_a_map_that_is_always_in_memory`.
+index has 8 bytes for each key, with the hash, so it can grow without a look at the keys. Short keys stay in the
+entry. On a 64-bit machine, 22 bytes fit there without making it larger. That includes many map keys with both
+the key of the record and that of the entry.
+Checked by `store.rs::short_keys_stay_in_the_entry`, `index.rs::is_like_a_map`,
+`store.rs::is_like_a_map_that_is_always_in_memory`.
 
 *What it brings:* with 1M customers, 0.92 instead of 1.15 us per record, and 4.3M instead of 3.4M records per
 second (16 partitions, 4 processing threads, four runs each in turns). The number of instructions is almost the
@@ -63,18 +68,13 @@ same.
 *What was tried and did not help:* unpacking LZ4 without a copy in between, and processing each group right
 after it was looked up, so that records are read only once. That is 5% fewer instructions, but 1% of the time.
 
-**P-8** (done) Processing has threads of its own, `Config::threads`, by default one per CPU. So the runtime of
-the user stays free for the rest of the application, such as an HTTP server. It cannot be held up by us, nor
-hold us up.
+**P-8** (done) So many partitions are processed at the same time as `Config::threads` says, by default one per
+CPU ([23](23-threads.md)).
 
 Code that blocks a thread cannot be stopped, because tokio only takes a thread back at an `await`. So there is a
 warning, once for each task: if functions take 100 ms for each record of a slice, with the name of the topic,
 and if a sink works for a second without an `await`, with its name.
-Checked by `task.rs::only_slow_functions_block` and `sink.rs::a_sink_that_blocks_is_noticed`. No test looks at
-the threads themselves.
-
-*Why:* a task works for up to 100 ms at a time (A-51), and everything else on the same threads would wait for
-it. All sinks together have two threads, so one that blocks holds up others.
+Checked by `task.rs::only_slow_functions_block` and `sink.rs::a_sink_that_blocks_is_noticed`.
 
 **P-6** (done) All tasks of an instance together have at most 256 requests to object storage in flight
 (`storage_requests`).

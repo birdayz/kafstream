@@ -2,13 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
+use futures::FutureExt;
 use kafka_client::fetcher::{FetchConfig, Fetcher};
 use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::{Client, Security};
@@ -18,7 +21,6 @@ use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::db_cache::{CachedEntry, DbCache};
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::limit::LimitStore;
-use tokio::runtime::Handle;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -27,15 +29,16 @@ use tokio::time::Instant;
 use crate::assign::assign_tasks;
 use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
-use crate::machine::{self, Container, Machine};
+use crate::machine::Machine;
 use crate::memory::{self, Control, Memory};
+use crate::scheduler::{Backlog, Scheduler};
 use crate::schemas::{self, Marks};
 use crate::task::{self, LONGEST_DELAY, RESTART_DELAY};
 use crate::telemetry::{self, Meters, Observed, TaskStats};
 use crate::time::{Poller, places};
 use crate::topology::{SubTopology, Topology};
 use crate::wal::Wal;
-use crate::world::{Bug, Cpus, World};
+use crate::world::{Bug, World};
 use crate::{Compression, Result, SchemaRegistry, Timestamp};
 
 /// Settings of an [`App`]. Most of them have good defaults:
@@ -88,7 +91,8 @@ pub struct Config {
     /// runs. Without a container, whatever others leave free on the machine. Some of it always stays free, and state that
     /// does not fit is loaded when it is needed. So more memory makes it faster, and nothing else.
     pub memory: Option<u64>,
-    /// Reads from the database that one task has in flight.
+    /// Concurrent point reads per batch of keys. Also limits concurrent records per task, each of which can load its own
+    /// batch (F-6). Both limits are at least one.
     pub parallel_loads: usize,
     /// Requests to object storage that all tasks together have in flight. There can be twice as many
     /// connections, and many systems allow a process only 1024 open files.
@@ -97,21 +101,20 @@ pub struct Config {
     /// the session timeout. No two of them can have the same: when a second one starts, the first ends
     /// with an error.
     pub instance_id: Option<String>,
-    /// An instance that is not heard of for so long is taken for dead, and others get its tasks. Slow code is
-    /// no reason for that, only a process or machine that is gone or stands still.
+    /// An instance that is not heard of for so long is taken for dead, and others get its tasks. This can also
+    /// happen if user code blocks all Tokio threads for that long (R-17).
     pub session_timeout: Duration,
     pub transaction_timeout: Duration,
     pub replication: i16,
     pub fetch: FetchConfig,
-    /// How long the functions of `map_async` are tried again before it is an error of the record. It should be
-    /// less than `transaction_timeout`.
+    /// How long to retry `map_async`. On timeout, [`OnError`](crate::OnError) applies to input records.
+    /// For ticks and held-back results such as `closed()`, the task fails instead. Keep this below `transaction_timeout`.
     pub call_timeout: Duration,
     /// Whoever writes a record decides whether somebody follows it, and says so in its headers. This starts a trace for about
     /// one in so many records that have none, or for no others if it is 0. It costs some microseconds for each of them.
     pub trace_one_in: u64,
-    /// For the functions of the topology, at most. Tasks share them. By default there is one for each CPU of the machine, but
-    /// not more run at the same time than the container has CPUs, also if that changes. There are a few more for
-    /// checkpoints, sinks and work in the background.
+    /// So many partitions are processed at the same time, at most. Zero (the default) means as many as the machine has CPUs at
+    /// startup. The container can lower this limit while the application runs. Tokio owns the threads.
     pub threads: usize,
 }
 
@@ -136,7 +139,7 @@ impl Config {
             fetch: FetchConfig::default(),
             call_timeout: Duration::from_secs(30),
             trace_one_in: 0,
-            threads: machine::all_cpus(),
+            threads: 0,
         }
     }
 
@@ -170,19 +173,14 @@ pub(crate) struct Shared {
     pub app_id: String,
     pub config: Config,
     pub client: Client,
-    /// The connections of this one run on the `io` runtime.
-    pub io_client: Client,
+    /// Only for the consumer group. A broker answers the requests of a connection in their order, and some of them wait for
+    /// other instances.
+    pub group_client: Client,
     pub fetcher: Arc<Fetcher>,
     pub store: Arc<dyn ObjectStore>,
     pub layout: Layout,
     /// Partition counts of all topics in the topology.
     pub partitions: BTreeMap<String, i32>,
-    /// For checkpoints and heartbeats, which must not wait until user code is done.
-    pub io: Handle,
-    /// For compactions.
-    pub background: Handle,
-    /// For what sinks do, which may need a lot of time.
-    pub sinks: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_ids: AtomicU64,
     /// For the topics with a schema.
@@ -202,8 +200,8 @@ pub(crate) struct Shared {
     /// How many tasks this instance has, running or not.
     pub assigned: AtomicU32,
     pub memory: Arc<Memory>,
-    /// Tasks have a turn there before they process something.
-    pub cpus: Arc<Cpus>,
+    /// Runs the tasks.
+    pub scheduler: Arc<Scheduler>,
 }
 
 impl Shared {
@@ -312,7 +310,7 @@ impl App {
         self
     }
 
-    /// Where time, threads and connections come from. For simulations.
+    /// Where time, connections and the machine come from. For simulations.
     #[doc(hidden)]
     pub fn world(mut self, world: World) -> Self {
         self.world = world;
@@ -340,33 +338,24 @@ impl App {
 
     /// Runs until `stop` completes, then takes a last checkpoint.
     ///
-    /// The work is done on threads of its own (see [`Config::threads`]). So the current runtime stays free for the
-    /// rest of the application, such as an HTTP server.
+    /// Everything runs on the current tokio runtime, next to the rest of the application, such as an HTTP server. It should have
+    /// several threads. [`Config::threads`] says how many partitions are processed at the same time.
+    ///
+    /// Dropping the future stops processing without a last checkpoint. Database cleanup can continue in the background.
+    /// A replay that fails inside SlateDB can leave its workers running (H-7).
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
-        let count = self.config.threads.max(1);
-        let threads = self.world.threads("kstreams-work", count)?;
-        let cpus = Cpus::new(count);
         let (stopping, asked) = watch::channel(false);
-        let mut run = Aborted(threads.handle.spawn(self.run_here(asked, cpus)));
-        let mut stop = std::pin::pin!(stop);
-        let result = tokio::select! {
+        let mut run = Box::pin(self.run_here(asked));
+        tokio::select! {
             biased;
-            () = &mut stop => {
-                let _ = stopping.send(true);
-                (&mut run.0).await
-            }
-            r = &mut run.0 => r,
-        };
-        match result {
-            Ok(result) => result,
-            Err(e) => match e.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(e) => Err(e.into()),
-            },
+            () = stop => {}
+            result = &mut run => return result,
         }
+        let _ = stopping.send(true);
+        run.await
     }
 
-    async fn run_here(self, mut stop: watch::Receiver<bool>, cpus: Arc<Cpus>) -> Result<()> {
+    async fn run_here(self, mut stop: watch::Receiver<bool>) -> Result<()> {
         let App {
             topology,
             config,
@@ -400,12 +389,12 @@ impl App {
             Observed::new(store, &meter),
             config.storage_requests.max(1),
         ));
-        let connect = async |on: Handle| {
+        let connect = async || {
             let network = world.network.clone();
             let security = config.security.clone();
-            Client::connect_on(on, network, &config.brokers, &app_id, security).await
+            Client::connect_on(network, &config.brokers, &app_id, security).await
         };
-        let client = connect(Handle::current()).await?;
+        let client = connect().await?;
         let partitions = prepare_topics(&client, &subs, config.replication).await?;
         let layout = Layout::new(&app_id);
         let info = AppInfo::new(&app_id, &subs, |s| partitions[&s.sources[0]]);
@@ -430,14 +419,8 @@ impl App {
             })
             .collect();
 
-        let io = world.threads("kstreams-io", 2)?;
-        let background = world.threads("kstreams-bg", 2)?;
-        let sinks = world.threads("kstreams-sinks", 2)?;
-        let io_client = connect(io.handle.clone()).await?;
-        let machine: Arc<dyn Machine> = match &world.machine {
-            Some(machine) => machine.clone(),
-            None => Arc::new(Container::new(config.memory)),
-        };
+        let group_client = connect().await?;
+        let (machine, threads) = world.resources(config.memory, config.threads);
         let memory = stats.memory.clone();
         let mut control = Control::default();
         let target = memory::target(memory.step(&mut control, &*machine).unwrap_or_default());
@@ -446,6 +429,7 @@ impl App {
             // The default is the number of CPUs, and the simulation has to do the same on every machine.
             .with_shards(16)
             .build();
+        let scheduler = Scheduler::new(threads);
         let mut fetch = config.fetch.clone();
         let sources = tasks.len();
         (fetch.partition_max_bytes, fetch.max_bytes) = fetch_limits(&fetch, sources, target);
@@ -459,7 +443,6 @@ impl App {
             // Tasks that are busy with a slice come a bit later.
             (config.checkpoint_interval / 10).min(Duration::from_millis(100)),
             tasks_running.clone(),
-            &io.handle,
         );
         let meters = Meters::new(&meter, &stats, &world, &tasks_running, &machine);
         let shared = Arc::new(Shared {
@@ -469,13 +452,10 @@ impl App {
             app_id,
             fetcher: Arc::new(Fetcher::new(client.clone(), fetch)),
             client,
-            io_client,
+            group_client,
             store,
             layout,
             partitions,
-            io: io.handle.clone(),
-            background: background.handle.clone(),
-            sinks: sinks.handle.clone(),
             block_cache: Arc::new(FoyerCache::new_with_cache(blocks.clone())),
             block_cache_ids: AtomicU64::new(0),
             stats,
@@ -488,9 +468,9 @@ impl App {
             running: tasks_running,
             assigned: AtomicU32::new(0),
             memory: memory.clone(),
-            cpus,
+            scheduler: scheduler.clone(),
         });
-        // On threads that never wait for the functions of the user.
+        let _workers = scheduler.start(threads);
         let fetch = (shared.config.fetch.clone(), sources);
         let fetcher = shared.fetcher.clone();
         let limits = move |target| {
@@ -498,8 +478,8 @@ impl App {
             fetcher.limit(partition, all);
             blocks.resize(self::blocks(target)).map_err(Into::into)
         };
-        let watch = watch_machine(machine, memory, control, limits, shared.cpus.clone());
-        let _watch = Aborted(shared.io.spawn(watch));
+        let watch = watch_machine(machine, memory, control, limits, (scheduler, threads));
+        let _watch = Owned(tokio::spawn(watch));
         let mut running = Running {
             shared: shared.clone(),
             subs: Arc::new(subs),
@@ -514,7 +494,7 @@ impl App {
             membership: shared.membership.clone(),
         };
         let (leave, left) = watch::channel(false);
-        let mut group = tokio::spawn(join_group(shared.clone(), assignor, left));
+        let mut group = Owned(tokio::spawn(join_group(shared.clone(), assignor, left)));
 
         let mut times = std::pin::pin!(shared.times.run(&shared, &info));
         let mut clean = std::pin::pin!(shared.clean_wal());
@@ -563,14 +543,20 @@ async fn watch_machine(
     memory: Arc<Memory>,
     mut control: Control,
     buffers: impl Fn(u64) -> Result<()>,
-    cpus: Arc<Cpus>,
+    (scheduler, all): (Arc<Scheduler>, usize),
 ) -> Result<()> {
     let mut timer = tokio::time::interval(memory::EVERY);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (mut warned, mut first) = (None::<Instant>, true);
+    let (mut warned, mut first, mut threads) = (None::<Instant>, true, all);
     let mib = |bytes: u64| bytes >> 20;
     loop {
-        if let Some(threads) = machine.cpus().and_then(|n| cpus.limit(n)) {
+        if let Some(now) = machine
+            .cpus()
+            .map(|n| n.clamp(1, all))
+            .filter(|n| *n != threads)
+        {
+            threads = now;
+            scheduler.limit(threads);
             tracing::info!(
                 "processes with {threads} tasks at a time from now on, as many as there are CPUs"
             );
@@ -603,9 +589,17 @@ async fn watch_machine(
 }
 
 /// Ends with whoever waits for it.
-struct Aborted(JoinHandle<Result<()>>);
+struct Owned<T>(JoinHandle<T>);
 
-impl Drop for Aborted {
+impl<T> Future for Owned<T> {
+    type Output = Result<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Result<T>> {
+        Poll::Ready(ready!(self.0.poll_unpin(cx)).map_err(Into::into))
+    }
+}
+
+impl<T> Drop for Owned<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -625,13 +619,10 @@ async fn join_group(
         rebalance_timeout: shared.config.session_timeout.min(MAX_REBALANCE),
         check: shared.membership.check.clone(),
     };
-    let client = shared.io_client.clone();
-    let run = shared.io.spawn(async move {
-        let instance = config.instance_id.clone();
-        let result = group::run(client, config, assignor, stop).await;
-        result.with_context(|| format!("another process has the instance ID {instance:?}"))
-    });
-    run.await?
+    let client = shared.group_client.clone();
+    let instance = config.instance_id.clone();
+    let result = group::run(client, config, assignor, stop).await;
+    result.with_context(|| format!("another process has the instance ID {instance:?}"))
 }
 
 /// Checks the source topics and creates the missing sinks.
@@ -730,14 +721,14 @@ impl Assignor for TaskAssignor {
 struct Running {
     shared: Arc<Shared>,
     subs: Arc<Vec<SubTopology>>,
-    tasks: BTreeMap<TaskId, (watch::Sender<bool>, JoinHandle<()>)>,
+    tasks: BTreeMap<TaskId, (watch::Sender<bool>, Owned<()>)>,
 }
 
 impl Running {
     fn update(&mut self, assigned: Vec<TaskId>) {
         tracing::info!("assigned {} tasks", assigned.len());
         self.shared.assigned.store(assigned.len() as u32, Relaxed);
-        self.tasks.retain(|_, (_, handle)| !handle.is_finished());
+        self.tasks.retain(|_, (_, handle)| !handle.0.is_finished());
         for (id, (stop, _)) in &self.tasks {
             if !assigned.contains(id) {
                 let _ = stop.send(true);
@@ -760,7 +751,7 @@ impl Running {
                 previous,
                 stopped,
             );
-            self.tasks.insert(id, (stop, tokio::spawn(task)));
+            self.tasks.insert(id, (stop, Owned(tokio::spawn(task))));
         }
     }
 
@@ -779,7 +770,7 @@ async fn supervise(
     shared: Arc<Shared>,
     subs: Arc<Vec<SubTopology>>,
     id: TaskId,
-    previous: Option<JoinHandle<()>>,
+    previous: Option<Owned<()>>,
     mut stop: watch::Receiver<bool>,
 ) {
     if let Some(previous) = previous {
@@ -790,23 +781,23 @@ async fn supervise(
         return;
     };
     let mut pause = RESTART_DELAY;
+    let mut retry = false;
     while !*stop.borrow() {
         let got_on = Arc::new(AtomicBool::new(false));
         let run = {
             let (shared, sub) = (shared.clone(), sub.clone());
             let (id, stop, got_on) = (id.clone(), stop.clone(), got_on.clone());
-            let cpus = shared.cpus.clone();
+            let scheduler = shared.scheduler.clone();
             let spent = shared.stats.task(&id, &sub.sources).spent.clone();
-            // A task of its own turns a panic in user code into an error.
-            tokio::spawn(cpus.share(
-                telemetry::untraced(async move { task::run(shared, &sub, id, stop, got_on).await }),
-                spent,
-            ))
+            let backlog = Arc::<Backlog>::default();
+            let said = backlog.clone();
+            let work = async move { task::run(shared, &sub, id, stop, got_on, said, retry).await };
+            scheduler.spawn(telemetry::untraced(work), backlog, spent)
         };
-        let error = match run.await {
-            Ok(Ok(())) => return,
-            Ok(Err(e)) => e,
-            Err(e) => e.into(),
+        // Also a panic in the code of the user is an error here.
+        let error = match run.await.flatten() {
+            Ok(()) => return,
+            Err(e) => e,
         };
         if *stop.borrow() {
             // Its new owner was faster.
@@ -826,6 +817,7 @@ async fn supervise(
             _ = stop.wait_for(|s| *s) => {}
         }
         pause = (pause * 2).min(LONGEST_DELAY);
+        retry = true;
     }
 }
 

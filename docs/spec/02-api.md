@@ -94,7 +94,7 @@ An operator changes only what the table says. Everything else of the record stay
 | `key_by(name)` | `Fn(&V) -> K2` | the same value | **new** | same |
 | `records` | | `Record<K, V>` as the value | same | same |
 | `values` | | the value of each `Record` | same | those of the `Record` |
-| `process(store)` | `Fn(&mut State<S>, Record<K, V>, &mut Context<W>) -> Result<()>` | any number | same | same |
+| `process(store)` | `Fn(&mut State<S>, Record<K, V>, &mut SyncContext<W>) -> Result<()>` | any number | same | same |
 | `to(topic)` | | ends the stream | | |
 | `to(topic.with_key(f))` | `Fn(&V) -> K2` | the same | **new**, in the topic | |
 | `for_each` | `Fn(V)` | ends the stream | | |
@@ -135,8 +135,7 @@ Checked by `store.rs::state_counts_as_changed_only_if_it_was`,
 `api.rs::process_has_state_and_any_number_of_results`.
 
 **A-17** (done) `for_each` runs at least once per record: again after a crash, for everything since the last
-checkpoint, and if state had to be loaded for the record (A-37). All other outputs are exactly-once (see
-[08](08-outputs.md)).
+checkpoint. All other outputs are exactly-once (see [08](08-outputs.md)).
 No test: comes with the simulation.
 
 ## Tables
@@ -179,17 +178,17 @@ impl Processor for NewPages {
     type Out = u64;
     type State = Visitor;
 
-    fn process(
+    async fn process(
         &self,
         visitor: &mut Visitor,
         visit: Record<User, Page>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
-        if visitor.seen.get(&visit.value)?.is_none() {
+        if visitor.seen.get(&visit.value).await.is_none() {
             visitor.seen.put(&visit.value, ());
             let pages = visitor.pages.get_or_insert_default();
             *pages += 1;
-            cx.send(*pages);
+            cx.send(*pages).await;
         }
         Ok(())
     }
@@ -249,8 +248,11 @@ name says what it costs, and is easy to search for.
 
 ## Waiting for other services
 
-**A-52** (done) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` and
-all others take normal functions. `map_async` is the only operator that takes an async one:
+**A-52** (done) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` with a
+closure and all others take normal functions. A `process` closure gets a `SyncContext` and sends without
+waiting. A `Processor` gets a `Context` and awaits reads and sends (A-37). Every value that flows through a
+stream has to be `Send`, because the task can move between threads (F-9). For calls to other services there is
+`map_async`:
 
 ```rust
 orders
@@ -269,9 +271,10 @@ orders
 - A slice has at least four times as many records as calls that can be open, or only as many if that would take
   more than a second. At its end, some places are empty while the last calls are open.
 - A call that fails or does not answer is repeated for up to `Config::call_timeout`, 30 s, with a third of it
-  for each attempt. Then it is an error of the record (A-20). If the service is away, the task stops there and
-  begins again after the last checkpoint. An error that will not go away should be returned as a value, such as
-  `Ok(None)`: then it is not repeated, and the next step can decide.
+  for each attempt. Then the error policy of the record applies (A-20). After a tick or a held-back result such
+  as `closed()`, the task fails instead (T-14, W-7), also on an error after the answer. An error that will not
+  go away should be returned as a value, such as `Ok(None)`: then it is not repeated, and the next step can
+  decide.
 - **After an error or a crash, a call can happen again for the same record.** The result still counts once, but
   the answer may be another one. So it is for questions. What changes something in another system belongs in a
   sink ([08](08-outputs.md)).
@@ -282,8 +285,9 @@ orders
 
 Checked by `calls.rs::results_are_in_order_and_not_too_many_calls_are_open`,
 `calls.rs::calls_are_repeated_until_time_is_up`, `calls.rs::results_go_on_with_their_key_and_state`,
-`calls.rs::a_call_that_fails_is_an_error_of_its_record`, `task.rs::slices_have_several_rounds_of_calls`,
-`sim.rs::output_is_correct_after_any_faults` and `sim.rs::a_checkpoint_with_open_calls_is_found`.
+`calls.rs::a_call_that_fails_is_an_error_of_its_record`, `functions.rs::a_skipped_change_does_not_skip_a_close`,
+`task.rs::slices_have_several_rounds_of_calls`, `sim.rs::output_is_correct_after_any_faults` and
+`sim.rs::a_checkpoint_with_open_calls_is_found`.
 
 *Why the client is an argument:* an async closure that captures it does not promise that its future can move
 between threads, and stable Rust has no way to ask for that. As an argument it works, and nobody has to write
@@ -330,9 +334,8 @@ something else. The simulation cuts at random.
 records at once, if it has such a request.
 
 **A-49** (shelved) A processor can ask another service in the middle of a function: `cx.lookup(&self.devices,
-&id)?`. It works like state that is not in memory (A-37), without `async`: if the answer is not there, the call
-is dropped, the answer is fetched, and the function runs again. Because the functions run ahead for the whole
-chunk, most questions of a chunk are sent together. The service is a type of the user:
+&id).await?`. It waits like a read of the state (A-37), and the questions of functions for other keys go out
+meanwhile (F-6). The service is a type of the user:
 
 ```rust
 trait Lookup {
@@ -354,11 +357,21 @@ record is processed again, so a service can use it to recognize a request that i
 
 **A-51** (done) **Slices.** What Kafka returns is processed in slices, and between two of them the task can take
 a checkpoint, or stop. The engine measures how long the functions take and chooses the size, such that a slice
-takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. Waiting for state does
-not count, because it takes the same time for many keys. The first slice of a task has 64 records.
+takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. Count timers and other
+user futures, also with several keys in flight. Subtract only the time the task is waiting for state (`state` in
+X-9), once even if several reads overlap. Waiting for output counts towards the slice: it can depend on the
+speed of another callback. With `map_async`, use the whole elapsed time and the minimum number of calls in A-52
+instead. The first slice of a task has at most 64 records. On a local retry, take one record at a time until the
+first successful state checkpoint and start that checkpoint as soon as there is progress. Do not add a
+continuation-only tick round before it. Otherwise a slow slice or too much output can expire the same
+transaction on every try. All inseparable work for a record or a time advance (including due ticks), sending its
+output and committing must together fit the transaction timeout.
 
 The same measure will limit the batches of sinks (O-27).
-Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`.
+Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`,
+`functions.rs::one_slow_key_keeps_slices_small`, `functions.rs::retry_after_expiring_the_first_slice`,
+`functions.rs::retry_commits_a_prefix_of_confirmed_output`,
+`functions.rs::retry_commits_before_the_next_tick_portion`, `state.rs::a_pending_read_keeps_its_label`.
 
 *Why:* a chunk can have thousands of records. With code that needs 50 ms for each, there would be minutes
 without a checkpoint, all of that would be done again after a crash, and a transaction can time out meanwhile.
@@ -370,26 +383,15 @@ of the partition for it (A-36) and a tick (T-14).
 **A-41** (shelved) At most one field is an `Alarm` (T-9), and `on_alarm` is another method of the processor.
 This needs the time of the task (T-1).
 
-**A-37** (done) Reading state looks as if everything were in memory: `map.get(&key)?`, without `async`. If
-something is missing, everything that the record has changed or sent in its task is dropped, the missing entries
-are loaded, and the record is processed again. So:
+**A-37** (done) Reading state is an `await`: `map.get(&key).await`. If the entry is in memory, it goes on at
+once, and otherwise it is loaded. The function runs once. Other keys can go on meanwhile in a slice with missing
+state (F-6). All about it is in [22](22-functions.md).
+Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
+`store.rs::is_like_a_map_that_is_always_in_memory`, `range.rs::ranges_are_like_those_of_a_plain_map`,
+`sim.rs::output_is_correct_after_any_faults`, `sim.rs::state_that_is_missing_without_a_word_is_found`.
 
-- What counts is whether something was missing, not what the function returns. A function that ignores the error
-  is called again as well. `Loading.lean::ignored_errors_are_wrong` shows why.
-- What was loaded for a record stays in memory until it is done. So it ends, after at most as many runs as it
-  reads something.
-- Before a chunk is processed, the functions run once for all of its records without any effect, to load most of
-  what is missing at once. `for_each` and `inspect` are not called for it. When a record is processed again,
-  they are.
-- None of this happens if everything is in memory, or if the task has no `Map`.
-
-Proven by `Loading.lean::call_correct`, `Loading.lean::call_ends`.
-Checked by `store.rs::is_like_a_map_that_is_always_in_memory`,
-`graph.rs::a_chunk_without_records_leaves_nothing_behind`, `sim.rs::output_is_correct_after_any_faults`,
-`sim.rs::state_that_is_missing_without_a_word_is_found`.
-
-*Why:* a function that names its keys in advance cannot use what the state says about them, and one that waits
-for each read takes many milliseconds per record. M-11 allows several calls already.
+*Why:* a function that names its keys in advance cannot use what the state says about them. Before, there was no
+`await`, and the function was called again when the entry was there.
 
 **A-38** (planned) All operators with state, such as `count`, windows, joins, `top` and `dedupe_by`, are built
 with `Processor` and `Stores`, and use nothing that is not public. They must not get slower by that (P-1).
@@ -449,8 +451,9 @@ trait Aggregate<In> {
 
 `aggregate_with(store, aggregation)` uses it. State and result are different types, so an average keeps sum and
 count, and sends a number. `Out` can be anything, and has to be a `Value` only if it goes to a topic. All types
-are the user's, with whatever bytes their `Value` writes. An error is one of the record (A-20). If it is the
-first record of a key, the key gets no state. Otherwise the state stays as `add` left it.
+are the user's, with whatever bytes their `Value` writes. Errors follow A-20, including its exceptions for ticks
+and held-back results. When an error of the first record of a key is skipped, the key gets no state. Otherwise
+skipping leaves the state as `add` left it.
 Checked by `aggregates.rs::the_result_can_be_something_else_than_the_state`.
 
 *Why closures stay:* they are enough most of the time, and work for logic that cannot be merged. `merge` is what
@@ -470,8 +473,8 @@ Checked by `aggregates.rs::a_wrong_merge_is_shown_with_the_shortest_example`,
 only sometimes. Averaging two averages is the usual mistake.
 
 **A-30** (done) `count()`, `sum(f)`, `avg(f)`, `min(f)`, `max(f)` and `largest(n, f)` are ready-made. They use
-the same trait and nothing else, so the types of users can do all that these can. A sum that overflows is an
-error of the record (A-20).
+the same trait and nothing else, so the types of users can do all that these can. A sum that overflows fails
+like any other `add` (A-20).
 Checked by `aggregates.rs::the_ready_made_ones_can_be_split_and_have_no_order`,
 `aggregates.rs::a_sum_that_is_too_large_is_an_error_of_the_record`.
 
@@ -523,18 +526,25 @@ topology says:
 | `Skip` | A warning with topic, partition and offset, then the next record |
 | `DeadLetters(topic)` | The original record goes to that topic, with the headers `kstreams.error`, `kstreams.topic`, `kstreams.partition` and `kstreams.offset`, in the same transaction |
 
-Checked by `api.rs::bad_records_can_be_skipped_or_put_aside`, `api.rs::bad_records_stop_the_task_by_default`.
+This policy only applies to errors of an input record. A tick (T-14) or a held-back result such as a closed
+window (W-7) can be due when a record arrives, but skipping that record cannot fix the error. A failure
+processing such a result restarts the task, including a failed `map_async` call or an error after its answer
+(A-52). A cancelled send also fails the attempt (F-4).
+Checked by `api.rs::bad_records_can_be_skipped_or_put_aside`, `api.rs::bad_records_stop_the_task_by_default`,
+`ticks.rs::a_tick_error_is_not_a_bad_record`, `functions.rs::a_skipped_change_does_not_skip_a_close` and
+`functions.rs::a_cancelled_change_cannot_be_skipped`.
 
 **A-21** (done) With `Skip` and `DeadLetters`, what other branches of the topology did with the record stays. An
 error in one use of a cloned stream also skips the uses after it.
-Checked by `api.rs::an_error_does_not_undo_other_branches`.
+Checked by `api.rs::an_error_does_not_undo_other_branches`, `processors.rs::later_uses_wait_for_the_processor`.
 
 ## Tests
 
 **A-22** (done) `TestDriver` runs a topology in memory, with one partition per topic. A record is completely
-processed when `send` returns. Time begins at a fixed point, and each record comes a millisecond after the last
-one, unless it brings its own time.
-Checked by `api.rs::key_by_moves_records_to_a_new_key`.
+processed when `send` returns, even if a function yields and the test itself runs on a single Tokio thread
+(H-8). Time begins at a fixed point, and each record comes a millisecond after the last one, unless it brings
+its own time.
+Checked by `api.rs::key_by_moves_records_to_a_new_key`, `processors.rs::the_driver_can_wait_for_a_yield`.
 
 **A-23** (done) `received(topic)` returns what is new since the last call. It takes a checkpoint first, so
 tables have written their changes. `state(store, key)` returns the state of a key.

@@ -99,10 +99,9 @@ fn simulated<F: Future<Output = ()>>(
             host: host.clone(),
             sim: sim.clone(),
         };
-        let on = tokio::runtime::Handle::current();
         let client = {
             let (brokers, none) = (Cluster::address(), kafka_client::Security::default());
-            Client::connect_on(on, Arc::new(wire), &brokers, "test", none).await
+            Client::connect_on(Arc::new(wire), &brokers, "test", none).await
         };
         test(sim, cluster, host, client.unwrap()).await;
     });

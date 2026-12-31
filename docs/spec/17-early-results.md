@@ -40,11 +40,13 @@ Checked by `early.rs::a_stream_is_sent_at_once`.
 So C-1 to C-7 and their proofs hold as they are. All tasks still read committed records only.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**O-43** (done) Records are sent after each slice (A-51), when its records are completely done. All tasks of an
-instance together send 400 such requests per second at most, so with 8 tasks each one waits 20 ms after a
-request, and with 32 tasks 80 ms. After a quiet time the first result does not wait. While two requests of a
-task are under way, the next results collect.
-Checked by `early.rs::a_stream_is_sent_at_once`.
+**O-43** (done) After a slice (A-51), send what is left in partially filled batches. All tasks of an instance
+together send 400 such requests per second at most, so with 8 tasks each one waits 20 ms after a request, and
+with 32 tasks 80 ms. After a quiet time the first result does not wait. While two requests of a task are under
+way, the next results collect. Full batches of early output can leave during a slice, even in the middle of a
+callback (F-4), without waiting for this timer. A `read_uncommitted` reader can see them then. The transaction
+still commits only at the checkpoint.
+Checked by `early.rs::a_stream_is_sent_at_once`, `functions.rs::sending_waits_if_too_much_is_on_its_way`.
 
 *Why a limit for the instance:* what early results cost depends on the number of requests and hardly on the data
 ([BENCHMARKS.md](../../BENCHMARKS.md#early-results)). Like this, few tasks are fast, and many are not expensive.
@@ -127,16 +129,19 @@ Checked by `early.rs::output_waits_where_others_would_have_to`, `early.rs::outpu
 not has chosen that.
 
 **O-53** (done) **For readers that cannot deal with it**, `to(topic).confirmed()` sends nothing before the
-checkpoint. A table can have several topics, some with it and some without. It is less than `read_committed`: if
-the task crashes between sending and committing, somebody can still see what does not count.
-Checked by `early.rs::confirmed_output_waits_for_the_checkpoint`.
+checkpoint. Even full batches wait for it, also for the topics in O-47. A table can have several topics, some
+with it and some without. It is less than `read_committed`: if the task crashes between sending and committing,
+somebody can still see what does not count.
+Checked by `early.rs::confirmed_output_waits_for_the_checkpoint`,
+`functions.rs::confirmed_batches_wait_even_on_failure`.
 
 *Why there is a choice after all:* whoever writes the application often does not control its readers, and the
 Java client reads what is not committed if nobody tells it otherwise.
 
-**O-48** (done) With `on_error: Retry` (A-20), a task that fails goes back to its checkpoint again and again,
-and sends the records before the error each time. Each try ends with an abort. The pause between two tries gets
-longer, from half a second to 10 s, until there is a checkpoint.
+**O-48** (done) With `on_error: Retry` (A-20), a task that fails goes back to its last checkpoint. It can send
+uncommitted results again. A local retry checkpoints its first progress before taking more input (A-51), so even
+a persistent error need not hold up the records before it. The pause between tries grows from half a second to
+10 s until there is a checkpoint.
 Checked by `sim.rs::a_function_that_panics_leaves_no_database_behind`.
 
 ## Why early is the default

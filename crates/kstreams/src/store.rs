@@ -1,14 +1,16 @@
 //! Typed state, held in memory and written to the task's database at each checkpoint.
 
 use std::any::Any;
-use std::cell::{OnceCell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
-use std::ops::{Bound, Range};
+use std::ops::{Bound, Deref};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 
+use atomic_refcell::AtomicRefCell;
 use bytes::{Bytes, BytesMut};
 use opentelemetry::trace::SpanContext;
-use smallvec::SmallVec;
 
 use crate::index::{Index, soon};
 use crate::memory::OLDEST;
@@ -32,8 +34,59 @@ type Hasher = foldhash::fast::RandomState;
 #[cfg(feature = "simulation")]
 type Hasher = foldhash::fast::FixedState;
 
-/// Short keys are stored inline, which saves a cache miss per lookup.
-type ShortKey = SmallVec<[u8; 16]>;
+/// Room for the key, a length and a tag in the space of a Vec on a 64-bit machine. Unlike a Vec, the key never grows.
+const INLINE: usize = 22;
+
+#[derive(Clone, PartialEq, Eq)]
+enum ShortKey {
+    Inline(u8, [u8; INLINE]),
+    Long(Box<[u8]>),
+}
+
+impl ShortKey {
+    fn new(key: &[u8]) -> Self {
+        if key.len() > INLINE {
+            return Self::Long(key.into());
+        }
+        let mut bytes = [0; INLINE];
+        bytes[..key.len()].copy_from_slice(key);
+        Self::Inline(key.len() as u8, bytes)
+    }
+
+    fn spilled(&self) -> bool {
+        matches!(self, Self::Long(_))
+    }
+}
+
+impl Deref for ShortKey {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(n, bytes) => &bytes[..*n as usize],
+            Self::Long(bytes) => bytes,
+        }
+    }
+}
+
+// The range index orders by the bytes, not by length or where they are stored.
+impl std::borrow::Borrow<[u8]> for ShortKey {
+    fn borrow(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Ord for ShortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self[..].cmp(&other[..])
+    }
+}
+
+impl PartialOrd for ShortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 struct Entry<V> {
     key: ShortKey,
@@ -48,7 +101,7 @@ struct Entry<V> {
     unapplied: bool,
     free: bool,
     /// When it was used last, in ticks (`Memory::tick`). This starts again from zero after two hours.
-    used: u16,
+    used: AtomicU16,
 }
 
 /// One entry of many, to find out how old they are.
@@ -62,8 +115,10 @@ pub struct Sample {
 
 /// A key-value store. `None` stands for a key that does not exist.
 ///
-/// Reading from object storage is asynchronous and processing is not. So a processor first says which
-/// keys it needs with [`want`](Self::want), and finds them loaded when it processes the records.
+/// It only knows what is in memory. Whoever needs something else first says so, with [`want`](Self::want) for the keys of
+/// records, or waits for it in the middle of a function (`Cx::load`).
+///
+/// Slots are valid until `drop_old` or `shrink`, between two slices. Values borrowed from a map have their own owners.
 pub struct Cache<V> {
     hasher: Hasher,
     index: Index,
@@ -85,9 +140,7 @@ pub struct Cache<V> {
     /// Ranges of keys for which this is the case, by their first key.
     known: BTreeMap<Bytes, Option<Bytes>>,
     /// The entries by key, once somebody has asked for a range.
-    order: OnceCell<BTreeMap<ShortKey, u32>>,
-    missing: RefCell<Missing>,
-    undo: Undo,
+    order: OnceLock<BTreeMap<ShortKey, u32>>,
     /// `None` if none of the changes since the last checkpoint comes from a record with a trace.
     traced: Option<Box<ChangedBy>>,
 }
@@ -117,34 +170,14 @@ impl ChangedBy {
 pub struct KeyRange {
     pub from: Bytes,
     pub to: Option<Bytes>,
+}
+
+/// What has to be loaded before anybody can go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Needed {
+    pub range: KeyRange,
     /// So many entries are enough for now.
-    pub limit: Option<usize>,
-}
-
-/// What somebody wanted to read but was not in memory.
-#[derive(Default)]
-struct Missing {
-    keys: Vec<Bytes>,
-    ranges: Vec<KeyRange>,
-}
-
-/// How to get back to where things were before a record.
-#[derive(Default)]
-struct Undo {
-    on: bool,
-    steps: Vec<Step>,
-    /// Encoded values.
-    buf: BytesMut,
-}
-
-enum Step {
-    Created(u32),
-    Changed {
-        entry: u32,
-        was_dirty: bool,
-        was_unsent: bool,
-        old: Option<Range<usize>>,
-    },
+    pub limit: usize,
 }
 
 impl<V: Value> Default for Cache<V> {
@@ -170,9 +203,7 @@ impl<V: Value> Cache<V> {
             hand: 0,
             complete: true,
             known: BTreeMap::new(),
-            order: OnceCell::new(),
-            missing: RefCell::default(),
-            undo: Undo::default(),
+            order: OnceLock::new(),
             traced: None,
         }
     }
@@ -193,7 +224,7 @@ impl<V: Value> Cache<V> {
     fn want_with(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entries = &mut self.entries;
         if let Some(i) = self.index.find(hash, |i| *entries[i as usize].key == *key) {
-            entries[i as usize].used = self.now;
+            entries[i as usize].used.store(self.now, Relaxed);
             return Slot(i);
         }
         self.add(hash, key)
@@ -202,14 +233,14 @@ impl<V: Value> Cache<V> {
     #[inline(never)]
     fn add(&mut self, hash: u32, key: &[u8]) -> Slot {
         let entry = Entry {
-            key: SmallVec::from_slice(key),
+            key: ShortKey::new(key),
             value: None,
             epoch: 0,
             dirty: false,
             unsent: false,
             unapplied: false,
             free: false,
-            used: self.now,
+            used: AtomicU16::new(self.now),
         };
         let i = match self.free.pop() {
             Some(i) => {
@@ -223,10 +254,7 @@ impl<V: Value> Cache<V> {
         };
         self.index.insert(hash, i);
         if let Some(order) = self.order.get_mut() {
-            order.insert(SmallVec::from_slice(key), i);
-        }
-        if self.undo.on {
-            self.undo.steps.push(Step::Created(i));
+            order.insert(ShortKey::new(key), i);
         }
         self.wanted.push(i);
         Slot(i)
@@ -234,13 +262,38 @@ impl<V: Value> Cache<V> {
 
     /// Sets a value without looking at the old one, so the key does not have to be loaded.
     pub fn put(&mut self, key: &[u8], value: Option<V>) {
-        let wanted = self.wanted.len();
-        let slot = self.want(key);
-        self.wanted.truncate(wanted);
+        let slot = self.place(key);
         *self.get_mut(slot) = value;
     }
 
-    fn position(&self, key: &[u8]) -> Option<u32> {
+    /// The place of a key that nobody has to load.
+    pub(crate) fn place(&mut self, key: &[u8]) -> Slot {
+        let wanted = self.wanted.len();
+        let slot = self.want(key);
+        self.wanted.truncate(wanted);
+        slot
+    }
+
+    /// Whether it is certain which value the key has, or that it has none. Whoever asks is about to use it.
+    fn knows(&self, key: &[u8]) -> bool {
+        if let Some(i) = self.position(key) {
+            self.entries[i as usize].used.store(self.now, Relaxed);
+            return true;
+        }
+        self.complete || self.known_from(key).is_some()
+    }
+
+    /// The value of a key, or that it has none. `None` if that is not known.
+    pub(crate) fn look(&self, key: &[u8]) -> Option<Option<&V>> {
+        if let Some(i) = self.position(key) {
+            let e = &self.entries[i as usize];
+            e.used.store(self.now, Relaxed);
+            return Some(e.value.as_ref());
+        }
+        (self.complete || self.known_from(key).is_some()).then_some(None)
+    }
+
+    pub(crate) fn position(&self, key: &[u8]) -> Option<u32> {
         let is_it = |i: u32| *self.entries[i as usize].key == *key;
         self.index.find(self.hash(key), is_it)
     }
@@ -248,35 +301,6 @@ impl<V: Value> Cache<V> {
     /// Looks up a key without loading it.
     pub(crate) fn find(&self, key: &[u8]) -> Option<&V> {
         self.entries[self.position(key)? as usize].value.as_ref()
-    }
-
-    /// The value of a key, or an error if it has to be loaded first. That is remembered, and the caller is called
-    /// again.
-    pub(crate) fn read(&self, key: &[u8]) -> Result<Option<&V>> {
-        if let Some(i) = self.position(key) {
-            return Ok(self.entries[i as usize].value.as_ref());
-        }
-        if self.complete || self.is_known(key, None) {
-            return Ok(None);
-        }
-        self.missing
-            .borrow_mut()
-            .keys
-            .push(Bytes::copy_from_slice(key));
-        Err(not_loaded())
-    }
-
-    /// The place of a key, for changing its value, or an error if it has to be loaded first.
-    pub(crate) fn slot(&mut self, key: &[u8]) -> Result<Slot> {
-        if let Some(i) = self.position(key) {
-            self.entries[i as usize].used = self.now;
-            return Ok(Slot(i));
-        }
-        self.read(key)?;
-        let wanted = self.wanted.len();
-        let slot = self.want(key);
-        self.wanted.truncate(wanted);
-        Ok(slot)
     }
 
     pub(crate) fn value(&self, slot: Slot) -> Option<&V> {
@@ -288,21 +312,32 @@ impl<V: Value> Cache<V> {
         self.entries[slot.0 as usize].dirty
     }
 
-    /// The same for all entries in a range, in the order of their keys.
-    pub(crate) fn read_range(&self, range: KeyRange) -> Result<impl Iterator<Item = (&[u8], &V)>> {
-        if !self.complete && !self.is_known(&range.from, Some(&range.to)) {
-            self.missing.borrow_mut().ranges.push(range);
-            return Err(not_loaded());
+    /// The entries of a range, in the order of their keys, if all of them are in memory.
+    pub(crate) fn range(
+        &self,
+        range: &KeyRange,
+    ) -> Result<impl Iterator<Item = (&[u8], &V)>, Needed> {
+        let KeyRange { from, to } = range;
+        if let Some(end) = self.known_to(from)
+            && to.as_ref().is_none_or(|to| end < to)
+        {
+            return Err(Needed {
+                range: KeyRange {
+                    from: end,
+                    to: to.clone(),
+                },
+                limit: usize::MAX,
+            });
         }
-        Ok(self.entries_of(&range.from, range.to.as_deref()))
+        Ok(self.entries_of(from, to.as_deref()))
     }
 
     /// What is in memory of a range.
-    fn entries_of<'a>(
+    fn places_of<'a>(
         &'a self,
         from: &[u8],
         to: Option<&[u8]>,
-    ) -> impl Iterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
+    ) -> impl DoubleEndedIterator<Item = (&'a [u8], Slot)> + use<'a, V> {
         let order = self.order.get_or_init(|| {
             let used = self.entries.iter().enumerate().filter(|(_, e)| !e.free);
             used.map(|(i, e)| (e.key.clone(), i as u32)).collect()
@@ -311,60 +346,80 @@ impl<V: Value> Cache<V> {
         let empty = to.is_some_and(|to| to <= from);
         let to = to.map_or(Bound::Unbounded, Bound::Excluded);
         let entries = (!empty).then(|| order.range::<[u8], _>((Bound::Included(from), to)));
-        entries.into_iter().flatten().filter_map(|(k, i)| {
-            let value = self.entries[*i as usize].value.as_ref()?;
-            Some((&k[..], value))
+        let exists = |i: &u32| self.entries[*i as usize].value.is_some();
+        (entries.into_iter().flatten())
+            .filter(move |(_, i)| exists(i))
+            .map(|(k, i)| (&k[..], Slot(*i)))
+    }
+
+    /// The same with their values.
+    pub(crate) fn entries_of<'a>(
+        &'a self,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> impl DoubleEndedIterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
+        let all = self.places_of(from, to);
+        all.map(|(k, slot)| (k, self.value(slot).expect("only those that exist")))
+    }
+
+    /// Up to `n` live keys, or the next piece to load. Deleted keys can make several pieces necessary.
+    pub(crate) fn first_keys(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        n: usize,
+    ) -> Result<Vec<Bytes>, Needed> {
+        let known = self.known_to(from);
+        let all = known.as_ref().is_none_or(|end| end >= to);
+        let upto = match &known {
+            Some(end) if !all => end,
+            _ => to,
+        };
+        let keys = self.entries_of(from, Some(upto)).take(n);
+        let keys: Vec<_> = keys.map(|(k, _)| Bytes::copy_from_slice(k)).collect();
+        if all || keys.len() == n {
+            return Ok(keys);
+        }
+        Err(Needed {
+            range: KeyRange {
+                from: Bytes::copy_from_slice(upto),
+                to: Some(Bytes::copy_from_slice(to)),
+            },
+            limit: n - keys.len(),
         })
     }
 
-    /// The keys of the first `n` entries in a range. Not more than those are loaded.
-    pub(crate) fn first_keys(&self, from: &[u8], to: &[u8], n: usize) -> Result<Vec<Bytes>> {
-        let to = Bytes::copy_from_slice(to);
-        let first = self.first(&Bytes::copy_from_slice(from), Some(&to), n)?;
-        Ok((first.iter())
-            .map(|(k, _)| Bytes::copy_from_slice(k))
-            .collect())
+    /// The end of what is known from there on, over several pieces that were loaded one after the other. `None` is the end
+    /// of the store.
+    pub(crate) fn known_to(&self, from: &[u8]) -> Option<Bytes> {
+        if self.complete {
+            return None;
+        }
+        let mut end = Bytes::copy_from_slice(from);
+        while let Some(next) = self.known_from(&end) {
+            end = next.clone()?;
+        }
+        Some(end)
     }
 
-    /// The first `n` entries in a range. Not more than those are loaded.
-    pub(crate) fn first(
-        &self,
-        from: &Bytes,
-        to: Option<&Bytes>,
-        n: usize,
-    ) -> Result<Vec<(&[u8], &V)>> {
-        let mut end = from.clone();
-        let is_over = |end: &Bytes| to.is_some_and(|to| end >= to);
-        let mut all = self.complete;
-        // Pieces that were loaded one after the other.
-        while !all && !is_over(&end) {
-            let upto = Bound::Included(&end[..]);
-            let before = self
-                .known
-                .range::<[u8], _>((Bound::Unbounded, upto))
-                .next_back();
-            match before {
-                Some((_, None)) => all = true,
-                Some((_, Some(next))) if *next > end => end = next.clone(),
-                _ => break,
+    /// The start of what is known up to there. It is `to` itself if nothing is.
+    pub(crate) fn known_before(&self, to: Option<&[u8]>) -> Option<Bytes> {
+        if self.complete {
+            return Some(Bytes::new());
+        }
+        let mut start = to.map(Bytes::copy_from_slice);
+        loop {
+            let before = match &start {
+                Some(start) => (Bound::Unbounded, Bound::Excluded(&start[..])),
+                None => (Bound::Unbounded, Bound::Unbounded),
+            };
+            let piece = self.known.range::<[u8], _>(before).next_back();
+            let reaches = |end: &Option<Bytes>| end.is_none() || start.is_some() && *end >= start;
+            match piece {
+                Some((from, end)) if reaches(end) => start = Some(from.clone()),
+                _ => return start,
             }
         }
-        all |= is_over(&end);
-        let known = match all {
-            true => to,
-            false => Some(&end),
-        };
-        let known = known.map(|k| &k[..]);
-        let entries: Vec<_> = self.entries_of(from, known).take(n).collect();
-        if all || entries.len() == n {
-            return Ok(entries);
-        }
-        self.missing.borrow_mut().ranges.push(KeyRange {
-            from: end,
-            to: to.cloned(),
-            limit: Some(n - entries.len()),
-        });
-        Err(not_loaded())
     }
 
     /// Changes everything that has changed since the last checkpoint once more.
@@ -387,35 +442,11 @@ impl<V: Value> Cache<V> {
         }
     }
 
-    /// Whether a key, or everything from there up to `to`, is in memory if it exists.
-    fn is_known(&self, from: &[u8], to: Option<&Option<Bytes>>) -> bool {
-        let mut before = self
-            .known
-            .range::<[u8], _>((Bound::Unbounded, Bound::Included(from)));
-        let Some((_, end)) = before.next_back() else {
-            return false;
-        };
-        match (end, to) {
-            (None, _) => true,
-            (Some(end), None) => from < &end[..],
-            (Some(end), Some(to)) => to.as_ref().is_some_and(|to| to <= end),
-        }
-    }
-
-    fn remember(&mut self, slot: Slot) {
-        let e = &self.entries[slot.0 as usize];
-        let buf = &mut self.undo.buf;
-        let old = e.value.as_ref().map(|v| {
-            let at = buf.len();
-            v.write(buf);
-            at..buf.len()
-        });
-        self.undo.steps.push(Step::Changed {
-            entry: slot.0,
-            was_dirty: e.dirty,
-            was_unsent: e.unsent,
-            old,
-        });
+    /// Where the piece ends in which this key is, if there is one of which everything is in memory.
+    fn known_from(&self, key: &[u8]) -> Option<&Option<Bytes>> {
+        let upto = (Bound::Unbounded, Bound::Included(key));
+        let (_, end) = self.known.range::<[u8], _>(upto).next_back()?;
+        end.as_ref().is_none_or(|end| key < &end[..]).then_some(end)
     }
 
     fn remove(&mut self, i: u32) {
@@ -428,7 +459,7 @@ impl<V: Value> Cache<V> {
         if let Some(order) = self.order.get_mut() {
             order.remove(&e.key);
         }
-        (e.free, e.value, e.key) = (true, None, SmallVec::new());
+        (e.free, e.value, e.key) = (true, None, ShortKey::new(&[]));
         self.free.push(i);
     }
 
@@ -440,9 +471,6 @@ impl<V: Value> Cache<V> {
     /// Access for changing the value. Setting it to `None` deletes the key.
     #[inline]
     pub fn get_mut(&mut self, slot: Slot) -> &mut Option<V> {
-        if self.undo.on {
-            self.remember(slot);
-        }
         self.mark(slot);
         &mut self.entries[slot.0 as usize].value
     }
@@ -450,9 +478,6 @@ impl<V: Value> Cache<V> {
     /// Takes the value out, to put it back with `restore`.
     #[inline]
     pub(crate) fn take(&mut self, slot: Slot) -> Option<V> {
-        if self.undo.on {
-            self.remember(slot);
-        }
         self.entries[slot.0 as usize].value.take()
     }
 
@@ -521,102 +546,183 @@ fn entry_soon<V>(e: &Entry<V>) {
     soon(&e.used);
 }
 
-pub(crate) fn not_loaded() -> crate::Error {
-    anyhow::anyhow!("not in memory yet: return this error, and the function is called again")
-}
-
 /// What the runtime needs from a store, whatever its value type is.
-pub trait StateStore: Any + Send {
+///
+/// Several functions of a task can use it, one after the other. So nobody holds it while a function waits.
+pub trait StateStore: Any + Send + Sync {
     /// Makes sure that the key is loaded before processing starts.
-    fn want(&mut self, key: &[u8]) -> Slot;
+    fn want(&self, key: &[u8]) -> Slot;
     /// The same for many of them, which is faster.
-    fn want_all(&mut self, keys: &[&[u8]], slots: &mut Vec<Slot>);
+    fn want_all(&self, keys: &[&[u8]], slots: &mut Vec<Slot>);
     /// It is needed in a moment.
     #[doc(hidden)]
     fn soon(&self, slot: Slot);
-    #[doc(hidden)]
-    fn tick_slot(&mut self, key: &[u8]) -> Slot;
+    /// The place of a key that is in memory, or that nobody has to load.
+    fn place(&self, key: &[u8]) -> Slot;
+    /// Whether it is certain which value the key has, or that it has none.
+    fn knows(&self, key: &[u8]) -> bool;
     #[doc(hidden)]
     fn dirty(&self) -> bool;
     /// From here on, remember what has changed since `sent`.
     #[doc(hidden)]
-    fn track(&mut self);
+    fn track(&self);
     #[doc(hidden)]
     fn unsent(&self) -> bool;
     #[doc(hidden)]
-    fn sent(&mut self);
+    fn sent(&self);
     /// From here on, changes come from this record.
     #[doc(hidden)]
-    fn changes_come_from(&mut self, by: Option<&SpanContext>);
+    fn changes_come_from(&self, by: Option<&SpanContext>);
     /// The time from here on.
-    fn at(&mut self, tick: u16);
+    fn at(&self, tick: u16);
     /// How many bytes it has in memory, about.
     fn held(&self) -> u64;
     /// How much of it was changed since the last checkpoint.
     fn unsaved(&self) -> u64;
     /// Some entries that are chosen at random.
-    fn sample(&mut self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>);
+    fn sample(&self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>);
     /// Keys that have to be loaded, and forgets them.
-    fn take_wanted(&mut self) -> Vec<(Slot, Bytes)>;
-    fn loaded(&mut self, slot: Slot, value: Option<&[u8]>) -> Result<()>;
+    fn take_wanted(&self) -> Vec<(Slot, Bytes)>;
+    fn loaded(&self, slot: Slot, value: Option<&[u8]>) -> Result<()>;
     /// Adds entries from the database, which can be old ones. What is in memory already is newer, and stays.
-    fn preload(&mut self, entries: &[(&[u8], &[u8])]) -> Result<()>;
+    fn preload(&self, entries: &[(&[u8], &[u8])]) -> Result<()>;
     /// Adds everything that changed since the last checkpoint.
-    fn collect_changes(&mut self, epoch: u64, store: u8, changes: &mut Changes);
+    fn collect_changes(&self, epoch: u64, store: u8, changes: &mut Changes);
     /// Adds everything that changed since the last call of this method. Only right after
     /// `collect_changes`, so that nothing is in there that is not part of a checkpoint.
-    fn collect_unapplied(&mut self, store: u8, changes: &mut Changes);
+    fn collect_unapplied(&self, store: u8, changes: &mut Changes);
     /// Drops entries that were not used for so many ticks, except those that changed after the checkpoint `applied`: the
     /// database does not have them yet. Looks at `most` of them, and goes on there the next time. `more` gets the bytes
     /// of each one that is gone, and says whether to go on. Returns whether something is only in the database now.
     fn drop_old(
-        &mut self,
+        &self,
         applied: u64,
         age: u16,
         most: usize,
         more: &mut dyn FnMut(u64) -> bool,
     ) -> bool;
     /// Gives back memory of entries that are gone, if there is enough of it.
-    fn shrink(&mut self);
+    fn shrink(&self);
     /// Whether everything in the database is in memory too.
-    fn set_complete(&mut self, complete: bool);
-    /// From here on, changes can be undone.
-    fn begin(&mut self);
-    /// The changes since `begin` stay.
-    fn commit(&mut self);
-    /// Undoes all changes since `begin`.
-    fn rollback(&mut self) -> Result<()>;
-    /// Whether somebody has asked for something that was not in memory.
-    fn is_missing(&self) -> bool;
-    /// Wants the keys that were missing, and returns the ranges.
-    fn want_missing(&mut self) -> Vec<KeyRange>;
-    /// Adds an entry of a range from the database. What is in memory already is newer, and stays.
-    fn loaded_entry(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    fn set_complete(&self, complete: bool);
+    /// Adds an entry from the database, or that there is none. What is in memory already is newer, and stays.
+    fn add_loaded(&self, key: &[u8], value: Option<&[u8]>) -> Result<()>;
     /// All entries of the range are in memory now.
-    fn loaded_range(&mut self, range: KeyRange);
+    fn loaded_range(&self, range: KeyRange);
     fn len(&self) -> usize;
 }
 
-impl<V: Value> StateStore for Cache<V> {
-    fn dirty(&self) -> bool {
-        !self.dirty.is_empty()
+impl<V: Value> StateStore for AtomicRefCell<Cache<V>> {
+    #[inline]
+    fn want(&self, key: &[u8]) -> Slot {
+        self.borrow_mut().want(key)
     }
 
-    fn tick_slot(&mut self, key: &[u8]) -> Slot {
-        // Unlike a prefetched record, a tick can introduce a key in the middle of a call.
-        // Record a miss first. The tentative slot is rolled back before loading that key.
-        let _ = self.read(key);
-        let n = self.wanted.len();
-        let slot = self.want(key);
-        self.wanted.truncate(n);
-        slot
+    fn want_all(&self, keys: &[&[u8]], slots: &mut Vec<Slot>) {
+        self.borrow_mut().want_all(keys, slots);
     }
 
     #[inline]
-    fn want(&mut self, key: &[u8]) -> Slot {
-        Cache::want(self, key)
+    fn soon(&self, slot: Slot) {
+        entry_soon(&self.borrow().entries[slot.0 as usize]);
     }
 
+    fn place(&self, key: &[u8]) -> Slot {
+        self.borrow_mut().place(key)
+    }
+
+    fn knows(&self, key: &[u8]) -> bool {
+        self.borrow().knows(key)
+    }
+
+    fn dirty(&self) -> bool {
+        !self.borrow().dirty.is_empty()
+    }
+
+    fn track(&self) {
+        self.borrow_mut().track = true;
+    }
+
+    fn unsent(&self) -> bool {
+        !self.borrow().unsent.is_empty()
+    }
+
+    fn sent(&self) {
+        self.borrow_mut().sent();
+    }
+
+    fn changes_come_from(&self, by: Option<&SpanContext>) {
+        self.borrow_mut().changes_come_from(by);
+    }
+
+    fn at(&self, tick: u16) {
+        self.borrow_mut().now = tick;
+    }
+
+    fn held(&self) -> u64 {
+        self.borrow().held()
+    }
+
+    fn unsaved(&self) -> u64 {
+        self.borrow().unsaved()
+    }
+
+    fn sample(&self, random: &mut fastrand::Rng, samples: &mut Vec<Sample>) {
+        self.borrow_mut().sample(random, samples);
+    }
+
+    fn take_wanted(&self) -> Vec<(Slot, Bytes)> {
+        self.borrow_mut().take_wanted()
+    }
+
+    fn loaded(&self, slot: Slot, value: Option<&[u8]>) -> Result<()> {
+        self.borrow_mut().loaded(slot, value)
+    }
+
+    fn preload(&self, entries: &[(&[u8], &[u8])]) -> Result<()> {
+        self.borrow_mut().preload(entries)
+    }
+
+    fn collect_changes(&self, epoch: u64, store: u8, changes: &mut Changes) {
+        self.borrow_mut().collect_changes(epoch, store, changes);
+    }
+
+    fn collect_unapplied(&self, store: u8, changes: &mut Changes) {
+        self.borrow_mut().collect_unapplied(store, changes);
+    }
+
+    fn drop_old(
+        &self,
+        applied: u64,
+        age: u16,
+        most: usize,
+        more: &mut dyn FnMut(u64) -> bool,
+    ) -> bool {
+        self.borrow_mut().drop_old(applied, age, most, more)
+    }
+
+    fn shrink(&self) {
+        self.borrow_mut().shrink();
+    }
+
+    fn set_complete(&self, complete: bool) {
+        self.borrow_mut().complete = complete;
+    }
+
+    fn add_loaded(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        self.borrow_mut().add_loaded(key, value)
+    }
+
+    fn loaded_range(&self, range: KeyRange) {
+        self.borrow_mut().loaded_range(range);
+    }
+
+    fn len(&self) -> usize {
+        self.borrow().len()
+    }
+}
+
+impl<V: Value> Cache<V> {
     fn want_all(&mut self, keys: &[&[u8]], slots: &mut Vec<Slot>) {
         const TOGETHER: usize = 32;
         for keys in keys.chunks(TOGETHER) {
@@ -635,15 +741,6 @@ impl<V: Value> StateStore for Cache<V> {
                 slots.push(self.want_with(*hash, key));
             }
         }
-    }
-
-    #[inline]
-    fn soon(&self, slot: Slot) {
-        entry_soon(&self.entries[slot.0 as usize]);
-    }
-
-    fn at(&mut self, tick: u16) {
-        self.now = tick;
     }
 
     fn held(&self) -> u64 {
@@ -667,8 +764,6 @@ impl<V: Value> StateStore for Cache<V> {
             return;
         }
         let from = samples.len();
-        // What has nothing to clean up has no memory elsewhere.
-        let has_more = std::mem::needs_drop::<V>();
         let mut elsewhere = 0;
         let mut buf = BytesMut::new();
         for _ in 0..2 * SAMPLES {
@@ -679,12 +774,10 @@ impl<V: Value> StateStore for Cache<V> {
             if e.key.spilled() {
                 elsewhere += e.key.len();
             }
-            if let Some(value) = e.value.as_ref().filter(|_| has_more) {
-                buf.clear();
-                value.write(&mut buf);
-                elsewhere += buf.len();
+            if let Some(value) = &e.value {
+                elsewhere += value.heap_bytes(&mut buf);
             }
-            let age = self.now.wrapping_sub(e.used);
+            let age = self.now.wrapping_sub(e.used.load(Relaxed));
             samples.push(Sample { age, bytes: 0 });
             if samples.len() == from + SAMPLES || elsewhere > ENOUGH {
                 break;
@@ -744,14 +837,6 @@ impl<V: Value> StateStore for Cache<V> {
         self.traced = None;
     }
 
-    fn track(&mut self) {
-        self.track = true;
-    }
-
-    fn unsent(&self) -> bool {
-        !self.unsent.is_empty()
-    }
-
     fn sent(&mut self) {
         for i in self.unsent.drain(..) {
             self.entries[i as usize].unsent = false;
@@ -800,10 +885,10 @@ impl<V: Value> StateStore for Cache<V> {
             if e.free {
                 continue;
             }
-            let not_used = self.now.wrapping_sub(e.used);
+            let not_used = self.now.wrapping_sub(e.used.load(Relaxed));
             if not_used > OLDEST {
                 // Otherwise it would look new again after another hour.
-                e.used = self.now.wrapping_sub(OLDEST);
+                e.used.store(self.now.wrapping_sub(OLDEST), Relaxed);
             }
             if not_used < age || e.dirty || e.unapplied || e.epoch > applied {
                 continue;
@@ -827,7 +912,7 @@ impl<V: Value> StateStore for Cache<V> {
         let spare = self.free.len() / SEGMENT;
         let lists = [&self.wanted, &self.dirty, &self.unsent, &self.unapplied];
         // Those have the places of entries in them.
-        let quiet = lists.iter().all(|l| l.is_empty()) && !self.undo.on;
+        let quiet = lists.iter().all(|l| l.is_empty());
         if !quiet || spare == 0 || self.free.len() < self.entries.len() / 8 {
             return;
         }
@@ -840,14 +925,14 @@ impl<V: Value> StateStore for Cache<V> {
                 continue;
             }
             let gone = Entry {
-                key: SmallVec::new(),
+                key: ShortKey::new(&[]),
                 value: None,
                 epoch: 0,
                 dirty: false,
                 unsent: false,
                 unapplied: false,
                 free: true,
-                used: 0,
+                used: AtomicU16::new(0),
             };
             let e = std::mem::replace(e, gone);
             let new = self
@@ -865,71 +950,15 @@ impl<V: Value> StateStore for Cache<V> {
         self.hand = 0;
     }
 
+    #[cfg(test)]
     fn set_complete(&mut self, complete: bool) {
         self.complete = complete;
     }
 
-    fn begin(&mut self) {
-        self.undo.on = true;
-    }
-
-    fn commit(&mut self) {
-        self.undo.on = false;
-        self.undo.steps.clear();
-        self.undo.buf.clear();
-    }
-
-    fn rollback(&mut self) -> Result<()> {
-        // In reverse, so each step finds what it has left behind.
-        while let Some(step) = self.undo.steps.pop() {
-            match step {
-                Step::Created(i) => self.remove(i),
-                Step::Changed {
-                    entry,
-                    was_dirty,
-                    was_unsent,
-                    old,
-                } => {
-                    let e = &mut self.entries[entry as usize];
-                    e.value = old.map(|at| V::read(&self.undo.buf[at])).transpose()?;
-                    if e.unsent && !was_unsent {
-                        e.unsent = false;
-                        if self.track {
-                            let last = self.unsent.pop();
-                            debug_assert_eq!(last, Some(entry));
-                        }
-                    }
-                    if e.dirty && !was_dirty {
-                        e.dirty = false;
-                        let last = self.dirty.pop();
-                        debug_assert_eq!(last, Some(entry));
-                    }
-                }
-            }
-        }
-        self.commit();
-        Ok(())
-    }
-
-    fn is_missing(&self) -> bool {
-        let missing = self.missing.borrow();
-        !missing.keys.is_empty() || !missing.ranges.is_empty()
-    }
-
-    fn want_missing(&mut self) -> Vec<KeyRange> {
-        let missing = self.missing.take();
-        for key in &missing.keys {
-            self.want(key);
-        }
-        missing.ranges
-    }
-
-    fn loaded_entry(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    fn add_loaded(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         if self.position(key).is_none() {
-            let wanted = self.wanted.len();
-            let slot = self.want(key);
-            self.wanted.truncate(wanted);
-            self.loaded(slot, Some(value))?;
+            let slot = self.place(key);
+            self.loaded(slot, value)?;
         }
         Ok(())
     }
@@ -951,12 +980,72 @@ mod tests {
     use super::*;
 
     impl<V: Value> Cache<V> {
+        fn at(&mut self, tick: u16) {
+            self.now = tick;
+        }
+
         fn drop_all(&mut self, applied: u64, age: u16, down_to: u64) -> bool {
             let mut left = self.held().saturating_sub(down_to);
             self.drop_old(applied, age, usize::MAX, &mut |bytes| {
                 left = left.saturating_sub(bytes);
                 left > 0
             })
+        }
+    }
+
+    /// An interval join needs the whole range, but a load stops after a MiB (F-3).
+    #[test]
+    fn a_whole_range_can_take_several_loads() {
+        for to in [Some(Bytes::from_static(b"z")), None] {
+            let mut store = Cache::<Vec<u8>>::new();
+            store.set_complete(false);
+            let all = KeyRange {
+                from: Bytes::from_static(b"a"),
+                to,
+            };
+            let mut from = all.from.clone();
+            for &key in b"bc" {
+                let mut piece = store.range(&all).err().unwrap().range;
+                assert_eq!(piece.from, from);
+                assert_eq!(piece.to, all.to);
+                store.add_loaded(&[key], Some(&vec![key; 1 << 20])).unwrap();
+                from = vec![key, 0].into();
+                piece.to = Some(from.clone());
+                store.loaded_range(piece);
+            }
+            let last = store.range(&all).err().unwrap().range;
+            assert_eq!(last.from, from);
+            assert_eq!(last.to, all.to);
+            store.loaded_range(last);
+            let got: Vec<_> = store.range(&all).unwrap().map(|(_, v)| v[0]).collect();
+            assert_eq!(got, b"bc");
+        }
+    }
+
+    #[test]
+    fn short_keys_stay_in_the_entry() {
+        let mut cache = Cache::<u64>::new();
+        let key = [0x80; 128];
+        for n in (0..=key.len()).rev() {
+            let k = &key[..n];
+            cache.put(k, Some(n as u64));
+            let i = cache.position(k).unwrap();
+            let stored = &cache.entries[i as usize].key;
+            assert_eq!(&**stored, k);
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert!(size_of_val(stored) <= 24);
+                assert_eq!(stored.spilled(), n > 22, "{n} bytes");
+            }
+        }
+        cache.put(&[0x01; 23], Some(999));
+        let mut ordered = cache.entries_of(&[0x01], None);
+        assert_eq!(ordered.next(), Some((&[0x01; 23][..], &999)));
+        assert_eq!(ordered.count(), 128);
+        for (n, (k, v)) in cache.entries_of(&[0x80], None).enumerate() {
+            let n = n + 1;
+            assert_eq!(k, &key[..n]);
+            assert_eq!(*v, n as u64);
         }
     }
 
@@ -976,8 +1065,8 @@ mod tests {
             s.set_complete(false);
             let most = random.u64(..12) * 60;
             for epoch in 1..15 {
-                for _ in 0..random.usize(..12) {
-                    record(&mut s, &mut db, &mut model, &mut random);
+                for _ in 0..random.usize(..30) {
+                    step(&mut s, &db, &mut model, &mut random);
                 }
                 let (mut c, mut all) = (Changes::default(), Changes::default());
                 s.collect_changes(epoch, 1, &mut c);
@@ -998,72 +1087,79 @@ mod tests {
         }
     }
 
-    /// A function that reads and writes until it is through, like the engine does it.
-    fn record(
+    /// Loads what is needed from the database.
+    fn load(s: &mut Cache<u64>, db: &BTreeMap<Vec<u8>, u64>, needed: Needed) {
+        let Needed { mut range, limit } = needed;
+        let inside = |k: &[u8]| range.to.as_ref().is_none_or(|to| *k < to[..]);
+        let entries = db.range(range.from.to_vec()..);
+        let entries: Vec<_> = (entries.take_while(|(k, _)| inside(k)))
+            .take(limit)
+            .collect();
+        for (k, v) in &entries {
+            s.add_loaded(k, Some(&v.to_be_bytes())).unwrap();
+        }
+        if entries.len() == limit
+            && let Some((last, _)) = entries.last()
+        {
+            range.to = Some([&last[..], &[0]].concat().into());
+        }
+        s.loaded_range(range);
+    }
+
+    /// Something that a function can do, and the same with a plain map.
+    fn step(
         s: &mut Cache<u64>,
-        db: &mut BTreeMap<Vec<u8>, u64>,
+        db: &BTreeMap<Vec<u8>, u64>,
         model: &mut BTreeMap<Vec<u8>, u64>,
         random: &mut fastrand::Rng,
     ) {
-        let seed = random.u64(..);
-        for attempt in 0.. {
-            assert!(attempt < 20);
-            let mut random = fastrand::Rng::with_seed(seed);
-            let mut now = model.clone();
-            s.begin();
-            for _ in 0..random.usize(1..6) {
-                let key = vec![random.u8(..32)];
-                match random.u8(..5) {
-                    0 => match s.read(&key) {
-                        Ok(v) => assert_eq!(v, now.get(&key)),
-                        Err(_) => break,
-                    },
-                    1 => {
-                        s.put(&key, None);
-                        now.remove(&key);
-                    }
-                    2 => {
-                        let to = random.bool().then(|| vec![random.u8(..32)]);
-                        let range = KeyRange {
-                            from: key.clone().into(),
-                            to: to.clone().map(Into::into),
-                            limit: None,
-                        };
-                        let Ok(got) = s.read_range(range) else { break };
-                        let inside = |k: &Vec<u8>| *k >= key && to.as_ref().is_none_or(|t| k < t);
-                        let got: Vec<_> = got.map(|(k, v)| (k.to_vec(), *v)).collect();
-                        let want = now.clone().into_iter().filter(|(k, _)| inside(k));
-                        assert_eq!(got, want.collect::<Vec<_>>());
-                    }
-                    _ => {
-                        let value = random.u64(..100);
-                        s.put(&key, Some(value));
-                        now.insert(key, value);
-                    }
+        let key = vec![random.u8(..32)];
+        let to = vec![random.u8(..32)];
+        match random.u8(..6) {
+            0 => {
+                if !s.knows(&key) {
+                    let value = db.get(&key).map(|v| v.to_be_bytes());
+                    s.add_loaded(&key, value.as_ref().map(|v| &v[..])).unwrap();
                 }
+                assert_eq!(s.find(&key), model.get(&key));
             }
-            if !s.is_missing() {
-                // Sometimes nothing is missing, but it was only a look ahead.
-                if attempt == 0 && random.bool() {
-                    s.rollback().unwrap();
-                    continue;
-                }
-                s.commit();
-                *model = now;
-                return;
+            1 => {
+                s.put(&key, None);
+                model.remove(&key);
             }
-            s.rollback().unwrap();
-            for range in s.want_missing() {
-                for (k, v) in db.range(range.from.to_vec()..) {
-                    if range.to.as_ref().is_none_or(|to| k[..] < to[..]) {
-                        s.loaded_entry(k, &v.to_be_bytes()).unwrap();
+            2 => {
+                let to = random.bool().then_some(to);
+                let range = KeyRange {
+                    from: key.clone().into(),
+                    to: to.clone().map(Into::into),
+                };
+                let got: Vec<_> = loop {
+                    let got = s.range(&range);
+                    let got = got.map(|got| got.map(|(k, v)| (k.to_vec(), *v)).collect());
+                    match got {
+                        Ok(got) => break got,
+                        Err(needed) => load(s, db, needed),
                     }
-                }
-                s.loaded_range(range);
+                };
+                let inside = |k: &Vec<u8>| *k >= key && to.as_ref().is_none_or(|t| k < t);
+                let want = model.clone().into_iter().filter(|(k, _)| inside(k));
+                assert_eq!(got, want.collect::<Vec<_>>());
             }
-            for (slot, key) in s.take_wanted() {
-                let value = db.get(&key[..]).map(|v| v.to_be_bytes());
-                s.loaded(slot, value.as_ref().map(|v| &v[..])).unwrap();
+            3 => {
+                let n = random.usize(1..6);
+                let got = loop {
+                    match s.first_keys(&key, &to, n) {
+                        Ok(got) => break got,
+                        Err(needed) => load(s, db, needed),
+                    }
+                };
+                let want = model.keys().filter(|k| **k >= key && **k < to).take(n);
+                assert!(got.iter().map(|k| &k[..]).eq(want.map(|k| &k[..])));
+            }
+            _ => {
+                let value = random.u64(..100);
+                s.put(&key, Some(value));
+                model.insert(key, value);
             }
         }
     }
@@ -1194,9 +1290,8 @@ mod tests {
         let all = KeyRange {
             from: Bytes::new(),
             to: None,
-            limit: None,
         };
-        assert_eq!(s.read_range(all.clone()).unwrap().count(), n as usize);
+        assert_eq!(s.range(&all).unwrap().count(), n as usize);
         let mut c = Changes::default();
         s.collect_changes(1, 1, &mut c);
         s.shrink();
@@ -1218,6 +1313,6 @@ mod tests {
         for i in 0..n {
             assert_eq!(s.find(&key(i)).is_some(), i * 100 / n > 69, "{i}");
         }
-        assert_eq!(s.read_range(all).unwrap().count(), s.len());
+        assert_eq!(s.range(&all).unwrap().count(), s.len());
     }
 }

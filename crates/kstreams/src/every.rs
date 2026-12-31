@@ -7,11 +7,11 @@ use std::panic::Location;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::graph::{Cx, Out};
+use crate::graph::{Cx, Out, Repair};
 use crate::stream::Flow;
 use crate::tick::{Fired, Tick};
 use crate::topology::{StoreInfo, Topology};
-use crate::window::{NOTES, SHARED, all_of, millis};
+use crate::window::{NOTES, SHARED, millis};
 use crate::{KeySchema, Result, SchemaId, Value};
 
 pub(crate) type Start = Box<dyn FnOnce(&Topology, i64)>;
@@ -227,25 +227,24 @@ impl<O: 'static> Later<O> {
     }
 
     /// Makes sure that `take` finds what there is in this range.
-    pub fn load(&self, cx: &mut Cx<'_>, to: &[u8]) -> Result<()> {
-        let all = self.all.get().into_iter().flatten();
-        all_of(all.map(|out| {
-            let changed = cx.whole::<()>(out.changed);
-            changed.first_keys(&[0], &entry(to), usize::MAX).map(drop)
-        }))
+    pub async fn load(&self, cx: &mut Cx<'_>, to: &[u8]) {
+        for out in self.all.get().into_iter().flatten() {
+            cx.first_keys::<()>(out.changed, &[0], &entry(to), usize::MAX)
+                .await;
+        }
     }
 
     /// Those that do not have the value of the key yet. From here on, they count as if they had.
-    pub fn take(&self, cx: &mut Cx<'_>, key: &[u8]) -> Result<Vec<Arc<Out<O>>>> {
+    pub async fn take(&self, cx: &mut Cx<'_>, key: &[u8]) -> Vec<Arc<Out<O>>> {
         let mut outs = Vec::new();
         for out in self.all.get().into_iter().flatten() {
-            let changed = cx.whole::<()>(out.changed);
-            if changed.read(&entry(key))?.is_some() {
-                changed.put(&entry(key), None);
+            let changed = cx.read::<()>(out.changed, &entry(key)).await.is_some();
+            if changed {
+                cx.whole::<()>(out.changed).put(&entry(key), None);
                 outs.push(out.out.clone());
             }
         }
-        Ok(outs)
+        outs
     }
 }
 
@@ -255,34 +254,32 @@ impl<O: 'static> LaterOut<O> {
     }
 
     /// Calls `send` for each key that has changed, whenever the time passes a multiple of `every`.
-    pub fn tick(
-        self,
-        topology: &Topology,
-        flow: &Flow,
-        every: i64,
-        send: impl Fn(&mut Cx<'_>, &[u8]) -> Result<()> + Send + Sync + 'static,
-    ) {
-        let call = move |cx: &mut Cx<'_>, _, _| {
-            let n = cx.round;
-            let keys = cx.whole::<()>(self.changed).first_keys(&[0], &[1], n)?;
-            all_of(keys.iter().map(|key| {
-                cx.whole::<()>(self.changed).put(key, None);
-                send(cx, &key[1..])
-            }))?;
-            Ok(Fired {
-                sent: !keys.is_empty(),
-                again: keys.len() == n,
-                open: None,
-            })
-        };
+    pub fn tick(self, topology: &Topology, flow: &Flow, every: i64, send: Repair) {
         let tick = Tick {
             due: Arc::new(move |_, before, now| before / every < now / every),
             id: None,
             gate: None,
             name: format!("what has changed for {}", self.name),
             scope: flow.scopes[0],
-            call: Arc::new(call),
+            call: Arc::new(move |cx, _, _| {
+                let (changed, send) = (self.changed, send.clone());
+                Box::pin(async move { send_changed(cx, changed, &send).await })
+            }),
         };
         topology.tick(topology.tick_order(), flow.source(), tick);
     }
+}
+
+async fn send_changed(cx: &mut Cx<'_>, changed: usize, send: &Repair) -> Result<Fired> {
+    let n = cx.round;
+    let keys = cx.first_keys::<()>(changed, &[0], &[1], n).await;
+    for key in &keys {
+        cx.whole::<()>(changed).put(key, None);
+        send(cx, &key[1..]).await?;
+    }
+    Ok(Fired {
+        sent: !keys.is_empty(),
+        again: keys.len() == n,
+        open: None,
+    })
 }

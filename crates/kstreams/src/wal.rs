@@ -22,7 +22,6 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
 use slatedb::object_store::path::Path;
 use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -179,7 +178,6 @@ impl Wal {
         name: u64,
         wait: Duration,
         tasks: Arc<AtomicU32>,
-        on: &Handle,
     ) -> Self {
         let (requests, waiting) = mpsc::unbounded_channel();
         let wal = Wal {
@@ -188,7 +186,7 @@ impl Wal {
             codec,
             requests,
         };
-        on.spawn(collect(store, folder.into(), name, wait, tasks, waiting));
+        tokio::spawn(collect(store, folder.into(), name, wait, tasks, waiting));
         wal
     }
 
@@ -206,11 +204,10 @@ impl Wal {
     /// For a single task, in tests.
     pub fn alone(store: Arc<dyn ObjectStore>) -> Self {
         let one = Arc::new(AtomicU32::new(1));
-        let on = Handle::current();
         let name = fastrand::u64(..);
         // One after the other, so that all of them are tried.
         let codec = [Codec::None, Codec::Lz4, Codec::Zstd][name as usize % 3];
-        Self::start(store, "wal", codec, name, Duration::ZERO, one, &on)
+        Self::start(store, "wal", codec, name, Duration::ZERO, one)
     }
 
     fn path(folder: &str, object: &str) -> Path {
@@ -309,24 +306,39 @@ async fn collect(
         let (store, object) = (store.clone(), Arc::from(format!("{name:016x}-{n:x}")));
         let path = Wal::path(&folder, &object);
         tokio::spawn(async move {
-            write(&*store, path, object, all).await;
+            write(|data| store.put(&path, data), &path, object, all).await;
             drop(slot);
         });
     }
 }
 
-async fn write(store: &dyn ObjectStore, path: Path, object: Arc<str>, all: Vec<Request>) {
+async fn write<T, E: fmt::Display>(
+    mut put: impl FnMut(PutPayload) -> T,
+    path: &Path,
+    object: Arc<str>,
+    mut all: Vec<Request>,
+) where
+    T: Future<Output = Result<slatedb::object_store::PutResult, E>>,
+{
     let data: PutPayload = all.iter().flat_map(|r| r.data.iter().cloned()).collect();
-    let mut tries = 0;
-    let result = loop {
-        tries += 1;
-        // It is always the same, so it does not matter if one of them has worked without us knowing it.
-        match store.put(&path, data.clone()).await {
-            Ok(_) => break Ok(()),
-            Err(e) if tries == TRIES => break Err(format!("cannot write {path}: {e}")),
-            Err(e) => tracing::warn!("writing {path} once more: {e}"),
+    let save = async {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            // It is always the same, so it does not matter if one of them has worked without us knowing it.
+            match put(data.clone()).await {
+                Ok(_) => break Ok(()),
+                Err(e) if tries == TRIES => break Err(format!("cannot write {path}: {e}")),
+                Err(e) => tracing::warn!("writing {path} once more: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100) * tries).await;
         }
-        tokio::time::sleep(Duration::from_millis(100) * tries).await;
+    };
+    // Do not start a PUT, or retry one, after all checkpoints in this batch have gone away.
+    let result = tokio::select! {
+        biased;
+        () = async { for request in &mut all { request.done.closed().await; } } => return,
+        result = save => result,
     };
     let mut at = 0;
     for r in all {
@@ -358,20 +370,46 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn no_write_after_the_last_checkpoint_leaves() {
+        let store = Arc::new(InMemory::new());
+        let tasks = Arc::new(AtomicU32::new(2));
+        let wait = Duration::from_secs(1);
+        let wal = Wal::start(store.clone(), "wal", Codec::None, 1, wait, tasks);
+        {
+            let mut save = std::pin::pin!(wal.save(entry("task", 1)));
+            assert!(futures::poll!(&mut save).is_pending());
+            tokio::task::yield_now().await;
+        }
+        drop(wal);
+        tokio::time::sleep(wait * 2).await;
+        assert!(store.list(None).next().await.is_none());
+
+        // Drop the receiver during backoff after a failed PUT.
+        let (done, receiver) = oneshot::channel();
+        let all = vec![Request {
+            data: vec![Bytes::new()],
+            done,
+        }];
+        let mut attempts = 0;
+        let put = |_: PutPayload| {
+            attempts += 1;
+            std::future::ready(Err(std::io::Error::other("not available")))
+        };
+        let path = Path::from("where");
+        let mut writing = Box::pin(write(put, &path, "object".into(), all));
+        assert!(futures::poll!(&mut writing).is_pending());
+        drop(receiver);
+        writing.await;
+        assert_eq!(attempts, 1);
+    }
+
     #[tokio::test]
     async fn tasks_share_an_object_and_find_their_part() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let tasks = Arc::new(AtomicU32::new(3));
         let wait = Duration::from_secs(60);
-        let wal = Wal::start(
-            store.clone(),
-            "app/wal",
-            Codec::Lz4,
-            7,
-            wait,
-            tasks,
-            &Handle::current(),
-        );
+        let wal = Wal::start(store.clone(), "app/wal", Codec::Lz4, 7, wait, tasks);
         let save = |task| wal.save(entry(task, 5));
         let (x, y, z) = tokio::try_join!(save("x"), save("y"), save("z")).unwrap();
         assert!(x.object == y.object && y.object == z.object);

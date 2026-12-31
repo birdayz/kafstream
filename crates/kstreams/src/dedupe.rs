@@ -1,20 +1,21 @@
 //! Dropping what came twice (A-34 in `docs/spec`).
 
+use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
 
-use crate::graph::{Consumer, Cx};
+use crate::graph::{Consumer, Cx, Item, Step, waiting};
 use crate::record::possible;
 use crate::stream::Stream;
 use crate::tick::{Fired, Tick};
 use crate::topology::StoreInfo;
-use crate::window::{NOTES, SHARED, all_of, millis};
+use crate::window::{NOTES, SHARED, millis};
 use crate::{Key, KeySchema, Result, Value};
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Drops a record if there was one with the same key and the same ID in the last `keep`. The first one stays.
     ///
     /// For producers that write something again if they do not know whether it has worked. The time counts from the first
@@ -69,27 +70,51 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
             scope: flow.scopes[0],
             call: {
                 let ids = ids.clone();
-                Arc::new(move |cx, _, _| ids.forget(cx))
+                Arc::new(move |cx, _, _| {
+                    let ids = ids.clone();
+                    Box::pin(async move { ids.forget(cx).await })
+                })
             },
         };
         topology.tick(topology.tick_order(), flow.source(), tick);
         self.then(move |next: Consumer<V>| {
-            Arc::new(move |cx, item| {
-                let mut entry = BytesMut::new();
-                let key = item.key;
-                anyhow::ensure!(
-                    key.is_some(),
-                    "the record has no key, so there is no state for it; use `key_by` first"
-                );
-                possible(item.timestamp)?;
-                K::read(key.unwrap_or_default())?.write_part(&mut entry);
-                id(&item.value).write_part(&mut entry);
-                match ids.is_new(cx, &entry, item.timestamp)? {
-                    true => next(cx, item),
-                    false => Ok(()),
-                }
+            waiting(Dedupe {
+                ids,
+                id,
+                next,
+                key: PhantomData::<fn(K) -> Id>,
             })
         })
+    }
+}
+
+struct Dedupe<K, Id, V, F> {
+    ids: Arc<Ids>,
+    id: F,
+    next: Consumer<V>,
+    key: PhantomData<fn(K) -> Id>,
+}
+
+impl<K: Key, Id: Key, V, F> Step<V> for Dedupe<K, Id, V, F>
+where
+    V: Send + 'static,
+    F: Fn(&V) -> Id + Send + Sync + 'static,
+{
+    async fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()> {
+        let mut entry = BytesMut::new();
+        let key = item.key;
+        anyhow::ensure!(
+            key.is_some(),
+            "the record has no key, so there is no state for it; use `key_by` first"
+        );
+        possible(item.timestamp)?;
+        cx.state_key::<K>(key.unwrap_or_default())?
+            .write_part(&mut entry);
+        (self.id)(&item.value).write_part(&mut entry);
+        match self.ids.is_new(cx, &entry, item.timestamp).await {
+            true => (self.next)(cx, item),
+            false => Ok(()),
+        }
     }
 }
 
@@ -112,35 +137,34 @@ impl Ids {
         time.saturating_add(self.keep) <= now
     }
 
-    fn is_new(&self, cx: &mut Cx<'_>, entry: &[u8], timestamp: i64) -> Result<bool> {
+    async fn is_new(&self, cx: &mut Cx<'_>, entry: &[u8], timestamp: i64) -> bool {
         let now = cx.time();
-        let seen = cx.whole::<i64>(self.seen);
-        let slot = seen.slot(entry)?;
+        let slot = cx.slot(self.seen, entry).await;
+        let mut seen = cx.whole::<i64>(self.seen);
         let before = seen.value(slot).copied();
         if before.is_some_and(|time| !self.is_old(time, now)) {
-            return Ok(false);
+            return false;
         }
         // The time of a task is zero until it knows something about each of its topics. If that was the time when the
         // record came, it would be too old right after that.
         let from = now.max(timestamp);
         *seen.get_mut(slot) = Some(from);
-        let order = cx.whole::<()>(self.order);
+        let mut order = cx.whole::<()>(self.order);
         if let Some(before) = before {
             order.put(&place(before, entry), None);
         }
         order.put(&place(from, entry), Some(()));
-        Ok(true)
+        true
     }
 
-    fn forget(&self, cx: &mut Cx<'_>) -> Result<Fired> {
+    async fn forget(&self, cx: &mut Cx<'_>) -> Result<Fired> {
         let (now, n) = (cx.time(), cx.round);
         let to = place(now.saturating_sub(self.keep).saturating_add(1), &[]);
-        let old = cx.whole::<()>(self.order).first_keys(&[], &to, n)?;
-        all_of(old.iter().map(|place| {
+        let old = cx.first_keys::<()>(self.order, &[], &to, n).await;
+        for place in &old {
             cx.whole::<()>(self.order).put(place, None);
             cx.whole::<i64>(self.seen).put(&place[8..], None);
-            Ok(())
-        }))?;
+        }
         Ok(Fired {
             sent: false,
             again: old.len() == n,

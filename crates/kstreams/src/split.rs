@@ -43,7 +43,7 @@ use crate::{Key, Result, Stream};
 /// assert_eq!(app.received(VALID), [("a".into(), 5)]);
 /// assert_eq!(app.received(BROKEN), [("b".into(), "-5 is negative".into())]);
 /// ```
-pub trait Split: Sized + 'static {
+pub trait Split: Sized + Send + 'static {
     /// One stream for each case.
     type Streams<'t, K: Key>;
 
@@ -66,12 +66,12 @@ pub struct Route<'r, 'c, 'a> {
     rest: Rest<'a>,
 }
 
-impl<'t, K: Key, V: 'static> Splitter<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Splitter<'t, K, V> {
     pub(crate) fn new(stream: Stream<'t, K, V>, at: &'static Location<'static>) -> Self {
         Splitter { stream, at }
     }
 
-    pub fn output<W: 'static>(&self, name: &str) -> (Stream<'t, K, W>, Port<W>) {
+    pub fn output<W: Send + 'static>(&self, name: &str) -> (Stream<'t, K, W>, Port<W>) {
         let (topology, flow) = self.stream.parts();
         let tee = topology.tee_without_clone();
         let end = End::new(topology, self.at, Some(format!("the output `{name}`")));
@@ -91,7 +91,7 @@ impl<'t, K: Key, V: 'static> Splitter<'t, K, V> {
     }
 }
 
-impl<W> Port<W> {
+impl<W: Send + 'static> Port<W> {
     pub fn send(&self, value: W, route: &mut Route<'_, '_, '_>) -> Result<()> {
         self.0.push(route.cx, route.rest.with(value))
     }

@@ -1,28 +1,35 @@
 //! The operators of a sub-topology, as functions that call each other.
 
 use std::any::Any;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use anyhow::Context as _;
-use bytes::BytesMut;
+use atomic_refcell::{AtomicRef as Ref, AtomicRefCell, AtomicRefMut as RefMut};
+use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use kafka_client::records::{Headers, HeadersRef, Record as RawRecord};
 use opentelemetry::trace::SpanContext;
 use schema_registry::wire::{KEY_HEADER, VALUE_HEADER};
+use slatedb::IterationOrder;
 use smallvec::SmallVec;
 
 use crate::avro::Schemas;
-use crate::calls::{Answered, Call, Calls, Origin, Work};
+use crate::calls::{Answered, Call, Calls, Limits, Origin, Work};
 use crate::gate::{Gate, Gates, time_behind};
+use crate::lanes::{Lane, Lanes};
 use crate::output::{Output, When};
 use crate::sink::Binding;
-use crate::store::{AHEAD, Cache, Slot, StateStore, not_loaded};
+use crate::state::Loader;
+use crate::store::{AHEAD, Cache, KeyRange, Needed, Slot, StateStore};
 use crate::stream::Rest;
 use crate::telemetry::{Cause, Spans, Tracing};
 use crate::tick::{Fired, Ticked};
-use crate::topology::TaskProcessor;
 use crate::value::is_bytes;
 use crate::world::Bug;
-use crate::{Key, Result, Value};
+use crate::{Error, Key, Result, Value};
 
 /// A value on its way through the operators.
 pub(crate) struct Item<'a, V> {
@@ -45,11 +52,171 @@ impl<'a, V> Item<'a, V> {
         (self.value, rest)
     }
 
+    /// All that is needed to go on with it later. What comes from the record is still there then.
+    pub fn keep(self, record: Option<&RawRecord<'_>>) -> (V, Kept) {
+        let is_the_end = |all: &[u8], part: &[u8]| {
+            let (all, part) = (all.as_ptr_range(), part.as_ptr_range());
+            all.start <= part.start && part.end == all.end
+        };
+        let of_record = record.is_some_and(|r| {
+            let same_key = match (self.key, r.key) {
+                (Some(a), Some(b)) => std::ptr::eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            let same_raw = self
+                .raw
+                .is_none_or(|raw| r.value.is_some_and(|v| is_the_end(v, raw)));
+            same_key && same_raw && self.headers.is_empty() && r.headers.is_empty()
+        });
+        let own = (!of_record).then(|| {
+            Box::new(OwnParts {
+                key: self.key.map(SmallVec::from_slice),
+                raw: self.raw.map(Bytes::copy_from_slice),
+                headers: self.headers.into(),
+            })
+        });
+        // The end of the value, in all formats.
+        let raw = self.raw.filter(|_| of_record).map(|raw| raw.len() as u32);
+        let kept = Kept {
+            timestamp: self.timestamp,
+            raw,
+            own,
+        };
+        (self.value, kept)
+    }
+
     #[inline]
     pub fn map<W>(self, f: impl FnOnce(V) -> W) -> Item<'a, W> {
         let (value, rest) = self.split();
         rest.with(f(value))
     }
+}
+
+/// An item without its value, for a step that goes on later. It is made for each record, so it is small.
+pub(crate) struct Kept {
+    timestamp: i64,
+    /// How many bytes at the end of the value of the record are the encoded value.
+    raw: Option<u32>,
+    /// `None` if the key and the headers are those of the record.
+    own: Option<Box<OwnParts>>,
+}
+
+struct OwnParts {
+    key: Option<SmallVec<[u8; 32]>>,
+    raw: Option<Bytes>,
+    headers: Headers,
+}
+
+impl Kept {
+    /// The record has to be the same as in `keep`.
+    pub fn rest<'a>(&'a self, record: Option<&'a RawRecord<'a>>) -> Rest<'a> {
+        let (key, headers) = match &self.own {
+            Some(own) => (own.key.as_deref(), own.headers.as_ref()),
+            None => (record.and_then(|r| r.key), HeadersRef::default()),
+        };
+        Rest {
+            key,
+            timestamp: self.timestamp,
+            headers,
+        }
+    }
+
+    fn with<'a, V>(&'a self, record: Option<&'a RawRecord<'a>>, value: V) -> Item<'a, V> {
+        let raw = match &self.own {
+            Some(own) => own.raw.as_deref(),
+            None => (self.raw.zip(record.and_then(|r| r.value)))
+                .map(|(len, value)| &value[value.len() - len as usize..]),
+        };
+        Item {
+            raw,
+            ..self.rest(record).with(value)
+        }
+    }
+}
+
+/// A step that may have to wait for state. The others are plain functions, so that they cost nothing.
+pub(crate) trait Step<V>: Send + Sync + 'static {
+    /// Whether this step can finish without waiting for any of the steps after it.
+    fn can_run_at_once(&self) -> bool {
+        true
+    }
+
+    fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// If everything is in memory, it runs right away. Otherwise it does so when the plain steps are done.
+pub(crate) fn waiting<V: Send + 'static>(step: impl Step<V>) -> Consumer<V> {
+    let step = Arc::new(step);
+    Arc::new(move |cx, item| {
+        if cx.complete && step.can_run_at_once() {
+            let before = std::mem::replace(&mut cx.at_once, true);
+            let done = step.run(cx, item).now_or_never();
+            cx.at_once = before;
+            return done.expect("there is nothing to wait for");
+        }
+        let (value, kept) = item.keep(cx.raw_record());
+        let step = step.clone();
+        cx.later(Waiting { step, kept, value });
+        Ok(())
+    })
+}
+
+/// The rest of a step, with everything that it needs.
+pub(crate) trait Later: Send {
+    /// `self` stays where it is, so nothing of it is copied.
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>>;
+}
+
+/// The next step with an item that was kept.
+struct Pass<V> {
+    next: Consumer<V>,
+    kept: Kept,
+    value: V,
+}
+
+impl<V: Send + 'static> Later for Pass<V> {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        let Pass { next, kept, value } = *self;
+        let item = kept.with(cx.raw_record(), value);
+        Box::pin(std::future::ready(next(cx, item)))
+    }
+}
+
+struct Waiting<V, S> {
+    step: Arc<S>,
+    kept: Kept,
+    value: V,
+}
+
+impl<V: Send + 'static, S: Step<V>> Later for Waiting<V, S> {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        Box::pin(async move {
+            let Waiting { step, kept, value } = *self;
+            let item = kept.with(cx.raw_record(), value);
+            step.run(cx, item).await
+        })
+    }
+}
+
+/// Another stream of the same topic.
+struct Another(Root);
+
+impl Later for Another {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        let (_, r) = cx.record.expect("this is about a record");
+        Box::pin(std::future::ready(self.0(cx, r)))
+    }
+}
+
+struct Job {
+    at: usize,
+    scope: usize,
+    /// If the key is not that of the record: the places of this one.
+    frame: Option<Box<[Slot]>>,
+    behind: Option<i64>,
+    /// Also if one before it has failed.
+    always: bool,
+    run: Box<dyn Later>,
 }
 
 /// The headers without one of them, if it is there.
@@ -149,7 +316,7 @@ pub(crate) struct Tee<V> {
     clone: OnceLock<fn(&V) -> V>,
 }
 
-impl<V> Tee<V> {
+impl<V: Send + 'static> Tee<V> {
     pub fn new() -> Self {
         Tee {
             new: Mutex::default(),
@@ -188,11 +355,14 @@ impl<V> Tee<V> {
     where
         V: Copy,
     {
+        if !self.is_used() {
+            return Ok(());
+        }
         let (value, rest) = item.split();
         let all = self.consumers.get().map_or(&[][..], |c| c);
         let mut result = Ok(());
         for next in all {
-            result = both(result, next(cx, rest.with(value)));
+            result = both(result, cx.pass_always(next, rest.with(value)));
         }
         result
     }
@@ -206,24 +376,21 @@ impl<V> Tee<V> {
                 value: self.copy(&item.value),
                 ..item
             };
-            next(cx, copy)?;
+            cx.pass(next, copy)?;
         }
-        last(cx, item)
+        cx.pass(last, item)
     }
 }
 
 /// What the operators of a task work with.
 pub(crate) struct Cx<'c> {
-    stores: &'c mut [StoreSlot],
+    stores: &'c [StoreSlot],
     parts: &'c Parts,
     output: &'c mut Output,
     /// Position of the current record in the chunk.
     at: usize,
-    scratch: &'c mut BytesMut,
-    /// Only to find out which state is needed. So nothing may leave the task.
-    pub look_ahead: bool,
-    extracted: &'c mut Option<i64>,
-    calls: &'c mut Calls,
+    own: &'c mut Own,
+    limits: Limits,
     /// Where the key comes from, see `Flow`.
     scope: usize,
     partition: i32,
@@ -235,9 +402,40 @@ pub(crate) struct Cx<'c> {
     behind: Option<i64>,
     /// The record that everything here comes from, and its source. There is none for a tick.
     record: Option<(usize, &'c RawRecord<'c>)>,
+    /// If functions for other records can be in the middle at the same time.
+    lane: Option<&'c Lane>,
+    /// Where all of them send.
+    main: &'c AtomicRefCell<Output>,
+    /// All state is in memory.
+    complete: bool,
+    /// A step runs in the middle of plain ones, so it cannot wait. What comes behind it does so later.
+    at_once: bool,
 }
 
-impl Cx<'_> {
+/// What belongs to the function that is running.
+#[derive(Default)]
+struct Own {
+    scratch: BytesMut,
+    /// Where the other keys are, one inside of the other: one place for each store.
+    frames: Vec<Slot>,
+    /// The time of the record.
+    extracted: Option<i64>,
+    /// For which step.
+    calls: Vec<(usize, Call, Work)>,
+    /// Steps that go on when the plain ones are done.
+    jobs: Vec<Job>,
+    /// What went wrong in the plain steps, if there are others left to do.
+    error: Option<Error>,
+}
+
+impl<'c> Cx<'c> {
+    /// Keep a step's number across the wait, not an `Arc` that all CPUs would count for every record.
+    pub fn processor<P: 'static>(&self, step: usize) -> &'c P {
+        self.parts.processors[step]
+            .downcast_ref()
+            .expect("the topology knows the type")
+    }
+
     pub fn time(&self) -> i64 {
         self.output.slice.time
     }
@@ -252,24 +450,165 @@ impl Cx<'_> {
         self.behind.map_or(time, |b| time.min(b))
     }
 
+    pub fn raw_record(&self) -> Option<&'c RawRecord<'c>> {
+        self.record.map(|(_, r)| r)
+    }
+
     pub fn has(&self, bug: Bug) -> bool {
         self.bug == Some(bug)
     }
 
-    /// Sends something on that was held back.
-    pub fn sending<T>(&mut self, time: i64, f: impl FnOnce(&mut Self) -> T) -> T {
+    /// Calls the next step. Whoever does that more than once uses this: if a step before this one has to wait, this one waits
+    /// too. So everything happens in the same order, and after an error nothing else does, whether the state is in memory or
+    /// not.
+    #[inline]
+    pub fn pass<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) -> Result<()> {
+        if self.own.jobs.is_empty() {
+            return next(self, item);
+        }
+        self.pass_later(next, item);
+        Ok(())
+    }
+
+    /// The same for steps that also have to see it if those before them fail.
+    #[inline]
+    pub fn pass_always<V: Send + 'static>(
+        &mut self,
+        next: &Consumer<V>,
+        item: Item<'_, V>,
+    ) -> Result<()> {
+        if self.own.jobs.is_empty() {
+            return next(self, item);
+        }
+        self.pass_later(next, item);
+        self.own.jobs.last_mut().expect("just added").always = true;
+        Ok(())
+    }
+
+    fn pass_later<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) {
+        let (value, kept) = item.keep(self.raw_record());
+        let next = next.clone();
+        self.later(Pass { next, kept, value });
+    }
+
+    /// Runs the rest of a step when the plain functions before it are done. Whoever waits for them calls `settle`.
+    pub fn later(&mut self, rest: impl Later + 'static) {
+        let run = Box::new(rest);
+        let frame = self.at.checked_sub(FRAMES);
+        let frame = frame.map(|f| self.own.frames[f..f + self.stores.len()].into());
+        self.own.jobs.push(Job {
+            at: self.at,
+            scope: self.scope,
+            frame,
+            behind: self.behind,
+            always: false,
+            run,
+        });
+    }
+
+    /// Whether `settle` has something to do.
+    #[inline]
+    pub fn is_unsettled(&self) -> bool {
+        !self.at_once && (!self.own.jobs.is_empty() || self.output.has_much())
+    }
+
+    /// After something was sent: does everything that comes behind it, and waits if there is much that could not leave yet
+    /// (F-4).
+    #[inline]
+    pub async fn settle(&mut self) -> Result<()> {
+        if !self.is_unsettled() {
+            return Ok(());
+        }
+        self.run_nested().await
+    }
+
+    /// They can lead to others, so this can be inside of itself.
+    fn run_nested(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.run_jobs())
+    }
+
+    async fn run_jobs(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        // One of them can lead to others. Those are done before the next one, as if one function called the other.
+        if self.own.jobs.len() == 1 {
+            let job = self.own.jobs.pop().expect("there is one");
+            result = self.run(job).await;
+        } else {
+            for job in std::mem::take(&mut self.own.jobs) {
+                if result.is_ok() || job.always {
+                    result = both(result, self.run(job).await);
+                }
+            }
+        }
+        if self.output.has_much() {
+            self.let_out().await;
+        }
+        result
+    }
+
+    async fn run(&mut self, job: Job) -> Result<()> {
+        let before = (self.at, self.scope, self.behind);
+        let frame = self.own.frames.len();
+        (self.at, self.scope, self.behind) = (job.at, job.scope, job.behind);
+        if let Some(slots) = job.frame {
+            self.own.frames.extend(slots);
+            self.at = FRAMES + frame;
+        }
+        let result = job.run.run(self).await;
+        let result = both(result, self.settle().await);
+        self.own.frames.truncate(frame);
+        (self.at, self.scope, self.behind) = before;
+        match job.behind {
+            Some(_) => {
+                result.map_err(|e| e.context(HeldBack("a result that was due before".into())))
+            }
+            None => result,
+        }
+    }
+
+    /// Not a part of the futures around it, because it is large, and those are made for each record.
+    #[cold]
+    fn let_out(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(lane) = self.lane else {
+                return self.output.leave().await;
+            };
+            let spent = self.main.borrow().spent();
+            let _waiting = spent
+                .as_ref()
+                .map(|s| s.waiting(crate::activity::Activity::Output));
+            lane.turn().await;
+            let out = {
+                let mut main = self.main.borrow_mut();
+                main.release(self.output);
+                main.way_out()
+            };
+            if let Some((way, batches)) = out {
+                way.wait(batches).await;
+            }
+        })
+    }
+
+    /// Waits until all records before this one are done. From here on, nobody else changes anything.
+    pub async fn take_turn(&mut self) {
+        if let Some(lane) = self.lane.filter(|_| !self.has(Bug::OutOfTurn)) {
+            lane.turn().await;
+        }
+    }
+
+    /// What is sent from here on was held back until this time. Returns what `behind` has to be again after that.
+    pub fn hold_back(&mut self, time: i64) -> Option<i64> {
         let before = self.behind;
         self.behind = Some(before.map_or(time, |b| b.min(time)));
-        let result = f(self);
+        before
+    }
+
+    pub fn release(&mut self, before: Option<i64>) {
         self.behind = before;
-        result
     }
 
     /// Goes on with this item when `work` is done. All of them are done before the next checkpoint.
     pub fn call(&mut self, step: usize, item: Item<'_, ()>, work: Work) {
-        if self.look_ahead {
-            return;
-        }
         let keep = matches!(self.parts.on_error, Policy::DeadLetters(_));
         let origin = self.record.map(|(source, r)| Origin::new(source, r, keep));
         let call = Call {
@@ -284,86 +623,161 @@ impl Cx<'_> {
             origin,
             cause: self.output.cause.clone(),
         };
-        self.calls.add(self.parts.call_at[step], call, work);
+        self.own.calls.push((self.parts.call_at[step], call, work));
     }
 
     /// How long calls may take.
-    pub fn call_limits(&self) -> crate::calls::Limits {
-        self.calls.limits
+    pub fn call_limits(&self) -> Limits {
+        self.limits
     }
 
     pub fn timestamp_by(&mut self, f: impl FnOnce() -> i64) -> i64 {
-        // If a key has to be loaded, the retry sees exactly the same timestamp.
-        let timestamp = *self.extracted.get_or_insert_with(f);
+        // It can be known already, if there are ticks before it.
+        let timestamp = *self.own.extracted.get_or_insert_with(f);
         self.output.slice.record(timestamp);
         timestamp
     }
 
     /// The store with that number in the topology, and the place of the current key.
     #[inline]
-    pub fn store<S: Value>(&mut self, store: usize) -> (&mut Cache<S>, Slot) {
-        let s = &mut self.stores[self.parts.store_at[store]];
-        let any = &mut *s.store as &mut dyn Any;
-        let store = any.downcast_mut().expect("the topology knows the type");
-        let slot = match self.at.checked_sub(FRAMES) {
-            None => s.slots[self.at],
-            Some(frame) => s.frames[frame],
-        };
-        (store, slot)
+    pub fn store<S: Value>(&self, store: usize) -> (RefMut<'_, Cache<S>>, Slot) {
+        let i = self.parts.store_at[store];
+        (self.cache(i).borrow_mut(), self.slot_of(i))
+    }
+
+    /// Where the entry of the current key is.
+    #[inline]
+    fn slot_of(&self, i: usize) -> Slot {
+        match self.at.checked_sub(FRAMES) {
+            None => self.stores[i].slots[self.at],
+            Some(frame) => self.own.frames[frame + i],
+        }
+    }
+
+    #[inline]
+    fn cache<S: Value>(&self, i: usize) -> &AtomicRefCell<Cache<S>> {
+        let any = &*self.stores[i].store as &dyn Any;
+        any.downcast_ref().expect("the topology knows the type")
     }
 
     /// The value of the current key in that store, without changing it.
-    pub fn peek<S: Value>(&self, store: usize) -> Option<&S> {
-        let s = &self.stores[self.parts.store_at[store]];
-        let store: &Cache<S> = (&*s.store as &dyn Any)
-            .downcast_ref()
-            .expect("the topology knows the type");
-        store.value(match self.at.checked_sub(FRAMES) {
-            None => s.slots[self.at],
-            Some(frame) => s.frames[frame],
-        })
+    pub fn peek<S: Value>(&self, store: usize) -> Option<Ref<'_, S>> {
+        let i = self.parts.store_at[store];
+        let slot = self.slot_of(i);
+        Ref::filter_map(self.cache(i).borrow(), |s| s.value(slot))
     }
 
     /// The same for any key, as far as it is in memory.
-    pub fn find<S: Value>(&self, store: usize, key: &[u8]) -> Option<&S> {
-        let s = &self.stores[self.parts.store_at[store]];
-        let store: Option<&Cache<S>> = (&*s.store as &dyn Any).downcast_ref();
-        store.expect("the topology knows the type").find(key)
+    pub fn find<S: Value>(&self, store: usize, key: &[u8]) -> Option<Ref<'_, S>> {
+        let store = self.whole_ref(store);
+        Ref::filter_map(store, |s| s.find(key))
     }
 
-    /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that
-    /// key. If it is not in memory, this is an error like for a `Map`, and everything is done again.
-    pub fn with_key<T>(
+    fn whole_ref<S: Value>(&self, store: usize) -> Ref<'_, Cache<S>> {
+        self.cache(self.parts.store_at[store]).borrow()
+    }
+
+    pub fn whole<S: Value>(&self, store: usize) -> RefMut<'_, Cache<S>> {
+        self.cache(self.parts.store_at[store]).borrow_mut()
+    }
+
+    /// Makes sure that the entries of these keys are in memory. For several of them, this is much faster than one after the
+    /// other.
+    pub fn load<'k>(&self, store: usize, keys: impl IntoIterator<Item = &'k [u8]>) -> Loading<'_> {
+        self.stores[self.parts.store_at[store]].load(keys)
+    }
+
+    /// The value of a key.
+    pub async fn read<S: Value>(&mut self, store: usize, key: &[u8]) -> Option<Ref<'_, S>> {
+        self.load(store, [key]).await;
+        self.find(store, key)
+    }
+
+    /// The place of a key for changing its value, after it was loaded.
+    pub async fn slot(&mut self, store: usize, key: &[u8]) -> Slot {
+        self.load(store, [key]).await;
+        self.stores[self.parts.store_at[store]].store.place(key)
+    }
+
+    /// Up to `n` live keys. Each piece requests at most the missing count, but deletions can require more pieces.
+    pub async fn first_keys<S: Value>(
+        &mut self,
+        store: usize,
+        from: &[u8],
+        to: &[u8],
+        n: usize,
+    ) -> Vec<Bytes> {
+        loop {
+            let found = self.whole_ref::<S>(store).first_keys(from, to, n);
+            match found {
+                Ok(keys) => return keys,
+                Err(needed) => self.load_range(store, needed).await,
+            }
+        }
+    }
+
+    /// Calls `f` for the entries of a range, when all of them are there.
+    pub async fn read_range<S: Value>(
+        &mut self,
+        store: usize,
+        range: &KeyRange,
+        mut f: impl FnMut(&[u8], &S) -> Result<()> + Send,
+    ) -> Result<()> {
+        loop {
+            let needed = {
+                let store = self.whole_ref::<S>(store);
+                match store.range(range) {
+                    Ok(mut entries) => return entries.try_for_each(|(key, value)| f(key, value)),
+                    Err(needed) => needed,
+                }
+            };
+            self.load_range(store, needed).await;
+        }
+    }
+
+    async fn load_range(&mut self, store: usize, needed: Needed) {
+        let s = &self.stores[self.parts.store_at[store]];
+        load_range(&*s.store, &s.loader, needed, IterationOrder::Ascending).await;
+    }
+
+    /// Runs `f` with another key than that of the record, or with none. The stores behind it find the state of that key.
+    pub async fn with_key<T>(
         &mut self,
         scope: usize,
         key: Option<&[u8]>,
-        f: impl FnOnce(&mut Self) -> Result<T>,
+        f: impl FnOnce(&mut Self) -> Result<T> + Send,
     ) -> Result<T> {
-        let mut missing = false;
-        let mut frame = 0;
-        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
-            let slot = match (part.kind, key) {
-                (StoreKind::Single, _) => s.store.tick_slot(&[]),
-                (StoreKind::Keyed, Some(key)) if part.scopes.contains(&scope) => {
-                    s.store.tick_slot(key)
-                }
-                _ => Slot::UNUSED,
-            };
-            missing |= s.store.is_missing();
-            frame = s.frames.len();
-            s.frames.push(slot);
-        }
-        let before = (self.at, self.scope);
-        (self.at, self.scope) = (FRAMES + frame, scope);
-        let result = match missing {
-            true => Err(not_loaded()),
-            false => f(self),
-        };
-        (self.at, self.scope) = before;
-        self.stores
-            .iter_mut()
-            .for_each(|s| s.frames.truncate(frame));
+        let frame = self.enter(scope, key).await;
+        let result = f(self);
+        self.exit(frame);
         result
+    }
+
+    /// The same for something that waits, until `exit`.
+    pub async fn enter(&mut self, scope: usize, key: Option<&[u8]>) -> Frame {
+        let (stores, parts) = (self.stores, self.parts);
+        for (s, part) in stores.iter().zip(&parts.stores) {
+            if let Some(key) = part.key_in(scope, key) {
+                s.load([key]).await;
+            }
+        }
+        let frame = Frame {
+            len: self.own.frames.len(),
+            at: self.at,
+            scope: self.scope,
+        };
+        for (s, part) in stores.iter().zip(&parts.stores) {
+            let key = part.key_in(scope, key);
+            let slot = key.map_or(Slot::UNUSED, |key| s.store.place(key));
+            self.own.frames.push(slot);
+        }
+        (self.at, self.scope) = (FRAMES + frame.len, scope);
+        frame
+    }
+
+    pub fn exit(&mut self, frame: Frame) {
+        (self.at, self.scope) = (frame.at, frame.scope);
+        self.own.frames.truncate(frame.len);
     }
 
     /// Writes a value of a table before the next checkpoint does.
@@ -422,23 +836,34 @@ impl Cx<'_> {
         self.parts.stores[self.parts.store_at[store]].kind
     }
 
-    /// The store itself, for a function that must not borrow anything from here. It has to come back.
-    pub fn lend<S: Value>(&mut self, store: usize) -> Cache<S> {
-        std::mem::take(self.whole(store))
+    /// The store itself, for a function that must not borrow anything from here.
+    pub fn handle<S: Value>(&self, store: usize) -> Handle<S> {
+        let s = &self.stores[self.parts.store_at[store]];
+        let any = s.store.clone() as Arc<dyn Any + Send + Sync>;
+        Handle {
+            cache: any.downcast().expect("the topology knows the type"),
+            loader: s.loader.clone(),
+        }
     }
 
-    pub fn give_back<S: Value>(&mut self, store: usize, lent: Cache<S>) {
-        *self.whole(store) = lent;
+    /// Lanes use the wire key. Distinct wire keys must not decode to the same state prefix (F-6).
+    pub fn check_key(&mut self, wire: &[u8], key: &impl Key) -> Result<()> {
+        let buf = self.scratch();
+        buf.clear();
+        key.write(buf);
+        anyhow::ensure!(&buf[..] == wire, "noncanonical key for state");
+        Ok(())
     }
 
-    pub fn whole<S: Value>(&mut self, store: usize) -> &mut Cache<S> {
-        let any = &mut *self.stores[self.parts.store_at[store]].store as &mut dyn Any;
-        any.downcast_mut().expect("the topology knows the type")
+    pub fn state_key<K: Key>(&mut self, wire: &[u8]) -> Result<K> {
+        let key = K::read(wire)?;
+        self.check_key(wire, &key)?;
+        Ok(key)
     }
 
     /// A buffer that can be used until it is given back.
     pub fn scratch(&mut self) -> &mut BytesMut {
-        self.scratch
+        &mut self.own.scratch
     }
 
     #[inline]
@@ -483,7 +908,7 @@ impl Cx<'_> {
 
     #[inline]
     pub fn send_to<V: Value>(&mut self, sink: usize, key: &impl Key, item: Item<'_, V>) {
-        let mut buf = std::mem::take(self.scratch);
+        let mut buf = std::mem::take(&mut self.own.scratch);
         buf.clear();
         key.write(&mut buf);
         // It is about the key that the record had.
@@ -499,12 +924,99 @@ impl Cx<'_> {
                 ..item
             },
         );
-        *self.scratch = buf;
+        self.own.scratch = buf;
     }
+}
+
+/// A store for a function that only knows its own entries.
+pub(crate) struct Handle<S> {
+    pub cache: Arc<AtomicRefCell<Cache<S>>>,
+    /// `None` in tests without a database, where everything is in memory.
+    pub loader: Option<Arc<Loader>>,
+}
+
+impl<S> Clone for Handle<S> {
+    fn clone(&self) -> Self {
+        Handle {
+            cache: self.cache.clone(),
+            loader: self.loader.clone(),
+        }
+    }
+}
+
+impl<S> Handle<S> {
+    /// See `Waits::fail`.
+    pub async fn fail(&self, e: Error) -> ! {
+        match &self.loader {
+            Some(loader) => loader.fail(e).await,
+            None => panic!("{e:#}"),
+        }
+    }
+}
+
+/// What was before `Cx::enter`.
+pub(crate) struct Frame {
+    len: usize,
+    at: usize,
+    scope: usize,
+}
+
+/// Waits for entries, if some of them are not in memory.
+pub(crate) struct Loading<'a>(Option<BoxFuture<'a, ()>>);
+
+impl Future for Loading<'_> {
+    type Output = ();
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match &mut self.0 {
+            None => Poll::Ready(()),
+            Some(work) => work.poll_unpin(cx),
+        }
+    }
+}
+
+pub(crate) fn load<'a, 'k>(
+    store: &'a dyn StateStore,
+    loader: &'a Option<Arc<Loader>>,
+    keys: impl IntoIterator<Item = &'k [u8]>,
+) -> Loading<'a> {
+    let missing = keys.into_iter().filter(|key| !store.knows(key));
+    let missing: Vec<_> = missing.map(Bytes::copy_from_slice).collect();
+    if missing.is_empty() {
+        return Loading(None);
+    }
+    Loading(Some(Box::pin(async move {
+        let loader = loader.as_ref().expect("everything is in memory");
+        let loaded = loader.wait(loader.get(missing)).await;
+        for (key, value) in loaded {
+            if let Err(e) = store.add_loaded(&key, value.as_deref()) {
+                loader.fail(e).await
+            }
+        }
+    })))
+}
+
+/// The same for a range, or for a part of it. Now that part is known.
+pub(crate) async fn load_range(
+    store: &dyn StateStore,
+    loader: &Option<Arc<Loader>>,
+    needed: Needed,
+    order: IterationOrder,
+) {
+    let loader = loader.as_ref().expect("everything is in memory");
+    let (entries, range) = loader.wait(loader.piece(needed, order)).await;
+    for (key, value) in entries {
+        if let Err(e) = store.add_loaded(&key, Some(&value)) {
+            loader.fail(e).await
+        }
+    }
+    store.loaded_range(range);
 }
 
 /// A sub-topology that is ready to run, the same for all tasks.
 pub(crate) struct Parts {
+    pub processors: Vec<Arc<dyn Any + Send + Sync>>,
     /// How many calls each `map_async` has open at most.
     pub calls: Vec<usize>,
     pub call_at: Vec<usize>,
@@ -561,17 +1073,28 @@ pub(crate) struct StorePart {
     pub kind: StoreKind,
     /// Where the keys come from, see `Flow`.
     pub scopes: Vec<usize>,
-    pub new: fn() -> Box<dyn StateStore>,
+    pub new: fn() -> Arc<dyn StateStore>,
     /// Writes what has changed to the sinks of a table: to those that are written early what has changed since the last
     /// time, and to the others what has changed since the last checkpoint.
     pub flush: Option<Flush>,
 }
 
-pub(crate) type Flush =
-    Arc<dyn Fn(&Parts, &mut dyn StateStore, &mut Output, When, i64) + Send + Sync>;
+impl StorePart {
+    /// The key of its entry, if steps in this scope use it.
+    fn key_in<'k>(&self, scope: usize, key: Option<&'k [u8]>) -> Option<&'k [u8]> {
+        match (self.kind, key) {
+            (StoreKind::Single, _) => Some(&[]),
+            (StoreKind::Keyed, Some(key)) if self.scopes.contains(&scope) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) type Flush = Arc<dyn Fn(&Parts, &dyn StateStore, &mut Output, When, i64) + Send + Sync>;
 
 /// Writes the value that a key of a table has now to its topic.
-pub(crate) type Repair = Arc<dyn Fn(&mut Cx<'_>, &[u8]) -> Result<()> + Send + Sync>;
+pub(crate) type Repair =
+    Arc<dyn for<'x, 'c> Fn(&'x mut Cx<'c>, &'x [u8]) -> BoxFuture<'x, Result<()>> + Send + Sync>;
 
 /// A sink of a table.
 pub(crate) struct Out<O> {
@@ -672,9 +1195,7 @@ pub(crate) fn flush<A: Value, O: 'static>(
         let Some(outputs) = outputs.of(parts, out, when) else {
             return;
         };
-        let store: &Cache<A> = (store as &dyn Any)
-            .downcast_ref()
-            .expect("made for this type");
+        let store = cache_of::<A>(store).borrow();
         for (key, value) in store.changed(when) {
             out.cause = store.cause(when, key);
             match value {
@@ -688,62 +1209,129 @@ pub(crate) fn flush<A: Value, O: 'static>(
     })
 }
 
+pub(crate) fn cache_of<S: Value>(store: &dyn StateStore) -> &AtomicRefCell<Cache<S>> {
+    let any = store as &dyn Any;
+    any.downcast_ref().expect("made for this type")
+}
+
 /// Places from here on are those of `with_key`.
 const FRAMES: usize = 1 << 40;
 
 struct StoreSlot {
-    store: Box<dyn StateStore>,
+    store: Arc<dyn StateStore>,
+    /// See `Handle`.
+    loader: Option<Arc<Loader>>,
     /// Where the key of each record of the chunk is.
     slots: Vec<Slot>,
-    /// The same for other keys, one inside of the other.
-    frames: Vec<Slot>,
+}
+
+impl StoreSlot {
+    fn load<'k>(&self, keys: impl IntoIterator<Item = &'k [u8]>) -> Loading<'_> {
+        load(&*self.store, &self.loader, keys)
+    }
+}
+
+/// What the functions of a task use together. It only changes while none of them is in the middle.
+struct Core {
+    parts: Arc<Parts>,
+    partition: i32,
+    stores: Vec<StoreSlot>,
+    round: usize,
+    gates: Gates,
+    bug: Option<Bug>,
+    /// The output of the task, while functions for several records run.
+    main: AtomicRefCell<Output>,
+    /// All state is in memory.
+    complete: bool,
 }
 
 /// A task of a sub-topology.
 pub(crate) struct Graph {
-    parts: Arc<Parts>,
-    partition: i32,
-    stores: Vec<StoreSlot>,
+    core: Arc<Core>,
     at: usize,
     /// The next one that is prefetched begins another. Not when `at` is 0, because there are chunks without records.
     chunk_is_over: bool,
     timestamp: i64,
-    extracted: Option<i64>,
-    scratch: BytesMut,
+    own: Own,
     calls: Calls,
-    round: usize,
-    gates: Gates,
-    bug: Option<Bug>,
     tracing: Tracing,
+    /// Of the record that is not done yet.
+    cause: Option<Cause>,
+    /// Records whose functions wait (F-6).
+    lanes: Lanes<Box<Apart>>,
+    /// To be used again.
+    #[expect(
+        clippy::vec_box,
+        reason = "they are large, and go to a function and back"
+    )]
+    spare: Vec<Box<Apart>>,
+}
+
+/// What a function has for itself while others are in the middle.
+#[derive(Default)]
+struct Apart {
+    own: Own,
+    output: Output,
+}
+
+/// What a record is processed with.
+struct With<'a> {
+    at: usize,
+    own: &'a mut Own,
+    output: &'a mut Output,
+    limits: Limits,
+    lane: Option<&'a Lane>,
+}
+
+impl With<'_> {
+    fn again(&mut self) -> With<'_> {
+        With {
+            at: self.at,
+            own: self.own,
+            output: self.output,
+            limits: self.limits,
+            lane: self.lane,
+        }
+    }
 }
 
 impl Graph {
     pub fn new(parts: Arc<Parts>, partition: i32) -> Self {
         let store = |s: &StorePart| StoreSlot {
             store: (s.new)(),
+            loader: None,
             slots: Vec::new(),
-            frames: Vec::new(),
         };
         Graph {
-            stores: parts.stores.iter().map(store).collect(),
             calls: Calls::new(&parts.calls),
-            gates: Gates::new(parts.gates),
-            bug: None,
-            parts,
-            partition,
+            core: Arc::new(Core {
+                stores: parts.stores.iter().map(store).collect(),
+                gates: Gates::new(parts.gates),
+                bug: None,
+                parts,
+                partition,
+                round: 1000,
+                main: AtomicRefCell::default(),
+                complete: true,
+            }),
             at: 0,
             chunk_is_over: false,
             timestamp: 0,
-            extracted: None,
-            scratch: BytesMut::new(),
-            round: 1000,
+            own: Own::default(),
             tracing: Tracing::default(),
+            cause: None,
+            lanes: Lanes::default(),
+            spare: Vec::new(),
         }
+    }
+
+    fn core(&mut self) -> &mut Core {
+        Arc::get_mut(&mut self.core).expect("no function is in the middle")
     }
 }
 
 impl Parts {
-    /// What to do with a record whose processing has failed. Returns whether it is done with.
+    /// What to do with a record whose processing has failed.
     fn failed(
         &self,
         partition: i32,
@@ -751,7 +1339,7 @@ impl Parts {
         r: &RawRecord<'_>,
         e: crate::Error,
         output: &mut Output,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         // Whoever comes too late cannot be blamed for a result that was due before.
         if e.is::<HeldBack>() {
             return Err(e);
@@ -771,10 +1359,9 @@ impl Parts {
                 output.failed += 1;
                 let why = format!("{e:#}");
                 self.dead_letter(sink, partition, source, r, &why, &[], output);
-                return Ok(true);
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -810,6 +1397,12 @@ impl std::fmt::Display for HeldBack {
     }
 }
 
+/// The send may have taken responsibility for earlier records too. This is never a skippable record error.
+pub(crate) fn cancelled_send() -> crate::Error {
+    anyhow::anyhow!("send cancelled before completion")
+        .context(HeldBack("unfinished output".into()))
+}
+
 /// The result of two steps that both have to run. An error that cannot be skipped counts more.
 pub(crate) fn both(a: Result<()>, b: Result<()>) -> Result<()> {
     match (a, b) {
@@ -818,127 +1411,212 @@ pub(crate) fn both(a: Result<()>, b: Result<()>) -> Result<()> {
     }
 }
 
-/// What has happened to a record.
-#[derive(PartialEq, Eq)]
-enum Outcome {
-    Done,
-    /// Something was not in memory.
-    Missing,
-}
-
-impl Graph {
-    #[inline]
-    fn run(
-        &mut self,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        (careful, look_ahead): (bool, bool),
-    ) -> Result<Outcome> {
-        let from = &self.parts.sources[source];
-        if !look_ahead
-            && let Some(cause) = self.tracing.start(self.at, source, from, self.partition, r)
-        {
-            return self.run_traced(cause, source, r, output, careful);
-        }
-        self.run_plain(source, r, output, (careful, look_ahead))
-    }
-
-    fn changes_come_from(&mut self, span: Option<SpanContext>) {
-        for s in &mut self.stores {
-            s.store.changes_come_from(span.as_ref());
-        }
-    }
-
-    /// Everything that comes from this record belongs to its trace.
-    #[inline(never)]
-    fn run_traced(
-        &mut self,
-        cause: Cause,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        careful: bool,
-    ) -> Result<Outcome> {
-        let _active = cause.enter();
-        let span = cause.span();
-        let is_seen = span.is_some();
-        if is_seen {
-            self.changes_come_from(span);
-        }
-        output.cause = Some(cause);
-        let result = self.run_plain(source, r, output, (careful, false));
-        let cause = output.cause.take();
-        if is_seen {
-            self.changes_come_from(None);
-        }
-        if matches!(result, Ok(Outcome::Missing)) {
-            // It comes again, and that is still the same span.
-            self.tracing.again = cause.map(|c| (source, r.offset, c));
-        }
-        result
-    }
-
-    #[inline]
-    fn run_plain(
-        &mut self,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        (careful, look_ahead): (bool, bool),
-    ) -> Result<Outcome> {
-        let from = &self.parts.sources[source];
-        for &i in &from.stores {
-            let s = &self.stores[i];
-            if let Some(slot) = s.slots.get(self.at + AHEAD)
-                && *slot != Slot::UNUSED
-            {
-                s.store.soon(*slot);
-            }
-        }
-        let mut cx = Cx {
-            extracted: &mut self.extracted,
-            stores: &mut self.stores,
+impl Core {
+    fn cx<'a>(&'a self, with: With<'a>) -> Cx<'a> {
+        Cx {
+            stores: &self.stores,
             parts: &self.parts,
-            output,
-            at: self.at,
-            scratch: &mut self.scratch,
-            look_ahead,
-            calls: &mut self.calls,
+            output: with.output,
+            at: with.at,
+            own: with.own,
+            limits: with.limits,
             scope: 0,
             partition: self.partition,
             round: self.round,
             gates: &self.gates,
             bug: self.bug,
             behind: None,
-            record: Some((source, r)),
-        };
-        for root in &from.roots {
-            let result = root(&mut cx, r);
-            // Not whether there was an error: a function can ignore it, and then do something wrong. There is a
-            // proof in `Loading.lean`.
-            if careful && cx.stores.iter().any(|s| s.store.is_missing()) {
-                return Ok(Outcome::Missing);
+            record: None,
+            lane: with.lane,
+            main: &self.main,
+            complete: self.complete,
+            at_once: false,
+        }
+    }
+
+    fn changes_come_from(&self, span: Option<&SpanContext>) {
+        for s in &self.stores {
+            s.store.changes_come_from(span);
+        }
+    }
+
+    /// Everything that this does belongs to the trace of a record. While it waits, others can go on.
+    async fn traced<T>(&self, cause: Option<&Cause>, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        let span = cause.and_then(Cause::span);
+        std::future::poll_fn(|cx| {
+            let _active = cause.map(Cause::enter);
+            if span.is_some() {
+                self.changes_come_from(span.as_ref());
             }
-            let Err(e) = result else { continue };
-            if look_ahead {
-                break;
+            let result = work.as_mut().poll(cx);
+            if span.is_some() {
+                self.changes_come_from(None);
             }
-            let (partition, output) = (self.partition, &mut *cx.output);
-            if self.parts.failed(partition, source, r, e, output)? {
-                // Once is enough, even if other branches fail as well.
-                break;
+            result
+        })
+        .await
+    }
+
+    /// The same for the plain steps, which do not wait.
+    #[inline(never)]
+    fn begin_traced(
+        &self,
+        cause: &Cause,
+        source: usize,
+        r: &RawRecord<'_>,
+        with: With<'_>,
+    ) -> Result<()> {
+        let _active = cause.enter();
+        let span = cause.span();
+        if span.is_some() {
+            self.changes_come_from(span.as_ref());
+        }
+        let result = self.begin(source, r, with);
+        if span.is_some() {
+            self.changes_come_from(None);
+        }
+        result
+    }
+
+    /// Runs the plain steps. The others are in `Own::jobs` after that, if there are any.
+    #[inline]
+    fn begin(&self, source: usize, r: &RawRecord<'_>, with: With<'_>) -> Result<()> {
+        let from = &self.parts.sources[source];
+        for &i in &from.stores {
+            let s = &self.stores[i];
+            if let Some(slot) = s.slots.get(with.at + AHEAD)
+                && *slot != Slot::UNUSED
+            {
+                s.store.soon(*slot);
             }
         }
-        Ok(Outcome::Done)
+        let mut cx = self.cx(with);
+        cx.record = Some((source, r));
+        let mut result = Ok(());
+        for root in &from.roots {
+            let done = match cx.own.jobs.is_empty() {
+                true => root(&mut cx, r),
+                // As in `Cx::pass`.
+                false => {
+                    cx.later(Another(root.clone()));
+                    cx.own.jobs.last_mut().expect("just added").always = true;
+                    Ok(())
+                }
+            };
+            result = both(result, done);
+        }
+        if cx.own.jobs.is_empty() {
+            return self.conclude(source, r, result, cx.output);
+        }
+        cx.own.error = result.err();
+        Ok(())
+    }
+
+    /// All streams of the topic have seen the record. If several of them have failed, that counts once.
+    #[inline]
+    fn conclude(
+        &self,
+        source: usize,
+        r: &RawRecord<'_>,
+        result: Result<()>,
+        output: &mut Output,
+    ) -> Result<()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => (self.parts).failed(self.partition, source, r, e, output),
+        }
+    }
+
+    /// Runs the others.
+    async fn settle(&self, source: usize, r: &RawRecord<'_>, with: With<'_>) -> Result<()> {
+        let mut cx = self.cx(with);
+        cx.record = Some((source, r));
+        let begun = cx.own.error.take().map_or(Ok(()), Err);
+        let result = both(begun, cx.run_jobs().await);
+        self.conclude(source, r, result, cx.output)
+    }
+}
+
+impl Graph {
+    fn with<'a>(&'a mut self, output: &'a mut Output) -> (&'a Core, With<'a>) {
+        let with = With {
+            at: self.at,
+            own: &mut self.own,
+            output,
+            limits: self.calls.limits,
+            lane: None,
+        };
+        (&self.core, with)
+    }
+
+    /// A step can be due both because time advanced and because it has work left (T-16).
+    pub fn next_tick(
+        &self,
+        start: usize,
+        before: i64,
+        now: i64,
+        unfinished: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let Core { parts, gates, .. } = &*self.core;
+        (start..parts.ticks.len())
+            .find(|&i| unfinished(i) || (parts.ticks[i].due)(gates, before, now))
+    }
+
+    /// The rest of what `process` has begun, see there.
+    pub async fn settle(
+        &mut self,
+        source: usize,
+        r: &RawRecord<'_>,
+        output: &mut Output,
+    ) -> Result<()> {
+        let cause = self.cause.take();
+        let (core, with) = self.with(output);
+        match &cause {
+            None => core.settle(source, r, with).await?,
+            Some(cause) => {
+                let work: BoxFuture<'_, _> = Box::pin(core.settle(source, r, with));
+                core.traced(Some(cause), work).await?;
+                output.cause = None;
+            }
+        }
+        self.done_with();
+        Ok(())
     }
 
     fn done_with(&mut self) {
-        if let Some(timestamp) = self.extracted.take() {
+        if let Some(timestamp) = self.own.extracted.take() {
             self.timestamp = self.timestamp.max(timestamp);
         }
+        self.start_calls();
         self.at += 1;
         self.chunk_is_over = true;
+    }
+
+    /// Those that functions have asked for.
+    #[inline]
+    fn start_calls(&mut self) {
+        // Most applications have none, and this is called for each record.
+        if self.own.calls.is_empty() {
+            return;
+        }
+        for (step, call, work) in self.own.calls.drain(..) {
+            self.calls.add(step, call, work);
+        }
+    }
+
+    /// Decodes a record to find out its time, before any step of the user runs. Errors still go through the ordinary policy.
+    fn extract(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
+        let from = &self.core.parts.sources[source];
+        if record.value.is_none() && from.table {
+            output.slice.record(record.timestamp);
+        } else if record.value.is_some() {
+            let origins = self.core.parts.origins();
+            self.own.extracted = from.times.iter().find_map(|read| read(&origins, record));
+            if let Some(time) = self.own.extracted {
+                output.slice.record(time);
+            }
+        }
     }
 }
 
@@ -950,50 +1628,71 @@ impl Parts {
     }
 }
 
-impl TaskProcessor for Graph {
-    fn set_schemas(&mut self, schemas: &Arc<Schemas>) {
-        self.parts.schemas.get_or_init(|| schemas.clone());
+impl Graph {
+    pub fn set_schemas(&mut self, schemas: &Arc<Schemas>) {
+        self.core.parts.schemas.get_or_init(|| schemas.clone());
     }
 
-    fn needs_schemas(&self, source: usize) -> bool {
-        self.parts.sources[source].needs_schemas
+    /// Whether the schemas of the records have to be loaded before anything else is done with them.
+    pub fn needs_schemas(&self, source: usize) -> bool {
+        self.core.parts.sources[source].needs_schemas
     }
 
-    fn external_sinks(&self) -> &[Binding] {
-        &self.parts.external
+    pub fn external_sinks(&self) -> &[Binding] {
+        &self.core.parts.external
     }
 
-    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
-        self.stores.iter_mut().map(|s| &mut *s.store).collect()
+    pub fn stores(&self) -> Vec<&dyn StateStore> {
+        self.core.stores.iter().map(|s| &*s.store).collect()
+    }
+
+    /// Whether all state is in memory, so that nobody has to wait for it.
+    pub fn set_complete(&mut self, complete: bool) {
+        let core = self.core();
+        core.complete = complete;
+        core.stores
+            .iter()
+            .for_each(|s| s.store.set_complete(complete));
+    }
+
+    /// Where each of the stores gets what is not in memory.
+    pub fn connect(&mut self, loaders: Vec<Loader>) {
+        for (s, loader) in self.core().stores.iter_mut().zip(loaders) {
+            s.loader = Some(Arc::new(loader));
+        }
     }
 
     #[inline]
-    fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
+    /// Called for each record of a chunk before `process`, to name the keys it will need with
+    /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
+    pub fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
         self.prefetch_all(source, std::slice::from_ref(record))
     }
 
-    fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
+    /// The same for many of them.
+    pub fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
         if self.chunk_is_over {
             (self.chunk_is_over, self.at) = (false, 0);
-            self.stores.iter_mut().for_each(|s| s.slots.clear());
+            self.core().stores.iter_mut().for_each(|s| s.slots.clear());
             self.tracing.next_chunk();
         }
         self.tracing.read(records);
-        let from = &self.parts.sources[source].stores;
-        if self.parts.sources.len() > 1 {
+        let Core { parts, stores, .. } = self.core();
+        let from = &parts.sources[source].stores;
+        if parts.sources.len() > 1 {
             // The records of a chunk come from different sources, and each of them has a place in every store.
-            let others = (0..self.stores.len()).filter(|i| !from.contains(i));
+            let others = (0..stores.len()).filter(|i| !from.contains(i));
             let unused = || std::iter::repeat_n(Slot::UNUSED, records.len());
-            others.for_each(|i| self.stores[i].slots.extend(unused()));
+            others.for_each(|i| stores[i].slots.extend(unused()));
         }
         let keys = records.iter().map(|r| r.key.unwrap_or_default());
         let keys: SmallVec<[&[u8]; 32]> = keys.collect();
         for &i in from {
-            let s = &mut self.stores[i];
-            match self.parts.stores[i].kind {
+            let s = &mut stores[i];
+            match parts.stores[i].kind {
                 StoreKind::Keyed => s.store.want_all(&keys, &mut s.slots),
                 StoreKind::Single => {
                     let slot = s.store.want(&[]);
@@ -1006,15 +1705,122 @@ impl TaskProcessor for Graph {
     }
 
     #[inline]
-    fn process(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<()> {
-        self.run(source, r, output, (false, false))?;
+    /// Called for the same records in the same order. Returns whether something is left to do that may wait. Then
+    /// `settle` does it, before anything else happens.
+    pub fn process(
+        &mut self,
+        source: usize,
+        r: &RawRecord<'_>,
+        output: &mut Output,
+    ) -> Result<bool> {
+        let from = &self.core.parts.sources[source];
+        let cause = (self.tracing).start(self.at, source, from, self.core.partition, r);
+        match cause {
+            None => {
+                let (core, with) = self.with(output);
+                core.begin(source, r, with)?;
+            }
+            Some(cause) => {
+                output.cause = Some(cause.clone());
+                let (core, with) = self.with(output);
+                core.begin_traced(&cause, source, r, with)?;
+                self.cause = Some(cause);
+            }
+        }
+        if !self.own.jobs.is_empty() {
+            return Ok(true);
+        }
+        if self.cause.take().is_some() {
+            output.cause = None;
+        }
         self.done_with();
-        Ok(())
+        Ok(false)
     }
 
-    fn timestamp(&self, source: usize, r: &RawRecord<'_>) -> i64 {
-        let from = &self.parts.sources[source];
-        let origins = self.parts.origins();
+    /// Whether functions may have to wait for state that `prefetch` has not named. Then those for other keys can go on
+    /// meanwhile (F-6): instead of `process`, there is `note_time` and `start` for each record, and `poll_next` until all
+    /// of them are done.
+    pub fn may_wait(&self) -> bool {
+        // Other keys than that of the record are not known before.
+        let may_wait = |s: &StorePart| {
+            matches!(s.kind, StoreKind::Map { .. }) || s.scopes.iter().any(|scope| *scope != 0)
+        };
+        self.core.parts.stores.iter().any(may_wait)
+    }
+
+    /// Moves the time of the task on to that of this record.
+    pub fn note_time(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
+        self.extract(source, record, output);
+    }
+
+    /// Whether the record can start, if there are `most` at the same time.
+    pub fn has_room(&self, key: Option<&[u8]>, most: usize) -> bool {
+        let key = key.filter(|_| self.core.bug != Some(Bug::SameKey));
+        self.lanes.has_room(key, most)
+    }
+
+    pub fn start(&mut self, source: usize, r: &RawRecord<'_>, key: Option<&[u8]>, output: &Output) {
+        let from = &self.core.parts.sources[source];
+        let cause = (self.tracing).start(self.at, source, from, self.core.partition, r);
+        let mut apart = self.spare.pop().unwrap_or_default();
+        apart.own.extracted = self.own.extracted.take();
+        apart.output.hold(output);
+        let (at, limits) = (self.at, self.calls.limits);
+        let (core, origin) = (self.core.clone(), Origin::new(source, r, true));
+        self.lanes.start(key, |lane| async move {
+            let Apart { own, output } = &mut *apart;
+            output.cause = cause.clone();
+            let mut with = With {
+                at,
+                own,
+                output,
+                limits,
+                lane: Some(&lane),
+            };
+            let r = origin.record();
+            let work = async {
+                core.begin(source, &r, with.again())?;
+                core.settle(source, &r, with.again()).await
+            };
+            core.traced(cause.as_ref(), work).await?;
+            apart.output.cause = None;
+            Ok(apart)
+        });
+        self.at += 1;
+        self.chunk_is_over = true;
+    }
+
+    /// Waits until the first of those that have started is done. `None` if there are none.
+    pub fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut Output,
+    ) -> Poll<Option<Result<()>>> {
+        // They may use it when it is their turn.
+        std::mem::swap(&mut *self.core.main.borrow_mut(), output);
+        let done = self.lanes.poll_next(cx);
+        std::mem::swap(&mut *self.core.main.borrow_mut(), output);
+        let done = match std::task::ready!(done) {
+            None => return Poll::Ready(None),
+            Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+            Some(Ok(done)) => done,
+        };
+        let mut apart = done;
+        output.release(&mut apart.output);
+        if let Some(timestamp) = apart.own.extracted.take() {
+            self.timestamp = self.timestamp.max(timestamp);
+        }
+        for (step, call, work) in apart.own.calls.drain(..) {
+            self.calls.add(step, call, work);
+        }
+        self.spare.push(apart);
+        Poll::Ready(Some(Ok(())))
+    }
+
+    /// What decides about the order of records from several sources (T-6).
+    pub fn timestamp(&self, source: usize, r: &RawRecord<'_>) -> i64 {
+        let from = &self.core.parts.sources[source];
+        let origins = self.core.parts.origins();
         let read = || from.times.iter().find_map(|t| t(&origins, r));
         match r.value {
             Some(_) if from.extracts_time => read().unwrap_or(r.timestamp),
@@ -1022,56 +1828,17 @@ impl TaskProcessor for Graph {
         }
     }
 
-    fn may_miss(&self) -> bool {
-        // Other keys than that of the record are not known before.
-        let may_miss = |s: &StorePart| {
-            matches!(s.kind, StoreKind::Map { .. }) || s.scopes.iter().any(|scope| *scope != 0)
-        };
-        self.parts.stores.iter().any(may_miss)
+    pub fn has_ticks(&self) -> bool {
+        !self.core.parts.ticks.is_empty()
     }
 
-    fn try_process(
-        &mut self,
-        source: usize,
-        r: &RawRecord<'_>,
-        output: &mut Output,
-        look_ahead: bool,
-    ) -> Result<bool> {
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let before = self.calls.mark();
-        let outcome = self.run(source, r, output, (true, look_ahead))?;
-        if look_ahead || outcome == Outcome::Missing {
-            output.discard();
-            self.calls.forget(&before);
-            for s in &mut self.stores {
-                s.store.rollback()?;
-            }
-        } else {
-            output.release();
-            self.stores.iter_mut().for_each(|s| s.store.commit());
-        }
-        if look_ahead {
-            self.extracted = None;
-            self.at += 1;
-            return Ok(true);
-        }
-        if outcome == Outcome::Done {
-            self.done_with();
-        }
-        Ok(outcome == Outcome::Done)
+    /// For each of them, see `Tick::id`.
+    pub fn tick_ids(&self) -> Vec<Option<u32>> {
+        self.core.parts.ticks.iter().map(|t| t.id).collect()
     }
 
-    fn has_ticks(&self) -> bool {
-        !self.parts.ticks.is_empty()
-    }
-
-    fn tick_ids(&self) -> Vec<Option<u32>> {
-        self.parts.ticks.iter().map(|t| t.id).collect()
-    }
-
-    fn advance_record(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
-        let from = &self.parts.sources[source];
+    pub fn advance_record(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
+        let from = &self.core.parts.sources[source];
         // Most records do not cause a tick, and then their time is known soon enough when they are processed.
         if !from.extracts_time {
             let before = output.slice.time;
@@ -1081,184 +1848,125 @@ impl TaskProcessor for Graph {
                 return;
             }
         }
-        // Decode before running any user step; errors still go through the ordinary source policy.
-        if record.value.is_none() && from.table {
-            output.slice.record(record.timestamp);
-        } else if record.value.is_some() {
-            let origins = self.parts.origins();
-            self.extracted = self.parts.sources[source]
-                .times
-                .iter()
-                .find_map(|read| read(&origins, record));
-            if let Some(time) = self.extracted {
-                output.slice.record(time);
-            }
-        }
+        self.extract(source, record, output);
     }
 
-    fn due(&self, start: usize, before: i64, now: i64) -> Option<usize> {
-        (start..self.parts.ticks.len())
-            .find(|&i| (self.parts.ticks[i].due)(&self.gates, before, now))
+    pub fn due(&self, start: usize, before: i64, now: i64) -> Option<usize> {
+        self.next_tick(start, before, now, |_| false)
     }
 
-    fn sent_time(&self, now: i64) -> i64 {
-        match self.bug {
+    /// Whether everything that is sent from here on has at least this time, except for late records.
+    pub fn sent_time(&self, now: i64) -> i64 {
+        match self.core.bug {
             Some(Bug::IgnoreGates) => now,
-            _ => time_behind(now, &self.parts.sent_behind, &self.gates),
+            _ => time_behind(now, &self.core.parts.sent_behind, &self.core.gates),
         }
     }
 
-    fn trace(&mut self, spans: Arc<Spans>, one_in: u64) {
+    /// From here on there are spans, and for every so many records that have no trace it starts one. Not for 0.
+    pub fn trace(&mut self, spans: Arc<Spans>, one_in: u64) {
         self.tracing = Tracing::new(spans, one_in);
     }
 
-    fn set_round(&mut self, windows: usize, bug: Option<Bug>) {
-        (self.round, self.bug) = (windows, bug);
+    /// How many windows a tick closes at once.
+    pub fn set_round(&mut self, windows: usize, bug: Option<Bug>) {
+        let core = self.core();
+        (core.round, core.bug) = (windows, bug);
     }
 
-    fn try_tick(
-        &mut self,
+    pub fn tick<'x>(
+        &'x mut self,
         i: usize,
         partitions: i32,
-        output: &mut Output,
-    ) -> Result<Option<Ticked>> {
-        let tick = &self.parts.ticks[i];
-        let now = output.slice.time;
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let before = self.calls.mark();
-        let mut cx = Cx {
-            stores: &mut self.stores,
-            parts: &self.parts,
-            output,
-            at: 0,
-            scratch: &mut self.scratch,
-            look_ahead: false,
-            extracted: &mut None,
-            calls: &mut self.calls,
-            scope: tick.scope,
-            partition: self.partition,
-            round: self.round,
-            gates: &self.gates,
-            bug: self.bug,
-            behind: None,
-            record: None,
-        };
-        // A missing single value is not None. So this does not even enter user code until it is loaded.
-        let result = cx.with_key(tick.scope, None, |cx| {
-            (tick.call)(cx, self.partition, partitions)
-        });
-        if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.discard();
-            self.calls.forget(&before);
-            for s in &mut self.stores {
-                s.store.rollback()?;
+        output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<Ticked>> {
+        Box::pin(async move {
+            let parts = self.core.parts.clone();
+            let tick = &parts.ticks[i];
+            let now = output.slice.time;
+            let (core, with) = self.with(output);
+            let partition = core.partition;
+            let mut cx = core.cx(With { at: 0, ..with });
+            let frame = cx.enter(tick.scope, None).await;
+            let result = (tick.call)(&mut cx, partition, partitions).await;
+            let settled = cx.settle().await;
+            cx.exit(frame);
+            let result = result.and_then(|fired| settled.map(|()| fired));
+            let Fired { sent, again, open } = result.with_context(|| {
+                format!(
+                    "tick of {} at {now} ms, partition {partition} of {partitions} (no current key)",
+                    tick.name
+                )
+            })?;
+            if let Some(gate) = &tick.gate {
+                self.core().gates.ticked(gate, now, open);
             }
-            return Ok(None);
-        }
-        let Fired { sent, again, open } = result.with_context(|| {
-            format!(
-                "tick of {} at {now} ms, partition {} of {partitions} (no current key)",
-                tick.name, self.partition
-            )
-        })?;
-        if let Some(gate) = &tick.gate {
-            self.gates.ticked(gate, now, open);
-        }
-        output.release();
-        self.stores.iter_mut().for_each(|s| s.store.commit());
-        if sent {
-            self.timestamp = self.timestamp.max(now);
-        }
-        let changed = sent || self.stores.iter().any(|s| s.store.dirty());
-        Ok(Some(Ticked {
-            changed,
-            again,
-            counts: tick.id.is_some(),
-        }))
-    }
-
-    fn repairs(&self) -> Vec<usize> {
-        self.parts.repairs.iter().map(|(sink, ..)| *sink).collect()
-    }
-
-    fn try_repair(&mut self, sink: usize, key: &[u8], output: &mut Output) -> Result<bool> {
-        let of = |(s, ..): &&(usize, usize, Repair)| *s == sink;
-        let (_, scope, repair) = self.parts.repairs.iter().find(of).expect("one of them");
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let mut cx = Cx {
-            stores: &mut self.stores,
-            parts: &self.parts,
-            output,
-            at: 0,
-            scratch: &mut self.scratch,
-            look_ahead: false,
-            extracted: &mut None,
-            calls: &mut self.calls,
-            scope: *scope,
-            partition: self.partition,
-            round: self.round,
-            gates: &self.gates,
-            bug: self.bug,
-            behind: None,
-            record: None,
-        };
-        let result = cx.with_key(*scope, None, |cx| repair(cx, key));
-        if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.discard();
-            for s in &mut self.stores {
-                s.store.rollback()?;
+            if sent {
+                self.timestamp = self.timestamp.max(now);
             }
-            return Ok(false);
-        }
-        result?;
-        output.release();
-        self.stores.iter_mut().for_each(|s| s.store.commit());
-        Ok(true)
+            let changed = sent || self.core.stores.iter().any(|s| s.store.dirty());
+            let counts = tick.id.is_some();
+            self.start_calls();
+            Ok(Ticked {
+                changed,
+                again,
+                counts,
+            })
+        })
     }
 
-    fn calls(&mut self) -> Option<&mut Calls> {
+    /// The sinks with values that can be written again, see `repair`.
+    pub fn repairs(&self) -> Vec<usize> {
+        let repairs = &self.core.parts.repairs;
+        repairs.iter().map(|(sink, ..)| *sink).collect()
+    }
+
+    /// Writes the value again that a key of a table has now.
+    pub fn repair<'x>(
+        &'x mut self,
+        sink: usize,
+        key: &'x [u8],
+        output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<()>> {
+        Box::pin(async move {
+            let parts = self.core.parts.clone();
+            let of = |(s, ..): &&(usize, usize, Repair)| *s == sink;
+            let (_, scope, repair) = parts.repairs.iter().find(of).expect("one of them");
+            let (core, with) = self.with(output);
+            let mut cx = core.cx(With { at: 0, ..with });
+            let frame = cx.enter(*scope, None).await;
+            let result = repair(&mut cx, key).await;
+            cx.exit(frame);
+            result
+        })
+    }
+
+    /// Calls that have to be finished before the next checkpoint, if there can be any.
+    pub fn calls(&mut self) -> Option<&mut Calls> {
         Some(&mut self.calls).filter(|c| c.has_steps())
     }
 
-    fn try_finish(
-        &mut self,
-        answered: &mut Answered,
-        output: &mut Output,
-        careful: bool,
-    ) -> Result<bool> {
-        let Answered { call, result } = answered;
-        self.stores.iter_mut().for_each(|s| s.store.begin());
-        output.hold();
-        let before = self.calls.mark();
-        // The next steps belong to the trace of the record too.
-        let active = call.cause.as_ref().map(Cause::enter);
-        output.cause = call.cause.clone();
-        self.changes_come_from(call.cause.as_ref().and_then(Cause::span));
-        // As if there had been no waiting.
-        let now = std::mem::replace(&mut output.slice.time, call.time);
-        let mut cx = Cx {
-            stores: &mut self.stores,
-            parts: &self.parts,
-            output,
-            at: call.at,
-            scratch: &mut self.scratch,
-            look_ahead: false,
-            extracted: &mut None,
-            calls: &mut self.calls,
-            scope: 0,
-            partition: self.partition,
-            round: self.round,
-            gates: &self.gates,
-            bug: self.bug,
-            behind: call.behind,
-            record: None,
-        };
-        let raw = call.origin.as_ref().map(Origin::record);
-        cx.record = (call.origin.as_ref().zip(raw.as_ref())).map(|(o, r)| (o.source, r));
-        let done = match result {
-            Ok(finish) => {
+    /// Goes on with a result.
+    pub fn finish<'x>(
+        &'x mut self,
+        answered: Answered,
+        output: &'x mut Output,
+    ) -> BoxFuture<'x, Result<()>> {
+        Box::pin(async move {
+            let Answered { call, result } = answered;
+            output.cause = call.cause.clone();
+            // As if there had been no waiting.
+            let now = std::mem::replace(&mut output.slice.time, call.time);
+            let core = self.core.clone();
+            let (_, with) = self.with(&mut *output);
+            let mut cx = core.cx(With {
+                at: call.at,
+                ..with
+            });
+            cx.behind = call.behind;
+            let raw = call.origin.as_ref().map(Origin::record);
+            cx.record = (call.origin.as_ref().zip(raw.as_ref())).map(|(o, r)| (o.source, r));
+            let next = async {
                 let key = call.key.as_deref();
                 let item = Item {
                     key,
@@ -1267,58 +1975,53 @@ impl TaskProcessor for Graph {
                     timestamp: call.timestamp,
                     headers: call.headers.as_ref(),
                 };
-                match call.scope {
-                    None => finish(&mut cx, item, careful),
-                    Some(scope) => cx.with_key(scope, key, |cx| finish(cx, item, careful)),
-                }
-            }
-            Err(e) => Err(e.take().context("the error was handled already")?),
-        };
-        output.slice.time = now;
-        self.changes_come_from(None);
-        if self.stores.iter().any(|s| s.store.is_missing()) {
-            output.cause = None;
-            output.discard();
-            self.calls.forget(&before);
-            for s in &mut self.stores {
-                s.store.rollback()?;
-            }
-            return Ok(false);
-        }
-        if let Err(e) = done {
-            let (Some(origin), Some(raw)) = (&call.origin, &raw) else {
-                return Err(e.context("after a tick"));
+                let finish = result?;
+                let done = match call.scope {
+                    None => finish(&mut cx, item),
+                    Some(scope) => cx.with_key(scope, key, |cx| finish(cx, item)).await,
+                };
+                both(done, cx.settle().await)
             };
-            let (parts, partition) = (self.parts.clone(), self.partition);
-            parts.failed(partition, origin.source, raw, e, output)?;
-        }
-        drop(active);
-        output.release();
-        self.stores.iter_mut().for_each(|s| s.store.commit());
-        self.timestamp = self.timestamp.max(call.timestamp);
-        Ok(true)
+            // The next steps belong to the trace of the record too.
+            let done = core.traced(call.cause.as_ref(), next).await;
+            output.slice.time = now;
+            if let Err(e) = done {
+                if call.behind.is_some() {
+                    // A late record may have triggered this close. It cannot be blamed for it (W-7).
+                    return Err(e.context(HeldBack("a result that was due before".into())));
+                }
+                let (Some(origin), Some(raw)) = (&call.origin, &raw) else {
+                    return Err(e.context("after a tick"));
+                };
+                (core.parts).failed(core.partition, origin.source, raw, e, output)?;
+            }
+            drop(core);
+            output.cause = None;
+            self.timestamp = self.timestamp.max(call.timestamp);
+            self.start_calls();
+            Ok(())
+        })
     }
 
-    fn rewind(&mut self) {
-        self.at = 0;
-    }
-
-    fn track_tables(&mut self) {
-        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
+    /// Tables are also written between two checkpoints.
+    pub fn track_tables(&mut self) {
+        for (s, part) in self.core.stores.iter().zip(&self.core.parts.stores) {
             if part.flush.is_some() {
                 s.store.track();
             }
         }
     }
 
-    fn has_unsent_tables(&self, output: &Output) -> bool {
-        self.stores.iter().any(|s| s.store.unsent()) || output.has_newest()
+    /// Whether there is something for `send_tables(When::Early)`.
+    pub fn has_unsent_tables(&self, output: &Output) -> bool {
+        self.core.stores.iter().any(|s| s.store.unsent()) || output.has_newest()
     }
 
-    fn send_tables(&mut self, output: &mut Output, when: When) {
-        for (s, part) in self.stores.iter_mut().zip(&self.parts.stores) {
+    /// Writes what has changed in tables. Before each checkpoint this is called for both kinds of outputs.
+    pub fn send_tables(&mut self, output: &mut Output, when: When) {
+        for (s, part) in self.core.stores.iter().zip(&self.core.parts.stores) {
             if let Some(flush) = &part.flush {
-                flush(&self.parts, &mut *s.store, output, when, self.timestamp);
+                flush(&self.core.parts, &*s.store, output, when, self.timestamp);
             }
             if when == When::Early {
                 s.store.sent();
@@ -1356,9 +2059,8 @@ mod tests {
         t
     }
 
-    /// Processes chunks of a certain size, like a task does. `careful` is what it does if not all state is in
-    /// memory.
-    fn run(chunk: usize, careful: bool) -> Vec<(String, u64)> {
+    /// Processes chunks of a certain size, like a task does. After each one, there can be one `without` records.
+    fn run(chunk: usize, without: bool) -> Vec<(String, u64)> {
         let subs = topology().subs().unwrap();
         let mut p = (subs[0].processor)(0);
         p.set_schemas(&Arc::new(Schemas::own()));
@@ -1383,20 +2085,12 @@ mod tests {
                     p.prefetch(source, r).unwrap();
                 }
                 p.stores().into_iter().for_each(|s| drop(s.take_wanted()));
-                if careful {
-                    for r in &records {
-                        p.try_process(source, r, &mut out, true).unwrap();
-                    }
-                    p.rewind();
-                    for r in &records {
-                        assert!(p.try_process(source, r, &mut out, false).unwrap());
-                    }
-                    // One without records, such as the end of a transaction, comes right after it.
-                    p.rewind();
-                    continue;
-                }
                 for r in &records {
                     p.process(source, r, &mut out).unwrap();
+                }
+                if without {
+                    // Such as the end of a transaction.
+                    p.prefetch_all(source, &[]).unwrap();
                 }
             }
         }

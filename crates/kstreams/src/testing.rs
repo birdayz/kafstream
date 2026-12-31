@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::task::Poll;
 use std::time::Duration;
 
+use atomic_refcell::AtomicRefCell;
 use bytes::BytesMut;
 use kafka_client::compression::KafkaCompression;
 use kafka_client::records::{HeadersRef, Record as RawRecord, Stamp, batches};
@@ -16,14 +18,16 @@ use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 
 use crate::avro::Schemas;
+use crate::graph::Graph;
 use crate::key::split_window;
 use crate::output::{Output, When};
+use crate::processor::Shared;
 use crate::replay::{Committed, already};
 use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
 use crate::time::{Clock, Mark, Partition, quiet};
-use crate::topology::{StoreInfo, TaskProcessor};
+use crate::topology::StoreInfo;
 use crate::wal::Wal;
 use crate::window::session;
 use crate::world::World;
@@ -54,7 +58,6 @@ impl TestTask {
     /// The task starts somewhere else. The storage of the owners before is locked.
     pub async fn owner(&self) -> crate::Result<SinkTask> {
         let options = DbOptions {
-            background: tokio::runtime::Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world: World::real(),
@@ -71,6 +74,26 @@ impl TestTask {
             storage: SinkStorage::new(db, &self.sink),
         })
     }
+}
+
+/// The synchronous driver can be used inside a Tokio test. Do not park its scheduler while
+/// waiting for a wake that it has to deliver (for example after `yield_now`).
+fn wait_for<T: Send>(work: impl Future<Output = T> + Send) -> T {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the functions")
+    });
+    let run = || RUNTIME.block_on(work);
+    if tokio::runtime::Handle::try_current().is_err() {
+        return run();
+    }
+    std::thread::scope(|s| {
+        s.spawn(run)
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// Checks a sink using a fresh task and an independent reader of its append output.
@@ -292,7 +315,7 @@ pub struct TestDriver {
 }
 
 struct Sub {
-    processor: Box<dyn TaskProcessor>,
+    processor: Box<Graph>,
     /// Topics, and how many of their records are processed.
     sources: Vec<(String, usize)>,
     /// Whether it is before others with the same time.
@@ -316,18 +339,23 @@ impl Sub {
         next.min().map(|(.., i)| i)
     }
 
-    fn ticks(&mut self, before: i64) {
+    fn ticks(&mut self, before: i64, resume: bool) {
         let mut start = 0;
-        while let Some(i) = self.processor.due(start, before, self.output.slice.time) {
+        while let Some(i) = self
+            .processor
+            .next_tick(start, before, self.output.slice.time, |i| {
+                resume && self.unfinished.contains(&i)
+            })
+        {
             self.tick(i);
             start = i + 1;
         }
     }
 
     fn tick(&mut self, i: usize) {
-        let ticked = self.processor.try_tick(i, 1, &mut self.output);
+        let ticked = wait_for(self.processor.tick(i, 1, &mut self.output));
         let ticked = ticked.unwrap_or_else(|e| panic!("{e:#}"));
-        match ticked.expect("everything is in memory").again {
+        match ticked.again {
             true => self.unfinished.insert(i),
             false => self.unfinished.remove(&i),
         };
@@ -338,14 +366,11 @@ impl Sub {
     fn finish_ticks(&mut self) {
         if !self.unfinished.is_empty() {
             self.output.slice.time = self.clock.now;
-            for i in self.unfinished.clone() {
-                self.tick(i);
-            }
-            self.ticks(self.clock.now);
+            self.ticks(self.clock.now, true);
         }
     }
 
-    /// Runs the functions of `map_async`. Elsewhere, because a test may be async itself.
+    /// Runs the functions of `map_async`.
     fn calls(&mut self) {
         let Some(calls) = self.processor.calls() else {
             return;
@@ -354,30 +379,18 @@ impl Sub {
             return;
         }
         let (processor, output) = (&mut self.processor, &mut self.output);
-        let run = async move {
+        wait_for(async move {
             loop {
                 let next = std::future::poll_fn(|cx| match processor.calls() {
                     Some(calls) => calls.poll_next(cx),
-                    None => std::task::Poll::Ready(None),
+                    None => Poll::Ready(None),
                 });
-                let Some(mut answered) = next.await else {
+                let Some(answered) = next.await else {
                     return;
                 };
-                let done = processor.try_finish(&mut answered, output, false);
-                let done = done.unwrap_or_else(|e| panic!("{e:#}"));
-                assert!(done, "everything is in memory");
+                let done = processor.finish(answered, output).await;
+                done.unwrap_or_else(|e| panic!("{e:#}"));
             }
-        };
-        let run = || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime for map_async");
-            runtime.block_on(run);
-        };
-        std::thread::scope(|s| {
-            let result = s.spawn(run).join();
-            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         });
     }
 }
@@ -647,7 +660,7 @@ impl TestDriver {
                 continue;
             };
             let info = &sub.stores[i];
-            let any = sub.processor.stores().swap_remove(i) as &mut dyn std::any::Any;
+            let any = sub.processor.stores().swap_remove(i) as &dyn std::any::Any;
             if let KeySchema::Windowed(of) = &schema {
                 if info.key == **of {
                     let (key, window) = split_window(&bytes).expect("written right here");
@@ -660,10 +673,13 @@ impl TestDriver {
             } else {
                 assert_eq!(info.key, schema, "{store:?} has other keys");
             }
-            let Some(store) = any.downcast_mut::<Cache<V>>() else {
+            if let Some(map) = any.downcast_ref::<AtomicRefCell<Cache<Shared<V>>>>() {
+                return map.borrow().find(&bytes).map(|v| (*v.0).clone());
+            }
+            let Some(store) = any.downcast_ref::<AtomicRefCell<Cache<V>>>() else {
                 panic!("the values of {store:?} are of type {}", info.value);
             };
-            return store.find(&bytes).cloned();
+            return store.borrow().find(&bytes).cloned();
         }
         panic!("there is no store {store:?}");
     }
@@ -686,13 +702,17 @@ impl TestDriver {
                     let before = sub.output.slice.time;
                     sub.processor
                         .advance_record(source, &record, &mut sub.output);
-                    sub.ticks(before);
+                    sub.ticks(before, false);
                 }
                 let p = &mut sub.processor;
                 let prefetched = p.prefetch(source, &record);
                 // Everything is in memory, so other keys do not exist.
                 p.stores().into_iter().for_each(|s| drop(s.take_wanted()));
-                let done = prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
+                let begun = prefetched.and_then(|()| p.process(source, &record, &mut sub.output));
+                let done = begun.and_then(|waits| match waits {
+                    true => wait_for(p.settle(source, &record, &mut sub.output)),
+                    false => Ok(()),
+                });
                 done.unwrap_or_else(|e| panic!("{e:#}"));
                 sub.calls();
                 sub.clock.finish(source, sub.output.slice);
@@ -706,7 +726,7 @@ impl TestDriver {
                     sub.clock.offer(source, end, Mark { end, time });
                 }
                 sub.output.slice.time = sub.clock.now;
-                sub.ticks(before);
+                sub.ticks(before, true);
                 while !sub.unfinished.is_empty() {
                     sub.finish_ticks();
                 }

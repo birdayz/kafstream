@@ -64,7 +64,6 @@ struct Opening {
 impl Opening {
     async fn start(store: &Arc<dyn ObjectStore>) -> Self {
         let options = DbOptions {
-            background: tokio::runtime::Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world: crate::world::World::real(),

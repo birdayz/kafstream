@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::{Bug, World};
+use kstreams::runtime::{Bug, Machine, Room, World};
 use kstreams::{
     App, Config, Context, Map, PartitionOf, Processor, Record, Result, State, Stores, TickContext,
-    Topic, Topology,
+    Topic, Topology, Tumbling,
 };
 use simulation::host::Health;
 use simulation::network::Wire;
@@ -35,7 +35,7 @@ impl Processor for Idle {
     type In = u64;
     type Out = u64;
 
-    fn process(
+    async fn process(
         &self,
         _: &mut Shared,
         _: Record<String, u64>,
@@ -48,7 +48,7 @@ impl Processor for Idle {
         Some(Duration::from_millis(100))
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         s: &mut PartitionOf<Shared>,
         cx: &mut TickContext<'_, String, u64>,
@@ -56,7 +56,7 @@ impl Processor for Idle {
         match self {
             Self::Nothing => (),
             Self::Change => *s.n.get_or_insert_default() += 1,
-            Self::Send => cx.send("report".into(), 1),
+            Self::Send => cx.send("report".into(), 1).await,
         }
         Ok(())
     }
@@ -163,7 +163,7 @@ impl Processor for Remind {
     type In = u64;
     type Out = u64;
 
-    fn process(
+    async fn process(
         &self,
         state: &mut Reminders,
         r: Record<String, u64>,
@@ -177,19 +177,96 @@ impl Processor for Remind {
         Some(Duration::from_hours(1000))
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         state: &mut PartitionOf<Reminders>,
         cx: &mut TickContext<'_, String, u64>,
     ) -> Result<()> {
-        let next = state.due.first(.., 1)?.next();
-        if let Some((n, key)) = next.map(|(n, key)| (n, key.clone())) {
-            state.due.remove(&n);
-            cx.send(key, n);
+        if let Some((n, key)) = state.due.drain(..).next().await {
+            cx.send(key, n).await;
             cx.again();
         }
         Ok(())
     }
+}
+
+/// The task gets one turn per second. There is a new time waiting on every turn.
+struct Full;
+
+impl Machine for Full {
+    fn memory(&self, held: u64) -> Room {
+        Room {
+            limit: 1 << 30,
+            used: (1 << 30) + held,
+        }
+    }
+}
+
+async fn without_room(t: Topology, records: u64) -> Vec<u64> {
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    cluster.create_topic("in", 1);
+    cluster.create_topic("out", 1);
+    for i in 0..records {
+        let key = format!("k{i}");
+        cluster.append("in", 0, 1, Some(key.as_bytes()), Some(&i.to_be_bytes()));
+    }
+    let wire = Wire {
+        sim: sim.clone(),
+        host: Arc::new(Host::new("host".into())),
+        cluster: cluster.clone(),
+    };
+    let mut world = World::simulated(Arc::new(wire), sim.clock(), 1).with_round(1);
+    world.machine = Some(Arc::new(Full));
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.checkpoint_interval = Duration::from_millis(200);
+    config.idle_after = Some(Duration::from_secs(2));
+    let app = App::new(t, config)
+        .world(world)
+        .object_store(Arc::new(InMemory::new()));
+    let stats = app.stats();
+    let run = app.run_until(tokio::time::sleep(Duration::from_secs(30)));
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sim.failures().is_empty());
+    let stats = stats.snapshot();
+    assert_eq!((stats.input, stats.restarts), (records, 0));
+    cluster
+        .read("out", 0)
+        .unwrap()
+        .into_iter()
+        .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_batches_share_a_turn() {
+    let t = Topology::new("app");
+    let size = Duration::from_secs(1);
+    t.stream(IN)
+        .window(Tumbling::new(size))
+        .keep(size)
+        .count("counts")
+        .closed_after(Duration::ZERO)
+        .to(Topic::new("out"));
+    // One window per batch. With a pause after each, they cannot all close in time.
+    assert_eq!(without_room(t, 100).await, vec![1; 100]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn advancing_time_cannot_starve_an_unfinished_tick() {
+    let t = Topology::new("app");
+    // Another processor is due at every advance and needs a whole turn.
+    t.stream(IN)
+        .filter(|_| false)
+        .process_with(Idle::Change)
+        .for_each(|_| {});
+    t.stream(IN).process_with(Remind).to(OUT);
+    // Only the first advance after the records crosses a multiple for Remind.
+    assert_eq!(without_room(t, 8).await, (0..8).collect::<Vec<_>>());
 }
 
 /// The process is killed while it sends reminders. Nothing else would call `on_tick` again for a long time.

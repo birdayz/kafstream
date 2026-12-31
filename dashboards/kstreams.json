@@ -776,11 +776,11 @@
                       },
                       "calls": {
                         "index": 3,
-                        "text": "more calls of map_async at once"
+                        "text": "check processor waits or increase map_async concurrency"
                       },
                       "output": {
                         "index": 4,
-                        "text": "a faster Kafka or sink"
+                        "text": "check earlier callbacks, checkpoints and downstream throughput"
                       },
                       "memory": {
                         "index": 5,
@@ -887,7 +887,7 @@
       "id": 10,
       "type": "timeseries",
       "title": "What tasks do",
-      "description": "How many tasks do what, without those that have nothing to do. `cpu`: could run, but others have the CPUs, so more CPUs or more instances help. `state`: loads it from object storage. `calls`: of `map_async`. `output`: Kafka or another system has not taken it yet. `memory`: almost full. `input`: waits for records that are in Kafka. `start`: takes over.",
+      "description": "How many tasks do what, without those that have nothing to do. `cpu`: could run, but others have the CPUs, so more CPUs or more instances help. `state`: loads it from object storage. `calls`: waiting for `map_async` or a processor future. `output`: waits for an earlier record, a checkpoint or a downstream system before sending. `memory`: almost full. `input`: waits for records that are in Kafka. `start`: starts an attempt, including a restart.",
       "datasource": {
         "type": "prometheus",
         "uid": "${prometheus}"

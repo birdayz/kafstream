@@ -69,9 +69,9 @@ pub trait Aggregate<In>: Send + Sync + 'static {
     /// What is kept for each key.
     type State: Value + Default;
     /// What comes out. It has to be a [`Value`] only if it goes to a topic.
-    type Out: 'static;
+    type Out: Send + 'static;
 
-    /// An error is an error of the record, see [`OnError`](crate::OnError).
+    /// Errors follow [`OnError`](crate::OnError). For ticks and held-back results such as `closed()`, they fail the task.
     fn add(&self, state: &mut Self::State, value: In) -> Result<()>;
 
     /// Joins the state with that of later values.
@@ -194,7 +194,7 @@ macro_rules! floats {
 }
 floats!(f32, f64);
 
-/// The sum of a number in each value. If it gets too large for its type, that is an error of the record.
+/// The sum of a number in each value. Overflow is an [`Aggregate::add`] error; see [`OnError`](crate::OnError).
 ///
 /// Sums of `f64` depend a little on the order of the values, because they are rounded. Use whole numbers for money.
 pub fn sum<F>(of: F) -> Sum<F> {

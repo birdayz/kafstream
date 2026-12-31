@@ -221,13 +221,31 @@ impl<'a> HeadersRef<'a> {
 
     /// Name and value of each header, in order. Ends early if the data is malformed.
     pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a [u8])> + use<'a> {
-        let (mut count, mut data) = (self.count, self.data);
-        if count == UNREAD {
-            count = varint(&mut data).unwrap_or(0);
+        self.fields().map(|(name, value, _)| (name, value))
+    }
+
+    fn parts(&self) -> (i64, &'a [u8]) {
+        let mut data = self.data;
+        let count = if self.count == UNREAD {
+            varint(&mut data).unwrap_or(0)
+        } else {
+            self.count
+        };
+        // Even an empty name and value need two length prefixes.
+        if count <= 0 || count > (data.len() / 2) as i64 {
+            return (0, &[]);
         }
+        (count, data)
+    }
+
+    /// Keep the original encoding too: the slice returned by iter cannot distinguish null from empty.
+    fn fields(&self) -> impl Iterator<Item = (&'a str, &'a [u8], &'a [u8])> + use<'a> {
+        let (count, mut data) = self.parts();
         (0..count).map_while(move |_| {
+            let before = data;
             let name = str::from_utf8(nullable(&mut data)??).ok()?;
-            Some((name, nullable(&mut data)?.unwrap_or_default()))
+            let value = nullable(&mut data)?.unwrap_or_default();
+            Some((name, value, &before[..before.len() - data.len()]))
         })
     }
 
@@ -296,14 +314,20 @@ impl Headers {
     pub fn remove(&mut self, name: &str) {
         if self.get(name).is_some() {
             let old = std::mem::take(self);
-            for (n, v) in old.iter().filter(|h| h.0 != name) {
-                self.append(n, v);
+            for (_, _, raw) in old.as_ref().fields().filter(|h| h.0 != name) {
+                self.data.extend_from_slice(raw);
+                self.count += 1;
             }
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.as_ref().iter()
+    }
+
+    /// Encoded bytes of the names and values, including their length prefixes.
+    pub fn encoded_len(&self) -> usize {
+        self.data.len()
     }
 
     pub fn len(&self) -> usize {
@@ -331,12 +355,11 @@ impl std::fmt::Debug for Headers {
 impl From<HeadersRef<'_>> for Headers {
     #[inline]
     fn from(h: HeadersRef<'_>) -> Self {
-        let mut headers = Headers::new();
-        if !h.is_empty() {
-            h.iter()
-                .for_each(|(name, value)| headers.append(name, value));
+        let (count, data) = h.parts();
+        Headers {
+            count,
+            data: data.to_vec(),
         }
-        headers
     }
 }
 #[derive(Clone)]

@@ -38,11 +38,12 @@ the task. Proven by `Ownership.lean::fight_ends`, `Ownership.lean::right_one_win
 asking.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**R-17** (done) Heartbeats never wait for user code: they have threads of their own (P-4). So slow code does not
-lead to a rebalance. The default `session_timeout` is 45 s, as in Kafka. A machine that is overloaded for some
-seconds then keeps its tasks. One that is started again with its `instance_id` gets them back at once anyway
-(R-4).
-No test: the simulation has one thread.
+**R-17** (done) Slow code does not lead to a rebalance: heartbeats go out between two slices, and on every
+thread that is free. Only if functions block all threads for longer than `session_timeout`, others get the tasks
+(H-1). It is 45 s by default, as in Kafka. A machine that is overloaded for some seconds then keeps its tasks.
+One that is started again with its `instance_id` gets them back at once anyway (R-4).
+No test: the simulation has one thread. With a real broker, functions that blocked both of two threads for 20 s
+did no harm to the only instance.
 
 **R-19** (done) **An instance whose clock is wrong says so.** When it starts, it compares its clock with that of
 the object storage. From 5 seconds on, there is a warning in the log. A clock that is ahead by more than

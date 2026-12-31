@@ -1,24 +1,17 @@
 //! Everything that comes from outside of the process, so that a simulation can replace it (V-10 in
 //! `docs/spec/12-correctness.md`). Object storage is separate, as it is replaceable anyway.
 
-use std::collections::{BTreeSet, VecDeque};
-use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(feature = "simulation")]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use chrono::Utc;
 use kafka_client::network::{Network, Tcp};
-use parking_lot::Mutex;
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
-use tokio::runtime::{Handle, Runtime};
 
-use crate::Result;
-use crate::activity::{Bell, Spent};
-use crate::machine::Machine;
+use crate::machine::{self, Container, CpuUse, Machine, Room};
 use crate::output::BATCH_BYTES;
 use crate::task::EARLY_REQUESTS;
 
@@ -108,6 +101,10 @@ pub enum Bug {
     ReadUncommitted,
     /// Entries are dropped from memory although the database does not have them yet.
     EvictEarly,
+    /// Functions with state of the whole partition do not wait for the records before theirs.
+    OutOfTurn,
+    /// Functions for the same key are in the middle at the same time.
+    SameKey,
     /// State that is not in memory looks as if it did not exist.
     IgnoreMissing,
     /// What is loaded in the background replaces what is in memory.
@@ -154,7 +151,50 @@ pub enum Bug {
     WaitForMemory,
 }
 
+/// For simulations without a machine of their own.
+struct Fixed(u64);
+
+const SIMULATED_CPUS: usize = 4;
+
+impl Machine for Fixed {
+    fn memory(&self, held: u64) -> Room {
+        Room {
+            limit: self.0,
+            used: held,
+        }
+    }
+
+    fn cpu_use(&self) -> Option<CpuUse> {
+        // Simulated time stands still while code runs.
+        Some(CpuUse {
+            used: 0.0,
+            throttled: 0.0,
+            limit: SIMULATED_CPUS as f64,
+        })
+    }
+}
+
 impl World {
+    /// Resolve the defaults here, not in `Config::new`: only now do we know which machine it is.
+    pub(crate) fn resources(
+        &self,
+        memory: Option<u64>,
+        threads: usize,
+    ) -> (Arc<dyn Machine>, usize) {
+        let simulated = self.seeds.is_some();
+        let machine: Arc<dyn Machine> = match &self.machine {
+            Some(machine) => machine.clone(),
+            None if simulated => Arc::new(Fixed(memory.unwrap_or(2 << 30))),
+            None => Arc::new(Container::new(memory)),
+        };
+        let workers = match threads {
+            0 if simulated => SIMULATED_CPUS,
+            0 => machine::all_cpus(),
+            n => n,
+        };
+        (machine, workers)
+    }
+
     pub fn real() -> Self {
         World {
             network: Arc::new(Tcp),
@@ -318,265 +358,34 @@ impl World {
             Some(last) => last.fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed),
         }
     }
-
-    /// Threads for work that must not get in the way of others.
-    pub(crate) fn threads(&self, name: &str, threads: usize) -> Result<Background> {
-        if self.seeds.is_some() {
-            return Ok(Background {
-                handle: Handle::current(),
-                runtime: None,
-            });
-        }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(threads)
-            .thread_name(name)
-            .enable_all()
-            .build()?;
-        Ok(Background {
-            handle: runtime.handle().clone(),
-            runtime: Some(runtime),
-        })
-    }
 }
 
-/// A small runtime next to the one that does the processing.
-pub(crate) struct Background {
-    pub handle: Handle,
-    runtime: Option<Runtime>,
-}
-
-/// How many tasks may process at the same time, so that they do not need more CPUs than there are (E-12).
-///
-/// It is not the threads that wait, but the tasks: tokio has things that only one thread knows, and they would be stuck
-/// together with it.
-pub(crate) struct Cpus {
-    /// As many as there are threads.
-    all: usize,
-    now: Mutex<Turns>,
-}
-
-struct Turns {
-    limit: usize,
-    running: usize,
-    /// Those who came first are first. Each of them has a number.
-    waiting: VecDeque<(u64, Waker)>,
-    /// It is their turn, and they count as running already.
-    called: BTreeSet<u64>,
-    next: u64,
-}
-
-impl Turns {
-    /// Whoever is called has to be woken without the lock.
-    fn call(&mut self) -> Vec<Waker> {
-        let mut wake = Vec::new();
-        while self.running < self.limit
-            && let Some((n, waker)) = self.waiting.pop_front()
-        {
-            self.running += 1;
-            self.called.insert(n);
-            wake.push(waker);
-        }
-        wake
-    }
-}
-
-impl Cpus {
-    pub fn new(all: usize) -> Arc<Self> {
-        let now = Turns {
-            limit: all,
-            running: 0,
-            waiting: VecDeque::new(),
-            called: BTreeSet::new(),
-            next: 0,
-        };
-        let now = Mutex::new(now);
-        Arc::new(Cpus { all, now })
-    }
-
-    /// Returns how many it are from now on, if that is another number than before.
-    pub fn limit(&self, cpus: usize) -> Option<usize> {
-        let limit = cpus.clamp(1, self.all);
-        self.change(|now| (std::mem::replace(&mut now.limit, limit) != limit).then_some(limit))
-    }
-
-    fn change<T>(&self, change: impl FnOnce(&mut Turns) -> T) -> T {
-        let mut now = self.now.lock();
-        let result = change(&mut now);
-        let wake = now.call();
-        drop(now);
-        wake.into_iter().for_each(Waker::wake);
-        result
-    }
-
-    /// `work` only gets on when it has a turn. A turn ends when it waits for something.
-    pub fn share<F: Future>(self: &Arc<Self>, work: F, spent: Arc<Spent>) -> Sharing<F> {
-        let n = {
-            let mut now = self.now.lock();
-            now.next += 1;
-            now.next
-        };
-        let place = Seat {
-            cpus: self.clone(),
-            n,
-        };
-        Sharing {
-            // It is dropped first, because it can take its time.
-            work: Box::pin(work),
-            place,
-            bell: Bell::new(spent),
-        }
-    }
-}
-
-pub(crate) struct Sharing<F> {
-    work: Pin<Box<F>>,
-    place: Seat,
-    bell: Bell,
-}
-
-struct Seat {
-    cpus: Arc<Cpus>,
-    n: u64,
-}
-
-impl Seat {
-    /// Whether it may run now. Otherwise it is woken when it may.
-    fn enter(&self, waker: &Waker) -> bool {
-        let mut now = self.cpus.now.lock();
-        if now.called.remove(&self.n) {
-            return true;
-        }
-        if let Some(at) = now.waiting.iter().position(|(n, _)| *n == self.n) {
-            // Something else has woken it.
-            now.waiting[at].1.clone_from(waker);
-            return false;
-        }
-        // Nobody waits if there is room.
-        if now.running < now.limit {
-            now.running += 1;
-            return true;
-        }
-        now.waiting.push_back((self.n, waker.clone()));
-        false
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        self.cpus.change(|now| {
-            now.waiting.retain(|(n, _)| *n != self.n);
-            if now.called.remove(&self.n) {
-                now.running -= 1;
-            }
-        });
-    }
-}
-
-/// Also if there is a panic.
-struct Turn<'a>(&'a Cpus);
-
-impl Drop for Turn<'_> {
-    fn drop(&mut self) {
-        self.0.change(|now| now.running -= 1);
-    }
-}
-
-impl<F: Future> Future for Sharing<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        if !self.place.enter(cx.waker()) {
-            self.bell.waits_for_a_cpu();
-            return Poll::Pending;
-        }
-        let cpus = self.place.cpus.clone();
-        let _turn = Turn(&cpus);
-        let waker = self.bell.starts(cx.waker());
-        let result = self.work.as_mut().poll(&mut Context::from_waker(&waker));
-        if result.is_pending() {
-            self.bell.pauses();
-        }
-        result
-    }
-}
-
-impl Drop for Background {
-    fn drop(&mut self) {
-        // A runtime must not be dropped the normal way inside of another one.
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "simulation"))]
 mod tests {
     use super::*;
 
-    /// Only so many work at the same time, also if that changes. Everybody gets on, whatever they wait for, and also if
-    /// others give up while they wait, or panic.
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "this is about threads")]
-    fn cpus_come_and_go() {
-        use std::sync::atomic::AtomicUsize;
-        let work = World::real().threads("test", 8).unwrap();
-        let cpus = Cpus::new(8);
-        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let counts: Vec<_> = (0..12).map(|_| Arc::new(AtomicUsize::new(0))).collect();
-        let busy = {
-            let (now, most) = (now.clone(), most.clone());
-            move || {
-                most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
-                std::thread::sleep(Duration::from_micros(200));
-                now.fetch_sub(1, Relaxed);
+    fn a_simulation_never_asks_the_real_machine() {
+        let world = World::simulated(Arc::new(Tcp), Arc::new(DefaultSystemClock::new()), 1);
+        let config = crate::Config::new("unused", "unused");
+        let (machine, workers) = world.resources(config.memory, config.threads);
+        assert_eq!(config.threads, 0);
+        assert_eq!(workers, 4);
+        assert_eq!(
+            machine.memory(123),
+            Room {
+                limit: 2 << 30,
+                used: 123
             }
-        };
-        for (i, count) in counts.iter().cloned().enumerate() {
-            let busy = busy.clone();
-            work.handle.spawn(cpus.share(
-                async move {
-                    loop {
-                        busy();
-                        count.fetch_add(1, Relaxed);
-                        match i % 3 {
-                            0 => tokio::time::sleep(Duration::from_micros(100)).await,
-                            // Tokio has a list for these in each thread.
-                            _ => tokio::task::yield_now().await,
-                        }
-                    }
-                },
-                Default::default(),
-            ));
-        }
-        let others = {
-            let (cpus, busy) = (cpus.clone(), busy.clone());
-            work.handle.spawn(async move {
-                for i in 0..u64::MAX {
-                    let busy = busy.clone();
-                    let other = tokio::spawn(cpus.share(
-                        async move {
-                            busy();
-                            tokio::task::yield_now().await;
-                            assert!(i % 50 != 0, "a mistake of the user");
-                        },
-                        Default::default(),
-                    ));
-                    tokio::time::sleep(Duration::from_micros(i % 7 * 100)).await;
-                    other.abort();
-                }
-            })
-        };
-        for n in [3, 1, 2, 8, 1, 3, 1, 5, 100] {
-            cpus.limit(n);
-            // Whoever has a turn ends it first.
-            std::thread::sleep(Duration::from_millis(50));
-            most.store(0, Relaxed);
-            let before: Vec<_> = counts.iter().map(|c| c.load(Relaxed)).collect();
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(most.load(Relaxed) <= n.min(8), "too many for {n}");
-            let left = (0..12).filter(|i| counts[*i].load(Relaxed) == before[*i]);
-            assert_eq!(left.count(), 0, "left behind with {n}");
-        }
-        others.abort();
+        );
+        let (machine, workers) = world.resources(Some(1024), 7);
+        assert_eq!(workers, 7);
+        assert_eq!(
+            machine.memory(456),
+            Room {
+                limit: 1024,
+                used: 456
+            }
+        );
     }
 }

@@ -1,27 +1,26 @@
 //! Describes what an application does, and splits it into sub-topologies.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::panic::Location;
 use std::sync::Arc;
 
 use anyhow::bail;
-use kafka_client::records::Record as RawRecord;
+use atomic_refcell::AtomicRefCell;
 use serde::{Deserialize, Serialize};
 
-use crate::avro::Schemas;
 use crate::every::Later;
 use crate::gate::Gate;
 use crate::graph::{
     self, Consumer, Flush, Graph, Outputs, Parts, Policy, Repair, Root, SourcePart, StoreKind,
     StorePart, Tee,
 };
-use crate::output::{Output, When};
 use crate::schemas::{self, TopicSchema};
 use crate::sink::Binding;
-use crate::store::{Cache, StateStore};
+use crate::store::Cache;
 use crate::stream::{Flow, Stream};
 use crate::table::Table;
-use crate::tick::{Tick, Ticked};
+use crate::tick::Tick;
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SchemaId, SchemaRegistry, SinkRecord, Store, Topic,
     Value, ValueSchema,
@@ -41,6 +40,12 @@ pub struct Topology {
 
 /// What to do with a record that cannot be processed: it does not have the format of its topic, or a
 /// function returned an error.
+///
+/// This policy applies only to errors of an input record. A tick or a held-back result such as a closed
+/// window may be due when a record arrives, but it does not belong to that record. An error processing
+/// it restarts the task even under `Skip` or `DeadLetters`. This includes a `map_async` timeout and an
+/// error after the answer. A persistent failure can therefore hold up the partition. Cancelling a send
+/// that has started also fails the task attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum OnError {
     /// The task goes back to its last checkpoint and tries again, until it works. So nothing gets lost, but
@@ -62,6 +67,7 @@ impl OnError {
 #[derive(Default)]
 struct Build {
     sources: Vec<SourceDef>,
+    processors: Vec<Arc<dyn Any + Send + Sync>>,
     ticks: Vec<Option<(usize, Tick)>>,
     /// What writes the value of a key again, for the topics of tables: the sink, and the scope of the key.
     repairs: Vec<(usize, usize, Repair)>,
@@ -199,8 +205,8 @@ impl Topology {
         drop(b);
         let store = self.store(store.into(), &Flow::from(source), at);
         let (table, step) = Table::of_topic(self, source, store);
-        let s = &mut self.build.borrow_mut().sources[source];
-        s.tail = K::TAIL;
+        let mut build = self.build.borrow_mut();
+        let s = build.reader::<K>(source);
         if s.timestamp_by.is_none() {
             s.times.push(can_read::<V>(s.at.is_some()));
         }
@@ -214,6 +220,12 @@ impl Topology {
         table
     }
 
+    pub(crate) fn processor(&self, step: impl Any + Send + Sync) -> usize {
+        let mut b = self.build.borrow_mut();
+        b.processors.push(Arc::new(step));
+        b.processors.len() - 1
+    }
+
     pub(crate) fn calls(&self, source: usize, max: usize) -> usize {
         let mut b = self.build.borrow_mut();
         b.calls.push((source, max));
@@ -222,6 +234,20 @@ impl Topology {
 
     pub(crate) fn store_name(&self, store: usize) -> String {
         self.build.borrow().stores[store].info.name.clone()
+    }
+
+    pub(crate) fn has_keyed_map(&self, stores: &[usize]) -> bool {
+        let b = self.build.borrow();
+        stores
+            .iter()
+            .any(|s| matches!(b.stores[*s].part.kind, StoreKind::Map { keyed: true }))
+    }
+
+    /// Whether all keys of a task share something in these stores.
+    pub(crate) fn shares(&self, stores: &[usize]) -> bool {
+        let b = self.build.borrow();
+        let shared = [StoreKind::Single, StoreKind::Map { keyed: false }];
+        (stores.iter()).any(|s| shared.contains(&b.stores[*s].part.kind))
     }
 
     pub(crate) fn tick_order(&self) -> usize {
@@ -250,6 +276,7 @@ impl Topology {
     }
 
     /// What to do with records that cannot be processed. The default is [`OnError::Retry`].
+    /// See [`OnError`] for errors that always fail the task, such as a failure after `closed()`.
     pub fn on_error(&self, on_error: OnError) -> &Self {
         self.build.borrow_mut().on_error = on_error;
         self
@@ -282,8 +309,8 @@ impl Topology {
     #[track_caller]
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, Flow::from(source), move |next: Consumer<V>| {
-            let s = &mut self.build.borrow_mut().sources[source];
-            s.tail = K::TAIL;
+            let mut build = self.build.borrow_mut();
+            let s = build.reader::<K>(source);
             if s.timestamp_by.is_none() {
                 s.times.push(can_read::<V>(s.at.is_some()));
             }
@@ -436,7 +463,7 @@ impl Topology {
             part: StorePart {
                 kind,
                 scopes: flow.scopes.clone(),
-                new: || Box::new(Cache::<V>::new()),
+                new: || Arc::new(AtomicRefCell::new(Cache::<V>::new())),
                 flush: None,
             },
             at,
@@ -535,8 +562,8 @@ impl Topology {
 
     /// Everything in this topic goes to that sink, also records without a value.
     pub(crate) fn forward<K: Key>(&self, source: usize, external: usize) {
-        let s = &mut self.build.borrow_mut().sources[source];
-        s.tail = K::TAIL;
+        let mut build = self.build.borrow_mut();
+        let s = build.reader::<K>(source);
         s.times.push(Arc::new(|_, r| Some(r.timestamp)));
         s.roots.insert(s.tables, graph::forward(external));
         s.tables += 1;
@@ -549,13 +576,13 @@ impl Topology {
         build.sources[a.max(b)].same_as = a.min(b);
     }
 
-    pub(crate) fn tee<V: 'static>(&self, clone: fn(&V) -> V) -> Arc<Tee<V>> {
+    pub(crate) fn tee<V: Send + 'static>(&self, clone: fn(&V) -> V) -> Arc<Tee<V>> {
         let tee = self.tee_without_clone();
         tee.clone_with(clone);
         tee
     }
 
-    pub(crate) fn tee_without_clone<V: 'static>(&self) -> Arc<Tee<V>> {
+    pub(crate) fn tee_without_clone<V: Send + 'static>(&self) -> Arc<Tee<V>> {
         let tee = Arc::new(Tee::new());
         let later = tee.clone();
         let complete = &mut self.build.borrow_mut().complete;
@@ -570,6 +597,18 @@ impl Topology {
 }
 
 impl Build {
+    fn reader<K: Key>(&mut self, source: usize) -> &mut SourceDef {
+        let s = &mut self.sources[source];
+        if !s.roots.is_empty() && s.tail != K::TAIL {
+            self.problems.push(format!(
+                "topic {:?} is read with different partition keys",
+                s.topic
+            ));
+        }
+        s.tail = K::TAIL;
+        s
+    }
+
     fn source(
         &mut self,
         name: &str,
@@ -695,6 +734,7 @@ impl Build {
             .map(|(sink, scope, repair)| (sink_at[*sink], *scope, repair.clone()))
             .collect();
         let parts = Parts {
+            processors: self.processors.clone(),
             repairs,
             calls,
             call_at,
@@ -797,158 +837,6 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
     Ok(out)
 }
 
-/// The work of one task. Each task has its own instance, so there is no need for locks.
-pub trait TaskProcessor: Send {
-    #[doc(hidden)]
-    fn set_schemas(&mut self, _schemas: &Arc<Schemas>) {}
-
-    /// Whether the schemas of the records have to be loaded before anything else is done with them.
-    #[doc(hidden)]
-    fn needs_schemas(&self, _source: usize) -> bool {
-        false
-    }
-
-    #[doc(hidden)]
-    fn external_sinks(&self) -> &[Binding] {
-        &[]
-    }
-
-    fn stores(&mut self) -> Vec<&mut dyn StateStore> {
-        Vec::new()
-    }
-
-    /// Called for each record of a chunk before `process`, to name the keys it will need with
-    /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
-    fn prefetch(&mut self, _source: usize, _record: &RawRecord<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    /// The same for many of them.
-    #[doc(hidden)]
-    fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
-        records.iter().try_for_each(|r| self.prefetch(source, r))
-    }
-
-    /// What decides about the order of records from several sources (T-6).
-    #[doc(hidden)]
-    fn timestamp(&self, _source: usize, record: &RawRecord<'_>) -> i64 {
-        record.timestamp
-    }
-
-    /// Called for the same records in the same order.
-    fn process(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output)
-    -> Result<()>;
-
-    /// Whether [`process`](Self::process) may ask for state that `prefetch` has not named. Then `try_process` is used
-    /// instead, unless everything is in memory.
-    fn may_miss(&self) -> bool {
-        false
-    }
-
-    /// Like `process`. Returns false if state was missing: then nothing has happened, and the record has to be
-    /// processed again when the state is loaded. With `look_ahead`, nothing happens in any case, and there are no
-    /// errors.
-    fn try_process(
-        &mut self,
-        source: usize,
-        record: &RawRecord<'_>,
-        output: &mut Output,
-        _look_ahead: bool,
-    ) -> Result<bool> {
-        self.process(source, record, output).map(|()| true)
-    }
-
-    /// Calls that have to be finished before the next checkpoint, if there can be any.
-    #[doc(hidden)]
-    fn calls(&mut self) -> Option<&mut crate::calls::Calls> {
-        None
-    }
-
-    /// Goes on with a result. Returns false if state was missing, like `try_process`.
-    #[doc(hidden)]
-    fn try_finish(
-        &mut self,
-        _answered: &mut crate::calls::Answered,
-        _output: &mut Output,
-        _careful: bool,
-    ) -> Result<bool> {
-        unreachable!()
-    }
-
-    #[doc(hidden)]
-    fn has_ticks(&self) -> bool {
-        false
-    }
-
-    /// For each of them, see `Tick::id`.
-    #[doc(hidden)]
-    fn tick_ids(&self) -> Vec<Option<u32>> {
-        Vec::new()
-    }
-
-    #[doc(hidden)]
-    fn advance_record(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &mut Output) {}
-
-    /// Whether everything that is sent from here on has at least this time, except for late records.
-    #[doc(hidden)]
-    fn sent_time(&self, now: i64) -> i64 {
-        now
-    }
-
-    #[doc(hidden)]
-    fn due(&self, _start: usize, _before: i64, _now: i64) -> Option<usize> {
-        None
-    }
-
-    /// The sinks with values that can be written again, see `try_repair`.
-    #[doc(hidden)]
-    fn repairs(&self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    /// Writes the value again that a key of a table has now. Returns false if state is missing, like `try_process`.
-    #[doc(hidden)]
-    fn try_repair(&mut self, _sink: usize, _key: &[u8], _output: &mut Output) -> Result<bool> {
-        unreachable!()
-    }
-
-    /// From here on there are spans, and for every so many records that have no trace it starts one. Not for 0.
-    #[doc(hidden)]
-    fn trace(&mut self, _spans: Arc<crate::telemetry::Spans>, _one_in: u64) {}
-
-    /// How many windows a tick closes at once.
-    #[doc(hidden)]
-    fn set_round(&mut self, _windows: usize, _bug: Option<crate::runtime::Bug>) {}
-
-    /// `None` means missing state.
-    #[doc(hidden)]
-    fn try_tick(
-        &mut self,
-        _i: usize,
-        _partitions: i32,
-        _output: &mut Output,
-    ) -> Result<Option<Ticked>> {
-        unreachable!()
-    }
-
-    /// Back to the first record of the chunk, after looking ahead.
-    fn rewind(&mut self) {}
-
-    /// Tables are also written between two checkpoints.
-    #[doc(hidden)]
-    fn track_tables(&mut self) {}
-
-    /// Whether there is something for `send_tables(When::Early)`.
-    #[doc(hidden)]
-    fn has_unsent_tables(&self, _output: &Output) -> bool {
-        false
-    }
-
-    /// Writes what has changed in tables. Before each checkpoint this is called for both kinds of outputs.
-    #[doc(hidden)]
-    fn send_tables(&mut self, _output: &mut Output, _when: When) {}
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreInfo {
     pub name: String,
@@ -971,7 +859,7 @@ impl StoreInfo {
 }
 
 /// Makes the processor for a partition.
-pub type NewProcessor = Arc<dyn Fn(i32) -> Box<dyn TaskProcessor> + Send + Sync>;
+pub type NewProcessor = Arc<dyn Fn(i32) -> Box<Graph> + Send + Sync>;
 
 /// A part of the topology that needs no repartitioning.
 #[derive(Clone)]
@@ -1077,6 +965,26 @@ mod tests {
         app.send(OTHER, "k", 10u64);
         app.send(IN, "k", 100u64);
         assert_eq!(app.received(OUT), [("k".to_string(), 111)]);
+    }
+
+    #[test]
+    fn readers_agree_on_the_partition_key() {
+        let windowed = Topic::<crate::Windowed<String>, u64>::new("in");
+        let raw = Topic::<Vec<u8>, u64>::new("in");
+        for table in [false, true] {
+            let t = Topology::new("app");
+            t.stream(windowed).without_window().count("counts");
+            if table {
+                t.table("raw", raw);
+            } else {
+                t.stream(raw).for_each(|_| {});
+            }
+            let error = t.subs().err().expect("conflicting readers").to_string();
+            assert!(
+                error.contains("topic \"in\" is read with different partition keys"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

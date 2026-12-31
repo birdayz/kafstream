@@ -40,6 +40,122 @@ does 1.1M records per second:
 With 1 processing thread kstreams-rs does 0.42M records/s, with 8 threads 1.9M. More than 4 threads did not
 help on this busy machine.
 
+## Same CPU budget
+
+2026-12-30. `main` (`cef896c`) → `async`. The old version started a runtime with N processing threads and
+three more runtimes with two threads each, besides the caller's. The new one uses the caller's runtime.
+Both had N Tokio threads in the caller, `Config::threads = N`, and **the entire process pinned to the same
+N CPUs**. So no version gets extra cores for Kafka, checkpoints or compactions.
+
+Ryzen 9 3900X, Linux, release build. One logical CPU per physical core starting at CPU 4. Redpanda 26.3.2,
+S3 and the other Compose services on CPUs 0–3 and their SMT siblings 12–15. Three pairs per row, run one at
+a time, reversing the order every pair. Each number is a median. This is a shared desktop, not isolated
+hardware. Other work on the same CPUs used up to 13% of their time. The other hardware threads on those cores
+were 8–49% busy. The final checkpoint can also shift the wall time by a second. Small differences are inconclusive.
+
+- **CPU/record** is user plus kernel time for **all** application threads from process start to exit (`wait4`),
+  divided by input records. It excludes the servers. Throughput uses the same full run, including startup and shutdown.
+- **Busy** is the fraction of the N CPUs used during the middle half of wall time, sampled from `/proc/PID/stat`
+  every 100 ms. It includes stalls and checkpoints. **All** includes the start and the tail too. A core waiting
+  for memory still counts as busy. The last column gives the median of each run's p50 and p99 checkpoint times.
+
+### Customer totals (`orders`)
+
+60M orders, 100k customers, 16 partitions, one-second checkpoints, output once per customer changed in a checkpoint.
+The skewed topic had 25M such orders followed by 15M for a single customer: 41.5% on one partition. `Every`
+writes all 60M results. With 256 partitions, startup alone took about two seconds per task (p50).
+
+| Work | CPUs | M records/s | CPU ns/record | Busy % | All % | Checkpoint ms |
+|---|---:|---|---|---|---|---|
+| Balanced | 1 | 1.83 → 1.68 | 525 → 567 | 98 → 99 | 95 → 96 | 168/287 → 156/270 |
+| Balanced | 2 | 3.23 → 3.24 | 559 → 578 | 97 → 98 | 91 → 94 | 125/209 → 102/180 |
+| Balanced | 4 | 4.78 → 5.75 | 539 → 544 | 75 → 96 | 66 → 81 | 98/377 → 96/184 |
+| Balanced | 8 | 7.05 → 7.04 | 616 → 635 | 67 → 68 | 54 → 56 | 94/168 → 106/176 |
+| Skewed | 4 | 2.58 → 3.48 | 564 → 550 | 33 → 46 | 36 → 49 | 109/152 → 90/147 |
+| Every | 4 | 3.42 → 3.43 | 975 → 1029 | 93 → 98 | 83 → 88 | 94/188 → 96/217 |
+| 256 partitions | 8 | 6.34 → 5.68 | 754 → 798 | 75 → 73 | 59 → 57 | 508/967 → 451/623 |
+
+These runs used the async version before replacing the shared counter below. `orders` uses `aggregate`, not the `Processor` path changed below. With four CPUs
+the balanced runs ranged from 4.77–5.18 to 5.23–6.33 M/s. CPU time for the 60M inputs hardly changed:
+32.3 → 32.6 s, including 2.1 → 2.3 s in the kernel. On eight CPUs there was still a backlog, but neither
+version kept eight cores busy. More partitions alone did not fix that.
+
+### Per-key `Processor`
+
+`busy` reads the same input as bytes, counts per customer and sends a result on every fourth record of that
+customer. The map variant reads four entries and updates one in a ring of eight per customer. These runs need
+no reads of old state from S3. The CPU variant adds 2,000 rounds of integer arithmetic to each record instead.
+
+| Work | CPUs | M records/s | CPU ns/record | Busy % | All % | Checkpoint ms |
+|---|---:|---|---|---|---|---|
+| Count | 8 | 8.51 → 8.05 | 555 → 677 | 67 → 71 | 59 → 68 | 66/94 → 74/111 |
+| Four map reads | 4 | 1.96 → 2.01 | 1869 → 1890 | 93 → 98 | 92 → 96 | 168/557 → 172/508 |
+| Four map reads | 8 | 3.54 → 3.50 | 1762 → 2147 | 84 → 98 | 80 → 94 | 135/524 → 147/483 |
+| CPU | 8 | 2.15 → 2.45 | 3037 → 3160 | 84 → 99 | 81 → 97 | 92/164 → 135/209 |
+
+**Saturation and efficiency are different.** With enough arithmetic, the new scheduler used 7.9 of 8 cores
+in the middle of the run. All three runs were faster (2.42–2.45 vs 2.11–2.26 M/s). CPU time for the same
+60M inputs was 182 → 190 s, including 2.7 → 2.2 s in the kernel. With four map reads on eight cores the
+throughput ranges overlap (3.36–3.65 vs 3.49–3.71 M/s), but CPU time rose from 106 to 129 s (+22%),
+including 6.9 → 8.0 s in the kernel.
+On four cores those runs varied too much to draw a conclusion about CPU cost (1601–1890 vs 1883–2011 ns).
+
+The first comparison found a shared counter in `Processor`. On eight CPUs the first async count-only job
+kept 98% of the cores busy but needed 1765 ns/record and managed only 4.28 M/s. `perf annotate` showed the
+atomic increment and decrement of the same `Arc` on every core, and stalls reading the data next to it.
+The table above is after replacing those references with the step number. In separate profiles, user cycles
+per record fell from about 7160 to 2800. User instructions barely changed (4656 → 4639, vs 3842 on main).
+The async path still builds a job and a future for each call even when the function never waits.
+
+As a cross-check, we repeated the balanced `orders` runs in this second series too. On four CPUs: 5.24 → 5.77 M/s,
+595 → 629 ns, 85 → 98% busy. On eight: 7.04 → 7.06 M/s, 689 → 704 ns, 74 → 77% busy. Both processes ran
+at the same lower scheduling priority in this series (nice 10). The machine was busier. All 102 measured runs
+across both series processed the expected input count (6 billion in all) with zero task restarts.
+
+### Borrowing across `await`
+
+2026-12-31. **Both sides are async**, before and after keeping borrowed map values alive and
+fitting keys of up to 22 bytes inline. A map now keeps the value it lent even if a second handle removes the entry. Five alternating pairs per row on four CPUs, 24M records, 100k customers,
+32 partitions, Redpanda and S3 on separate cores as above. Medians, no task restarts. `busy` times the app
+and we measured CPU (user plus kernel) and peak RSS for the entire process. `orders` reports its own numbers
+in `dev/bench.sh`.
+
+| Work | M records/s | CPU ns/record | Peak RSS MiB |
+|---|---|---|---|
+| `busy` count | 5.17 → 5.05 | 693 → 719 | 396 → 409 |
+| `busy` four map reads | 2.33 → 2.31 | 1643 → 1649 | 629 → 679 |
+| `orders` | 5.72 → 5.72 | 621 → 613 | 423 → 421 |
+
+The first fix cost 12% more CPU on the map workload. The 19-byte key needed a separate allocation and
+`perf` attributed 9% of user cycles to comparing the bytes. A key never grows, so we used the space for its
+capacity to fit up to 22 bytes in the entry instead of 16. In the final comparison CPU cost on that workload
+was nearly unchanged. Keeping values alive still costs memory, and even the count job carries an unused map.
+
+### Repeating it
+
+Start the development stack, put its services on separate cores and use a fresh application ID for each run.
+For example, on a machine with the CPU numbering above:
+
+```sh
+. dev/env.sh
+cargo build --locked --release -p orders --bin orders --example busy
+orders=target/release/orders
+$orders gen --topic feq --partitions 16 --records 60000000 --customers 100000
+app=totals-$$-$(date +%s)
+python3 dev/bench-cpu.py 4,5,6,7 "$orders" --threads 4 run --topic feq --app "$app" --output "$app-out" --until-end
+$orders drop "$app-out"
+app=busy-$$-$(date +%s)
+python3 dev/bench-cpu.py 4,5,6,7,8,9,10,11 target/release/examples/busy "$app" feq 8 60000000 4 0
+$orders drop "$app-out"
+```
+
+The last two arguments are map reads and arithmetic rounds: `0 0`, `4 0` or `0 2000`. Use the exact input count.
+To build the same example on `cef896c`, copy `crates/orders/examples/busy.rs`, remove `async` on `process`,
+use `?` instead of `.await` on `get`, and remove `.await` from `send`. `orders` uses the OpenTelemetry exporters
+from `dev/env.sh` on both versions. `busy` does not start them. With eight CPUs, `busy` had 23 threads on
+main and 9 on async (the main thread and eight Tokio threads). `orders` had six more on both sides: three
+OpenTelemetry threads and three for their HTTP clients. All these threads count.
+
 ## Takeover by a new machine
 
 17.3M keys, then 1M new orders. Time until all of them are processed, including the start (`dev/bench-open.sh`,

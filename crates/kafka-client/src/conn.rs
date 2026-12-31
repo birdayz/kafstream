@@ -45,19 +45,35 @@ impl Inflight {
     }
 }
 
+/// Only the connection and its outstanding replies keep the socket open, never the loops themselves.
+struct Loops([AbortHandle; 2]);
+
+impl Loops {
+    fn abort(&self) {
+        self.0.iter().for_each(AbortHandle::abort);
+    }
+}
+
+impl Drop for Loops {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 pub struct Conn {
     tx: mpsc::UnboundedSender<Outgoing>,
     inflight: Arc<Mutex<Inflight>>,
     client_id: StrBytes,
     next_id: AtomicI32,
     versions: HashMap<i16, (i16, i16)>,
-    loops: [AbortHandle; 2],
+    loops: Arc<Loops>,
     /// From here on, use another one: the broker closes this one when the login has expired.
     expires: Option<Instant>,
 }
 
 /// A response that is still on its way.
 pub struct Reply<T> {
+    _loops: Arc<Loops>,
     rx: oneshot::Receiver<Bytes>,
     version: i16,
     _response: PhantomData<fn() -> T>,
@@ -96,7 +112,7 @@ impl Conn {
             client_id: StrBytes::from_string(client_id.to_string()),
             next_id: AtomicI32::new(0),
             versions: HashMap::from([(ApiVersionsRequest::KEY, (0, 3))]),
-            loops: [write.abort_handle(), read.abort_handle()],
+            loops: Arc::new(Loops([write.abort_handle(), read.abort_handle()])),
             expires: None,
         };
         let req = ApiVersionsRequest::default()
@@ -129,7 +145,7 @@ impl Conn {
 
     /// Ends the connection. Whoever waits for an answer gets [`Error::Closed`].
     pub fn close(&self) {
-        self.loops.iter().for_each(AbortHandle::abort);
+        self.loops.abort();
         self.inflight.lock().close();
     }
 
@@ -174,6 +190,7 @@ impl Conn {
             })
             .map_err(|_| Error::Closed)?;
         Ok(Reply {
+            _loops: self.loops.clone(),
             rx,
             version,
             _response: PhantomData,
@@ -230,5 +247,63 @@ async fn read_frames(r: &mut ReadHalf, inflight: &Mutex<Inflight>) -> Result<()>
             Some((want, reply)) if want == id => drop(reply.send(frame)),
             _ => return Err(Error::protocol("response out of order")),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use kafka_protocol::messages::{ApiVersionsResponse, api_versions_response::ApiVersion};
+    use tokio::io::DuplexStream;
+
+    use super::*;
+
+    struct Split(Mutex<Option<DuplexStream>>);
+    impl Network for Split {
+        fn connect<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> futures::future::BoxFuture<'a, std::io::Result<(ReadHalf, WriteHalf)>> {
+            let (r, w) = tokio::io::split(self.0.lock().take().unwrap());
+            Box::pin(async move { Ok((Box::new(r) as ReadHalf, Box::new(w) as WriteHalf)) })
+        }
+    }
+
+    async fn answer(peer: &mut DuplexStream) {
+        let len = peer.read_i32().await.unwrap();
+        let mut frame = vec![0; len as usize];
+        peer.read_exact(&mut frame).await.unwrap();
+        let id = (&frame[4..]).get_i32();
+        let mut out = BytesMut::new();
+        ResponseHeader::default()
+            .with_correlation_id(id)
+            .encode(&mut out, ApiVersionsResponse::header_version(3))
+            .unwrap();
+        let versions = ApiVersion::default()
+            .with_api_key(ApiVersionsRequest::KEY)
+            .with_max_version(3);
+        ApiVersionsResponse::default()
+            .with_api_keys(vec![versions])
+            .encode(&mut out, 3)
+            .unwrap();
+        peer.write_i32(out.len() as i32).await.unwrap();
+        peer.write_all(&out).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_reply_closes_both_halves() {
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let net = Split(Mutex::new(Some(stream)));
+        let security = Security::default();
+        let connect = Conn::connect(&net, "test", "test", &security);
+        let (conn, ()) = tokio::join!(biased; connect, answer(&mut peer));
+        let conn = conn.unwrap();
+        let reply = conn.send(&ApiVersionsRequest::default(), 3).unwrap();
+        drop(conn);
+        let finish = async {
+            answer(&mut peer).await;
+            reply.recv().await.unwrap();
+            // A generic split, as for TLS, keeps the socket open until the reader goes away too.
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, finish).await.unwrap();
     }
 }

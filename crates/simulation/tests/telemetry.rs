@@ -76,18 +76,18 @@ impl Processor for Steps {
     type Out = u64;
     type State = Seen;
 
-    fn process(
+    async fn process(
         &self,
         seen: &mut Seen,
         r: Record<String, u64>,
         cx: &mut kstreams::Context<'_, u64>,
     ) -> Result<()> {
         let last = seen.last.unwrap_or(0);
-        let next = seen.entries.get(&last)?.copied().unwrap_or(0) + 1;
-        seen.entries.get(&next)?;
+        let next = seen.entries.get(&last).await.copied().unwrap_or(0) + 1;
+        seen.entries.get(&next).await;
         seen.entries.put(&last, next);
         *seen.last = Some(last);
-        cx.send(r.value);
+        cx.send(r.value).await;
         Ok(())
     }
 }
@@ -222,6 +222,9 @@ fn an_application_can_be_watched() {
             let of = |name: &str| now[&format!("kstreams.{name}")];
             let all = KEYS as f64;
             the_dashboard_knows(&measured);
+            assert_eq!(of("cpu.limit"), 4.0);
+            assert_eq!(of("cpu.time"), 0.0);
+            assert_eq!(of("cpu.throttled"), 0.0);
             assert_eq!(of("records.processed"), all + 1.0);
             assert_eq!(of("records.sent"), all);
             assert_eq!(of("records.failed"), 1.0);
@@ -258,7 +261,7 @@ fn an_application_can_be_watched() {
         assert!(!read().contains_key("kstreams.consumer.lag"));
         assert!(traced.get_finished_spans().unwrap().is_empty());
 
-        // A third of those without a trace, and all others. Their state is not in memory yet, so some of them come twice.
+        // A third of those without a trace, and all others. Their state is not in memory yet, so the functions wait for it.
         let caller = SpanId::from(77);
         for i in 0..300 {
             let mut headers = Headers::default();
@@ -284,6 +287,116 @@ fn an_application_can_be_watched() {
         // About a third of 270.
         assert!((75..=105).contains(&own.len()), "{}", own.len());
         assert!(own.iter().all(|s| s.parent_span_id == SpanId::INVALID));
+        processor_waits(&meters, &measured).await;
     });
     runtime.shutdown_background();
+}
+/// Cross a tick and process a record during the scan. Both wait on a timer, one after a cold read.
+async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExporter) {
+    struct Pause;
+    impl Processor for Pause {
+        type Key = String;
+        type In = u64;
+        type Out = u64;
+        type State = Seen;
+
+        fn tick_every(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        async fn on_tick(
+            &self,
+            _: &mut kstreams::PartitionOf<Seen>,
+            _: &mut kstreams::TickContext<'_, String, u64>,
+        ) -> Result<()> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(())
+        }
+
+        async fn process(
+            &self,
+            state: &mut Seen,
+            r: Record<String, u64>,
+            cx: &mut kstreams::Context<'_, u64>,
+        ) -> Result<()> {
+            if r.value == 4 {
+                for _ in 0..200 {
+                    cx.send(r.value).await;
+                }
+            } else if r.value == 1 {
+                state.entries.put(&1, 42);
+            } else {
+                assert_eq!(state.entries.get(&1).await, Some(&42));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            cx.send(r.value).await;
+            Ok(())
+        }
+    }
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = Cluster::start(sim.clone());
+    cluster.create_topic("in", 1);
+    let store = Arc::new(InMemory::new());
+    for (time, value) in [(1, 1u64), (1001, 2), (1001, 3)] {
+        let mut batch = kafka_client::records::BatchBuilder::default();
+        batch.push(time, Some(b"k"), Some(&value.to_be_bytes()));
+        if value == 3 {
+            // While k sleeps for two seconds, a full output lane waits for its turn (F-4).
+            batch.push(time, Some(b"other"), Some(&4u64.to_be_bytes()));
+        }
+        cluster.append_batch("in", 0, batch);
+        let t = Topology::new("timers");
+        t.stream(IN).process_with(Pause).to(OUT);
+        let wire = Wire {
+            sim: sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: cluster.clone(),
+        };
+        let world = World::simulated(Arc::new(wire), sim.clock(), 1)
+            .with_scan_pause(Duration::from_secs(10))
+            .with_batch_bytes(4096);
+        let mut config = Config::new(Cluster::address(), "unused");
+        config.idle_after = None;
+        let app = App::new(t, config).world(world).object_store(store.clone());
+        let stats = app.stats();
+        app.run_until(tokio::time::sleep(Duration::from_secs(20)))
+            .await
+            .unwrap();
+        assert_eq!(stats.snapshot().input, if value == 3 { 2 } else { 1 });
+        if value >= 2 {
+            assert!(stats.snapshot().loaded > 0);
+            measured.reset();
+            meters.force_flush().unwrap();
+            let mut calls = 0.0;
+            let mut output = 0.0;
+            for r in measured.get_finished_metrics().unwrap() {
+                for s in r
+                    .scope_metrics()
+                    .filter(|s| s.scope().attributes().any(|a| a.value.as_str() == "timers"))
+                {
+                    for m in s.metrics().filter(|m| m.name() == "kstreams.task.time") {
+                        if let AggregatedMetrics::F64(MetricData::Sum(sum)) = m.data() {
+                            for p in sum.data_points() {
+                                if p.attributes().any(|a| a.value.as_str() == "calls") {
+                                    calls += p.value();
+                                }
+                                if p.attributes().any(|a| a.value.as_str() == "output") {
+                                    output += p.value();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if value == 2 {
+                assert!(
+                    (3.0..3.1).contains(&calls),
+                    "{calls} seconds waiting for the processor"
+                );
+            } else {
+                assert!(output >= 2.0, "{output} seconds waiting for output");
+            }
+        }
+    }
 }

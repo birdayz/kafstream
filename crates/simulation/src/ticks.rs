@@ -49,7 +49,7 @@ impl Processor for Pulse {
         Some(Duration::from_millis(self.0 as u64))
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         beats: &mut PartitionOf<Beats>,
         cx: &mut TickContext<'_, String, u64>,
@@ -57,18 +57,18 @@ impl Processor for Pulse {
         let count = beats.count.get_or_insert_default();
         *count += 1;
         if let Some(key) = beats.last.as_ref() {
-            cx.send(key.clone(), *count);
+            cx.send(key.clone(), *count).await;
         }
-        // Force misses after both a state change and a send.
+        // Wait for state after both a state change and a send.
         ensure!(
-            beats.check.get(&0)?.copied().unwrap_or(0) + 1 == *count,
+            beats.check.get(&0).await.copied().unwrap_or(0) + 1 == *count,
             "tick state differs"
         );
         beats.check.put(&0, *count);
         Ok(())
     }
 
-    fn process(
+    async fn process(
         &self,
         beats: &mut Beats,
         r: Record<String, u64>,
@@ -100,25 +100,27 @@ impl Processor for Portions {
         Some(Duration::from_millis(self.0 as u64))
     }
 
-    fn on_tick(
+    async fn on_tick(
         &self,
         waiting: &mut PartitionOf<Waiting>,
         cx: &mut TickContext<'_, String, u64>,
     ) -> Result<()> {
-        const SOME: usize = 3;
-        let some = waiting.keys.first(.., SOME)?;
-        let some: Vec<_> = some.map(|(n, key)| (n, key.clone())).collect();
-        if some.len() == SOME {
-            cx.again();
-        }
-        for (n, key) in some {
-            waiting.keys.remove(&n);
-            cx.send(key, n);
+        // More than the pieces in which they are loaded.
+        const SOME: usize = 20;
+        let mut sent = 0;
+        let mut keys = waiting.keys.drain(..);
+        while let Some((n, key)) = keys.next().await {
+            cx.send(key, n).await;
+            sent += 1;
+            if sent == SOME {
+                cx.again();
+                break;
+            }
         }
         Ok(())
     }
 
-    fn process(
+    async fn process(
         &self,
         waiting: &mut Waiting,
         r: Record<String, u64>,

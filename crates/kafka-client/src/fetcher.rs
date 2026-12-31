@@ -15,7 +15,7 @@ use kafka_protocol::messages::{BrokerId, FetchRequest, FetchResponse};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::client::{Client, Lane, request_timeout, topic_name};
+use crate::client::{AbortOnDrop, Client, Lane, request_timeout, topic_name};
 use crate::error::check;
 use crate::records::{self, Batch};
 use crate::{Error, Result};
@@ -102,6 +102,7 @@ struct Part {
 }
 
 pub struct Fetcher {
+    worker: Arc<AbortOnDrop>,
     commands: mpsc::UnboundedSender<Command>,
     wake: Arc<Notify>,
     buffered: usize,
@@ -111,6 +112,7 @@ pub struct Fetcher {
 
 /// Data of one partition, in order. Dropping it ends the subscription.
 pub struct PartitionStream {
+    _worker: Arc<AbortOnDrop>,
     key: Key,
     id: u64,
     rx: mpsc::Receiver<Result<Fetched>>,
@@ -185,8 +187,9 @@ impl Fetcher {
         let (commands, rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
         let buffered = config.buffered;
-        tokio::spawn(run(client, config, limits.clone(), rx, wake.clone()));
+        let worker = tokio::spawn(run(client, config, limits.clone(), rx, wake.clone()));
         Fetcher {
+            worker: Arc::new(AbortOnDrop(worker.abort_handle())),
             commands,
             wake,
             buffered,
@@ -214,6 +217,7 @@ impl Fetcher {
         // If the fetcher is gone, `recv` reports it.
         let _ = self.commands.send(Command::Add(key.clone(), part));
         PartitionStream {
+            _worker: self.worker.clone(),
             key,
             id,
             rx,

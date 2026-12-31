@@ -10,9 +10,12 @@ use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
 use opentelemetry::trace::SpanContext;
 
+use crate::activity::{Activity, Spent};
+use crate::exit::Exit;
 use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
-use crate::telemetry::{About, Cause, Sending, Spans, Traced, add_cause};
+use crate::state::Waits;
+use crate::telemetry::{About, Cause, Sending, Spans, TaskStats, Traced, add_cause};
 use crate::{Headers, Result, Value};
 
 /// Below the default limit of 1 MiB per batch, even if compression does not help.
@@ -24,10 +27,16 @@ pub struct Output {
     sinks: Vec<Sink>,
     /// The partition of the task, in all topics that are early.
     own: usize,
-    /// Batches of this size are sent before the next checkpoint.
+    /// Stop adding records to a batch when it reaches this size.
     batch_bytes: usize,
-    /// Batches that are complete, in order.
+    /// Full batches that may leave early, in order.
     full: Vec<(Topic, i32, BatchBuilder)>,
+    full_bytes: usize,
+    /// Full batches that must wait for the checkpoint (O-47, O-53).
+    confirmed: Vec<(Topic, i32, BatchBuilder)>,
+    pub(crate) confirmed_bytes: usize,
+    /// Where they go. `None` in tests, which look at them.
+    exit: Option<Arc<Way>>,
     scratch: BytesMut,
     marked: BytesMut,
     outbox: Vec<BytesMut>,
@@ -43,7 +52,7 @@ pub struct Output {
     pub(crate) sending: Sending,
     /// `None` if there are no spans at all.
     spans: Option<Arc<Spans>>,
-    /// What a record sends, until it is certain that this counts.
+    /// What a record sends while others before it are not done yet.
     held: Held,
     /// If set, only the newest value of each key is sent, with the next checkpoint. It says whether the key had a value.
     keep: Option<bool>,
@@ -63,12 +72,30 @@ struct Newest {
     from: Vec<SpanContext>,
 }
 
+/// How results get out in the middle of a function.
+pub(crate) struct Way {
+    pub exit: Exit,
+    pub waits: Arc<Waits>,
+    pub counts: Arc<TaskStats>,
+}
+
+impl Way {
+    pub async fn wait(&self, batches: Batches) {
+        if batches.is_empty() {
+            return;
+        }
+        let _wait = self.counts.spent.waiting(Activity::Output);
+        if let Err(e) = self.exit.send(batches).await {
+            self.waits.fail(e).await
+        }
+    }
+}
+
 #[derive(Default)]
 struct Held {
     on: bool,
-    /// `late`, `corrections` and `failed` before.
-    counts: [u64; 3],
     records: Vec<HeldRecord>,
+    bytes: usize,
     buf: Vec<u8>,
 }
 
@@ -169,6 +196,11 @@ impl Output {
         self.sinks[sink].early
     }
 
+    pub(crate) fn with_exit(mut self, exit: Way) -> Self {
+        self.exit = Some(Arc::new(exit));
+        self
+    }
+
     pub(crate) fn with_batch_bytes(mut self, bytes: usize) -> Self {
         self.batch_bytes = bytes;
         self
@@ -219,9 +251,16 @@ impl Output {
             _ => parts[p].push_with(timestamp, key, value, headers),
         }
         self.records += 1;
-        if parts[p].size() >= self.batch_bytes {
-            self.full
-                .push((topic.clone(), p as i32, std::mem::take(&mut parts[p])));
+        let size = parts[p].size();
+        if size >= self.batch_bytes {
+            let batch = (topic.clone(), p as i32, std::mem::take(&mut parts[p]));
+            if *early {
+                self.full_bytes += size;
+                self.full.push(batch);
+            } else {
+                self.confirmed_bytes += size;
+                self.confirmed.push(batch);
+            }
         }
     }
 
@@ -430,23 +469,22 @@ impl Output {
         self.cause = None;
     }
 
-    /// Keeps what is sent from here on until `release` or `discard`.
-    pub(crate) fn hold(&mut self) {
-        self.held.on = true;
-        self.held.counts = [self.late, self.corrections, self.failed];
+    /// Keeps what is sent from here on, until somebody else releases it.
+    pub(crate) fn hold(&mut self, main: &Output) {
+        self.batch_bytes = main.batch_bytes;
+        (self.held.on, self.slice) = (true, main.slice);
     }
 
-    pub(crate) fn discard(&mut self) {
-        self.held.on = false;
-        [self.late, self.corrections, self.failed] = self.held.counts;
-        self.held.records.clear();
-        self.held.buf.clear();
-    }
-
-    pub(crate) fn release(&mut self) {
-        let mut held = std::mem::take(&mut self.held);
-        for r in held.records.drain(..) {
-            let bytes = |at: Option<Range<usize>>| at.map(|at| &held.buf[at]);
+    /// Sends what the other one has kept.
+    pub(crate) fn release(&mut self, other: &mut Output) {
+        self.late += std::mem::take(&mut other.late);
+        self.corrections += std::mem::take(&mut other.corrections);
+        self.failed += std::mem::take(&mut other.failed);
+        other.held.bytes = 0;
+        let Held { records, buf, .. } = &mut other.held;
+        let before = (self.keep.take(), self.cause.take());
+        for r in records.drain(..) {
+            let bytes = |at: Option<Range<usize>>| at.map(|at| &buf[at]);
             let (key, value) = (bytes(r.key), bytes(r.value));
             (self.keep, self.cause) = (r.keep, r.cause);
             match r.sink {
@@ -454,18 +492,43 @@ impl Output {
                 Target::Outbox(sink) => self.send_external(sink, r.timestamp, key, value),
             }
         }
-        (self.keep, self.cause) = (None, None);
-        self.held = held;
-        self.held.counts = [self.late, self.corrections, self.failed];
-        self.discard();
+        (self.keep, self.cause) = before;
+        buf.clear();
     }
 
-    /// Bytes that wait to be sent, without the batches that are still being filled.
+    /// Full batches waiting for an early send, in bytes.
     pub(crate) fn waiting(&self) -> usize {
-        self.full.iter().map(|(_, _, b)| b.size()).sum()
+        self.full_bytes
+    }
+
+    /// Whether there is so much that whoever goes on sending should wait first (F-4).
+    #[inline]
+    pub(crate) fn has_much(&self) -> bool {
+        match self.held.on {
+            true => self.held.bytes >= self.batch_bytes,
+            false => self.full_bytes >= self.batch_bytes * 4,
+        }
+    }
+
+    /// Waits until what is complete is on its way to the brokers, in the middle of a function.
+    pub(crate) async fn leave(&mut self) {
+        if let Some(way) = self.exit.clone() {
+            way.wait(self.take_full()).await;
+        }
+    }
+
+    pub(crate) fn spent(&self) -> Option<Arc<Spent>> {
+        self.exit.as_ref().map(|way| way.counts.spent.clone())
+    }
+
+    /// The same for whoever must not hold this while it waits.
+    pub(crate) fn way_out(&mut self) -> Option<(Arc<Way>, Batches)> {
+        let way = self.exit.clone().filter(|_| self.has_much())?;
+        Some((way, self.take_full()))
     }
 
     pub(crate) fn take_full(&mut self) -> Batches {
+        self.full_bytes = 0;
         Batches(std::mem::take(&mut self.full))
     }
 
@@ -488,6 +551,8 @@ impl Output {
     }
 
     pub(crate) fn take_all(&mut self) -> Batches {
+        self.full.append(&mut self.confirmed);
+        self.confirmed_bytes = 0;
         for s in &mut self.sinks {
             for (p, b) in s
                 .parts
@@ -518,16 +583,19 @@ impl Held {
         let mut keep = |bytes: Option<&[u8]>| {
             let at = self.buf.len();
             self.buf.extend_from_slice(bytes?);
+            self.bytes += self.buf.len() - at;
             Some(at..self.buf.len())
         };
         let (key, value) = (keep(key), keep(value));
+        let headers = Headers::from(headers);
+        self.bytes += size_of::<HeldRecord>() + headers.encoded_len();
         self.records.push(HeldRecord {
             keep: newest,
             sink,
             timestamp,
             key,
             value,
-            headers: headers.into(),
+            headers,
             cause,
         });
     }
@@ -560,6 +628,25 @@ impl Batches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_an_empty_record_takes_room() {
+        let mut out = Output::new([("t".into(), 1)]).with_batch_bytes(4096);
+        let mut lane = Output::default();
+        lane.hold(&out);
+        for _ in 0..4096 / size_of::<HeldRecord>() + 1 {
+            lane.send(0, 0, Some(b""), Some(b""), HeadersRef::default());
+        }
+        assert!(lane.has_much());
+        out.release(&mut lane);
+        assert!(!lane.has_much());
+        let mut headers = Headers::new();
+        headers.append("trace", vec![1; 4096]);
+        lane.send(0, 0, Some(b""), Some(b""), headers.as_ref());
+        assert!(lane.has_much());
+        out.release(&mut lane);
+        assert!(!lane.has_much());
+    }
 
     #[test]
     fn records_without_a_key_are_spread() {

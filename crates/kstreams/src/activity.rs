@@ -1,17 +1,14 @@
 //! What tasks do all the time (X-9 in `docs/spec`).
 
-use std::sync::Arc;
-use std::task::{Wake, Waker};
 use std::time::Duration;
 
-use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
 /// What a task does, or what it waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activity {
-    /// Takes over from whoever had it before.
+    /// Starts an attempt, including a restart.
     Start,
     /// Runs, in functions of the application or for them.
     Busy,
@@ -19,9 +16,9 @@ pub(crate) enum Activity {
     Cpu,
     /// Loads entries that are not in memory.
     State,
-    /// Calls of `map_async` are open.
+    /// Calls of `map_async` are open, or a function waits for something of its own.
     Calls,
-    /// Kafka or another system has not taken what it sends.
+    /// Waits to send, including a full lane waiting for an earlier record.
     Output,
     /// The memory is almost full.
     Memory,
@@ -60,10 +57,9 @@ struct Now {
     /// `None` if nobody runs the task here.
     does: Option<Activity>,
     since: Instant,
-    /// It was woken while it was running, so it goes on right after.
-    again: bool,
     /// What it waits for when it stops running.
     reason: Activity,
+    waiting: [usize; Activity::ALL.len()],
     times: Times,
 }
 
@@ -72,8 +68,8 @@ impl Default for Spent {
         Spent(Mutex::new(Now {
             does: None,
             since: Instant::now(),
-            again: false,
             reason: Start,
+            waiting: [0; Activity::ALL.len()],
             times: Times::default(),
         }))
     }
@@ -89,9 +85,29 @@ impl Now {
     }
 }
 
+struct Waiting<'a>(&'a Spent, Activity);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().waiting[self.1 as usize] -= 1;
+    }
+}
+
 impl Spent {
+    /// A lane can finish or abandon its wait while other lanes are still waiting.
+    pub fn waiting(&self, reason: Activity) -> impl Drop + '_ {
+        self.0.lock().waiting[reason as usize] += 1;
+        Waiting(self, reason)
+    }
+
     pub fn waits_for(&self, reason: Activity) {
         self.0.lock().reason = reason;
+    }
+
+    /// Called while running, at slice boundaries (A-51). Only count time actually parked
+    /// for state, once even if several reads overlapped in a tick or in different lanes.
+    pub fn state_time(&self) -> Duration {
+        self.0.lock().times[State as usize]
     }
 
     /// All of it, up to now.
@@ -109,75 +125,76 @@ impl Spent {
     }
 }
 
-/// Notes when a future runs, and when it could.
-pub(crate) struct Bell {
-    ring: Arc<Ring>,
-    waker: Waker,
-}
-
-struct Ring {
-    spent: Arc<Spent>,
-    waker: AtomicWaker,
-}
-
-impl Wake for Ring {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+/// From the scheduler.
+impl Spent {
+    pub fn waits_for_a_turn(&self) {
+        self.0.lock().goes_on_with(Some(Cpu));
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        let mut now = self.spent.0.lock();
-        match now.does {
-            Some(Busy) => now.again = true,
-            Some(Cpu) | None => {}
-            Some(_) => now.goes_on_with(Some(Cpu)),
-        }
-        drop(now);
-        self.waker.wake();
-    }
-}
-
-impl Bell {
-    pub fn new(spent: Arc<Spent>) -> Self {
-        spent.waits_for(Start);
-        let ring = Arc::new(Ring {
-            spent,
-            waker: AtomicWaker::new(),
-        });
-        let waker = ring.clone().into();
-        Bell { ring, waker }
+    pub fn runs(&self) {
+        self.0.lock().goes_on_with(Some(Busy));
     }
 
-    /// Before it runs. It has to be polled with the waker that this returns.
-    pub fn starts(&self, waker: &Waker) -> Waker {
-        self.ring.waker.register(waker);
-        let mut now = self.ring.spent.0.lock();
-        now.again = false;
-        now.goes_on_with(Some(Busy));
-        self.waker.clone()
-    }
-
-    pub fn waits_for_a_cpu(&self) {
-        self.ring.spent.0.lock().goes_on_with(Some(Cpu));
-    }
-
-    pub fn pauses(&self) {
-        let mut now = self.ring.spent.0.lock();
-        let next = if now.again { Cpu } else { now.reason };
+    /// `again` says that it could go on right away.
+    pub fn stops(&self, again: bool) {
+        let mut now = self.0.lock();
+        let next = if again {
+            Cpu
+        } else if now.waiting[Output as usize] != 0 {
+            Output
+        } else if now.waiting[State as usize] != 0 {
+            State
+        } else {
+            now.reason
+        };
         now.goes_on_with(Some(next));
     }
-}
 
-impl Drop for Bell {
-    fn drop(&mut self) {
-        self.ring.spent.0.lock().goes_on_with(None);
+    pub fn ends(&self) {
+        self.0.lock().goes_on_with(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::world::Cpus;
+    use crate::scheduler::{Scheduler, pass_turn};
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_first_turn_counts_too() {
+        let scheduler = Scheduler::new(1);
+        let spent = Arc::<Spent>::default();
+        let done = scheduler.spawn(async {}, Arc::default(), spent.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let _workers = scheduler.start(1);
+        done.await.unwrap();
+        assert_eq!(spent.all()[Cpu as usize].1, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_attempt_starts_again() {
+        let scheduler = Scheduler::new(1);
+        let _workers = scheduler.start(1);
+        let spent = Arc::<Spent>::default();
+        let first = spent.clone();
+        let stop = async move {
+            first.waits_for(Output);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        scheduler
+            .spawn(stop, Arc::default(), spent.clone())
+            .await
+            .unwrap();
+        let start = tokio::time::sleep(Duration::from_secs(2));
+        scheduler
+            .spawn(start, Arc::default(), spent.clone())
+            .await
+            .unwrap();
+        assert_eq!(spent.all()[Start as usize].1, Duration::from_secs(2));
+        assert_eq!(spent.all()[Output as usize].1, Duration::from_secs(1));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_has_a_reason() {
@@ -195,8 +212,9 @@ mod tests {
                 std::future::pending::<()>().await;
             }
         };
-        let cpus = Cpus::new(1);
-        let running = tokio::spawn(cpus.share(work, spent.clone()));
+        let scheduler = Scheduler::new(1);
+        let workers = scheduler.start(1);
+        drop(scheduler.spawn(work, Arc::default(), spent.clone()));
         let is = |expected: &[(Activity, u64)]| {
             for (a, s) in spent.all() {
                 let e = expected.iter().find(|(e, _)| *e == a).map_or(0, |e| e.1);
@@ -206,8 +224,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let all = [(Start, 1), (State, 7), (Calls, 3), (Idle, 4), (Output, 5)];
         is(&all);
-        running.abort();
-        let _ = running.await;
+        drop(workers);
         // Nobody runs it anymore.
         tokio::time::sleep(Duration::from_secs(20)).await;
         is(&all);
@@ -223,20 +240,20 @@ mod tests {
             .build()
             .unwrap();
         let started = Instant::now();
-        let cpus = Cpus::new(2);
-        cpus.limit(1);
+        let _here = runtime.enter();
+        let scheduler = Scheduler::new(1);
+        let _workers = scheduler.start(2);
         let both = [(); 2].map(|()| Arc::new(Spent::default()));
         for spent in &both {
             let own = spent.clone();
             let work = async move {
                 loop {
                     std::thread::sleep(Duration::from_millis(2));
-                    // Tokio wakes it only when the thread has nothing else to do.
-                    own.waits_for(Cpu);
-                    tokio::task::yield_now().await;
+                    own.waits_for(Input);
+                    pass_turn().await;
                 }
             };
-            runtime.spawn(cpus.share(work, spent.clone()));
+            drop(scheduler.spawn(work, Arc::default(), spent.clone()));
         }
         std::thread::sleep(Duration::from_millis(400));
         runtime.shutdown_background();

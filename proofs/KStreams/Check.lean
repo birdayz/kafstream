@@ -19,7 +19,8 @@ import KStreams.Keys
 import KStreams.Aborted
 import KStreams.Events
 import KStreams.Stores
-import KStreams.Loading
+import KStreams.Overlap
+import KStreams.Scheduler
 import KStreams.Repartition
 import KStreams.Sink
 import KStreams.Outbox
@@ -39,9 +40,15 @@ namespace KStreams
 #guard_msgs in #print axioms Ticks.exactly_once
 /-- info: 'KStreams.Ticks.time_only' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Ticks.time_only
+/-- info: 'KStreams.Ticks.one_call_each' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Ticks.one_call_each
 
 /-- info: 'KStreams.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms exactly_once
+/-- info: 'KStreams.checkpoint_output_is_fixed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms checkpoint_output_is_fixed
+/-- info: 'KStreams.cancel_before_checkpoint' depends on axioms: [propext] -/
+#guard_msgs in #print axioms cancel_before_checkpoint
 /-- info: 'KStreams.takeover' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms takeover
 /-- info: 'KStreams.reader' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -124,12 +131,18 @@ namespace KStreams
 #guard_msgs in #print axioms Stores.global_ids_mix_up_stores
 /-- info: 'KStreams.Stores.nothing_lost' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Stores.nothing_lost
-/-- info: 'KStreams.Loading.call_correct' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms Loading.call_correct
-/-- info: 'KStreams.Loading.call_ends' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms Loading.call_ends
-/-- info: 'KStreams.Loading.ignored_errors_are_wrong' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms Loading.ignored_errors_are_wrong
+/-- info: 'KStreams.Overlap.overlap_correct' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Overlap.overlap_correct
+/-- info: 'KStreams.Overlap.never_stuck' does not depend on any axioms -/
+#guard_msgs in #print axioms Overlap.never_stuck
+/-- info: 'KStreams.Scheduler.one_place' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Scheduler.one_place
+/-- info: 'KStreams.Scheduler.wake_counted' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Scheduler.wake_counted
+/-- info: 'KStreams.Scheduler.shutdown_is_final' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Scheduler.shutdown_is_final
+/-- info: 'KStreams.Scheduler.finite_wait' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Scheduler.finite_wait
 /-- info: 'KStreams.Repartition.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Repartition.exactly_once
 /-- info: 'KStreams.Repartition.one_task_per_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -282,6 +295,8 @@ namespace KStreams
 #guard_msgs in #print axioms Memory.growing_is_safe
 /-- info: 'KStreams.Memory.arrives' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Memory.arrives
+/-- info: 'KStreams.Memory.small_batches_share_a_turn' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Memory.small_batches_share_a_turn
 /-- info: 'KStreams.Memory.something_can_be_done' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Memory.something_can_be_done
 /-- info: 'KStreams.Memory.everything_is_processed' depends on axioms: [propext, Quot.sound] -/

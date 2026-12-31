@@ -42,6 +42,38 @@ enum Out {
     Never,
 }
 
+#[tokio::test]
+async fn the_driver_can_wait_for_a_yield() {
+    struct Yield;
+    impl Processor for Yield {
+        type Key = User;
+        type In = u64;
+        type Out = u64;
+        type State = Cart;
+
+        async fn process(
+            &self,
+            _: &mut Cart,
+            r: Record<User, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("lost the wake"),
+                () = tokio::task::yield_now() => cx.send(r.value).await,
+            }
+            Ok(())
+        }
+    }
+    let t = Topology::new("test");
+    let input = Topic::<User, u64>::new("in");
+    let output = Topic::new("out");
+    t.stream(input).process_with(Yield).to(output);
+    let mut app = TestDriver::new(t);
+    app.send(input, "a", 1u64);
+    assert_eq!(app.received(output), [(User::from("a"), 1)]);
+}
+
 /// Settings are fields.
 struct Carts {
     limit: u64,
@@ -53,7 +85,7 @@ impl Processor for Carts {
     type Out = Out;
     type State = Cart;
 
-    fn process(
+    async fn process(
         &self,
         cart: &mut Cart,
         event: Record<User, Event>,
@@ -65,21 +97,24 @@ impl Processor for Carts {
         match event.value {
             Event::Add(item, price) => {
                 total += price;
-                if let Some(old) = cart.items.get(&item)? {
+                if let Some(old) = cart.items.get(&item).await {
                     total -= old;
                 }
                 cart.items.put(&item, price);
             }
             Event::Remove(item) => {
-                total -= cart.items.get(&item)?.unwrap_or(&0);
+                total -= cart.items.get(&item).await.unwrap_or(&0);
                 cart.items.remove(&item);
             }
             Event::Show => {
-                let items = cart.items.range(..)?.map(|(k, v)| format!("{k}={v}"));
-                cx.send(Out::Contents(items.collect::<Vec<_>>().join(" ")));
-                let largest = cart.ranking.range(..)?.next_back();
-                let ((total, user), ()) = largest.expect("at least this one");
-                cx.send(Out::Largest(format!("{user} {total}")));
+                let (mut items, mut all) = (cart.items.range(..), Vec::new());
+                while let Some((item, price)) = items.next().await {
+                    all.push(format!("{item}={}", *price));
+                }
+                cx.send(Out::Contents(all.join(" "))).await;
+                let largest = cart.ranking.range(..).next_back().await;
+                let ((total, user), _) = largest.expect("at least this one");
+                cx.send(Out::Largest(format!("{user} {total}"))).await;
                 return Ok(());
             }
         }
@@ -157,6 +192,29 @@ fn errors_of_a_processor_are_handled_like_others() {
     assert_eq!(error, Some("ann wants to spend 9000"));
 }
 
+#[test]
+fn later_uses_wait_for_the_processor() {
+    let t = Topology::new("shop");
+    t.on_error(OnError::Skip);
+    let events = t.stream(EVENTS);
+    let OutStreams {
+        contents,
+        largest,
+        never,
+    } = events.clone().process_with(Carts { limit: 100 }).split();
+    contents.to(CONTENTS);
+    largest.ignore();
+    never.ignore();
+    events.map(|_| "after".to_string()).to(CONTENTS);
+    let mut app = TestDriver::new(t);
+    app.send(EVENTS, "ben", add("car", 9000));
+    assert!(app.received(CONTENTS).is_empty());
+    app.send(EVENTS, "ann", add("book", 20));
+    app.send(EVENTS, "ann", Event::Show);
+    let got: Vec<_> = app.received(CONTENTS).into_iter().map(|(_, v)| v).collect();
+    assert_eq!(got, ["after", "book=20", "after"]);
+}
+
 /// The end of the range is not part of it, unless it is asked for.
 #[test]
 fn ranges_of_a_map() {
@@ -170,7 +228,7 @@ fn ranges_of_a_map() {
         type In = i64;
         type Out = String;
         type State = Log;
-        fn process(
+        async fn process(
             &self,
             log: &mut Log,
             r: Record<String, i64>,
@@ -178,15 +236,25 @@ fn ranges_of_a_map() {
         ) -> Result<()> {
             log.lines.put(&r.value, format!("{}", r.value));
             if r.value == 9 {
-                let mut show = |lines: Vec<(i64, &String)>| {
-                    let lines: Vec<_> = lines.iter().map(|l| &l.1[..]).collect();
-                    cx.send(lines.join(" "));
-                };
-                show(log.lines.range(..)?.collect());
-                show(log.lines.range(-5..3)?.collect());
-                show(log.lines.range(-5..=3)?.collect());
-                show(log.lines.range(3..)?.rev().collect());
-                show(log.lines.range(r.value..2)?.collect());
+                let lines = &log.lines;
+                let ranges = [
+                    lines.range(..),
+                    lines.range(-5..3),
+                    lines.range(-5..=3),
+                    lines.range(r.value..2),
+                ];
+                for mut range in ranges {
+                    let mut all = Vec::new();
+                    while let Some((_, line)) = range.next().await {
+                        all.push(line.clone());
+                    }
+                    cx.send(all.join(" ")).await;
+                }
+                let (mut range, mut all) = (lines.range(3..), Vec::new());
+                while let Some((_, line)) = range.next_back().await {
+                    all.push(line.clone());
+                }
+                cx.send(all.join(" ")).await;
             }
             Ok(())
         }
@@ -204,7 +272,7 @@ fn ranges_of_a_map() {
     }
     app.send(IN, "a", 9);
     let got: Vec<_> = app.received(OUT).into_iter().map(|r| r.1).collect();
-    assert_eq!(got, ["-7 -5 0 3 5 9", "-5 0", "-5 0 3", "9 5 3", ""]);
+    assert_eq!(got, ["-7 -5 0 3 5 9", "-5 0", "-5 0 3", "", "9 5 3"]);
 }
 
 #[derive(Stores)]
@@ -221,13 +289,13 @@ impl Processor for Difference {
     type Out = u64;
     type State = Last;
 
-    fn process(
+    async fn process(
         &self,
         last: &mut Last,
         r: Record<String, u64>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
-        cx.send(r.value - last.value.unwrap_or(0));
+        cx.send(r.value - last.value.unwrap_or(0)).await;
         *last.value = Some(r.value);
         Ok(())
     }
@@ -258,6 +326,22 @@ fn the_same_state_twice_needs_a_name() {
         app.state(Store::<String, u64>::new("second.value"), "a"),
         Some(6)
     );
+}
+
+#[test]
+fn each_stream_calls_its_own_processor() {
+    const OTHER: Topic<String, u64> = Topic::new("other");
+    const DELTAS: Topic<String, u64> = Topic::new("deltas");
+    let t = Topology::new("app");
+    t.stream(NUMBERS).process_with(Difference).to(RESULT);
+    t.stream(OTHER).process_as("other", Difference).to(DELTAS);
+    let mut app = TestDriver::new(t);
+    for (a, b) in [(1u64, 10u64), (3, 40)] {
+        app.send(NUMBERS, "a", a);
+        app.send(OTHER, "a", b);
+    }
+    assert_eq!(app.received(RESULT), [("a".into(), 1), ("a".into(), 2)]);
+    assert_eq!(app.received(DELTAS), [("a".into(), 10), ("a".into(), 30)]);
 }
 
 /// The message with which a topology is refused.

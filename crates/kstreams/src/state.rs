@@ -14,21 +14,21 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use kafka_client::Client;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
 use slatedb::config::{
-    CompactorOptions, DbReaderOptions, FlushOptions, FlushType, GarbageCollectorDirectoryOptions,
-    GarbageCollectorOptions, ScanOptions, Settings,
+    CloseOptions, CompactorOptions, DbReaderOptions, FlushOptions, FlushType,
+    GarbageCollectorDirectoryOptions, GarbageCollectorOptions, ScanOptions, Settings,
 };
 use slatedb::db_cache::DbCache;
 use slatedb::manifest::VersionedManifest;
@@ -40,16 +40,18 @@ use slatedb::{
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
 
+use crate::activity::Activity;
 use crate::layout::{Layout, SubInfo};
 use crate::registry::{OpenStores, Registry};
 use crate::replay::{Claim, Committed, Outside, Recovered, Replay};
 use crate::sink::Pending;
-use crate::store::{KeyRange, StateStore};
+use crate::store::{KeyRange, Needed, StateStore};
 use crate::task::{Checkpoint, last_checkpoint};
+use crate::telemetry::TaskStats;
 use crate::topology::StoreInfo;
 use crate::wal::{Entry, Place, Wal};
 use crate::world::World;
-use crate::{Codec, Result, Value};
+use crate::{Codec, Error, Result, Value};
 
 /// First byte of every key: 0 for the runtime, then one number per store.
 const META: u8 = 0;
@@ -205,8 +207,6 @@ impl FrozenChanges {
 
 #[derive(Clone)]
 pub(crate) struct DbOptions {
-    /// Runs compactions, so that they do not get in the way of processing.
-    pub background: Handle,
     pub block_cache: Arc<dyn DbCache>,
     pub block_cache_id: u64,
     pub world: World,
@@ -260,9 +260,72 @@ fn last_time(manifest: &VersionedManifest) -> Option<i64> {
     files.chain([manifest.last_l0_clock_tick()]).max()
 }
 
+/// SlateDB starts its workers before returning a Db. Only after Replay::init has claimed the task
+/// can that happen. If cancelled then, finish building just to stop the workers; never start a claim
+/// on behalf of a task that is gone.
+struct Opening {
+    build: Option<futures::future::BoxFuture<'static, Result<Db, slatedb::Error>>>,
+    recovered: Arc<Mutex<Option<Recovered>>>,
+    runtime: Handle,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.recovered.lock().is_some()
+            && let Some(build) = self.build.take()
+        {
+            self.runtime.spawn(async move {
+                if let Ok(db) = build.await {
+                    let _ = db
+                        .close_with_options(CloseOptions { flush_type: None })
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+/// Keep the opening runtime: a caller may drop the application from outside it.
+struct Open {
+    db: Db,
+    runtime: Handle,
+    closing: AtomicBool,
+}
+
+impl std::ops::Deref for Open {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        &self.db
+    }
+}
+
+impl Open {
+    /// Closing must survive cancellation of the task that waits for it.
+    fn start_close(
+        &self,
+        options: CloseOptions,
+    ) -> Option<tokio::task::JoinHandle<Result<(), slatedb::Error>>> {
+        if self.closing.swap(true, Relaxed) {
+            return None;
+        }
+        let db = self.db.clone();
+        Some(
+            self.runtime
+                .spawn(async move { db.close_with_options(options).await }),
+        )
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // A crash must not initiate a flush. Recovery reads the committed changes from the log.
+        drop(self.start_close(CloseOptions { flush_type: None }));
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskDb {
-    db: Db,
+    db: Arc<Open>,
     path: Arc<str>,
     wal: Wal,
     /// Batches for sinks that are only in the log, and not in the database yet.
@@ -328,15 +391,14 @@ impl TaskDb {
             of: world.clock.clone(),
             ahead: AtomicI64::new(0),
         });
-        let background = options.background.clone();
-        let compactor = CompactorBuilder::new(path, store.clone())
+        let compactor = CompactorBuilder::new(path.to_string(), store.clone())
             .with_options(CompactorOptions {
                 poll_interval: files.compact_every,
                 ..Default::default()
             })
             .with_system_clock(clock.clone())
             .with_seed(world.seed())
-            .with_runtime(background.clone());
+            .with_runtime(Handle::current());
         let recovered = Arc::new(Mutex::new(None));
         let path: Arc<str> = path.into();
         let replay = Replay {
@@ -346,17 +408,28 @@ impl TaskDb {
             claim,
             recovered: recovered.clone(),
         };
-        let db = Db::builder(&*path, store)
+        let build = Db::builder(path.to_string(), store)
             .with_system_clock(clock.clone())
             .with_seed(world.seed())
             .with_settings(settings)
             .with_compactor_builder(compactor)
-            .with_gc_runtime(background)
+            .with_gc_runtime(Handle::current())
             .with_db_cache(options.block_cache.clone(), options.block_cache_id)
             .with_block_cache_policy(cache)
             .with_wal_writer(Box::new(replay))
-            .build()
-            .await?;
+            .build();
+        let mut opening = Opening {
+            build: Some(Box::pin(build)),
+            recovered: recovered.clone(),
+            runtime: Handle::current(),
+        };
+        let built = opening.build.as_mut().unwrap().await;
+        opening.build = None;
+        let db = Arc::new(Open {
+            db: built?,
+            runtime: Handle::current(),
+            closing: AtomicBool::new(false),
+        });
         let recovered: Recovered = recovered
             .lock()
             .take()
@@ -510,7 +583,7 @@ impl TaskDb {
     pub async fn load_wanted(
         &self,
         id: u8,
-        store: &mut dyn StateStore,
+        store: &dyn StateStore,
         parallel: usize,
     ) -> Result<u64> {
         let wanted = store.take_wanted();
@@ -522,39 +595,6 @@ impl TaskDb {
             store.loaded(slot, value?.as_deref())?;
         }
         Ok(count)
-    }
-
-    /// Loads everything that somebody has asked for in vain. Returns how many entries there were.
-    pub async fn load_missing(
-        &self,
-        id: u8,
-        store: &mut dyn StateStore,
-        parallel: usize,
-    ) -> Result<u64> {
-        let mut count = 0;
-        for mut range in store.want_missing() {
-            let KeyRange { from, to, limit } = &range;
-            let mut left = limit.unwrap_or(usize::MAX);
-            let from = Bound::Included(store_key(id, from));
-            let to = match to {
-                Some(to) => Bound::Excluded(store_key(id, to)),
-                // The registry never gives out the last ID.
-                None => Bound::Excluded(Bytes::copy_from_slice(&[id + 1])),
-            };
-            let mut entries = self.db.scan((from, to)).await?;
-            while let Some(kv) = entries.next().await? {
-                store.loaded_entry(&kv.key[1..], &kv.value)?;
-                count += 1;
-                left -= 1;
-                if left == 0 {
-                    // Up to here, and not further.
-                    range.to = Some([&kv.key[1..], &[0]].concat().into());
-                    break;
-                }
-            }
-            store.loaded_range(range);
-        }
-        Ok(count + self.load_wanted(id, store, parallel).await?)
     }
 
     /// Reads a whole store in large pieces, which is much faster than one key at a time.
@@ -592,7 +632,148 @@ impl TaskDb {
     }
 
     pub async fn close(self) -> Result<()> {
-        Ok(self.db.close().await?)
+        if let Some(close) = self.db.start_close(CloseOptions::default()) {
+            close.await??;
+        }
+        Ok(())
+    }
+}
+
+/// Gets for a store what it does not have in memory.
+pub struct Loader {
+    db: TaskDb,
+    id: u8,
+    /// Reads at the same time.
+    parallel: usize,
+    waits: Arc<Waits>,
+    counts: Arc<TaskStats>,
+}
+
+/// Entries loaded and errors encountered while waiting in the functions of a task.
+#[derive(Default)]
+pub(crate) struct Waits {
+    /// Entries of its state that were loaded one by one.
+    loaded: AtomicUsize,
+    /// Why one of them will never go on.
+    failed: Mutex<Option<Error>>,
+}
+
+impl Waits {
+    pub fn add_loaded(&self, entries: usize) {
+        self.loaded.fetch_add(entries, Relaxed);
+    }
+
+    /// And starts to count from zero.
+    pub fn take_loaded(&self) -> usize {
+        self.loaded.swap(0, Relaxed)
+    }
+
+    pub fn loaded(&self) -> usize {
+        self.loaded.load(Relaxed)
+    }
+
+    /// For errors that no function can do anything about: the one that waits for this does not go on, and
+    /// `unless_failed` ends the task.
+    pub async fn fail(&self, e: Error) -> ! {
+        self.failed.lock().get_or_insert(e);
+        std::future::pending().await
+    }
+
+    /// A caller may have abandoned a failed wait and returned success in the same poll.
+    pub fn check(&self) -> Result<()> {
+        self.failed.lock().take().map_or(Ok(()), Err)
+    }
+
+    /// Does the work of a task, or as much of it as there is until something fails.
+    pub async fn unless_failed<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut work = pin!(work);
+        std::future::poll_fn(|cx| {
+            let done = work.as_mut().poll(cx);
+            self.check()?;
+            done
+        })
+        .await
+    }
+}
+
+impl Loader {
+    pub(crate) fn new(
+        db: TaskDb,
+        id: u8,
+        parallel: usize,
+        waits: Arc<Waits>,
+        counts: Arc<TaskStats>,
+    ) -> Self {
+        Loader {
+            db,
+            id,
+            parallel,
+            waits,
+            counts,
+        }
+    }
+
+    /// Waits for something from the database in the middle of a function. If that fails, the function does not go on, and the
+    /// task starts again: nobody could do anything about it.
+    pub(crate) async fn wait<T>(&self, work: impl Future<Output = Result<T>>) -> T {
+        let _wait = self.counts.spent.waiting(Activity::State);
+        let result = work.await;
+        match result {
+            Ok(done) => done,
+            Err(e) => self.fail(e.context("cannot read the state")).await,
+        }
+    }
+
+    pub(crate) async fn fail(&self, e: Error) -> ! {
+        self.waits.fail(e).await
+    }
+
+    /// The values of these keys.
+    pub(crate) async fn get(&self, keys: Vec<Bytes>) -> Result<Vec<(Bytes, Option<Bytes>)>> {
+        self.waits.add_loaded(keys.len());
+        let get = async |key: Bytes| {
+            let value = self.db.get(&store_key(self.id, &key)).await?;
+            Ok((key, value))
+        };
+        let all = futures::stream::iter(keys).map(get);
+        all.buffer_unordered(self.parallel).try_collect().await
+    }
+
+    /// The first entries of a range, or the last ones, and the part of the range that has no others.
+    pub(crate) async fn piece(
+        &self,
+        Needed { mut range, limit }: Needed,
+        order: IterationOrder,
+    ) -> Result<(Vec<(Bytes, Bytes)>, KeyRange)> {
+        /// Of keys and values.
+        const ENOUGH: usize = 1 << 20;
+        let from = Bound::Included(store_key(self.id, &range.from));
+        let to = match &range.to {
+            Some(to) => Bound::Excluded(store_key(self.id, to)),
+            // The registry never gives out the last ID.
+            None => Bound::Excluded(Bytes::copy_from_slice(&[self.id + 1])),
+        };
+        let options = ScanOptions {
+            order,
+            ..Default::default()
+        };
+        let mut found = self.db.db.scan_with_options((from, to), &options).await?;
+        let (mut entries, mut bytes) = (Vec::new(), 0);
+        while let Some(kv) = found.next().await? {
+            let key = kv.key.slice(1..);
+            bytes += key.len() + kv.value.len();
+            entries.push((key.clone(), kv.value));
+            if entries.len() == limit || bytes >= ENOUGH {
+                match order {
+                    // Up to here, and not further.
+                    IterationOrder::Ascending => range.to = Some([&key[..], &[0]].concat().into()),
+                    IterationOrder::Descending => range.from = key,
+                }
+                break;
+            }
+        }
+        self.waits.add_loaded(entries.len());
+        Ok((entries, range))
     }
 }
 
@@ -858,7 +1039,7 @@ impl Scan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use anyhow::ensure;
     use slatedb::db_cache::foyer::FoyerCache;
     use slatedb::object_store::memory::InMemory;
@@ -869,7 +1050,7 @@ mod tests {
     /// Where the last try of each checkpoint is. A commit names those up to its own.
     type Places = Mutex<BTreeMap<u64, Place>>;
 
-    async fn open(store: &Arc<dyn ObjectStore>) -> TaskDb {
+    pub(crate) async fn open(store: &Arc<dyn ObjectStore>) -> TaskDb {
         open_at(store, &Places::default(), 0).await.unwrap().0
     }
 
@@ -902,7 +1083,6 @@ mod tests {
         codec: Codec,
     ) -> Result<(TaskDb, Recovered)> {
         let options = DbOptions {
-            background: Handle::current(),
             block_cache: Arc::new(FoyerCache::new()),
             block_cache_id: 0,
             world,
@@ -947,6 +1127,117 @@ mod tests {
 
     fn recovered(epoch: u64, applied: u64) -> Recovered {
         Recovered { epoch, applied }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_read_keeps_its_label() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let counts = Arc::new(TaskStats::new(&[]));
+        let loader = Loader::new(
+            open(&objects).await,
+            FIRST_STORE,
+            2,
+            Arc::default(),
+            counts.clone(),
+        );
+        let spent = &counts.spent;
+        let second = Duration::from_secs(1);
+        let get = |key| {
+            loader.wait(async move {
+                tokio::time::sleep(second * key).await;
+                Ok(key)
+            })
+        };
+        let mut both = pin!(async { tokio::join!(biased; get(1), get(2)) });
+        counts.waits_for(Activity::Calls);
+        for _ in 0..2 {
+            spent.runs();
+            assert!(futures::poll!(&mut both).is_pending());
+            spent.stops(false);
+            tokio::time::advance(second).await;
+        }
+        spent.runs();
+        assert_eq!(both.await, (1, 2));
+        spent.stops(false);
+        tokio::time::advance(second).await;
+        assert_eq!(spent.state_time(), second * 2);
+        assert_eq!(spent.all()[Activity::State as usize].1, second * 2);
+        assert_eq!(spent.all()[Activity::Calls as usize].1, second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_does_not_start_a_flush() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&objects).await;
+        let at = Places::default();
+        let changes = changes(&[("a", Some(1))]);
+        stage(&db, &at, 1, &changes).await.unwrap();
+        db.apply(1, &changes).await.unwrap();
+        drop(db);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // No shutdown flush racing the next owner or a reader. The committed log is sufficient.
+        let reader = Reader::open_at(
+            "db",
+            objects.clone(),
+            Wal::outside(objects.clone(), "wal"),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reader.epoch(), 0);
+        reader.close().await.unwrap();
+        let (next, _) = open_at(&objects, &at, 1).await.unwrap();
+        assert_eq!(value(&next, "a").await, Some(1));
+        next.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_replay_closes_the_database() {
+        use crate::meter::{Latency, Metered};
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&objects).await;
+        let at = Places::default();
+        stage(&db, &at, 1, &changes(&[("a", Some(1))]))
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let delay = Latency {
+            read: Duration::from_millis(100),
+            write: Duration::ZERO,
+        };
+        let (store, requests) = Metered::new(objects, delay);
+        let objects: Arc<dyn ObjectStore> = Arc::new(store);
+        tokio::select! {
+            biased;
+            _ = open_at(&objects, &at, 1) => panic!("replay finished without waiting"),
+            result = tokio::time::timeout(Duration::from_secs(30),requests.replaying.notified()) => result.unwrap(),
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(Handle::current().metrics().num_alive_tasks(), 0);
+        let reads = requests.reads.load(Relaxed);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(requests.reads.load(Relaxed), reads);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_initial_flush_closes_the_database() {
+        use crate::meter::{Latency, Metered};
+        let delay = Latency {
+            read: Duration::ZERO,
+            write: Duration::from_secs(1),
+        };
+        let (store, requests) = Metered::new(Arc::new(InMemory::new()), delay);
+        let objects: Arc<dyn ObjectStore> = Arc::new(store);
+        let alive = || Handle::current().metrics().num_alive_tasks();
+        let before = alive();
+        tokio::select! {
+            biased;
+            _ = open(&objects) => panic!("the first flush did not wait"),
+            result = tokio::time::timeout(Duration::from_secs(30),requests.flushing.notified()) => result.unwrap(),
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(alive(), before);
     }
 
     /// SlateDB lets writes wait if too much is not in a file yet, and nobody else would flush it. Also when it is opened, and

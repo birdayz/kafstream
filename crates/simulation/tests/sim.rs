@@ -100,6 +100,16 @@ fn a_function_that_panics_leaves_no_database_behind() {
 }
 
 #[test]
+fn out_of_turn_is_found() {
+    is_found(Bug::OutOfTurn, 500);
+}
+
+#[test]
+fn same_key_overlap_is_found() {
+    is_found(Bug::SameKey, 500);
+}
+
+#[test]
 fn a_commit_before_the_changes_is_found() {
     is_found(Bug::CommitBeforeStage, 500);
 }

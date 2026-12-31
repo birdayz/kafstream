@@ -82,8 +82,15 @@ they had any state.
 cannot be dropped. So when a quarter of the reserve is used up, tasks write their changes to the database at
 once, and process nothing new until none of it is used. If even then nothing gets better, because others have
 taken all of the memory, each task still processes 1,000 records in its turn, one task per second. Heartbeats
-and transactions go on. Proven by `Memory.lean::something_can_be_done`, `Memory.lean::everything_is_processed`.
-Checked by `sim.rs::a_task_that_waits_for_memory_forever_is_found`,
+and transactions go on.
+
+Without input, count a round of built-in ticks against the same 1,000 records. Use the batch limit (W-10), not a
+whole turn for each batch if the limit is smaller. A round with a processor's `on_tick` still takes a whole
+turn: only the processor knows how much work it does. Advancing time without running a tick costs nothing.
+
+Proven by `Memory.lean::small_batches_share_a_turn`, `Memory.lean::something_can_be_done`,
+`Memory.lean::everything_is_processed`.
+Checked by `ticks.rs::small_batches_share_a_turn`, `sim.rs::a_task_that_waits_for_memory_forever_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 *Why each task has its turn:* at first, one task of all could go on every second. In one of 4,000 runs of the
@@ -170,17 +177,13 @@ No test: only numbers.
 
 ## CPU
 
-**E-12** (done) **Not more threads process at the same time than the container has CPUs** (`cpu.max`), which is
-looked at together with the memory. There are as many threads as the machine has CPUs, or `Config::threads`. If
-that are too many, tasks wait for their turn, in the order in which they came.
-Checked by `world.rs::cpus_come_and_go`.
+**E-12** (done) **Not more partitions are processed at the same time than the container has CPUs** (`cpu.max`),
+which is looked at together with the memory. There are as many workers as the machine has CPUs, or
+`Config::threads` (H-3). If that are too many, some of them do nothing for a while.
+Checked by `scheduler.rs::cpus_come_and_go`.
 
 *Why:* with more CPU later, nothing would get faster if the number was fixed. With less, Linux stops all threads
 for parts of each 100 ms, also those for the heartbeats.
-
-*Why threads do not sleep:* they did at first. But tokio has a list for each thread, with tasks that have let
-others go first. When a thread went to sleep, those in its list were stuck, and their partitions stood still for
-good.
 
 ## More instances or larger ones
 

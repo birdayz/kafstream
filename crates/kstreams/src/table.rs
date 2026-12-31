@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kafka_client::records::HeadersRef;
 
 use crate::every::Sending;
-use crate::graph::{Consumer, Cx, Out, Outputs, Parts, Tee, both, flush};
+use crate::graph::{Consumer, Cx, Out, Outputs, Parts, Repair, Tee, both, flush};
 use crate::output::Output;
 use crate::stream::{Flow, Rest, Stream};
 use crate::topology::Topology;
@@ -68,7 +68,7 @@ impl<A> Clone for View<A> {
     }
 }
 
-impl<A: 'static> View<A> {
+impl<A: Send + 'static> View<A> {
     /// `show` makes the value from the state.
     pub fn of_store<S: Value>(
         topology: &Topology,
@@ -79,7 +79,7 @@ impl<A: 'static> View<A> {
         View {
             stores: vec![Base { store, touched }],
             look: Arc::new(move |cx, f| match cx.peek::<S>(store) {
-                Some(state) => show(state, &mut |value| f(Some(value))),
+                Some(state) => show(&state, &mut |value| f(Some(value))),
                 None => f(None),
             }),
             has: Arc::new(move |cx, before| match before.store == store {
@@ -120,7 +120,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
         let step: Consumer<Option<A>> = Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
-            let (store, slot) = cx.store::<A>(store);
+            let (mut store, slot) = cx.store::<A>(store);
             let was = store.value(slot).is_some();
             if !was && value.is_none() {
                 return Ok(());
@@ -129,6 +129,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
             let copy = value.as_ref().filter(|_| changes.is_used());
             let copy = copy.map(|v| changes.copy(v));
             *store.get_mut(slot) = value;
+            drop(store);
             let sent = match copy {
                 Some(value) => changes.push(cx, rest.with(value)),
                 None => Ok(()),
@@ -139,7 +140,22 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
     }
 }
 
-impl<'t, K: Key, A: 'static> Table<'t, K, A> {
+/// Writes the value that a key has now.
+fn send_now<A: Send + 'static>(scope: usize, out: Arc<Out<A>>, look: Arc<Look<A>>) -> Repair {
+    Arc::new(move |cx, key| {
+        let (out, look) = (out.clone(), look.clone());
+        Box::pin(async move {
+            cx.with_key(scope, Some(key), |cx| {
+                let now = cx.time();
+                cx.send_found(&out, key, now, |cx, send| look(cx, send));
+                Ok(())
+            })
+            .await
+        })
+    })
+}
+
+impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     /// Writes the current value of each key that changed to a topic, once per second or once per checkpoint, whichever is
     /// more often. If a key is deleted, it writes a record without a value.
     ///
@@ -157,14 +173,8 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     {
         let sink = self.topology.sink::<K, A>(topic.name(), &self.flow);
         let (look, scope, out) = (self.view.look.clone(), self.flow.scopes[0], to_topic(sink));
-        let repair = move |cx: &mut Cx<'_>, key: &[u8]| {
-            cx.with_key(scope, Some(key), |cx| {
-                let now = cx.time();
-                cx.send_found(&out, key, now, |cx, send| look(cx, send));
-                Ok(())
-            })
-        };
-        self.topology.repair(sink, scope, Arc::new(repair));
+        let repair = send_now(scope, Arc::new(out), look);
+        self.topology.repair(sink, scope, repair);
         let name = format!("{}.topic", topic.name());
         self.sending(name, to_topic(sink), Location::caller())
     }
@@ -204,14 +214,8 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
                     Ok(())
                 }));
             }
-            let (scope, out) = (flow.scopes[0], to.out.clone());
-            to.tick(topology, &flow, every, move |cx, key| {
-                cx.with_key(scope, Some(key), |cx| {
-                    let now = cx.time();
-                    cx.send_found(&out, key, now, |cx, send| (view.look)(cx, send));
-                    Ok(())
-                })
-            });
+            let send = send_now(flow.scopes[0], to.out.clone(), view.look.clone());
+            to.tick(topology, &flow, every, send);
         };
         Sending::new(self.topology, topic, Some(Box::new(later)), at)
     }
@@ -248,7 +252,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     /// # app.send(CITIES, 1u64, "Paris");
     /// # assert_eq!(app.received(PROFILES), [(1, "ann from Paris".into())]);
     /// ```
-    pub fn join<B: 'static, C: 'static>(
+    pub fn join<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         f: impl Fn(&A, &B) -> C + Send + Sync + 'static,
@@ -257,7 +261,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     /// Like [`join`](Self::join), for all keys of this table.
-    pub fn left_join<B: 'static, C: 'static>(
+    pub fn left_join<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         f: impl Fn(&A, Option<&B>) -> C + Send + Sync + 'static,
@@ -266,7 +270,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     /// Like [`join`](Self::join), for the keys of both tables. At least one of the values is there.
-    pub fn outer_join<B: 'static, C: 'static>(
+    pub fn outer_join<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         f: impl Fn(Option<&A>, Option<&B>) -> C + Send + Sync + 'static,
@@ -279,7 +283,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 
     /// `f` has a result exactly if `has` says so, for the sides that have a value.
-    fn combine<B: 'static, C: 'static>(
+    fn combine<B: Send + 'static, C: Send + 'static>(
         &self,
         other: &Table<'t, K, B>,
         has: fn(bool, bool) -> bool,
@@ -373,7 +377,7 @@ impl<'t, K: Key, A: 'static> Table<'t, K, A> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Gives each record the value that the table has for its key. Records without one are dropped, see
     /// [`left_join`](Self::left_join).
     ///
@@ -403,7 +407,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// let customers = t.table("customers", Topic::<u64, String>::new("customers"));
     /// t.stream(Topic::<String, u64>::new("orders")).join(&customers, |order, name| order).ignore();
     /// ```
-    pub fn join<T: 'static, W: 'static>(
+    pub fn join<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
         f: impl Fn(V, &T) -> W + Send + Sync + 'static,
@@ -412,7 +416,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Like [`join`](Self::join), but also with records whose key is not in the table.
-    pub fn left_join<T: 'static, W: 'static>(
+    pub fn left_join<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
         f: impl Fn(V, Option<&T>) -> W + Send + Sync + 'static,
@@ -420,7 +424,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         self.look_up(table, move |value, t| Some(f(value, t)))
     }
 
-    fn look_up<T: 'static, W: 'static>(
+    fn look_up<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
         f: impl Fn(V, Option<&T>) -> Option<W> + Send + Sync + 'static,

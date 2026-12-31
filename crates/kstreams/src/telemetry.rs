@@ -179,8 +179,6 @@ pub(crate) struct Tracing {
     contexts: VecDeque<(usize, Context)>,
     /// How many records of this chunk were read.
     read: usize,
-    /// Of a record that comes again, because state was missing. With its source and offset.
-    pub again: Option<(usize, i64, Cause)>,
     /// For each source.
     about: Vec<Option<About>>,
 }
@@ -234,7 +232,7 @@ impl Tracing {
         partition: i32,
         r: &RawRecord<'_>,
     ) -> Option<Cause> {
-        if self.contexts.is_empty() && self.one_in == 0 && self.again.is_none() {
+        if self.contexts.is_empty() && self.one_in == 0 {
             return None;
         }
         self.start_with(at, source, topic, partition, r)
@@ -248,10 +246,6 @@ impl Tracing {
         partition: i32,
         r: &RawRecord<'_>,
     ) -> Option<Cause> {
-        let is_same = |(s, o, _): &(usize, i64, Cause)| (*s, *o) == (source, r.offset);
-        if let Some((.., again)) = self.again.take().filter(is_same) {
-            return Some(again);
-        }
         while self.contexts.front().is_some_and(|(i, _)| *i < at) {
             self.contexts.pop_front();
         }

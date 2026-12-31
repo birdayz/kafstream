@@ -84,7 +84,7 @@ impl Processor for Buckets {
     type Out = u64;
     type State = Counts;
 
-    fn process(
+    async fn process(
         &self,
         counts: &mut Counts,
         r: Record<String, u64>,
@@ -93,11 +93,11 @@ impl Processor for Buckets {
         let bucket = r.value % 20;
         // Which entry this is depends on the state, so it can only be loaded when that is known.
         if let Some(last) = *counts.last {
-            let shared = counts.by_bucket.get(&(last, r.key().clone()))?;
-            let own = counts.entries.get(&last)?;
+            let shared = counts.by_bucket.get(&(last, r.key().clone())).await;
+            let own = counts.entries.get(&last).await;
             ensure!(shared == own, "bucket {last}: {shared:?} and {own:?}");
         }
-        let n = counts.entries.get(&bucket)?.copied().unwrap_or(0) + 1;
+        let n = counts.entries.get(&bucket).await.copied().unwrap_or(0) + 1;
         let shared = (bucket, r.key().clone());
         let total = counts.total.unwrap_or(0) + 1;
         *counts.last = Some(bucket);
@@ -111,18 +111,24 @@ impl Processor for Buckets {
             counts.by_bucket.remove(&shared);
             *counts.total = Some(total - 3);
             *counts.all = counts.all.map(|n| n - 3);
-            cx.send(bucket);
+            cx.send(bucket).await;
         }
         if r.value.is_multiple_of(5) {
-            let sum: u64 = counts.entries.range(..)?.map(|(_, n)| n).sum();
+            let (mut all, mut sum) = (counts.entries.range(..), 0);
+            while let Some((_, n)) = all.next().await {
+                sum += *n;
+            }
             ensure!(Some(sum) == *counts.total, "{sum} and {:?}", counts.total);
-            let some = counts.entries.range(5..15)?.map(|(b, n)| (b, *n));
-            for (b, n) in some.collect::<Vec<_>>() {
-                ensure!(counts.entries.get(&b)? == Some(&n), "bucket {b}");
+            let mut some = counts.entries.range(5..15);
+            while let Some((b, n)) = some.next().await {
+                ensure!(counts.entries.get(&b).await == Some(&*n), "bucket {b}");
             }
         }
         if r.value.is_multiple_of(50) {
-            let sum: u64 = counts.by_bucket.range(..)?.map(|(_, n)| n).sum();
+            let (mut all, mut sum) = (counts.by_bucket.range(..), 0);
+            while let Some((_, n)) = all.next_back().await {
+                sum += *n;
+            }
             ensure!(Some(sum) == *counts.all, "{sum} and {:?}", counts.all);
         }
         Ok(())

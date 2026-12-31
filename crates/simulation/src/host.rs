@@ -1,8 +1,9 @@
 //! The machine of an instance, and what can happen to it.
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -22,7 +23,8 @@ struct Status {
 
 pub struct Host {
     pub name: String,
-    status: watch::Sender<Status>,
+    status: Mutex<Status>,
+    changed: Notify,
 }
 
 impl Host {
@@ -33,30 +35,39 @@ impl Host {
         };
         Host {
             name,
-            status: watch::Sender::new(status),
+            status: Mutex::new(status),
+            changed: Notify::new(),
         }
     }
 
     pub fn health(&self) -> Health {
-        self.status.borrow().health
+        self.status.lock().unwrap().health
     }
 
     pub fn set(&self, health: Health) {
-        self.status.send_modify(|s| s.health = health);
+        self.status.lock().unwrap().health = health;
+        self.changed.notify_waiters();
     }
 
     pub fn cut(&self, broker: i32) {
-        self.status.send_modify(|s| s.cut.extend([broker]));
+        self.status.lock().unwrap().cut.insert(broker);
+        self.changed.notify_waiters();
     }
 
     pub fn mend(&self) {
-        self.status.send_modify(|s| s.cut.clear());
+        self.status.lock().unwrap().cut.clear();
+        self.changed.notify_waiters();
     }
 
     async fn wait(&self, ready: impl Fn(&Status) -> bool) {
-        let mut status = self.status.subscribe();
-        // The sender lives as long as `self`.
-        let _ = status.wait_for(ready).await;
+        loop {
+            // Listen before looking. Unlike watch, Notify wakes everyone in the order they came (D-1).
+            let changed = self.changed.notified();
+            if ready(&self.status.lock().unwrap()) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Waits until something can get in or out: right away, when the host goes on, or never.

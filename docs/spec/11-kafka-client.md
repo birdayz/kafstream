@@ -17,8 +17,9 @@ Checked by `records.rs::aborted_transactions_are_hidden`.
 Checked by `records.rs::malformed_records_do_not_panic`,
 `records.rs::partial_batch_is_ignored_and_corruption_is_not`.
 
-**K-4** (done) Headers are read and written, and cost nothing if there are none or nobody looks at them.
-Checked by `records.rs::headers_survive`.
+**K-4** (done) Headers are read and written, and cost nothing if there are none or nobody looks at them. A
+forwarded header keeps its encoded value, including the distinction between null and an empty byte string.
+Checked by `records.rs::headers_survive`, `functions.rs::null_and_empty_headers_stay_different`.
 
 **K-5** (done) Consumer groups use the classic protocol, with our own assignor for tasks.
 Checked by `assign.rs::more_instances_than_tasks`.
@@ -35,8 +36,10 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `confo
 *Why:* these were tried again forever, and only the log said so.
 
 **K-14** (done) A connection is opened by a task of its own, and not by the one who needs it. So it does not
-matter if somebody asks for a connection and then does something else for a while.
-Checked by `client.rs::a_connection_does_not_depend_on_who_asked_first`.
+matter if somebody asks for a connection and then does something else for a while. Dropping that request cancels
+its connector. Dropping the last fetcher and subscription cancels the fetch worker (H-7).
+Checked by `client.rs::a_connection_does_not_depend_on_who_asked_first`,
+`client.rs::abandoned_connections_do_not_start`, `client.rs::dropping_the_last_subscription_stops_discovery`.
 
 *Why it is a rule:* only one can connect to a broker at a time. When it was the first one who asked, and nobody
 polled it any more, all others waited for it forever. A task could neither start nor stop. The simulation found

@@ -6,8 +6,8 @@
 `<state>/<application>/state/<sub-topology>/<partition>/`. An instance needs no disk.
 Checked by `crash.rs::at_random`.
 
-**S-2** (done) Functions work on typed values in memory. Before a chunk of records is processed, the state of
-all its keys is loaded, many keys at a time. Functions never wait.
+**S-2** (done) Functions work on typed values in memory. Before a chunk of records is processed, load the keys
+known in advance, many at a time. For keys only known inside a function, wait when reading them (F-2 and F-3).
 Checked by `store.rs::loads_each_key_once_and_tracks_changes`.
 
 **S-3** (done) A task keeps as many entries in memory as there is room for ([19](19-elasticity.md)). Only
@@ -90,10 +90,10 @@ instead of 23 for protobuf and 61 for JSON. Fields cannot be added later. For st
 lot, with keys that rarely repeat.
 
 **S-21** (done) `Map<K, V>` is state with many entries per key, each of them read and written alone: `get`,
-`put`, `remove`, and `range` in the order of its keys. `first(range, n)` loads only the first ones of a range.
-The database key is that of the record, then that of the entry. So the entries of a key are next to each other,
-and there can be more of them than fit in memory. A `State` is read and written as a whole and has to stay
-small.
+`put`, `remove`, and `range` in the order of its keys. `range` and `drain` load what is needed, piece by piece
+(F-3). The database key is that of the record, then that of the entry. So the entries of a key are next to each
+other, and there can be more of them than fit in memory. A `State` is read and written as a whole and has to
+stay small.
 Checked by `processors.rs::ranges_of_a_map`, `store.rs::is_like_a_map_that_is_always_in_memory`.
 
 ## Changes between versions

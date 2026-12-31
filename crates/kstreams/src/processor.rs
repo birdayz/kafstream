@@ -1,16 +1,20 @@
 //! Processors: functions with state of any shape.
 
-use std::cell::RefCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Bound, RangeBounds};
 use std::panic::Location;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use crate::graph::{Cx, StoreKind};
-use crate::store::{Cache, KeyRange};
+use crate::graph::{Cx, Handle, StoreKind, load};
+use crate::range::{Drain, Range};
+use crate::store::KeyRange;
 use crate::stream::Flow;
 use crate::topology::{StoreInfo, Topology};
 use crate::{Context, Key, KeySchema, Record, Result, State, Value};
@@ -40,18 +44,18 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 ///     type Out = (String, u64);
 ///     type State = Visitor;
 ///
-///     fn process(
+///     async fn process(
 ///         &self,
 ///         visitor: &mut Visitor,
 ///         visit: Record<String, String>,
 ///         cx: &mut Context<'_, (String, u64)>,
 ///     ) -> Result<()> {
 ///         let page = visit.value;
-///         if visitor.seen.get(&page)?.is_none() {
+///         if visitor.seen.get(&page).await.is_none() {
 ///             visitor.seen.put(&page, ());
 ///             let pages = visitor.pages.get_or_insert_default();
 ///             *pages += 1;
-///             cx.send((page, *pages));
+///             cx.send((page, *pages)).await;
 ///         }
 ///         Ok(())
 ///     }
@@ -74,17 +78,21 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// assert_eq!(new, ["1: /", "2: /cart"]);
 /// ```
 ///
-/// # Functions may run more than once
+/// # Functions wait
 ///
-/// State does not have to fit in memory. If something is missing, [`Map::get`] and [`Map::range`] return an error.
-/// Pass it on with `?`: all that the function has done is dropped, the state is loaded, and the function is called
-/// again with the same record. In the end it counts once. So functions must not have effects of their own, such as
-/// calling another service.
+/// State does not have to fit in memory. [`Map::get`] and the `next` and `next_back` of a range wait for missing entries, and
+/// [`Context::send`] drains early Kafka output when too much is on its way. Other output, including confirmed topics,
+/// repartition topics and external sinks, must fit in memory for the whole slice. While a function waits, the thread
+/// can do something else, such as processing other keys. These are ordinary futures: after each `await`, a function can go on on another thread, so what it holds has to be
+/// `Send`. And it must not block.
+///
+/// It runs once for each record. Only after a crash or an error, it is called again for the records since the last checkpoint.
+/// So it must not have effects of its own, such as calling another service.
 pub trait Processor: Send + Sync + 'static {
     type Key: Key;
-    type In: 'static;
+    type In: Send + 'static;
     /// What it sends. For several outputs, use an enum with [`Split`](trait@crate::Split).
-    type Out: 'static;
+    type Out: Send + 'static;
     type State: Stores;
 
     /// Call `on_tick` on crossing a multiple of this event-time interval (whole milliseconds).
@@ -92,11 +100,11 @@ pub trait Processor: Send + Sync + 'static {
         None
     }
 
-    /// Called once per jump before the triggering record, also when a quiet task advances.
-    /// Like `process`, this may be retried and must have no outside effects.
+    /// Called once per jump before the triggering record, also when a quiet task advances. Like `process`, it must have no
+    /// outside effects.
     ///
-    /// If there can be a lot to do, do a part of it and say [`again`](TickContext::again). So neither the memory nor the
-    /// records have to wait for all of it:
+    /// Use a streaming range for large scans. Changes, distinct point reads and all output that cannot leave early must
+    /// fit in memory. Records and checkpoints wait until the tick returns. Do a part and say [`again`](TickContext::again):
     ///
     /// ```
     /// # use kstreams::{Context, Key, Map, PartitionOf, Processor, Record, Result, Stores, TickContext};
@@ -121,23 +129,25 @@ pub trait Processor: Send + Sync + 'static {
     /// #   type In = String;
     /// #   type Out = String;
     /// #   type State = Reminders;
-    /// #   fn process(&self, _: &mut Reminders, _: Record<String, String>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
+    /// #   async fn process(&self, _: &mut Reminders, _: Record<String, String>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
     /// #   fn tick_every(&self) -> Option<Duration> { Some(Duration::from_secs(1)) }
     ///     // ...
-    ///     fn on_tick(
+    ///     async fn on_tick(
     ///         &self,
     ///         state: &mut PartitionOf<Reminders>,
     ///         cx: &mut TickContext<'_, String, String>,
     ///     ) -> Result<()> {
     ///         const SOME: usize = 1000;
     ///         let end = Due { time: cx.time().as_millis() + 1, user: String::new() };
-    ///         let due: Vec<_> = state.due.first(..end, SOME)?.map(|(due, text)| (due, text.clone())).collect();
-    ///         if due.len() == SOME {
-    ///             cx.again();
-    ///         }
-    ///         for (due, text) in due {
-    ///             state.due.remove(&due);
-    ///             cx.send(due.user, text);
+    ///         let mut sent = 0;
+    ///         let mut due = state.due.drain(..end);
+    ///         while let Some((due, text)) = due.next().await {
+    ///             cx.send(due.user, text).await;
+    ///             sent += 1;
+    ///             if sent == SOME {
+    ///                 cx.again();
+    ///                 break;
+    ///             }
     ///         }
     ///         Ok(())
     ///     }
@@ -147,8 +157,8 @@ pub trait Processor: Send + Sync + 'static {
         &self,
         _state: &mut PartitionOf<Self::State>,
         _cx: &mut TickContext<'_, Self::Key, Self::Out>,
-    ) -> Result<()> {
-        Ok(())
+    ) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn process(
@@ -156,7 +166,7 @@ pub trait Processor: Send + Sync + 'static {
         state: &mut Self::State,
         record: Record<Self::Key, Self::In>,
         cx: &mut Context<'_, Self::Out>,
-    ) -> Result<()>;
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// The state of a [`Processor`]: a struct whose fields are [`State`] for a single value and [`Map`] for many entries.
@@ -183,9 +193,9 @@ pub trait Processor: Send + Sync + 'static {
 ///
 /// If you forget it, the application does not start and says so. `#[store(new)]` tells it that a field really is
 /// new.
-pub trait Stores: Sized + 'static {
+pub trait Stores: Sized + Send + 'static {
     /// Only the fields marked `#[store(per_partition)]`.
-    type Partition;
+    type Partition: Send;
     #[doc(hidden)]
     fn take_partition(from: &mut Access<'_, '_>) -> Self::Partition;
     #[doc(hidden)]
@@ -212,7 +222,11 @@ pub type PartitionOf<S> = <S as Stores>::Partition;
 pub struct TickContext<'a, K, V> {
     pub(crate) time: crate::Timestamp,
     pub(crate) again: bool,
-    pub(crate) send: &'a mut dyn FnMut(K, V),
+    pub(crate) out: &'a mut dyn SendWithKey<K, V>,
+}
+
+pub(crate) trait SendWithKey<K, V>: Send {
+    fn send(&mut self, key: K, value: V) -> BoxFuture<'_, ()>;
 }
 
 impl<K, V> TickContext<'_, K, V> {
@@ -228,28 +242,108 @@ impl<K, V> TickContext<'_, K, V> {
         self.again = true;
     }
 
-    /// Forwards a value at the new time, without headers. A key outside this partition fails the task.
-    pub fn send(&mut self, key: K, value: V) {
-        (self.send)(key, value);
+    /// Forwards a value at the new time, without headers. A key outside this partition fails the task. Only early Kafka
+    /// output drains during a tick. For other output, keep each portion small and use [`again`](Self::again).
+    /// Cancelling a send after it starts fails this task attempt.
+    pub async fn send(&mut self, key: K, value: V) {
+        self.out.send(key, value).await;
+    }
+}
+
+/// Map values can be borrowed even after the cache changes. On disk they are ordinary values.
+pub(crate) struct Shared<V>(pub Arc<V>);
+
+impl<V: Value> Value for Shared<V> {
+    fn write(&self, out: &mut BytesMut) {
+        self.0.write(out);
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self> {
+        V::read(bytes).map(|v| Shared(Arc::new(v)))
+    }
+
+    fn schema() -> crate::ValueSchema {
+        V::schema()
+    }
+
+    fn heap_bytes(&self, buf: &mut BytesMut) -> usize {
+        // The value and the two counts of the Arc.
+        size_of::<V>() + 2 * size_of::<usize>() + self.0.heap_bytes(buf)
+    }
+}
+
+type More<V> = HashMap<usize, Arc<V>, foldhash::fast::FixedState>;
+
+/// The scratch key and the values borrowed by `get` since the last exclusive borrow of this map.
+struct Lookup<V> {
+    key: BytesMut,
+    first: SmallVec<[Arc<V>; 4]>,
+    more: Option<Box<More<V>>>,
+}
+
+impl<V> Default for Lookup<V> {
+    fn default() -> Self {
+        Self {
+            key: BytesMut::new(),
+            first: SmallVec::new(),
+            more: None,
+        }
+    }
+}
+
+impl<V> Lookup<V> {
+    /// Keep each allocation only once, however often the same entry is read.
+    fn keep(&mut self, value: &Arc<V>) {
+        if self.first.iter().any(|v| Arc::ptr_eq(v, value)) {
+            return;
+        }
+        if self.first.len() < self.first.inline_size() {
+            self.first.push(value.clone());
+        } else {
+            let more = self.more.get_or_insert_with(Default::default);
+            more.entry(Arc::as_ptr(value).addr())
+                .or_insert_with(|| value.clone());
+        }
+    }
+
+    fn clear_reads(&mut self) {
+        self.first.clear();
+        self.more = None;
     }
 }
 
 /// Many entries for each key, in the order of their own keys `K`. They are loaded one by one when they are needed, so
 /// there can be more of them than fit in memory.
-///
-/// See [`Processor`] for what happens if an entry is not in memory.
 pub struct Map<K, V> {
-    /// The whole store, as long as the function runs.
-    cache: Cache<V>,
+    store: Handle<Shared<V>>,
     /// The key of the record, unless all keys share the entries.
     prefix: SmallVec<[u8; 32]>,
-    buf: RefCell<BytesMut>,
+    buf: Mutex<Lookup<V>>,
     key: PhantomData<fn() -> K>,
 }
 
 impl<K: Key, V: Value> Map<K, V> {
-    pub fn get(&self, key: &K) -> Result<Option<&V>> {
-        self.with_key(key, |key| self.cache.read(key))
+    /// The value of an entry, if there is one. Waits if it is not in memory.
+    pub async fn get(&self, key: &K) -> Option<&V> {
+        let Handle { cache, loader } = &self.store;
+        let look = || {
+            let mut buf = self.buf.lock();
+            Self::write_key(&self.prefix, key, &mut buf.key);
+            let cache = cache.borrow();
+            Some(cache.look(&buf.key)?.map(|value| {
+                buf.keep(&value.0);
+                // SAFETY: this map now owns an Arc to that exact allocation. Shared access can only add owners.
+                // Clearing them or dropping the map requires exclusive access, so the value outlives the borrow
+                // of self, even if another handle removes it from the cache while the function waits.
+                unsafe { &*Arc::as_ptr(&value.0) }
+            }))
+        };
+        if let Some(value) = look() {
+            return value;
+        }
+        self.with_key(key, |key| load(&**cache, loader, [key]))
+            .await;
+        look().flatten()
     }
 
     /// Does not need the old value, so nothing has to be loaded.
@@ -261,62 +355,41 @@ impl<K: Key, V: Value> Map<K, V> {
         self.set(key, None);
     }
 
-    /// The entries with keys in this range, in their order. All of them are loaded, so use a range that is not too
-    /// large, or [`first`](Self::first).
+    /// The entries with keys in this range, in their order, or from the end with [`next_back`](Range::next_back). They are loaded
+    /// in pieces when they are needed, and forgotten again if there are many. So it can be any number of them.
     ///
     /// ```
-    /// # use kstreams::{Map, Result};
-    /// # fn example(events: &Map<u64, String>, now: u64) -> Result<()> {
-    /// for (time, event) in events.range(now - 60..now)? {
-    ///     println!("{time}: {event}");
+    /// # use kstreams::Map;
+    /// # async fn example(events: &Map<u64, String>, now: u64) {
+    /// let mut hour = events.range(now - 60..now);
+    /// while let Some((time, event)) = hour.next().await {
+    ///     println!("{time}: {}", *event);
     /// }
-    /// # Ok(())
+    /// let last = events.range(..).next_back().await;
     /// # }
     /// ```
-    pub fn range(
-        &self,
-        range: impl RangeBounds<K>,
-    ) -> Result<impl DoubleEndedIterator<Item = (K, &V)>> {
-        let (from, to) = self.bounds(range);
-        let entries = self.cache.read_range(KeyRange {
-            from,
-            to,
-            limit: None,
-        })?;
-        self.read(entries)
+    pub fn range(&self, range: impl RangeBounds<K>) -> Range<'_, K, V> {
+        Range::new(self.store.clone(), self.bounds(range), self.prefix.len())
     }
 
-    /// The same for the first `most` entries of a range. The others are not loaded, however many there are.
+    /// The same, and removes each entry when it comes out. What the loop does not get to stays.
     ///
     /// ```
-    /// # use kstreams::{Map, Result};
-    /// # fn example(events: &Map<u64, String>, now: u64) -> Result<()> {
-    /// let next = events.first(now.., 1)?.next();
-    /// # Ok(())
+    /// # use kstreams::Map;
+    /// # async fn example(open: &mut Map<u64, String>, now: u64) {
+    /// let mut late = open.drain(..now);
+    /// while let Some((time, what)) = late.next().await {
+    ///     println!("{what} since {time}");
+    /// }
     /// # }
     /// ```
-    pub fn first(
-        &self,
-        range: impl RangeBounds<K>,
-        most: usize,
-    ) -> Result<impl DoubleEndedIterator<Item = (K, &V)>> {
-        let (from, to) = self.bounds(range);
-        self.read(self.cache.first(&from, to.as_ref(), most)?.into_iter())
+    pub fn drain(&mut self, range: impl RangeBounds<K>) -> Drain<'_, K, V> {
+        self.buf.get_mut().clear_reads();
+        Drain::new(self.store.clone(), self.bounds(range), self.prefix.len())
     }
 
-    fn read<'a>(
-        &self,
-        entries: impl Iterator<Item = (&'a [u8], &'a V)>,
-    ) -> Result<impl DoubleEndedIterator<Item = (K, &'a V)>> {
-        let read = |(key, value): (&[u8], _)| {
-            let mut key = &key[self.prefix.len()..];
-            Ok((K::read_part(&mut key)?, value))
-        };
-        Ok(entries.map(read).collect::<Result<Vec<_>>>()?.into_iter())
-    }
-
-    /// As keys of the store. The end is not part of it.
-    fn bounds(&self, range: impl RangeBounds<K>) -> (Bytes, Option<Bytes>) {
+    /// As keys of the store.
+    fn bounds(&self, range: impl RangeBounds<K>) -> KeyRange {
         let bytes = |key: &K| self.with_key(key, Bytes::copy_from_slice);
         // The key that comes right after another one.
         let after = |key: &K| self.with_key(key, |key| Bytes::from([key, &[0]].concat()));
@@ -330,25 +403,31 @@ impl<K: Key, V: Value> Map<K, V> {
             Bound::Excluded(key) => Some(bytes(key)),
             Bound::Unbounded => end_of(&self.prefix),
         };
-        (from, to)
+        KeyRange { from, to }
     }
 
     fn set(&mut self, key: &K, value: Option<V>) {
-        let mut buf = self.buf.take();
-        self.write_key(key, &mut buf);
-        self.cache.put(&buf, value);
-        self.buf.replace(buf);
+        let buf = self.buf.get_mut();
+        buf.clear_reads();
+        Self::write_key(&self.prefix, key, &mut buf.key);
+        let mut cache = self.store.cache.borrow_mut();
+        let slot = cache.place(&buf.key);
+        let entry = cache.get_mut(slot);
+        match (entry.as_mut().and_then(|v| Arc::get_mut(&mut v.0)), value) {
+            (Some(old), Some(new)) => *old = new,
+            (_, value) => *entry = value.map(|v| Shared(Arc::new(v))),
+        }
     }
 
     fn with_key<T>(&self, key: &K, f: impl FnOnce(&[u8]) -> T) -> T {
-        let mut buf = self.buf.borrow_mut();
-        self.write_key(key, &mut buf);
-        f(&buf)
+        let mut buf = self.buf.lock();
+        Self::write_key(&self.prefix, key, &mut buf.key);
+        f(&buf.key)
     }
 
-    fn write_key(&self, key: &K, buf: &mut BytesMut) {
+    fn write_key(prefix: &[u8], key: &K, buf: &mut BytesMut) {
         buf.clear();
-        buf.extend_from_slice(&self.prefix);
+        buf.extend_from_slice(prefix);
         key.write_part(buf);
     }
 }
@@ -466,7 +545,7 @@ impl<S: Value> Field for State<S> {
 
     fn take(from: &mut Access<'_, '_>) -> Self {
         let store = from.next();
-        let (states, slot) = from.cx.store::<S>(store);
+        let (mut states, slot) = from.cx.store::<S>(store);
         State {
             value: states.take(slot),
             changed: false,
@@ -475,7 +554,7 @@ impl<S: Value> Field for State<S> {
 
     fn give_back(self, to: &mut Access<'_, '_>) {
         let store = to.next();
-        let (states, slot) = to.cx.store::<S>(store);
+        let (mut states, slot) = to.cx.store::<S>(store);
         states.restore(slot, self.value, self.changed);
     }
 }
@@ -487,7 +566,7 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
             true => vec![K::schema(), K2::schema()],
             false => vec![K2::schema()],
         };
-        to.add::<V>(options, KeySchema::Struct(key), StoreKind::Map { keyed });
+        to.add::<Shared<V>>(options, KeySchema::Struct(key), StoreKind::Map { keyed });
     }
 
     fn take(from: &mut Access<'_, '_>) -> Self {
@@ -497,22 +576,124 @@ impl<K2: Key, V: Value> Field for Map<K2, V> {
             _ => SmallVec::from_slice(from.key),
         };
         Map {
-            cache: from.cx.lend(store),
+            store: from.cx.handle(store),
             prefix,
-            buf: RefCell::default(),
+            buf: Mutex::default(),
             key: PhantomData,
         }
     }
 
     fn give_back(self, to: &mut Access<'_, '_>) {
-        let store = to.next();
-        to.cx.give_back(store, self.cache);
+        to.next();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Weak;
+
     use super::*;
+
+    // A handwritten Stores can take a field twice through Access::at. Key encodings can also overlap.
+    fn maps() -> (Map<u64, Bytes>, Map<u64, Bytes>) {
+        let store = Handle {
+            cache: Arc::default(),
+            loader: None,
+        };
+        let take = || Map {
+            store: store.clone(),
+            prefix: SmallVec::new(),
+            buf: Mutex::default(),
+            key: PhantomData,
+        };
+        (take(), take())
+    }
+
+    fn insert(map: &mut Map<u64, Bytes>) -> Weak<[u8]> {
+        let owner: Arc<[u8]> = Arc::from(&b"first"[..]);
+        let alive = Arc::downgrade(&owner);
+        map.put(&1, Bytes::from_owner(owner));
+        alive
+    }
+
+    #[tokio::test]
+    async fn get_keeps_the_value_it_read() {
+        let (mut map, mut other) = maps();
+        let alive = insert(&mut map);
+        let first = map.get(&1).await.unwrap();
+        assert_eq!(first, "first");
+        tokio::task::yield_now().await;
+        other.put(&1, Bytes::from_static(b"second"));
+        assert!(alive.upgrade().is_some());
+        assert_eq!(map.get(&1).await.unwrap(), "second");
+        assert_eq!(first, "first");
+        map.remove(&1);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_range_keeps_the_value_it_gave_out() {
+        let (mut map, mut other) = maps();
+        let alive = insert(&mut map);
+        let (_, first) = map.range(..).next().await.unwrap();
+        assert_eq!(*first, "first");
+        tokio::task::yield_now().await;
+        other.remove(&1);
+        assert!(alive.upgrade().is_some());
+        assert!(map.get(&1).await.is_none());
+        assert_eq!(*first, "first");
+        drop(first);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_while_another_handle_reads() {
+        let (mut map, mut other) = maps();
+        let alive = insert(&mut map);
+        let before = map.get(&1).await.unwrap();
+        let (_, drained) = other.drain(..).next().await.unwrap();
+        assert!(alive.upgrade().is_some());
+        assert_eq!(*before, drained);
+        assert!(map.get(&1).await.is_none());
+    }
+
+    #[test]
+    fn sharing_changes_neither_the_format_nor_the_schema() {
+        let value = 42u64;
+        let mut buf = BytesMut::new();
+        Value::write(&value, &mut buf);
+        let loaded = Shared::<u64>::read(&buf).unwrap();
+        assert_eq!(*loaded.0, value);
+        let mut written = BytesMut::new();
+        loaded.write(&mut written);
+        assert_eq!(written, buf);
+        assert_eq!(Shared::<u64>::schema(), <u64 as Value>::schema());
+        assert!(loaded.heap_bytes(&mut buf) >= size_of::<u64>() + 2 * size_of::<usize>());
+    }
+
+    #[tokio::test]
+    async fn drain_after_many_reads() {
+        let (mut map, _) = maps();
+        for i in 0..100 {
+            map.put(&i, Bytes::from(i.to_string()));
+        }
+        let mut read = Vec::new();
+        for i in (0..100).cycle().take(400) {
+            read.push(map.get(&i).await.unwrap());
+        }
+        {
+            let buf = map.buf.lock();
+            assert_eq!(buf.first.len() + buf.more.as_ref().unwrap().len(), 100);
+        }
+        for (i, value) in read.into_iter().enumerate() {
+            assert_eq!(value, &(i % 100).to_string());
+        }
+        let mut drain = map.drain(..);
+        for i in 0..100 {
+            assert_eq!(drain.next().await, Some((i, Bytes::from(i.to_string()))));
+        }
+        assert!(drain.next().await.is_none());
+    }
 
     #[test]
     fn the_end_of_a_prefix_is_behind_all_that_start_with_it() {

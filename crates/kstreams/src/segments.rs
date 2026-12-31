@@ -62,3 +62,32 @@ impl<T> IndexMut<usize> for Segments<T> {
         &mut self.0[i >> BITS][i & (SEGMENT - 1)]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn grows_and_shrinks_and_nothing_moves() {
+        let one = Rc::new(());
+        let mut all = Segments::new();
+        for i in 0..2 * SEGMENT + 10 {
+            all.push((i, one.clone()));
+        }
+        let first: *const _ = &all[0];
+        assert_eq!((all.len(), all.segments()), (2 * SEGMENT + 10, 3));
+        assert!(all.iter().map(|x| x.0).eq(0..2 * SEGMENT + 10));
+        all[5000].0 = 1;
+        assert_eq!(all[5000].0, 1);
+        all.truncate(1);
+        assert_eq!((all.len(), all.segments()), (SEGMENT, 1));
+        assert_eq!(Rc::strong_count(&one), SEGMENT + 1);
+        assert_eq!(first, &raw const all[0]);
+        all.push((7, one.clone()));
+        assert_eq!(all[SEGMENT].0, 7);
+        drop(all);
+        assert_eq!(Rc::strong_count(&one), 1);
+    }
+}

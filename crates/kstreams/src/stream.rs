@@ -6,11 +6,12 @@ use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use kafka_client::records::HeadersRef;
 
 use crate::calls::{Finish, repeat};
 use crate::gate::Gate;
-use crate::graph::{Consumer, Cx, Item, Tee, both, flush};
+use crate::graph::{Consumer, Cx, Item, Kept, Later, Step, Tee, both, flush, waiting};
 use crate::key::split_window;
 use crate::processor::{Access, Declare, Processor, Stores};
 use crate::split::{Split, Splitter};
@@ -165,7 +166,7 @@ enum Upstream<'t, V> {
     Taken,
 }
 
-impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
+impl<K, V: Clone + Send + 'static> Clone for Stream<'_, K, V> {
     #[track_caller]
     fn clone(&self) -> Self {
         let mut upstream = self.upstream.borrow_mut();
@@ -192,7 +193,7 @@ impl<K, V: Clone + 'static> Clone for Stream<'_, K, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     #[track_caller]
     pub(crate) fn new(
         topology: &'t Topology,
@@ -255,7 +256,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// A step that turns the consumer of its output into a consumer of its input.
-    pub(crate) fn then<W: 'static>(
+    pub(crate) fn then<W: Send + 'static>(
         mut self,
         step: impl FnOnce(Consumer<W>) -> Consumer<V> + 't,
     ) -> Stream<'t, K, W> {
@@ -271,7 +272,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Takes event time from the value instead of Kafka. Use once, directly after reading an
-    /// outside topic, before cloning the stream. The timestamp travels with the record.
+    /// outside topic, before cloning the stream. The timestamp travels with the record. The extractor must be deterministic:
+    /// merging can ask for the timestamp more than once.
     #[track_caller]
     pub fn timestamp_by(self, f: impl Fn(&V) -> Timestamp + Send + Sync + 'static) -> Self
     where
@@ -314,7 +316,10 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Changes the value. The key stays the same, so this never moves records.
-    pub fn map<W: 'static>(self, f: impl Fn(V) -> W + Send + Sync + 'static) -> Stream<'t, K, W> {
+    pub fn map<W: Send + 'static>(
+        self,
+        f: impl Fn(V) -> W + Send + Sync + 'static,
+    ) -> Stream<'t, K, W> {
         self.then(move |next| Arc::new(move |cx, item| next(cx, item.map(&f))))
     }
 
@@ -351,7 +356,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// ```
     ///
     /// A call that fails is repeated for up to [`Config::call_timeout`](crate::Config::call_timeout). Then it is an
-    /// error of the record, see [`OnError`](crate::OnError).
+    /// error of the record, see [`OnError`](crate::OnError). For a tick or a result of `closed()`, an error in the
+    /// call or after its answer fails the task instead.
     ///
     /// **A call can happen more than once** for the same record: after an error, or after a crash. Its result still
     /// counts once. So use it for questions. What changes something in another system belongs in a
@@ -362,7 +368,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn map_async<C, W, F, Fut>(self, max: usize, with: C, f: F) -> Stream<'t, K, W>
     where
         V: Clone + Send,
-        W: Clone + Send + 'static,
+        W: Send + 'static,
         C: Clone + Send + Sync + 'static,
         F: Fn(C, V) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<W>> + Send + 'static,
@@ -382,15 +388,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 let work = Box::pin(async move {
                     let call = move || (shared.1)(shared.0.clone(), value.clone());
                     let result = repeat(limits, call).await?;
-                    let mut result = Some(result);
-                    let finish = move |cx: &mut Cx<'_>, item: Item<'_, ()>, again: bool| {
-                        let value = match again {
-                            true => result.clone(),
-                            false => result.take(),
-                        };
-                        let value = value.expect("only taken the last time");
-                        next(cx, item.map(|()| value))
-                    };
+                    let finish =
+                        move |cx: &mut Cx<'_>, item: Item<'_, ()>| next(cx, item.map(|()| result));
                     Ok(Box::new(finish) as Finish)
                 });
                 cx.call(step, rest.with(()), telemetry::follow(work));
@@ -400,7 +399,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Changes the value, and drops the record if there is no new one.
-    pub fn filter_map<W: 'static>(
+    pub fn filter_map<W: Send + 'static>(
         self,
         f: impl Fn(V) -> Option<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
@@ -408,22 +407,21 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// Turns each record into any number of records with the same key.
-    pub fn flat_map<I: IntoIterator<Item: 'static>>(
+    pub fn flat_map<I: IntoIterator<Item: Send + 'static>>(
         self,
         f: impl Fn(V) -> I + Send + Sync + 'static,
     ) -> Stream<'t, K, I::Item> {
         self.then(move |next| {
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
-                f(value)
-                    .into_iter()
-                    .try_for_each(|w| next(cx, rest.with(w)))
+                let mut all = f(value).into_iter();
+                all.try_for_each(|w| cx.pass(&next, rest.with(w)))
             })
         })
     }
 
-    /// Like [`map`](Self::map), for functions that can fail. [`Topology::on_error`] decides what happens
-    /// then.
+    /// Like [`map`](Self::map), for functions that can fail. [`Topology::on_error`] applies to input records.
+    /// Errors processing a tick or a held-back result such as `closed()` fail the task (see [`OnError`](crate::OnError)).
     ///
     /// ```
     /// # use kstreams::{Topic, Topology};
@@ -432,7 +430,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// # let t = Topology::new("app");
     /// t.stream(TEXT).try_map(|s| Ok(s.parse()?)).to(NUMBERS);
     /// ```
-    pub fn try_map<W: 'static>(
+    pub fn try_map<W: Send + 'static>(
         self,
         f: impl Fn(V) -> Result<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
@@ -448,9 +446,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn inspect(self, f: impl Fn(&V) + Send + Sync + 'static) -> Self {
         self.then(move |next| {
             Arc::new(move |cx, item| {
-                if !cx.look_ahead {
-                    f(&item.value);
-                }
+                f(&item.value);
                 next(cx, item)
             })
         })
@@ -601,10 +597,8 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     /// Unlike the results in topics and tables, this can happen more than once per record: again after a
     /// crash, for everything since the last checkpoint.
     pub fn for_each(self, f: impl Fn(V) + Send + Sync + 'static) {
-        self.attach(Arc::new(move |cx, item| {
-            if !cx.look_ahead {
-                f(item.value);
-            }
+        self.attach(Arc::new(move |_, item| {
+            f(item.value);
             Ok(())
         }));
     }
@@ -692,7 +686,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 
     /// `show` and `own` make the result from the state: one to look at, or one to keep.
-    pub(crate) fn fold<A: Value, O: 'static>(
+    pub(crate) fn fold<A: Value, O: Send + 'static>(
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
@@ -719,19 +713,20 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
         self.attach(Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
-            let (store, slot) = cx.store::<A>(store);
+            let (mut store, slot) = cx.store::<A>(store);
             let state = store.get_mut(slot);
             let was = state.is_some();
             add(state, value)?;
             // The headers belong to one record, and the state to many.
             let rest = rest.without_headers();
-            let mut sent = Ok(());
-            if let Some(state) = state
-                && all.is_used()
-            {
-                let result = own(state, &all);
-                sent = all.push(cx, rest.with(result));
-            }
+            let result = (state.as_ref())
+                .filter(|_| all.is_used())
+                .map(|state| own(state, &all));
+            drop(store);
+            let sent = match result {
+                Some(result) => all.push(cx, rest.with(result)),
+                None => Ok(()),
+            };
             both(sent, touched.push_to_all(cx, rest.with(was)))
         }));
         table
@@ -777,7 +772,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     #[track_caller]
     pub fn window<W: crate::Window>(self, window: W) -> crate::WindowedStream<'t, K, V, W::Merges>
     where
-        V: Clone,
+        V: Clone + Send,
         W::Merges: 'static,
     {
         crate::WindowedStream::new(self, window, Location::caller())
@@ -806,10 +801,10 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     ///     .to(JUMPS);
     /// ```
     #[track_caller]
-    pub fn process<S: Value, W: 'static>(
+    pub fn process<S: Value, W: Send + 'static>(
         self,
         store: impl Into<Store<K, S>>,
-        f: impl Fn(&mut State<S>, Record<K, V>, &mut Context<'_, W>) -> Result<()>
+        f: impl Fn(&mut State<S>, Record<K, V>, &mut SyncContext<'_, W>) -> Result<()>
         + Send
         + Sync
         + 'static,
@@ -823,27 +818,28 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                 rest.require_key()?;
                 let record = rest.record(value)?;
                 // Others may need the stores while `f` runs, so it gets the state itself.
-                let (states, slot) = cx.store::<S>(store);
+                let (mut states, slot) = cx.store::<S>(store);
                 let mut state = State {
                     value: states.take(slot),
                     changed: false,
                 };
+                drop(states);
                 let time = Timestamp::from_millis(cx.time());
                 let mut sent = Ok(());
                 let mut send = |w| {
                     if sent.is_ok() {
-                        sent = next(cx, rest.with(w));
+                        sent = cx.pass(&next, rest.with(w));
                     }
                 };
                 let result = f(
                     &mut state,
                     record,
-                    &mut Context {
+                    &mut SyncContext {
                         send: &mut send,
                         time,
                     },
                 );
-                let (states, slot) = cx.store::<S>(store);
+                let (mut states, slot) = cx.store::<S>(store);
                 states.restore(slot, state.value, state.changed);
                 result.and(sent)
             })
@@ -851,12 +847,13 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// A step with state of any shape. See [`Processor`](crate::Processor) for an example.
     #[track_caller]
     pub fn process_with<P>(self, processor: P) -> Stream<'t, K, P::Out>
     where
         P: Processor<Key = K, In = V>,
+        V: Send,
     {
         self.processor(None, processor, Location::caller())
     }
@@ -867,6 +864,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     pub fn process_as<P>(self, name: &str, processor: P) -> Stream<'t, K, P::Out>
     where
         P: Processor<Key = K, In = V>,
+        V: Send,
     {
         self.processor(Some(name), processor, Location::caller())
     }
@@ -879,12 +877,15 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     ) -> Stream<'t, K, P::Out>
     where
         P: Processor<Key = K, In = V>,
+        V: Send,
     {
         let stores = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
         let (topology, source) = (self.topology, self.flow.source());
         let scope = self.flow.scopes[0];
         let schedule = crate::tick::Schedule::new(topology, &processor, &stores, name, at);
         let processor = Arc::new(processor);
+        let shares = topology.shares(&stores);
+        let keyed_map = topology.has_keyed_map(&stores);
         self.then(move |next| {
             if let Some(schedule) = schedule {
                 topology.tick(
@@ -893,32 +894,17 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
                     schedule.bind(processor.clone(), stores.clone(), scope, next.clone()),
                 );
             }
+            let step = topology.processor(Processing {
+                processor,
+                stores,
+                shares,
+                keyed_map,
+                next,
+            });
             Arc::new(move |cx, item| {
-                let (value, rest) = item.split();
-                rest.require_key()?;
-                let record = rest.record::<K, V>(value)?;
-                let mut key = std::mem::take(cx.scratch());
-                key.clear();
-                record.key().write_part(&mut key);
-                let mut state = P::State::take(&mut Access::new(cx, &stores, &key));
-                *cx.scratch() = key;
-                let time = Timestamp::from_millis(cx.time());
-                let mut sent = Ok(());
-                let mut send = |w| {
-                    if sent.is_ok() {
-                        sent = next(cx, rest.with(w));
-                    }
-                };
-                let result = processor.process(
-                    &mut state,
-                    record,
-                    &mut Context {
-                        send: &mut send,
-                        time,
-                    },
-                );
-                state.give_back(&mut Access::new(cx, &stores, &[]));
-                result.and(sent)
+                let (value, kept) = item.keep(cx.raw_record());
+                cx.later(ProcessingLater::<P> { step, kept, value });
+                Ok(())
             })
         })
     }
@@ -933,7 +919,7 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, V> {
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, Windowed<K>, V> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, Windowed<K>, V> {
     /// Goes on with the key alone. No records are moved, because all windows of a key are in the task of the key.
     ///
     /// The time of the records stays. That of a [closed](crate::WindowTable::closed) window is the last moment of it,
@@ -961,19 +947,12 @@ impl<'t, K: Key, V: 'static> Stream<'t, Windowed<K>, V> {
         let flow = self.flow.with_other_keys(topology);
         let (scope, end) = (flow.scopes[0], self.end.take());
         Stream::with_end(topology, flow, end, move |next: Consumer<V>| {
-            self.attach(Arc::new(move |cx, item| {
-                let (key, _) = split_window(item.key.unwrap_or_default())?;
-                let item = Item {
-                    key: Some(key),
-                    ..item
-                };
-                cx.with_key(scope, Some(key), |cx| next(cx, item))
-            }))
+            self.attach(waiting(WithoutWindow { scope, next }))
         })
     }
 }
 
-impl<'t, K: Key, V: 'static> Stream<'t, K, Record<K, V>> {
+impl<'t, K: Key, V: Send + 'static> Stream<'t, K, Record<K, V>> {
     /// Turns records back into values, with the timestamps and headers that the records have now. One that was
     /// made without a time gets that of the record it replaces.
     pub fn values(self) -> Stream<'t, K, V> {
@@ -989,6 +968,120 @@ impl<'t, K: Key, V: 'static> Stream<'t, K, Record<K, V>> {
                 next(cx, item.with(record.value))
             })
         })
+    }
+}
+
+/// Calls a [`Processor`] for a record.
+struct Processing<P: Processor> {
+    processor: Arc<P>,
+    stores: Vec<usize>,
+    /// Some of its state belongs to no key.
+    shares: bool,
+    keyed_map: bool,
+    next: Consumer<P::Out>,
+}
+
+impl<P: Processor> Processing<P> {
+    async fn run(&self, cx: &mut Cx<'_>, rest: Rest<'_>, value: P::In) -> Result<()> {
+        rest.require_key()?;
+        let record = rest.record::<P::Key, P::In>(value)?;
+        if self.keyed_map {
+            cx.check_key(rest.key.unwrap_or_default(), record.key())?;
+        }
+        if self.shares {
+            cx.take_turn().await;
+        }
+        let mut state = {
+            let mut key = std::mem::take(cx.scratch());
+            key.clear();
+            record.key().write_part(&mut key);
+            let state = P::State::take(&mut Access::new(cx, &self.stores, &key));
+            *cx.scratch() = key;
+            state
+        };
+        let time = Timestamp::from_millis(cx.time());
+        let mut out = Sending {
+            cx,
+            rest,
+            next: &self.next,
+            sent: Some(Ok(())),
+        };
+        let mut context = Context {
+            out: &mut out,
+            time,
+        };
+        let result = (self.processor)
+            .process(&mut state, record, &mut context)
+            .await;
+        let Sending { cx, sent, .. } = out;
+        state.give_back(&mut Access::new(cx, &self.stores, &[]));
+        both(
+            result,
+            sent.unwrap_or_else(|| Err(crate::graph::cancelled_send())),
+        )
+    }
+}
+
+struct ProcessingLater<P: Processor> {
+    step: usize,
+    kept: Kept,
+    value: P::In,
+}
+
+impl<P: Processor> Later for ProcessingLater<P> {
+    fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
+        Box::pin(async move {
+            let ProcessingLater { step, kept, value } = *self;
+            let step = cx.processor::<Processing<P>>(step);
+            let rest = kept.rest(cx.raw_record());
+            step.run(cx, rest, value).await
+        })
+    }
+}
+
+/// Where a [`Processor`] sends.
+struct Sending<'a, 'c, W> {
+    cx: &'a mut Cx<'c>,
+    rest: Rest<'a>,
+    next: &'a Consumer<W>,
+    /// Whether all of it was right so far. If not, nothing else is sent.
+    /// Empty while a send is in progress, and stays empty if it is cancelled.
+    sent: Option<Result<()>>,
+}
+
+impl<W> SendOn<W> for Sending<'_, '_, W> {
+    fn send(&mut self, value: W) -> bool {
+        if !matches!(self.sent, Some(Ok(()))) {
+            return false;
+        }
+        self.sent = None;
+        self.sent = Some((self.next)(self.cx, self.rest.with(value)));
+        self.cx.is_unsettled()
+    }
+
+    fn settle(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let sent = self.sent.take().expect("send started");
+            let settled = self.cx.settle().await;
+            self.sent = Some(both(sent, settled));
+        })
+    }
+}
+
+struct WithoutWindow<V> {
+    scope: usize,
+    next: Consumer<V>,
+}
+
+impl<V: Send + 'static> Step<V> for WithoutWindow<V> {
+    async fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()> {
+        let (key, _) = split_window(item.key.unwrap_or_default())?;
+        let item = Item {
+            key: Some(key),
+            ..item
+        };
+        let next = |cx: &mut Cx<'_>| (self.next)(cx, item);
+        cx.with_key(self.scope, Some(key), next).await
     }
 }
 
@@ -1016,8 +1109,33 @@ impl<S> DerefMut for State<S> {
 }
 
 /// What a function in [`Stream::process`] can do besides changing its state.
+pub struct SyncContext<'a, W> {
+    send: &'a mut dyn FnMut(W),
+    time: Timestamp,
+}
+
+impl<W> SyncContext<'_, W> {
+    /// Event time of this task, advanced before the current record is processed.
+    pub fn time(&self) -> Timestamp {
+        self.time
+    }
+
+    /// Sends a value on, with the key, time and headers of the current record. What a call sends has to fit in memory.
+    /// A [`Processor`](crate::Processor) can drain early Kafka output during a call. Other output must fit for a whole slice.
+    pub fn send(&mut self, value: W) {
+        (self.send)(value);
+    }
+}
+
+pub(crate) trait SendOn<W>: Send {
+    /// Returns whether `settle` has something to do.
+    fn send(&mut self, value: W) -> bool;
+    fn settle(&mut self) -> BoxFuture<'_, ()>;
+}
+
+/// What a [`Processor`](crate::Processor) can do besides changing its state.
 pub struct Context<'a, W> {
-    pub(crate) send: &'a mut dyn FnMut(W),
+    out: &'a mut dyn SendOn<W>,
     time: Timestamp,
 }
 
@@ -1027,9 +1145,13 @@ impl<W> Context<'_, W> {
         self.time
     }
 
-    /// Sends a value on, with the key, time and headers of the current record.
-    pub fn send(&mut self, value: W) {
-        (self.send)(value);
+    /// Sends a value on, with the key, time and headers of the current record. Waits for room for early Kafka output.
+    /// Other output, including confirmed topics, repartition topics and external sinks, must fit in memory for the whole slice.
+    /// Cancelling a send after it starts fails this task attempt.
+    pub async fn send(&mut self, value: W) {
+        if self.out.send(value) {
+            self.out.settle().await;
+        }
     }
 }
 
