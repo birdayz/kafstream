@@ -81,8 +81,9 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// # Functions wait
 ///
 /// State does not have to fit in memory. [`Map::get`] and the `next` and `next_back` of a range wait for missing entries, and
-/// [`Context::send`] waits if too much is on its way. Meanwhile the thread does something else, such as functions for other
-/// keys. These are ordinary futures: after each `await`, a function can go on on another thread, so what it holds has to be
+/// [`Context::send`] drains early Kafka output when too much is on its way. Other output, including confirmed topics,
+/// repartition topics and external sinks, must fit in memory for the whole slice. While a function waits, the thread
+/// can do something else, such as processing other keys. These are ordinary futures: after each `await`, a function can go on on another thread, so what it holds has to be
 /// `Send`. And it must not block.
 ///
 /// It runs once for each record. Only after a crash or an error, it is called again for the records since the last checkpoint.
@@ -102,7 +103,7 @@ pub trait Processor: Send + Sync + 'static {
     /// Called once per jump before the triggering record, also when a quiet task advances. Like `process`, it must have no
     /// outside effects.
     ///
-    /// Use a streaming range for large scans. Changes, distinct point reads and output buffered for external sinks must
+    /// Use a streaming range for large scans. Changes, distinct point reads and all output that cannot leave early must
     /// fit in memory. Records and checkpoints wait until the tick returns. Do a part and say [`again`](TickContext::again):
     ///
     /// ```
@@ -241,8 +242,9 @@ impl<K, V> TickContext<'_, K, V> {
         self.again = true;
     }
 
-    /// Forwards a value at the new time, without headers. A key outside this partition fails the task. Waits if too much is on
-    /// its way. Cancelling a send after it starts fails this task attempt.
+    /// Forwards a value at the new time, without headers. A key outside this partition fails the task. Only early Kafka
+    /// output drains during a tick. For other output, keep each portion small and use [`again`](Self::again).
+    /// Cancelling a send after it starts fails this task attempt.
     pub async fn send(&mut self, key: K, value: V) {
         self.out.send(key, value).await;
     }

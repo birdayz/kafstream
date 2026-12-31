@@ -1,15 +1,18 @@
 # 22 Functions
 
 **A processing callback runs once, from its first line to its last.** If it reads state that is not in memory,
-it waits there and goes on. If it sends more than can leave at the moment, it waits there too. The functions of
-a `Processor` are ordinary `async` Rust:
+it waits there and goes on. Only early Kafka output drains during a callback. All other output for a whole slice
+has to fit in memory (F-4). Use bounded portions for large ticks (T-16). The functions of a `Processor` are
+ordinary `async` Rust:
 
 ```rust
 async fn on_tick(&self, state: &mut PartitionOf<Reminders>, cx: &mut TickContext<'_, User, String>) -> Result<()> {
     let mut due = state.due.drain(..end);             // loads piece by piece, and forgets what is behind it
-    while let Some((due, text)) = due.next().await {
-        cx.send(due.user, text).await;                // waits if too much is on its way
+    for _ in 0..1000 {
+        let Some((due, text)) = due.next().await else { return Ok(()) };
+        cx.send(due.user, text).await;
     }
+    cx.again();
     Ok(())
 }
 ```
@@ -55,8 +58,9 @@ Always await a send to the end, including in a tick. Cancelling one that has sta
 even under `OnError::Skip`: some of the work it had to finish may come from earlier records. This is a crash in
 the model (C-2).
 Checked by `functions.rs::sending_waits_if_too_much_is_on_its_way`, `functions.rs::overlapping_sends_wait_too`,
-`output.rs::even_an_empty_record_takes_room`, `exit.rs::a_cancelled_send_fails_the_attempt`,
-`exit.rs::a_failed_wait_cannot_be_ignored`, `Task.lean::cancel_before_checkpoint`.
+`functions.rs::confirmed_pressure_stops_the_next_slice`, `output.rs::even_an_empty_record_takes_room`,
+`exit.rs::a_cancelled_send_fails_the_attempt`, `exit.rs::a_failed_wait_cannot_be_ignored`,
+`Task.lean::cancel_before_checkpoint`.
 
 **F-5** (done) **What one call changes has to fit in memory**, because a checkpoint has all of it or nothing.
 This includes writes, removals, distinct point reads retained by a map handle and output buffered until the
@@ -70,9 +74,10 @@ serially, even if a processor awaits a timer. The result is the same as if the r
 the other:
 
 - Functions for the same key never overlap. The key here is the part that decides the partition: two windows of
-  the same key can touch the same state after `without_window()`. A processor with a keyed map requires
-  canonical keys: writing the key again must give the same bytes. Reject other encodings before taking state.
-  `Key::write_part` must encode distinct keys as distinct, self-delimiting parts.
+  the same key can touch the same state after `without_window()`. Keyed maps, `dedupe_by`, aligned windows and
+  interval joins build state keys from decoded keys. They require canonical keys: writing the key again must
+  give the same bytes. Reject other encodings before taking state. `Key::write_part` must encode distinct keys
+  as distinct, self-delimiting parts.
 - What a function sends is held back until all records before it are done.
 - State of the whole partition (`#[store(per_partition)]`) belongs to no key. A processor that has some waits
   until all records before it are done.
@@ -84,8 +89,9 @@ batch. All of them are part of the same partition future (H-2). They are not tas
 at the same moment. The proof covers per-key state. The order of output and access to shared state are checked
 in tests. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
 Checked by `functions.rs::windows_of_the_same_key_do_not_overlap`, `functions.rs::aliases_cannot_share_a_map`,
-`functions.rs::a_full_lane_waits_for_the_earlier_key`, `lanes.rs::they_overlap_and_end_in_their_order`,
-`lanes.rs::a_key_has_one_at_a_time`, `sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
+`functions.rs::dedupe_rejects_an_alias`, `functions.rs::a_full_lane_waits_for_the_earlier_key`,
+`lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
+`sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 **F-7** (done) **Only what can wait is async.** `map`, `filter`, `aggregate` and all others stay plain

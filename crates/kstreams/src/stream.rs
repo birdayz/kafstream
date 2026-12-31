@@ -984,21 +984,15 @@ impl<P: Processor> Processing<P> {
     async fn run(&self, cx: &mut Cx<'_>, rest: Rest<'_>, value: P::In) -> Result<()> {
         rest.require_key()?;
         let record = rest.record::<P::Key, P::In>(value)?;
+        if self.keyed_map {
+            cx.check_key(rest.key.unwrap_or_default(), record.key())?;
+        }
         if self.shares {
             cx.take_turn().await;
         }
         let mut state = {
             let mut key = std::mem::take(cx.scratch());
             key.clear();
-            if self.keyed_map {
-                // Lanes use the wire key but a map prefix is made from the decoded key (F-6).
-                record.key().write(&mut key);
-                anyhow::ensure!(
-                    Some(&key[..]) == rest.key,
-                    "noncanonical key for a keyed map"
-                );
-                key.clear();
-            }
             record.key().write_part(&mut key);
             let state = P::State::take(&mut Access::new(cx, &self.stores, &key));
             *cx.scratch() = key;
@@ -1125,8 +1119,8 @@ impl<W> SyncContext<'_, W> {
         self.time
     }
 
-    /// Sends a value on, with the key, time and headers of the current record. What a call sends has to fit in memory. If it
-    /// can be a lot, use a [`Processor`](crate::Processor).
+    /// Sends a value on, with the key, time and headers of the current record. What a call sends has to fit in memory.
+    /// A [`Processor`](crate::Processor) can drain early Kafka output during a call. Other output must fit for a whole slice.
     pub fn send(&mut self, value: W) {
         (self.send)(value);
     }
@@ -1150,7 +1144,8 @@ impl<W> Context<'_, W> {
         self.time
     }
 
-    /// Sends a value on, with the key, time and headers of the current record. Waits if too much is on its way.
+    /// Sends a value on, with the key, time and headers of the current record. Waits for room for early Kafka output.
+    /// Other output, including confirmed topics, repartition topics and external sinks, must fit in memory for the whole slice.
     /// Cancelling a send after it starts fails this task attempt.
     pub async fn send(&mut self, value: W) {
         if self.out.send(value) {

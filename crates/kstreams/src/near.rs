@@ -304,7 +304,8 @@ where
             return Ok(());
         }
         let mut key = BytesMut::new();
-        K::read(rest.key.unwrap_or_default())?.write_part(&mut key);
+        cx.state_key::<K>(rest.key.unwrap_or_default())?
+            .write_part(&mut key);
         let entry = |time: i64, id: Option<u64>| {
             let mut out = BytesMut::new();
             self.step(time).write_part(&mut out);

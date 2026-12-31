@@ -359,14 +359,17 @@ takes about 100 ms. So fast code gets thousands of records at once, and slow cod
 user futures, also with several keys in flight. Subtract only the time the task is waiting for state (`state` in
 X-9), once even if several reads overlap. Waiting for output counts towards the slice: it can depend on the
 speed of another callback. With `map_async`, use the whole elapsed time and the minimum number of calls in A-52
-instead. The first slice of a task has at most 64 records. On a retry, take one at a time until the first
-successful state checkpoint. Otherwise an early send followed by many slow records could expire the same
-transaction on every try. A single record or tick still has to finish within the transaction timeout.
+instead. The first slice of a task has at most 64 records. On a local retry, take one record at a time until the
+first successful state checkpoint and start that checkpoint as soon as there is progress. Do not add a
+continuation-only tick round before it. Otherwise a slow slice or too much output can expire the same
+transaction on every try. All inseparable work for a record or a time advance (including due ticks), sending its
+output and committing must together fit the transaction timeout.
 
 The same measure will limit the batches of sinks (O-27).
 Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`,
 `functions.rs::one_slow_key_keeps_slices_small`, `functions.rs::retry_after_expiring_the_first_slice`,
-`state.rs::a_pending_read_keeps_its_label`.
+`functions.rs::retry_commits_a_prefix_of_confirmed_output`,
+`functions.rs::retry_commits_before_the_next_tick_portion`, `state.rs::a_pending_read_keeps_its_label`.
 
 *Why:* a chunk can have thousands of records. With code that needs 50 ms for each, there would be minutes
 without a checkpoint, all of that would be done again after a crash, and a transaction can time out meanwhile.

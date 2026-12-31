@@ -1159,7 +1159,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
             self.late(cx).await;
             return Ok(());
         };
-        let key = K::read(rest.key.unwrap_or_default())?;
+        let key = cx.state_key::<K>(rest.key.unwrap_or_default())?;
         let (mut value, mut corrects) = (Some(value), false);
         let entry = |window: &(i64, i64)| {
             let mut entry = BytesMut::new();

@@ -841,6 +841,21 @@ impl<'c> Cx<'c> {
         }
     }
 
+    /// Lanes use the wire key. Distinct wire keys must not decode to the same state prefix (F-6).
+    pub fn check_key(&mut self, wire: &[u8], key: &impl Key) -> Result<()> {
+        let buf = self.scratch();
+        buf.clear();
+        key.write(buf);
+        anyhow::ensure!(&buf[..] == wire, "noncanonical key for state");
+        Ok(())
+    }
+
+    pub fn state_key<K: Key>(&mut self, wire: &[u8]) -> Result<K> {
+        let key = K::read(wire)?;
+        self.check_key(wire, &key)?;
+        Ok(key)
+    }
+
     /// A buffer that can be used until it is given back.
     pub fn scratch(&mut self) -> &mut BytesMut {
         &mut self.own.scratch

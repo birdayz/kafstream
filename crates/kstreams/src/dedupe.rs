@@ -108,7 +108,8 @@ where
             "the record has no key, so there is no state for it; use `key_by` first"
         );
         possible(item.timestamp)?;
-        K::read(key.unwrap_or_default())?.write_part(&mut entry);
+        cx.state_key::<K>(key.unwrap_or_default())?
+            .write_part(&mut entry);
         (self.id)(&item.value).write_part(&mut entry);
         match self.ids.is_new(cx, &entry, item.timestamp).await {
             true => (self.next)(cx, item),

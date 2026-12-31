@@ -528,6 +528,10 @@ impl Task {
             self.ticks(self.clock.now, false).await?;
         }
         loop {
+            // On retry, do not build the same oversized transaction out of many small slices (A-51).
+            if self.retry && self.progressed && self.may_checkpoint() {
+                self.start_checkpoint(false)?;
+            }
             self.look_at_memory();
             let hold = self.cx.memory.on_hold();
             let may_process = match self.cx.world.has(Bug::WaitForMemory) {
@@ -548,6 +552,7 @@ impl Task {
                     < self.cx.world.sink_backlog_bytes
             });
             let room = sink_room_now
+                && !(self.retry && self.checkpoint.is_some())
                 && self.output.confirmed_bytes < MAX_WAITING_OUTPUT
                 && may_process
                 && (self.exit.is_open() || self.output.waiting() < MAX_WAITING_OUTPUT);
@@ -1124,7 +1129,13 @@ impl Task {
         }
         let since = self.counts.spent.state_time();
         self.observe();
-        let ticks = self.between_slices(before).await?;
+        let ticks = if self.retry && count > 0 && before == self.clock.now {
+            // The first portion belongs to this record. Save unfinished ticks with it (T-16)
+            // before running another portion, unless an advance requires another round now.
+            0
+        } else {
+            self.between_slices(before).await?
+        };
         let waited = waited + self.counts.spent.state_time() - since;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
