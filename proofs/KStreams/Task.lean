@@ -36,6 +36,13 @@ theorem checkpoint_output_is_fixed (r : Running K V O) (c : Checkpoint K V O)
     rw [List.range_succ, List.foldl_append]
     exact ih
 
+/-- Cancelling an unfinished send aborts the attempt, not just the current record (F-4).
+No offset or output moves and the abandoned owner can no longer commit. -/
+theorem cancel_before_checkpoint (h : Reachable p input n s) (i : Nat) :
+    ∃ t, Reachable p input n t ∧ t.owners i = none ∧ t.offset = s.offset ∧ t.output = s.output := by
+  refine ⟨_, .step h (Nat.le_refl _) (.crash s i), ?_, rfl, rfl⟩
+  simp [update]
+
 /-- **No state gets lost.** Whatever happened, a new owner finds exactly the state that belongs to the
 committed offset. In particular, recovery never fails. -/
 theorem takeover (h : Reachable p input n s) :

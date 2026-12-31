@@ -184,42 +184,65 @@ impl<V: Value> Walk<V> {
             return Piece::new();
         }
         let from = loader.as_ref().expect("everything is in memory");
-        let (mut entries, part) = from.wait(from.piece(needed, order)).await;
-        if matches!(order, IterationOrder::Descending) {
-            entries.reverse();
-        }
-        let piece = self.merge(entries, &part);
-        match piece {
-            Ok(piece) => {
-                self.done(part, order);
-                piece
-            }
+        let (entries, mut part) = from.wait(from.piece(needed, order)).await;
+        let piece = match self.merge(entries, &part, order) {
+            Ok(piece) => piece,
             Err(e) => self.store.fail(e).await,
+        };
+        if piece.len() == self.step {
+            match order {
+                IterationOrder::Ascending => part.to = piece.back().map(|(key, _)| after(key)),
+                IterationOrder::Descending => part.from = piece[0].0.clone(),
+            }
         }
+        self.done(part, order);
+        piece
     }
 
-    /// What was loaded, and what is in memory of the same part.
-    fn merge(&self, entries: Vec<(Bytes, Bytes)>, part: &KeyRange) -> Result<Piece<V>> {
+    /// The disk limit alone does not bound the number of newer entries in the same interval.
+    fn merge(
+        &self,
+        entries: Vec<(Bytes, Bytes)>,
+        part: &KeyRange,
+        order: IterationOrder,
+    ) -> Result<Piece<V>> {
         let cache = self.store.cache.borrow();
-        let mut loaded = Vec::with_capacity(entries.len());
-        for (key, value) in entries {
-            // What is in memory is newer, also if it says that there is nothing.
-            if cache.position(&key).is_none() {
-                loaded.push((key, Found::Loaded(V::read(&value)?)));
-            }
-        }
-        let mut loaded = loaded.into_iter().peekable();
+        let mut memory = cache.entries_of(&part.from, part.to.as_deref());
+        let mut memory = std::iter::from_fn(|| match order {
+            IterationOrder::Ascending => memory.next(),
+            IterationOrder::Descending => memory.next_back(),
+        })
+        .peekable();
+        // What is in memory is newer, also if it says that there is nothing.
+        let mut disk = entries
+            .into_iter()
+            .filter(|(key, _)| cache.position(key).is_none())
+            .peekable();
         let mut piece = Piece::new();
-        for (key, value) in cache.entries_of(&part.from, part.to.as_deref()) {
-            while let Some(before) = loaded.next_if(|(other, _)| other[..] < *key) {
-                piece.push_back(before);
+        while piece.len() < self.step {
+            let in_memory = match (memory.peek(), disk.peek()) {
+                (Some((a, _)), Some((b, _))) => match order {
+                    IterationOrder::Ascending => *a < &b[..],
+                    IterationOrder::Descending => *a > &b[..],
+                },
+                (None, None) => break,
+                (m, _) => m.is_some(),
+            };
+            let entry = if in_memory {
+                let (key, value) = memory.next().expect("peeked");
+                (
+                    Bytes::copy_from_slice(key),
+                    Found::InMemory(value.0.clone()),
+                )
+            } else {
+                let (key, value) = disk.next().expect("peeked");
+                (key, Found::Loaded(V::read(&value)?))
+            };
+            match order {
+                IterationOrder::Ascending => piece.push_back(entry),
+                IterationOrder::Descending => piece.push_front(entry),
             }
-            piece.push_back((
-                Bytes::copy_from_slice(key),
-                Found::InMemory(value.0.clone()),
-            ));
         }
-        piece.extend(loaded);
         Ok(piece)
     }
 }
@@ -472,6 +495,56 @@ mod tests {
             .await
             .unwrap();
         db.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dirty_tail_is_read_in_pieces_too() {
+        for back in [false, true] {
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let db = crate::state::tests::open(&objects).await;
+            let mut changes = Changes::default();
+            let cache = Arc::new(AtomicRefCell::new(Cache::<Shared<u64>>::new()));
+            cache.set_complete(false);
+            let key = |n: u8| if back { 99 - n } else { n };
+            for i in 0..100u8 {
+                if usize::from(i) < KEEP || i == 50 {
+                    changes.push(FIRST_STORE, &[key(i)], Some(&u64::from(i)));
+                } else {
+                    cache
+                        .borrow_mut()
+                        .put(&[key(i)], Some(Shared(Arc::new(u64::from(i)))));
+                }
+            }
+            db.apply(1, &changes.freeze()).await.unwrap();
+            let waits = Arc::<Waits>::default();
+            let loader = Loader::new(db.clone(), FIRST_STORE, 4, waits.clone(), counts());
+            let store = Handle {
+                cache,
+                loader: Some(Arc::new(loader)),
+            };
+            let all = KeyRange {
+                from: Bytes::new(),
+                to: None,
+            };
+            let mut entries = Range::<Raw, u64>::new(store, all, 0);
+            waits
+                .unless_failed(async {
+                    for i in 0..100 {
+                        let item = if back {
+                            entries.next_back().await
+                        } else {
+                            entries.next().await
+                        };
+                        assert_eq!(*item.unwrap().1, i);
+                        assert!(entries.walk.front.len() < MOST && entries.walk.back.len() < MOST);
+                    }
+                    assert!(entries.next().await.is_none());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
     }
 
     /// Whatever is in memory, in the database, or newer than there.

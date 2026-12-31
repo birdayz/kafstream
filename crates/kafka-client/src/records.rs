@@ -306,6 +306,11 @@ impl Headers {
         self.as_ref().iter()
     }
 
+    /// Encoded bytes of the names and values, including their length prefixes.
+    pub fn encoded_len(&self) -> usize {
+        self.data.len()
+    }
+
     pub fn len(&self) -> usize {
         self.count as usize
     }

@@ -41,6 +41,7 @@ pub(crate) struct Scheduler(Mutex<Tasks>);
 struct Tasks {
     /// So many run at the same time, at most.
     limit: usize,
+    closed: bool,
     running: usize,
     all: BTreeMap<u64, Task>,
     next: u64,
@@ -182,23 +183,29 @@ impl Scheduler {
         };
         let helper = {
             let mut all = self.0.lock();
-            let id = all.next;
-            all.next += 1;
-            let bell = Bell {
-                scheduler: self.clone(),
-                id,
-            };
-            let task = Task {
-                work: Some(Box::pin(work)),
-                again: true,
-                waker: Arc::new(bell).into(),
-                spent,
-                backlog,
-                used: 0.0,
-            };
-            all.all.insert(id, task);
-            all.is_ready(id);
-            all.helper()
+            if all.closed {
+                drop(all);
+                drop(work);
+                None
+            } else {
+                let id = all.next;
+                all.next += 1;
+                let bell = Bell {
+                    scheduler: self.clone(),
+                    id,
+                };
+                let task = Task {
+                    work: Some(Box::pin(work)),
+                    again: true,
+                    waker: Arc::new(bell).into(),
+                    spent,
+                    backlog,
+                    used: 0.0,
+                };
+                all.all.insert(id, task);
+                all.is_ready(id);
+                all.helper()
+            }
         };
         helper.into_iter().for_each(Waker::wake);
         async move {
@@ -317,6 +324,7 @@ impl Drop for Workers {
         // They know the scheduler too, so nothing else would ever drop them.
         let tasks = {
             let mut all = self.scheduler.0.lock();
+            all.closed = true;
             all.ready.clear();
             std::mem::take(&mut all.all)
         };
@@ -342,6 +350,18 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn no_work_after_shutdown() {
+        let scheduler = Scheduler::new(1);
+        drop(scheduler.start(1));
+        let task = scheduler.spawn(std::future::pending::<()>(), Arc::default(), Arc::default());
+        assert!(matches!(
+            futures::poll!(Box::pin(task)),
+            Poll::Ready(Err(_))
+        ));
+        assert!(scheduler.0.lock().all.is_empty());
+    }
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -381,7 +401,11 @@ mod tests {
                 scheduler.spawn(work, Arc::default(), Arc::default())
             });
             runtime
-                .block_on(futures::future::try_join_all(tasks))
+                .block_on(tokio::time::timeout(
+                    Duration::from_secs(30),
+                    futures::future::try_join_all(tasks),
+                ))
+                .unwrap_or_else(|_| panic!("lost a wake with a limit of {n}"))
                 .unwrap();
         }
         // Dropping the workers drops even the tasks that have not had their turn yet.
@@ -389,7 +413,12 @@ mod tests {
             .map(|_| scheduler.spawn(std::future::pending::<()>(), Arc::default(), Arc::default()))
             .collect();
         drop(workers);
-        let results = runtime.block_on(futures::future::join_all(pending));
+        let results = runtime
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(30),
+                futures::future::join_all(pending),
+            ))
+            .expect("tasks left behind on shutdown");
         assert!(results.iter().all(Result::is_err));
     }
 
@@ -465,9 +494,19 @@ mod tests {
             scheduler.spawn(work, Arc::default(), Arc::default())
         };
         for _ in 0..5 {
-            let error = run(true).await.unwrap_err().to_string();
+            let error = tokio::time::timeout(Duration::from_secs(30), run(true))
+                .await
+                .expect("lost a wake before a panic")
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("a mistake of the user"), "{error}");
         }
-        assert_eq!(run(false).await.unwrap(), 7);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), run(false))
+                .await
+                .expect("lost a wake after a panic")
+                .unwrap(),
+            7
+        );
     }
 }

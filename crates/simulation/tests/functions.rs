@@ -281,3 +281,78 @@ async fn sending_waits_if_too_much_is_on_its_way() {
     assert!(arrived > 5_000, "only {arrived} have arrived");
     assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
 }
+#[tokio::test(start_paused = true)]
+async fn overlapping_sends_wait_too() {
+    struct Fan(Arc<Cluster>);
+    impl Processor for Fan {
+        type Key = String;
+        type In = u64;
+        type Out = String;
+        type State = Links;
+
+        async fn process(
+            &self,
+            state: &mut Links,
+            r: Record<String, u64>,
+            cx: &mut Context<'_, String>,
+        ) -> Result<()> {
+            if r.value == 0 {
+                state.next.put(&0, 1);
+                return Ok(());
+            }
+            let arrived = || {
+                self.0
+                    .raw("out", 0)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|r| matches!(r, Raw::Record(..)))
+                    .count()
+            };
+            if r.value == 41 {
+                // The first forty each sent much less than one batch. The shared queue still has to drain.
+                assert!(
+                    arrived() > 10,
+                    "only {} records before the last input",
+                    arrived()
+                );
+                for _ in 0..200 {
+                    cx.send(String::new()).await;
+                }
+                assert!(arrived() > 100, "only {} records during fan-out", arrived());
+            } else {
+                cx.send(String::new()).await;
+            }
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let topology = || {
+        let t = Topology::new("app");
+        t.stream(IN)
+            .process_with(Fan(setup.cluster.clone()))
+            .to(Topic::new("out"));
+        t
+    };
+    setup.input(0..1);
+    setup.run_app(topology(), |w| w).await;
+    let mut headers = kstreams::Headers::new();
+    headers.append("trace", vec![1; 1024]);
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    for i in 1..=41u64 {
+        batch.push_with(
+            setup.sim.now_ms(),
+            Some(b""),
+            Some(&i.to_be_bytes()),
+            headers.as_ref(),
+        );
+    }
+    setup.cluster.append_batch("in", 0, batch);
+    let stats = setup
+        .run_app(topology(), |w| {
+            w.with_batch_bytes(4096)
+                .with_scan_pause(Duration::from_secs(10))
+        })
+        .await;
+    assert_eq!((stats.input, stats.restarts), (41, 0));
+    assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 240);
+}

@@ -16,7 +16,6 @@ use parking_lot::Mutex;
 use schema_registry::wire::{self, VALUE_HEADER};
 use slatedb::IterationOrder;
 use smallvec::SmallVec;
-use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -24,7 +23,7 @@ use tokio::time::Instant;
 use crate::activity::Activity;
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
-use crate::exit::Exit;
+use crate::exit::{CheckpointFailed, Committing, Exit};
 use crate::graph::Graph;
 use crate::memory::{OLDEST, Order, Share, Starting, TURN};
 use crate::output::{Output, Way, When, partition_for};
@@ -220,7 +219,6 @@ pub(crate) async fn run(
     // final. `TaskDb::open` does it. There is a proof in `proofs/`.
     let (db, recovered, claimed) = open_db(&cx, sub, &id).await?;
     let run = (stop, got_on, turn, backlog);
-    let mut open = Open(Some(db.clone()));
     let result = run_with(cx, sub, id, run, (db.clone(), recovered), claimed, started).await;
     let result = match result {
         // Then the next start has nothing to do. Sinks may have written something at last.
@@ -228,20 +226,8 @@ pub(crate) async fn run(
         e => e,
     };
     // Also after an error, to end its background work.
-    open.0 = None;
     let closed = db.close().await;
     result.and(closed)
-}
-
-/// If the application is dropped in the middle, the database still has to end its background work.
-struct Open(Option<TaskDb>);
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        if let (Some(db), Ok(here)) = (self.0.take(), Handle::try_current()) {
-            here.spawn(db.close());
-        }
-    }
 }
 
 type Claimed = (Producer, BTreeMap<(String, i32), CommittedOffset>);
@@ -329,7 +315,7 @@ async fn run_with(
     let store_ids = stores.ids;
     let waits = Arc::<Waits>::default();
     let counts = cx.stats.task(&id, &sub.sources);
-    let parallel = cx.config.parallel_loads;
+    let parallel = cx.config.parallel_loads.max(1);
     let loader = |id: &u8| Loader::new(db.clone(), *id, parallel, waits.clone(), counts.clone());
     processor.connect(store_ids.iter().map(loader).collect());
     let mut orders = Vec::new();
@@ -464,7 +450,7 @@ async fn run_with(
     };
     let result = match waits.unless_failed(work).await {
         Ok(()) => task.finish().await,
-        Err(e) => Err(e),
+        Err(e) => Err(checkpoint_error(e, &mut task.checkpoint).await),
     };
     task.abort_writes();
     if let Some(writer) = &mut task.writer {
@@ -1089,7 +1075,7 @@ impl Task {
         } else {
             self.counts.waits_for(Activity::State);
             let started = Instant::now();
-            let parallel = self.cx.config.parallel_loads;
+            let parallel = self.cx.config.parallel_loads.max(1);
             let mut all = 0;
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
                 all += self.db.load_wanted(*id, store, parallel).await?;
@@ -1099,10 +1085,8 @@ impl Task {
         }
         self.set_complete();
         if !self.complete && self.processor.may_wait() {
-            self.waits.overlap.store(true, Relaxed);
-            let result = self.overlapping::<_, MERGED>(records, of, wall).await;
-            self.waits.overlap.store(false, Relaxed);
-            result?;
+            self.counts.waits_for(Activity::Calls);
+            self.overlapping::<_, MERGED>(records, of, wall).await?;
         } else if self.processor.has_ticks() {
             self.records::<_, true, MERGED>(records, of, wall).await?;
         } else {
@@ -1126,8 +1110,7 @@ impl Task {
         if !self.warned && blocks(started.elapsed().saturating_sub(waited), count) {
             self.warned = true;
             tracing::warn!(
-                "{}: the functions took {:?} for each record of {:?}. Nothing else can use the thread meanwhile, so \
-                 they must not block it. Await I/O and use `tokio::task::spawn_blocking` for blocking work",
+                "{}: processing took {:?} per record of {:?}, including time awaiting user futures",
                 self.id,
                 started.elapsed().saturating_sub(waited) / count as u32,
                 self.sources[source].topic
@@ -1233,6 +1216,7 @@ impl Task {
     async fn tick(&mut self, i: usize) -> Result<usize> {
         let partitions = self.cx.partitions[&self.sources[0].topic];
         self.set_complete();
+        self.counts.waits_for(Activity::Calls);
         let Ticked {
             changed,
             again,
@@ -1385,7 +1369,10 @@ impl Task {
             if let Some(since) = idle.take() {
                 self.waits.add(since);
             }
-            match self.processor.poll_next(cx, &mut self.output) {
+            self.waits.overlap.store(true, Relaxed);
+            let done = self.processor.poll_next(cx, &mut self.output);
+            self.waits.overlap.store(false, Relaxed);
+            match done {
                 Poll::Pending if wait => {
                     idle = Some(Instant::now());
                     Poll::Pending
@@ -1394,7 +1381,11 @@ impl Task {
                 Poll::Ready(done) => Poll::Ready(done),
             }
         });
-        Ok(next.await.transpose()?.is_some())
+        let done = next.await.transpose()?.is_some();
+        if done && self.output.has_much() {
+            self.output.leave().await;
+        }
+        Ok(done)
     }
 
     /// For simulations.
@@ -1495,13 +1486,13 @@ impl Task {
             !self.progressed,
             "cannot commit time alone after processing or a tick effect"
         );
-        let (mut producer, mut slot) = self.exit.checkpoint()?;
-        let offsets = self.offsets(&producer);
+        self.waits.check()?;
+        let committing = self.exit.checkpoint()?;
+        let offsets = self.offsets(&committing.0);
         self.last_commit = Instant::now();
         let places = self.named();
         self.checkpoint = Some(tokio::spawn(async move {
-            offsets.commit(&mut producer, &places).await?;
-            *slot = Some(producer);
+            offsets.commit(committing, &places).await?;
             Ok((offsets.time, None))
         }));
         Ok(())
@@ -1540,6 +1531,7 @@ impl Task {
 
     /// `last` also brings the actual keys of the database up to date.
     fn start_checkpoint(&mut self, last: bool) -> Result<()> {
+        self.waits.check()?;
         let started = Instant::now();
         if !self.cx.world.has(Bug::ForgetUnsent) {
             self.processor.send_tables(&mut self.output, When::Early);
@@ -1602,7 +1594,7 @@ impl Task {
         stats.processed(0, started.elapsed());
 
         self.last_commit = started;
-        let (mut producer, mut slot) = self.exit.checkpoint()?;
+        let (mut producer, slot) = self.exit.checkpoint()?;
         let offsets = self.offsets(&producer);
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
@@ -1650,10 +1642,7 @@ impl Task {
                 // As if nobody had waited for the object.
                 places = vec!["0-0.0.0".parse()?];
             }
-            offsets.commit(&mut producer, &places).await?;
-            // The next transaction can begin.
-            *slot = Some(producer);
-            drop(slot);
+            offsets.commit((producer, slot), &places).await?;
             sending.arrived();
             if !sink_first {
                 dispatch()?;
@@ -1775,7 +1764,7 @@ struct Offsets {
 }
 
 impl Offsets {
-    async fn commit(&self, producer: &mut Producer, places: &[Place]) -> Result<()> {
+    async fn commit(&self, committing: Committing, places: &[Place]) -> Result<()> {
         let positions = self.positions.iter().map(|(topic, offset, saved)| {
             let places = places.to_vec();
             let unfinished = saved.unfinished.clone();
@@ -1795,7 +1784,7 @@ impl Offsets {
             metadata,
         });
         let offsets: Vec<_> = offsets.collect();
-        Ok(producer.commit(&self.group, &offsets).await?)
+        Exit::commit(committing, &self.group, &offsets).await
     }
 }
 
@@ -1894,12 +1883,26 @@ pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
+/// Sending may have observed an empty slot before the task collected the checkpoint.
+pub(crate) async fn checkpoint_error<T>(
+    e: crate::Error,
+    checkpoint: &mut Option<JoinHandle<Result<T>>>,
+) -> crate::Error {
+    if e.is::<CheckpointFailed>()
+        && checkpoint.is_some()
+        && let Err(cause) = wait(checkpoint).await
+    {
+        return cause.context(e);
+    }
+    e
+}
+
 async fn wait<T>(job: &mut Option<JoinHandle<Result<T>>>) -> Result<T> {
     match job {
         None => std::future::pending().await,
         Some(handle) => match handle.await {
             Ok(r) => r,
-            Err(e) => bail!("checkpoint: {e}"),
+            Err(e) => Err(e).context("checkpoint"),
         },
     }
 }

@@ -102,8 +102,8 @@ pub trait Processor: Send + Sync + 'static {
     /// Called once per jump before the triggering record, also when a quiet task advances. Like `process`, it must have no
     /// outside effects.
     ///
-    /// What it reads and sends can be any amount. But all that it changes has to fit in memory, and records and checkpoints wait
-    /// until it is done. So if there can be a lot, do a part of it and say [`again`](TickContext::again):
+    /// Use a streaming range for large scans. Changes, distinct point reads and output buffered for external sinks must
+    /// fit in memory. Records and checkpoints wait until the tick returns. Do a part and say [`again`](TickContext::again):
     ///
     /// ```
     /// # use kstreams::{Context, Key, Map, PartitionOf, Processor, Record, Result, Stores, TickContext};
@@ -242,7 +242,7 @@ impl<K, V> TickContext<'_, K, V> {
     }
 
     /// Forwards a value at the new time, without headers. A key outside this partition fails the task. Waits if too much is on
-    /// its way.
+    /// its way. Cancelling a send after it starts fails this task attempt.
     pub async fn send(&mut self, key: K, value: V) {
         self.out.send(key, value).await;
     }

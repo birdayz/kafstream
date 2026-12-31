@@ -44,6 +44,17 @@ theorem wake_counted {t : Task} (h : Live t) :
   cases t with
   | mk b a n => cases b <;> cases a <;> simp_all [wake, giveBack]
 
+/-- Admission and shutdown under the same lock (H-7). `none` is the closed queue. -/
+def admit : Option (List Task) → Option (List Task) := Option.map (start :: ·)
+
+theorem shutdown_is_final (late : Nat) :
+    (List.range late).foldl (fun q _ => admit q) none = none := by
+  induction late with
+  | zero => rfl
+  | succ n ih =>
+    rw [List.range_succ, List.foldl_append, ih]
+    rfl
+
 /-- Fix one ready task with score `goal`. Count how many turns the other tasks can still get before it.
 Scores are time charged in whole units. A turn costs at least one unit, whatever its weight. Count that
 unit as soon as the task is taken: it cannot be chosen again until it has paid. Waiting can only raise

@@ -166,7 +166,7 @@ impl<P: Processor> Ticking<P> {
             next: &self.next,
             time,
             task: (partition, partitions),
-            sent: Ok(false),
+            sent: Some(Ok(false)),
         };
         let mut tick = TickContext {
             time,
@@ -177,7 +177,7 @@ impl<P: Processor> Ticking<P> {
         let again = tick.again;
         let Sending { cx, sent, .. } = out;
         P::State::return_partition(state, &mut Access::new(cx, &self.stores, &[]));
-        let sent = result.and(sent)?;
+        let sent = result.and(sent.unwrap_or_else(|| Err(crate::graph::cancelled_send())))?;
         Ok(Fired {
             sent,
             again,
@@ -194,7 +194,8 @@ struct Sending<'a, 'c, V> {
     /// The partition, and how many there are.
     task: (i32, i32),
     /// Whether something was sent, or what was wrong with it. Then nothing else is sent.
-    sent: Result<bool>,
+    /// Empty until a started send finishes.
+    sent: Option<Result<bool>>,
 }
 
 impl<V: Send> Sending<'_, '_, V> {
@@ -218,8 +219,9 @@ impl<V: Send> Sending<'_, '_, V> {
 impl<K: Key, V: Send> SendWithKey<K, V> for Sending<'_, '_, V> {
     fn send(&mut self, key: K, value: V) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if self.sent.is_ok() {
-                self.sent = self.try_send(key, value).await;
+            if matches!(self.sent, Some(Ok(_))) {
+                self.sent = None;
+                self.sent = Some(self.try_send(key, value).await);
             }
         })
     }

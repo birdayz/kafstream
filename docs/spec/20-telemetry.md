@@ -140,10 +140,13 @@ one of these, so they add up to the time that it is here (`kstreams.activity`):
 | `idle` | there are none | |
 | `start` | takes over from whoever had it before | |
 
+When several functions wait together, count the time the task waits only once, not the sum of their waits. A
+processor or tick waiting on its own future counts as `calls`, also after a state read or send.
+
 **The first two are what matters most.** A task uses one CPU at most. If it is always busy and records are
 waiting, more instances do not make it faster. If many tasks wait for a CPU, they do.
-Checked by `activity.rs::waiting_has_a_reason`, `activity.rs::waiting_for_a_cpu_is_seen` and
-`telemetry.rs::an_application_can_be_watched`.
+Checked by `activity.rs::waiting_has_a_reason`, `activity.rs::waiting_for_a_cpu_is_seen`,
+`state.rs::overlapping_waits_only_count_once` and `telemetry.rs::an_application_can_be_watched`.
 
 *What it does not see:* if other processes take the CPU away, a task is `busy` while it stands still.
 `kstreams.cpu.throttled` shows that for the limit of the container.

@@ -17,7 +17,6 @@ use std::ops::{Bound, Range};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -262,9 +261,40 @@ fn last_time(manifest: &VersionedManifest) -> Option<i64> {
     files.chain([manifest.last_l0_clock_tick()]).max()
 }
 
+/// Keep the opening runtime: a caller may drop the application from outside it.
+struct Open {
+    db: Db,
+    runtime: Handle,
+    closing: AtomicBool,
+}
+
+impl std::ops::Deref for Open {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        &self.db
+    }
+}
+
+impl Open {
+    /// Closing must survive cancellation of the task that waits for it.
+    fn start_close(&self) -> Option<tokio::task::JoinHandle<Result<(), slatedb::Error>>> {
+        if self.closing.swap(true, Relaxed) {
+            return None;
+        }
+        let db = self.db.clone();
+        Some(self.runtime.spawn(async move { db.close().await }))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        drop(self.start_close());
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskDb {
-    db: Db,
+    db: Arc<Open>,
     path: Arc<str>,
     wal: Wal,
     /// Batches for sinks that are only in the log, and not in the database yet.
@@ -358,6 +388,11 @@ impl TaskDb {
             .with_wal_writer(Box::new(replay))
             .build()
             .await?;
+        let db = Arc::new(Open {
+            db,
+            runtime: Handle::current(),
+            closing: AtomicBool::new(false),
+        });
         let recovered: Recovered = recovered
             .lock()
             .take()
@@ -560,7 +595,10 @@ impl TaskDb {
     }
 
     pub async fn close(self) -> Result<()> {
-        Ok(self.db.close().await?)
+        if let Some(close) = self.db.start_close() {
+            close.await??;
+        }
+        Ok(())
     }
 }
 
@@ -588,6 +626,10 @@ pub(crate) struct Waits {
 
 impl Waits {
     pub fn add(&self, since: Instant) {
+        // While polling lanes, next_done measures only the time they all wait together.
+        if self.overlap.load(Relaxed) {
+            return;
+        }
         self.nanos
             .fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
     }
@@ -616,15 +658,18 @@ impl Waits {
         std::future::pending().await
     }
 
+    /// A caller may have abandoned a failed wait and returned success in the same poll.
+    pub fn check(&self) -> Result<()> {
+        self.failed.lock().take().map_or(Ok(()), Err)
+    }
+
     /// Does the work of a task, or as much of it as there is until something fails.
     pub async fn unless_failed<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         let mut work = pin!(work);
-        std::future::poll_fn(|cx| match work.as_mut().poll(cx) {
-            Poll::Pending => match self.failed.lock().take() {
-                Some(e) => Poll::Ready(Err(e)),
-                None => Poll::Pending,
-            },
-            done => done,
+        std::future::poll_fn(|cx| {
+            let done = work.as_mut().poll(cx);
+            self.check()?;
+            done
         })
         .await
     }
@@ -653,9 +698,8 @@ impl Loader {
         self.counts.waits_for(Activity::State);
         let started = Instant::now();
         let result = work.await;
-        if !self.waits.overlap.load(Relaxed) {
-            self.waits.add(started);
-        }
+        self.counts.waits_for(Activity::Calls);
+        self.waits.add(started);
         match result {
             Ok(done) => done,
             Err(e) => self.fail(e.context("cannot read the state")).await,
@@ -1065,6 +1109,40 @@ pub(crate) mod tests {
 
     fn recovered(epoch: u64, applied: u64) -> Recovered {
         Recovered { epoch, applied }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_waits_only_count_once() {
+        let waits = Waits::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        tokio::time::advance(second).await;
+        waits.overlap.store(true, Relaxed);
+        waits.add(start);
+        waits.add(start);
+        waits.overlap.store(false, Relaxed);
+        waits.add(start);
+        assert_eq!(waits.time(), second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_initial_flush_closes_the_database() {
+        use crate::meter::{Latency, Metered};
+        let delay = Latency {
+            read: Duration::ZERO,
+            write: Duration::from_secs(1),
+        };
+        let (store, requests) = Metered::new(Arc::new(InMemory::new()), delay);
+        let objects: Arc<dyn ObjectStore> = Arc::new(store);
+        let alive = || Handle::current().metrics().num_alive_tasks();
+        let before = alive();
+        tokio::select! {
+            biased;
+            _ = open(&objects) => panic!("the first flush did not wait"),
+            result = tokio::time::timeout(Duration::from_secs(30),requests.flushing.notified()) => result.unwrap(),
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(alive(), before);
     }
 
     /// SlateDB lets writes wait if too much is not in a file yet, and nobody else would flush it. Also when it is opened, and

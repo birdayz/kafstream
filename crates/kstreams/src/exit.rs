@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use kafka_client::producer::Producer;
+use kafka_client::producer::{OffsetCommit, Producer};
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OwnedMutexGuard};
 
 use crate::Result;
@@ -14,6 +14,18 @@ use crate::output::Batches;
 
 #[derive(Clone)]
 pub(crate) struct Exit(Arc<Mutex<Option<Producer>>>);
+
+pub(crate) type Committing = (Producer, OwnedMutexGuard<Option<Producer>>);
+
+/// The waiting task must collect the checkpoint's own error.
+#[derive(Debug)]
+pub(crate) struct CheckpointFailed;
+
+impl std::fmt::Display for CheckpointFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the checkpoint failed while waiting to send")
+    }
+}
 
 impl Exit {
     pub fn new(producer: Producer) -> Self {
@@ -31,7 +43,7 @@ impl Exit {
 
     /// Take the producer out until the commit succeeds (C-4). On any error, panic or cancellation the
     /// slot stays empty. An unanswered commit could still publish anything sent with the same producer.
-    pub fn checkpoint(&self) -> Result<(Producer, OwnedMutexGuard<Option<Producer>>)> {
+    pub fn checkpoint(&self) -> Result<Committing> {
         let mut slot = self
             .0
             .clone()
@@ -41,12 +53,21 @@ impl Exit {
         Ok((producer, slot))
     }
 
+    /// Only a confirmed commit makes the producer available again (C-4).
+    pub async fn commit(
+        (mut producer, mut slot): Committing,
+        group: &str,
+        offsets: &[OffsetCommit<'_>],
+    ) -> Result<()> {
+        producer.commit(group, offsets).await?;
+        *slot = Some(producer);
+        Ok(())
+    }
+
     /// Sends results, and waits until all of them are on their way.
     pub async fn send(&self, batches: Batches) -> Result<()> {
         let mut slot = self.0.lock().await;
-        let producer = slot
-            .as_mut()
-            .context("the checkpoint failed while waiting to send")?;
+        let producer = slot.as_mut().context(CheckpointFailed)?;
         batches.send(producer).await
     }
 }
@@ -57,9 +78,107 @@ mod tests {
 
     use kafka_client::client::Client;
     use kafka_client::compression::KafkaCompression;
-    use kafka_client::producer::OffsetCommit;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_send_fails_the_attempt() -> Result<()> {
+        use crate::output::{Output, Way};
+        use crate::{
+            Context, OnError, PartitionOf, Processor, Record, State, Stores, TickContext, Topic,
+            Topology,
+        };
+
+        #[derive(Stores)]
+        struct Fields {
+            n: State<u64>,
+        }
+        struct Cancel;
+        impl Processor for Cancel {
+            type State = Fields;
+            type Key = String;
+            type In = u64;
+            type Out = String;
+
+            fn tick_every(&self) -> Option<Duration> {
+                Some(Duration::from_secs(1))
+            }
+
+            async fn process(
+                &self,
+                _: &mut Fields,
+                _: Record<String, u64>,
+                cx: &mut Context<'_, String>,
+            ) -> Result<()> {
+                for _ in 0..7 {
+                    cx.send("x".repeat(480 << 10)).await;
+                }
+                assert!(futures::poll!(Box::pin(cx.send("x".repeat(480 << 10)))).is_pending());
+                Ok(())
+            }
+
+            async fn on_tick(
+                &self,
+                _: &mut PartitionOf<Fields>,
+                cx: &mut TickContext<'_, String, String>,
+            ) -> Result<()> {
+                for _ in 0..7 {
+                    cx.send("k".into(), "x".repeat(480 << 10)).await;
+                }
+                assert!(
+                    futures::poll!(Box::pin(cx.send("k".into(), "x".repeat(480 << 10))))
+                        .is_pending()
+                );
+                Ok(())
+            }
+        }
+        let t = Topology::new("app");
+        t.on_error(OnError::Skip);
+        t.stream(Topic::<String, u64>::new("in"))
+            .process_with(Cancel)
+            .to(Topic::new("out"));
+        let subs = t.subs()?;
+        for tick in [false, true] {
+            let mut graph = (subs[0].processor)(0);
+            graph.set_schemas(&Arc::new(crate::avro::Schemas::own()));
+            let exit = Exit(Arc::default());
+            // As in checkpoint(): the producer is out of the slot and the checkpoint holds the lock.
+            let _slot = exit.0.lock().await;
+            let waits = Arc::<crate::state::Waits>::default();
+            let way = Way {
+                exit: exit.clone(),
+                counts: Arc::new(crate::telemetry::TaskStats::new(&[])),
+                waits: waits.clone(),
+            };
+            let mut out = Output::new([("out".into(), 1)]).with_exit(way);
+            let run = async {
+                if tick {
+                    graph.tick(0, 1, &mut out).await?;
+                } else {
+                    let r = kafka_client::records::Record {
+                        offset: 0,
+                        timestamp: 0,
+                        key: Some(b"k"),
+                        value: Some(&1u64.to_be_bytes()),
+                        headers: Default::default(),
+                    };
+                    graph.prefetch(0, &r)?;
+                    graph
+                        .stores()
+                        .into_iter()
+                        .for_each(|s| drop(s.take_wanted()));
+                    assert!(graph.process(0, &r, &mut out)?);
+                    graph.settle(0, &r, &mut out).await?;
+                }
+                Ok(())
+            };
+            let err = tokio::time::timeout(Duration::from_secs(1), waits.unless_failed(run))
+                .await?
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "needs Kafka or Redpanda"]
@@ -75,24 +194,29 @@ mod tests {
             )
         };
         let exit = Exit::new(producer().await?);
-        let (mut committing, slot) = exit.checkpoint()?;
+        let committing = exit.checkpoint()?;
         // Even a send with no batches needs the producer, but cannot fail for a broker error of its own.
         let mut waiting = std::pin::pin!(exit.send(Batches(vec![])));
         assert!(futures::poll!(&mut waiting).is_pending());
         let _successor = producer().await?;
-        let offset = OffsetCommit {
-            topic: &id,
-            partition: 0,
-            offset: 1,
-            metadata: "",
-        };
-        assert!(committing.commit(&id, &[offset]).await.is_err());
-        drop((committing, slot));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), waiting)
-                .await?
-                .is_err()
-        );
+        let checkpoint = tokio::spawn(async move {
+            let offset = OffsetCommit {
+                topic: &id,
+                partition: 0,
+                offset: 1,
+                metadata: "",
+            };
+            Exit::commit(committing, &id, &[offset]).await?;
+            Ok(())
+        });
+        let failure = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await?
+            .unwrap_err();
+        let cause = crate::task::checkpoint_error(failure, &mut Some(checkpoint)).await;
+        let error = cause
+            .downcast_ref::<kafka_client::Error>()
+            .context("lost the commit failure")?;
+        assert!(error.is_fenced(), "{cause:#}");
         assert!(!exit.is_open());
         assert!(exit.take().is_none());
         Ok(())

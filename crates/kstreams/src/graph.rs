@@ -1373,6 +1373,12 @@ impl std::fmt::Display for HeldBack {
     }
 }
 
+/// The send may have taken responsibility for earlier records too. This is never a skippable record error.
+pub(crate) fn cancelled_send() -> crate::Error {
+    anyhow::anyhow!("send cancelled before completion")
+        .context(HeldBack("unfinished output".into()))
+}
+
 /// The result of two steps that both have to run. An error that cannot be skipped counts more.
 pub(crate) fn both(a: Result<()>, b: Result<()>) -> Result<()> {
     match (a, b) {
@@ -1734,7 +1740,7 @@ impl Graph {
         let cause = (self.tracing).start(self.at, source, from, self.core.partition, r);
         let mut apart = self.spare.pop().unwrap_or_default();
         apart.own.extracted = self.own.extracted.take();
-        apart.output.hold(output.slice);
+        apart.output.hold(output);
         let (at, limits) = (self.at, self.calls.limits);
         let (core, origin) = (self.core.clone(), Origin::new(source, r, true));
         self.lanes.start(key, |lane| async move {

@@ -23,6 +23,8 @@ pub struct Requests {
     pub lists: AtomicU64,
     pub reads: AtomicU64,
     pub bytes_written: AtomicU64,
+    #[cfg(test)]
+    pub(crate) flushing: tokio::sync::Notify,
 }
 
 impl Requests {
@@ -60,7 +62,11 @@ impl Metered {
         )
     }
 
-    async fn write(&self, bytes: usize) {
+    async fn write(&self, _at: &Path, bytes: usize) {
+        #[cfg(test)]
+        if _at.as_ref().ends_with(".sst") {
+            self.requests.flushing.notify_one();
+        }
         self.requests.writes.fetch_add(1, Relaxed);
         self.requests.bytes_written.fetch_add(bytes as u64, Relaxed);
         delay(self.latency.write).await;
@@ -87,7 +93,7 @@ impl fmt::Display for Metered {
 #[async_trait]
 impl ObjectStore for Metered {
     async fn put_opts(&self, at: &Path, data: PutPayload, opts: PutOptions) -> Result<PutResult> {
-        self.write(data.content_length()).await;
+        self.write(at, data.content_length()).await;
         self.inner.put_opts(at, data, opts).await
     }
 
@@ -97,7 +103,7 @@ impl ObjectStore for Metered {
         at: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.write(0).await;
+        self.write(at, 0).await;
         self.inner.put_multipart_opts(at, opts).await
     }
 
@@ -136,7 +142,7 @@ impl ObjectStore for Metered {
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        self.write(0).await;
+        self.write(to, 0).await;
         self.inner.copy_opts(from, to, options).await
     }
 }

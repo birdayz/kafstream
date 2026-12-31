@@ -996,7 +996,7 @@ impl<P: Processor> Processing<P> {
             cx,
             rest,
             next: &self.next,
-            sent: Ok(()),
+            sent: Some(Ok(())),
         };
         let mut context = Context {
             out: &mut out,
@@ -1007,7 +1007,10 @@ impl<P: Processor> Processing<P> {
             .await;
         let Sending { cx, sent, .. } = out;
         state.give_back(&mut Access::new(cx, &self.stores, &[]));
-        result.and(sent)
+        both(
+            result,
+            sent.unwrap_or_else(|| Err(crate::graph::cancelled_send())),
+        )
     }
 }
 
@@ -1034,22 +1037,25 @@ struct Sending<'a, 'c, W> {
     rest: Rest<'a>,
     next: &'a Consumer<W>,
     /// Whether all of it was right so far. If not, nothing else is sent.
-    sent: Result<()>,
+    /// Empty while a send is in progress, and stays empty if it is cancelled.
+    sent: Option<Result<()>>,
 }
 
 impl<W> SendOn<W> for Sending<'_, '_, W> {
     fn send(&mut self, value: W) -> bool {
-        if self.sent.is_ok() {
-            self.sent = (self.next)(self.cx, self.rest.with(value));
+        if !matches!(self.sent, Some(Ok(()))) {
+            return false;
         }
+        self.sent = None;
+        self.sent = Some((self.next)(self.cx, self.rest.with(value)));
         self.cx.is_unsettled()
     }
 
     fn settle(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            let sent = self.sent.take().expect("send started");
             let settled = self.cx.settle().await;
-            let sent = std::mem::replace(&mut self.sent, Ok(()));
-            self.sent = both(sent, settled);
+            self.sent = Some(both(sent, settled));
         })
     }
 }
@@ -1132,6 +1138,7 @@ impl<W> Context<'_, W> {
     }
 
     /// Sends a value on, with the key, time and headers of the current record. Waits if too much is on its way.
+    /// Cancelling a send after it starts fails this task attempt.
     pub async fn send(&mut self, value: W) {
         if self.out.send(value) {
             self.out.settle().await;

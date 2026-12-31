@@ -71,9 +71,14 @@ its last checkpoint.
 Checked by `scheduler.rs::a_panic_is_an_error_and_nothing_else_stops`.
 
 **H-7** (done) **Nothing is left behind.** When `run` ends or its future is dropped, the workers, checkpoints,
-flushes and sinks stop. Cancellation takes effect at the next yield. It cannot take back a request that has
-already left. Closing a database after a drop takes place in the background.
-Checked by `ends.rs::nothing_is_left_after_a_clean_stop`, `ends.rs::nothing_is_left_when_it_is_dropped`.
+flushes and sinks stop. Workers accept no more tasks after shutdown. The last connection or outstanding reply
+closes both halves of a Kafka stream. A log write stops when nobody is waiting for it any more. Cancellation
+takes effect at the next yield. It cannot take back a request that has already left. Closing a database after a
+drop takes place in the background, even during startup.
+Checked by `ends.rs::nothing_is_left_after_a_clean_stop`, `ends.rs::nothing_is_left_when_it_is_dropped`,
+`scheduler.rs::no_work_after_shutdown`, `conn.rs::the_last_reply_closes_both_halves`,
+`state.rs::dropping_the_initial_flush_closes_the_database`, `wal.rs::no_write_after_the_last_checkpoint_leaves`,
+`Scheduler.lean::shutdown_is_final`.
 
 **H-8** (done) **Exceptions need a reason, and a decision.** Whoever wants a thread, a runtime or a thread-local
 writes it down here first and gets approval before adding it. The synchronous `TestDriver` (A-22) already has

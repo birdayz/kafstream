@@ -47,6 +47,8 @@ namespace KStreams
 #guard_msgs in #print axioms exactly_once
 /-- info: 'KStreams.checkpoint_output_is_fixed' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms checkpoint_output_is_fixed
+/-- info: 'KStreams.cancel_before_checkpoint' depends on axioms: [propext] -/
+#guard_msgs in #print axioms cancel_before_checkpoint
 /-- info: 'KStreams.takeover' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms takeover
 /-- info: 'KStreams.reader' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -137,6 +139,8 @@ namespace KStreams
 #guard_msgs in #print axioms Scheduler.one_place
 /-- info: 'KStreams.Scheduler.wake_counted' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Scheduler.wake_counted
+/-- info: 'KStreams.Scheduler.shutdown_is_final' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Scheduler.shutdown_is_final
 /-- info: 'KStreams.Scheduler.finite_wait' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Scheduler.finite_wait
 /-- info: 'KStreams.Repartition.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/

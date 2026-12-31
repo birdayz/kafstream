@@ -285,6 +285,11 @@ impl Cluster {
     ) {
         let mut b = BatchBuilder::default();
         b.push_with(time, key, value, headers);
+        self.append_batch(topic, partition, b);
+    }
+
+    /// A fetch may stop between batches but never in the middle of one.
+    pub fn append_batch(&self, topic: &str, partition: i32, mut b: BatchBuilder) {
         let data = b.finish(
             kafka_client::compression::KafkaCompression::None,
             Stamp::NONE,

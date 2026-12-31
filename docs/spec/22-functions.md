@@ -39,16 +39,26 @@ only a small part of what is behind it stays in memory. So it does not matter ho
 stops after the first entry has loaded one piece. `drain` also removes the entries that it gives out. A join
 that needs a whole range at once continues from the end of each piece until it has all of them.
 Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ranges_of_a_map`,
-`store.rs::a_whole_range_can_take_several_loads`, `range.rs::a_long_range_loads_and_keeps_only_a_piece`.
+`store.rs::a_whole_range_can_take_several_loads`, `range.rs::a_long_range_loads_and_keeps_only_a_piece`,
+`range.rs::a_dirty_tail_is_read_in_pieces_too`.
 
-**F-4** (done) **Sending waits.** At most some megabytes of a task are on their way to the brokers. When there
-is more, `send` of a `Processor` waits until there is room. What a plain function returns for one record, such
-as that of `flat_map` or the closure of `process`, has to fit in memory.
-Checked by `functions.rs::sending_waits_if_too_much_is_on_its_way`.
+**F-4** (done) **Sending waits.** A `Processor` waits at `send` when four batches of Kafka output are ready.
+Each overlapping record may hold one batch of its own before it has to wait for its turn. Count headers and the
+records themselves too, and check the shared limit again when a record finishes. A single send can cross the
+limit. What a plain function returns for one record, such as that of `flat_map` or the closure of `process`, has
+to fit in memory.
+
+Always await a send to the end, including in a tick. Cancelling one that has started fails the task attempt,
+even under `OnError::Skip`: some of the work it had to finish may come from earlier records. This is a crash in
+the model (C-2).
+Checked by `functions.rs::sending_waits_if_too_much_is_on_its_way`, `functions.rs::overlapping_sends_wait_too`,
+`output.rs::even_an_empty_record_takes_room`, `exit.rs::a_cancelled_send_fails_the_attempt`,
+`Task.lean::cancel_before_checkpoint`.
 
 **F-5** (done) **What one call changes has to fit in memory**, because a checkpoint has all of it or nothing.
-That are the entries that it writes or removes, not what it reads or sends. If there can be more, `cx.again()`
-divides it (T-16).
+This includes writes, removals, distinct point reads retained by a map handle and output buffered until the
+checkpoint (including external sinks). For large scans use a streaming range. Divide large ticks with
+`cx.again()` (T-16).
 No test: it is a limit, and nothing that is built.
 
 **F-6** (done) **While one function waits, those of other keys go on.** Otherwise a task would load one entry
@@ -61,10 +71,11 @@ after the other. The result is the same as if the records were processed one aft
   until all records before it are done.
 - Ticks and checkpoints wait until no function is in the middle.
 
-At most `Config::parallel_loads` records (at least one) can be in progress at once. All of them are part of the
-same partition future (H-2). They are not tasks of their own, and never run at the same moment. The proof covers
-per-key state. The order of output and access to shared state are checked in tests. Proven by
-`Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
+At most `Config::parallel_loads` records (at least one) can be in progress at once. The same number limits
+concurrent point reads within each batch of keys, not across the whole task. Several records may each load a
+batch. All of them are part of the same partition future (H-2). They are not tasks of their own, and never run
+at the same moment. The proof covers per-key state. The order of output and access to shared state are checked
+in tests. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
 Checked by `functions.rs::windows_of_the_same_key_do_not_overlap`,
 `lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
 `sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,

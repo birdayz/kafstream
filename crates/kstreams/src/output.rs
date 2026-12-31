@@ -85,6 +85,7 @@ impl Way {
         self.counts.waits_for(Activity::Output);
         let started = Instant::now();
         let result = self.exit.send(batches).await;
+        self.counts.waits_for(Activity::Calls);
         self.waits.add(started);
         if let Err(e) = result {
             self.waits.fail(e).await
@@ -96,6 +97,7 @@ impl Way {
 struct Held {
     on: bool,
     records: Vec<HeldRecord>,
+    bytes: usize,
     buf: Vec<u8>,
 }
 
@@ -465,8 +467,9 @@ impl Output {
     }
 
     /// Keeps what is sent from here on, until somebody else releases it.
-    pub(crate) fn hold(&mut self, slice: crate::time::Slice) {
-        (self.held.on, self.slice) = (true, slice);
+    pub(crate) fn hold(&mut self, main: &Output) {
+        self.batch_bytes = main.batch_bytes;
+        (self.held.on, self.slice) = (true, main.slice);
     }
 
     /// Sends what the other one has kept.
@@ -474,6 +477,7 @@ impl Output {
         self.late += std::mem::take(&mut other.late);
         self.corrections += std::mem::take(&mut other.corrections);
         self.failed += std::mem::take(&mut other.failed);
+        other.held.bytes = 0;
         let Held { records, buf, .. } = &mut other.held;
         let before = (self.keep.take(), self.cause.take());
         for r in records.drain(..) {
@@ -495,9 +499,10 @@ impl Output {
     }
 
     /// Whether there is so much that whoever goes on sending should wait first (F-4).
+    #[inline]
     pub(crate) fn has_much(&self) -> bool {
         match self.held.on {
-            true => self.held.buf.len() >= BATCH_BYTES,
+            true => self.held.bytes >= self.batch_bytes,
             false => self.full_bytes >= self.batch_bytes * 4,
         }
     }
@@ -569,16 +574,19 @@ impl Held {
         let mut keep = |bytes: Option<&[u8]>| {
             let at = self.buf.len();
             self.buf.extend_from_slice(bytes?);
+            self.bytes += self.buf.len() - at;
             Some(at..self.buf.len())
         };
         let (key, value) = (keep(key), keep(value));
+        let headers = Headers::from(headers);
+        self.bytes += size_of::<HeldRecord>() + headers.encoded_len();
         self.records.push(HeldRecord {
             keep: newest,
             sink,
             timestamp,
             key,
             value,
-            headers: headers.into(),
+            headers,
             cause,
         });
     }
@@ -611,6 +619,25 @@ impl Batches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_an_empty_record_takes_room() {
+        let mut out = Output::new([("t".into(), 1)]).with_batch_bytes(4096);
+        let mut lane = Output::default();
+        lane.hold(&out);
+        for _ in 0..4096 / size_of::<HeldRecord>() + 1 {
+            lane.send(0, 0, Some(b""), Some(b""), HeadersRef::default());
+        }
+        assert!(lane.has_much());
+        out.release(&mut lane);
+        assert!(!lane.has_much());
+        let mut headers = Headers::new();
+        headers.append("trace", vec![1; 4096]);
+        lane.send(0, 0, Some(b""), Some(b""), headers.as_ref());
+        assert!(lane.has_much());
+        out.release(&mut lane);
+        assert!(!lane.has_much());
+    }
 
     #[test]
     fn records_without_a_key_are_spread() {
