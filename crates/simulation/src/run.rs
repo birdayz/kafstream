@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use kstreams::runtime::{Bug, Files, Machine, World, partition_for};
-use kstreams::{App, Codec, Compression, Config, Guarantee, SchemaRegistry};
+use kstreams::{App, Assignor, Codec, Compression, Config, Guarantee, SchemaRegistry};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -834,6 +834,11 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         let mut dice = sim.dice();
         let mut config = Config::new(Cluster::address(), "unused");
         config.guarantee = shape.guarantee;
+        if shape.joins.is_none() && dice.bool() {
+            config.assignor = Assignor::Weighted {
+                weights: [(INPUTS[0].into(), dice.u32(2..10))].into(),
+            };
+        }
         config.checkpoint_interval = Duration::from_millis(dice.u64(20..1500));
         config.idle_after = Some(Duration::from_secs(2));
         config.apply_every = dice.u64(1..6);

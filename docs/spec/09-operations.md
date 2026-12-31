@@ -2,8 +2,46 @@
 
 ## Starting, stopping, scaling
 
-**R-1** (done) To scale, start or stop instances. Tasks are spread evenly, and move only if they have to.
+**R-1** (done) To scale, start or stop instances. By default (`Assignor::Sticky`), each gets the same number
+of tasks, give or take one, in total and per sub-topology. It keeps its tasks where the quotas allow.
 Checked by `assign.rs::moves_only_what_it_must`.
+
+**R-20** (done) `Config::assignor` can instead be `Assignor::Weighted { weights }`. A weight is the cost
+of **one task** of a named sub-topology (M-1). For example, a single partition of `catalog` may need as much
+work as twenty partitions of `orders`. Unlisted tasks weigh one. Balance total weight, not counts: take the
+heaviest tasks first. Within a weight, give each sub-topology its own quotas: place its tasks on the least
+loaded instance, preferring fewer tasks of that sub-topology when tied, then more tasks it can keep, then the
+first by member ID. Fill those quotas with tasks already there first. This is a heuristic, not a promise of
+optimal packing. For the same tasks and members, feeding the result back gives the same plan.
+
+`Config::from_env` reads `KSTREAMS_ASSIGNOR` (`sticky` by default, or `weighted`). Only `weighted` takes
+and requires `KSTREAMS_ASSIGNOR_WEIGHTS`, a nonempty JSON object like `{"catalog":20}`. Reject unknown
+strategies, malformed settings, empty or repeated names, zero or non-`u32` weights, and at startup or in an
+offline `Assignor::assign` call, unknown names.
+Proven by `Assignment.lean::weighted_step` (the load spread never exceeds the largest task).
+Checked by `assign.rs::weighing_tasks_keeps_heavy_ones_apart`,
+`assign.rs::equal_weight_sub_topologies_are_spread_individually`,
+`assign.rs::settings_are_checked_and_identify_the_protocol`.
+
+**R-21** (done) `Assignor::Custom` takes a `TaskAssignor` with its own settings. The leader calls it
+with the tasks and the members' previous holdings. It must be deterministic and give every task to exactly
+one member. Check this for every strategy, including that the members are exactly those in the group, even
+the ones with no tasks. On failure send everyone an error instead of a partial plan. This concerns one
+decision; R-16 and R-18 still govern the change from one decision to the next.
+
+Members must agree on strategy **and settings**, even on a static restart (R-4). Each offers exactly one
+Kafka group protocol name. Sticky keeps `kstreams-1` and the existing JSON arrays of tasks in both directions,
+so it can roll with the previous release. Other strategies have distinct, versioned names containing the
+sorted weight map or the custom strategy's nonempty, stable ID. A custom ID must identify its implementation,
+version and settings, and contain no secrets. Reject names over 32767 bytes. To change strategy or settings,
+stop all instances and wait for the group to empty (including static members' session timeout) before starting.
+
+*Why:* the coordinator checks the protocol even when it hands back an old assignment without asking the leader.
+Checking the metadata on the leader alone would miss this case.
+Proven by `Assignment.lean::exact_coverage`, `Assignment.lean::reuse`.
+Checked by `assign.rs::a_custom_assignor_must_cover_the_group_and_tasks_exactly`,
+`app.rs::sticky_speaks_the_original_protocol_and_bad_plans_fail_every_member`,
+`sim.rs::static_restart_cannot_change_the_assignor`.
 
 **R-2** (done) Tasks that do not move keep running during a rebalance.
 No test: the crash tests go through many rebalances, but do not look at this.

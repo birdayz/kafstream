@@ -135,6 +135,7 @@ mod world;
 
 pub use aggregate::{Aggregate, Reversible};
 pub use app::{App, Config, Guarantee, Histogram, Stats, StatsSnapshot, TaskId};
+pub use assign::{Assignment, Assignor, TaskAssignor};
 pub use compression::{Codec, Compression};
 pub use every::{Sending, ToTopic};
 pub use groups::Groups;

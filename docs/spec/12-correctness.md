@@ -67,6 +67,7 @@ proof.
 | Iceberg | O-3 to O-8, O-11, O-12, O-17 | A common commit is as good as one for each task; the index fits to the table, whoever commits; one row per key with the newest value; changes by others are noticed | done |
 | Shared state | A-43, T-14, N-14 | An entry of an index stays with its key, also when `on_tick` changes it | shelved |
 | Another number of partitions | N-3 to N-9 | Each record counts once, in the order of its writer; a key never has two tasks; a cancellation changes nothing; no dead ends | done |
+| Assigning tasks | R-20, R-21 | Every accepted plan covers the tasks once, on group members only. A static restart cannot reuse a plan with other settings | `Assignment.lean` |
 | Who works on a task | R-16, R-18 | Instances do not lock each other out forever; the one that the group has chosen gets the task | done |
 | Parking a key | B-1, B-2, B-4 | The records of a key stay in order; no key waits for another | done |
 | Sinks with a number | O-16, O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | done |
@@ -180,7 +181,8 @@ This connects the proofs to the code.
 
 **V-19** (building) Topologies, data and settings are random too, within what is supported. So combinations come
 up that nobody has thought of, such as a session window behind a join with a cache of three entries. Runs of whole
-applications use both Kafka transaction protocols, V1 and V2, and both delivery guarantees. With at least
+applications use both built-in task assignors (R-1, R-20), both Kafka transaction protocols, V1 and V2, and
+both delivery guarantees. With at least
 once, a count after the generated transformations goes to an ordinary stream and table, with a producer ID but
 no transaction markers (L-1). The stream can repeat but must not skip a change. Both final values must match
 the reference (L-2, L-3). Dead letters and results with other keys can repeat too. Check the other branches,

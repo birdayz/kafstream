@@ -20,6 +20,58 @@ fn output_is_correct_after_any_faults() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn static_restart_cannot_change_the_assignor() {
+    use kstreams::Assignor;
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = simulation::cluster(sim.clone());
+    cluster.create_topic("in", 1);
+    let store = Arc::new(InMemory::new());
+    let app = |assignor| {
+        let t = Topology::new("app");
+        t.stream(Topic::<String, u64>::new("in")).count("counts");
+        let wire = Wire {
+            sim: sim.clone(),
+            host: Arc::new(Host::new("host".into())),
+            cluster: cluster.clone(),
+        };
+        let mut config = Config::new(Cluster::address(), "unused");
+        config.instance_id = Some("static".into());
+        config.assignor = assignor;
+        App::new(t, config)
+            .world(World::simulated(Arc::new(wire), sim.clock(), 1))
+            .object_store(store.clone())
+    };
+    let weighted = |weight| Assignor::Weighted {
+        weights: [("in".into(), weight)].into(),
+    };
+    let timeout = Duration::from_secs(5);
+    for value in 0..2u64 {
+        cluster.append(
+            "in",
+            0,
+            sim.now_ms(),
+            Some(b"k"),
+            Some(&value.to_be_bytes()),
+        );
+        let member = app(weighted(2));
+        let stats = member.stats();
+        member.run_until(tokio::time::sleep(timeout)).await.unwrap();
+        assert_eq!(stats.snapshot().input, 1);
+        for other in [Assignor::Sticky, weighted(3)] {
+            let error = app(other)
+                .run_until(tokio::time::sleep(timeout))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("InconsistentGroupProtocol"),
+                "{error:#}"
+            );
+        }
+    }
+}
+
 #[test]
 fn output_is_correct_without_faults() {
     let options = Options {
