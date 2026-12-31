@@ -136,8 +136,10 @@ pub enum LeaveGroup {
     #[default]
     Default,
     Always,
-    /// Java `REMAIN_IN_GROUP`. With the consumer protocol in 4.1.1 a dynamic member can
-    /// still send a leave once its outstanding heartbeat finishes.
+    /// Java `REMAIN_IN_GROUP`. Classic and static members stay until session timeout
+    /// (static consumer protocol: epoch −2). With the consumer protocol in 4.1.1 a
+    /// dynamic member still leaves (epoch −1), immediately if no heartbeat is pending,
+    /// otherwise after its reply within the close timeout.
     Never,
 }
 

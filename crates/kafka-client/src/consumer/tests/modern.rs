@@ -1191,6 +1191,43 @@ fn dynamic_remain_observes_the_close_budget() {
 }
 
 #[test]
+fn close_precedes_a_due_heartbeat() {
+    let mut rig = joined(modern(false));
+    rig.jump(BEAT);
+    rig.core.close(LeaveGroup::Never, rig.now + BEAT, rig.now);
+    rig.serve();
+    assert_eq!(rig.sent, ["ModernHeartbeat"]);
+    let Order::ModernHeartbeat(goodbye) = &rig.waiting.last().unwrap().order else {
+        panic!()
+    };
+    assert_eq!(goodbye.member_epoch, -1);
+    rig.respond("ModernHeartbeat", beat(-1));
+    assert!(rig.core.is_closed(rig.now));
+}
+
+#[test]
+fn leaving_during_join() {
+    let mut rig = rig(ConsumerConfig {
+        client_rack: Some("rack-a".into()),
+        group_remote_assignor: Some("uniform".into()),
+        ..modern(false)
+    });
+    rig.poll().unwrap();
+    assert_eq!(rig.core.modern.member, Member::Joining);
+    assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    rig.core.close(LeaveGroup::Default, rig.now + BEAT, rig.now);
+    rig.serve();
+    assert_eq!(rig.in_flight("ModernHeartbeat"), 2);
+    let Order::ModernHeartbeat(goodbye) = &rig.waiting.last().unwrap().order else {
+        panic!()
+    };
+    assert_eq!(goodbye.member_epoch, -1);
+    assert_eq!(goodbye.rack_id, None);
+    assert_eq!(goodbye.server_assignor, None);
+    assert_eq!(goodbye.rebalance_timeout_ms, -1);
+}
+
+#[test]
 fn poll_expiry_keeps_the_subscription() {
     let mut rig = joined(modern(false));
     busy(&mut rig);

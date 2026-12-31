@@ -83,7 +83,9 @@ success or group denial. With `REQUEST_TIMED_OUT` or `COORDINATOR_LOAD_IN_PROGRE
 success, the position advanced but `committed` expired at its own API timeout. Preserve that observable
 outcome, not a second retry stream or an unbounded wait. This does not change classic lookups.
 Proven by `OffsetLookup.lean::shared_only_for_same_set` and `OffsetLookup.lean::retry_keeps_one_owner`.
-Checked by `modern.rs::shared_offset_attempts`, `modern.rs::sharing_does_not_move_a_position`
+Checked by `modern.rs::shared_offset_attempts`, `modern.rs::sharing_does_not_move_a_position`,
+`modern.rs::a_classic_position_lookup_does_not_take_a_committed_call_with_it`,
+`modern.rs::an_abandoned_application_lookup_cannot_take_a_new_call_with_it`
 and `groups.rs::shared_offset_retry_ends_at_the_callers_deadline`.
 
 Offset and partition lookups report broker authentication failures instead of retrying them. An offset
@@ -148,7 +150,8 @@ An unexpected heartbeat **response** error, even `REQUEST_TIMED_OUT`, ends membe
 Proven by `ConsumerTimers.lean::heartbeat_after_reply`, `ConsumerTimers.lean::heartbeat_after_failure` and
 `ConsumerTimers.lean::urgent_waits_only_for_flight`. Checked by `modern.rs::the_broker_says_how_often`,
 `modern.rs::a_slow_reply_does_not_restart_the_interval`, `modern.rs::joining_does_not_wait_for_backoff`,
-`modern.rs::some_errors_end_the_membership`, `modern.rs::the_consumer_uses_poll_interval_jitter` and
+`modern.rs::some_errors_end_the_membership`, `modern.rs::the_consumer_uses_poll_interval_jitter`,
+`modern.rs::a_failed_heartbeat_uses_poll_interval_jitter` and
 `backoff.rs::heartbeat_jitter_uses_the_poll_interval`.
 
 KIP-1092 with broker assignment uses the ordinary incremental heartbeat fields on leave. Clear the
@@ -159,10 +162,13 @@ A static member uses epoch −2 unless explicitly leaving (−1). A dynamic memb
 path but not the urgent heartbeat for state `LEAVING`. With a known coordinator and no pending
 heartbeat, the broker removes the member. With a heartbeat outstanding, wait for its reply within
 the close budget; if the budget runs out first, do not send a second heartbeat. Other leave modes
-can send immediately. This does not change classic membership.
+can send immediately. Once commits drain, leave takes precedence over a due heartbeat. Even
+while joining, leave does not repeat join-only fields. Unsubscribing a remote pattern sends an
+empty regex. This does not change classic membership.
 Proven by `ConsumerTimers.lean::remain_waits_for_flight` and `ConsumerTimers.lean::static_leave_epoch`.
-Checked by `modern.rs::saying_goodbye`, `modern.rs::dynamic_remain_observes_the_close_budget`
-and `modern.rs::poll_expiry_keeps_the_subscription`.
+Checked by `modern.rs::saying_goodbye`, `modern.rs::dynamic_remain_observes_the_close_budget`,
+`modern.rs::close_precedes_a_due_heartbeat`, `modern.rs::leaving_during_join`,
+`modern.rs::the_broker_matches_a_pattern` and `modern.rs::poll_expiry_keeps_the_subscription`.
 
 With broker assignment, as in Java 4.1.1, the consumer can acknowledge a partial assignment and resolve
 more of the same target before that heartbeat returns. After a disconnect it repeats its full state once,

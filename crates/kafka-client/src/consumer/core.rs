@@ -256,7 +256,7 @@ struct Closing {
     how: LeaveGroup,
     /// Then it ends anyway.
     until: Instant,
-    /// The commits are done, and we have said goodbye.
+    /// Nothing more will be sent for close: the goodbye was sent or given up.
     left: bool,
 }
 
