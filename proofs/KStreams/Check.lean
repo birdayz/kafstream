@@ -42,6 +42,7 @@ import KStreams.Outbox
 import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
+import KStreams.Assignment
 import KStreams.Resend
 import KStreams.ProducerShutdown
 import KStreams.ProducerOrder
@@ -52,6 +53,13 @@ proof would show up here as `sorryAx`.
 -/
 
 namespace KStreams
+
+/-- info: 'KStreams.Assignment.exact_coverage' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Assignment.exact_coverage
+/-- info: 'KStreams.Assignment.reuse' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Assignment.reuse
+/-- info: 'KStreams.Assignment.weighted_step' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Assignment.weighted_step
 
 /-- info: 'KStreams.Ticks.exactly_once' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Ticks.exactly_once

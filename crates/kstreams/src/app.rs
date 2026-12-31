@@ -14,7 +14,7 @@ use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
 use futures::FutureExt;
 use kafka_client::fetcher::{FetchConfig, Fetcher, IsolationLevel};
-use kafka_client::group::{self, Assignor, GroupConfig};
+use kafka_client::group::{self, Assignor as GroupAssignor, GroupConfig};
 use kafka_client::{Client, ClientConfig, Security};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::assign::assign_tasks;
+use crate::assign::Assignor;
 use crate::avro::Schemas;
 use crate::layout::{AppInfo, Layout, open_store};
 use crate::machine::Machine;
@@ -114,10 +114,12 @@ pub struct Config {
     /// Requests to object storage that all tasks together have in flight. There can be twice as many
     /// connections, and many systems allow a process only 1024 open files.
     pub storage_requests: usize,
-    /// Identifies this instance across restarts, so that it gets its tasks back without waiting for
-    /// the session timeout. No two of them can have the same: when a second one starts, the first ends
-    /// with an error.
+    /// Identifies this instance across restarts. A replacement with the same ID and matching assignor
+    /// settings gets the tasks back without waiting for the session timeout and fences the old instance.
+    /// With different settings, the group rejects the replacement instead.
     pub instance_id: Option<String>,
+    /// How the group divides tasks. Defaults to [`Assignor::Sticky`].
+    pub assignor: Assignor,
     /// An instance that is not heard of for so long is taken for dead, and others get its tasks. This can also
     /// happen if user code blocks all Tokio threads for that long (R-17).
     pub session_timeout: Duration,
@@ -152,6 +154,7 @@ impl Config {
             parallel_loads: 256,
             storage_requests: 256,
             instance_id: None,
+            assignor: Assignor::default(),
             session_timeout: Duration::from_secs(45),
             transaction_timeout: Duration::from_secs(60),
             replication: 1,
@@ -168,9 +171,20 @@ impl Config {
 
     /// Takes the brokers from `KAFKA_BROKERS` and the location of the state from `KSTREAMS_STATE`. For TLS and the
     /// login, see [`Security::from_env`], and for the schema registry [`SchemaRegistry::from_env`].
+    /// `KSTREAMS_ASSIGNOR` is `sticky` by default. For `weighted`, also set `KSTREAMS_ASSIGNOR_WEIGHTS`
+    /// to a JSON object of positive integer costs per task, e.g. `{"catalog":20}`. See [`Assignor`].
     pub fn from_env() -> Result<Self> {
+        let optional = |name| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("invalid {name}")),
+        };
         let var = |name| std::env::var(name).with_context(|| format!("{name} is not set"));
         Ok(Config {
+            assignor: Assignor::parse(
+                optional("KSTREAMS_ASSIGNOR")?.as_deref(),
+                optional("KSTREAMS_ASSIGNOR_WEIGHTS")?.as_deref(),
+            )?,
             security: Security::from_env()?,
             schema_registry: SchemaRegistry::from_env()?,
             ..Config::new(var("KAFKA_BROKERS")?, var("KSTREAMS_STATE")?)
@@ -391,6 +405,9 @@ impl App {
         // First what can be wrong without looking at anything else.
         let (schemas, needs_schemas) = (topology.schemas(), topology.needs_schemas());
         let subs = topology.subs()?;
+        let protocol = config
+            .assignor
+            .protocol(&subs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>())?;
         let Topology {
             app_id,
             descriptors,
@@ -525,25 +542,39 @@ impl App {
         };
         let (assigned, mut assignments) = mpsc::unbounded_channel();
         let owned = Arc::new(Mutex::new(Vec::new()));
-        let assignor = TaskAssignor {
+        let assignor = GroupAssignment {
+            strategy: shared.config.assignor.clone(),
             tasks,
             owned: owned.clone(),
             assigned,
             membership: shared.membership.clone(),
         };
         let (leave, left) = watch::channel(false);
-        let mut group = Owned(tokio::spawn(join_group(shared.clone(), assignor, left)));
+        let mut group = Owned(tokio::spawn(join_group(
+            shared.clone(),
+            protocol,
+            assignor,
+            left,
+        )));
 
         let mut times = std::pin::pin!(shared.times.run(&shared, &info));
         let mut clean = std::pin::pin!(shared.clean_wal());
+        let mut group_done = false;
         let result = loop {
             tokio::select! {
                 biased;
                 () = task::stopped(&mut stop) => break Ok(()),
                 () = &mut clean => unreachable!("goes on until the application stops"),
                 () = &mut times => unreachable!("polls until the application stops"),
-                r = &mut group => break r?.and_then(|()| bail!("left the group")),
-                Some(tasks) = assignments.recv() => {
+                r = &mut group => {
+                    group_done = true;
+                    break r?.and_then(|()| bail!("left the group"));
+                }
+                Some(assignment) = assignments.recv() => {
+                    let tasks = match assignment {
+                        Ok(tasks) => tasks,
+                        Err(error) => break Err(error),
+                    };
                     *owned.lock() = tasks.clone();
                     running.update(tasks);
                 }
@@ -551,7 +582,8 @@ impl App {
         };
         running.stop_all().await;
         let _ = leave.send(true);
-        if result.is_ok() {
+        // Even after a failed assignment, let a dynamic member send LeaveGroup.
+        if !group_done {
             let _ = group.await;
         }
         result
@@ -645,12 +677,13 @@ impl<T> Drop for Owned<T> {
 
 async fn join_group(
     shared: Arc<Shared>,
-    assignor: TaskAssignor,
+    protocol: String,
+    assignor: GroupAssignment,
     stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let config = GroupConfig {
         group: shared.app_id.clone(),
-        protocol: "kstreams-1".into(),
+        protocol,
         instance_id: shared.config.instance_id.clone(),
         session_timeout: shared.config.session_timeout,
         // Tasks go on during a rebalance, so whoever does not answer in time loses nothing by that.
@@ -660,7 +693,7 @@ async fn join_group(
     let client = shared.group_client.clone();
     let instance = config.instance_id.clone();
     let result = group::run(client, config, assignor, stop).await;
-    result.with_context(|| format!("another process has the instance ID {instance:?}"))
+    result.with_context(|| format!("group membership failed for instance {instance:?}; check instance IDs and assignor settings"))
 }
 
 /// Checks the source topics and creates the missing sinks.
@@ -712,14 +745,15 @@ async fn prepare_topics(
     Ok(partitions)
 }
 
-struct TaskAssignor {
+struct GroupAssignment {
+    strategy: Assignor,
     tasks: Vec<TaskId>,
     owned: Arc<Mutex<Vec<TaskId>>>,
-    assigned: mpsc::UnboundedSender<Vec<TaskId>>,
+    assigned: mpsc::UnboundedSender<Result<Vec<TaskId>>>,
     membership: Arc<Membership>,
 }
 
-impl Assignor for TaskAssignor {
+impl GroupAssignor for GroupAssignment {
     fn metadata(&mut self) -> Bytes {
         serde_json::to_vec(&*self.owned.lock())
             .expect("always serializable")
@@ -727,7 +761,7 @@ impl Assignor for TaskAssignor {
     }
 
     fn assign(&mut self, members: &[(String, Bytes)]) -> Vec<(String, Bytes)> {
-        let members = members
+        let previous = members
             .iter()
             .map(|(id, owned)| {
                 (
@@ -736,21 +770,103 @@ impl Assignor for TaskAssignor {
                 )
             })
             .collect();
-        assign_tasks(&self.tasks, members)
-            .into_iter()
-            .map(|(id, tasks)| (id, serde_json::to_vec(&tasks).expect("serializable").into()))
-            .collect()
+        match self.strategy.assign(&self.tasks, &previous) {
+            Ok(plan) => plan
+                .into_iter()
+                .map(|(id, tasks)| (id, serde_json::to_vec(&tasks).expect("serializable").into()))
+                .collect(),
+            Err(error) => {
+                // The group callback cannot fail. Give every member an error, never a partial plan.
+                // SyncGroup carries one copy per member. Bound the encoded size, including JSON escapes.
+                let message = serde_json::to_vec(&format!("{error:#}")).expect("serializable");
+                let error = if message.len() <= 1024 {
+                    Bytes::from(message)
+                } else {
+                    tracing::error!("task assignment failed: {error:#}");
+                    Bytes::from_static(br#""see the group leader's log for details""#)
+                };
+                members
+                    .iter()
+                    .map(|(id, _)| (id.clone(), error.clone()))
+                    .collect()
+            }
+        }
     }
 
     fn assigned(&mut self, assignment: Option<Bytes>) {
-        let tasks = assignment.map_or(Vec::new(), |a| {
-            serde_json::from_slice(&a).unwrap_or_default()
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Reply {
+            Tasks(Vec<TaskId>),
+            Error(String),
+        }
+        let tasks = assignment.map_or(Ok(Vec::new()), |a| {
+            match serde_json::from_slice(&a).context("invalid task assignment")? {
+                Reply::Tasks(tasks) => Ok(tasks),
+                Reply::Error(error) => bail!("task assignment failed: {error}"),
+            }
         });
         let _ = self.assigned.send(tasks);
     }
 
     fn confirmed(&mut self, asked: Instant) {
         self.membership.confirmed.send_replace(Some(asked));
+    }
+}
+
+#[test]
+fn sticky_speaks_the_original_protocol_and_bad_plans_fail_every_member() {
+    let (assigned, mut answers) = mpsc::unbounded_channel();
+    let task = TaskId {
+        sub: "in".into(),
+        partition: 0,
+    };
+    let mut group = GroupAssignment {
+        strategy: Config::new("", "").assignor,
+        tasks: vec![task.clone()],
+        owned: Arc::new(Mutex::new(vec![task.clone()])),
+        assigned,
+        membership: Arc::default(),
+    };
+    let old = Bytes::from_static(br#"[{"sub":"in","partition":0}]"#);
+    assert_eq!(group.metadata(), old);
+    let members = vec![
+        ("a".into(), Bytes::from_static(b"[]")),
+        ("b".into(), old.clone()),
+    ];
+    assert_eq!(group.assign(&members), members);
+    group.assigned(Some(old));
+    assert_eq!(answers.try_recv().unwrap().unwrap(), vec![task]);
+
+    group.assigned(None);
+    assert!(answers.try_recv().unwrap().unwrap().is_empty());
+    group.assigned(Some(Bytes::from_static(b"[")));
+    let error = answers.try_recv().unwrap().unwrap_err();
+    assert!(error.to_string().contains("invalid task assignment"));
+
+    #[derive(Debug)]
+    struct Broken;
+
+    impl crate::TaskAssignor for Broken {
+        fn id(&self) -> String {
+            "broken-v1".into()
+        }
+
+        fn assign(&self, _: &[TaskId], _: &crate::Assignment) -> Result<crate::Assignment> {
+            // Under 1 KiB as text, but too large once JSON escapes the newlines.
+            bail!("{}", "\n".repeat(800));
+        }
+    }
+
+    group.strategy = Assignor::Custom(Arc::new(Broken));
+    let replies = group.assign(&members);
+    assert_eq!(replies.len(), members.len());
+    for ((id, reply), (expected, _)) in replies.into_iter().zip(members) {
+        assert_eq!(id, expected);
+        assert!(reply.len() <= 1024);
+        group.assigned(Some(reply));
+        let error = answers.try_recv().unwrap().unwrap_err();
+        assert!(error.to_string().contains("task assignment failed"));
     }
 }
 

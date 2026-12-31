@@ -722,6 +722,19 @@ pub async fn legacy_static_replacement_and_group_delete(env: &Env, redpanda: boo
     assert_eq!(listed.group_type.as_str(), "classic");
     assert_eq!(listed.group_state.as_str(), "Stable");
 
+    // A changed protocol must not fence even the sole member or discard its assignment (V-A12).
+    let mut incompatible = join.clone();
+    incompatible.protocols[0].name = text("other");
+    let r = conn.send(&incompatible, 5).unwrap().recv().await.unwrap();
+    assert_eq!(r.error_code, E::InconsistentGroupProtocol.code());
+    let heartbeat = HeartbeatRequest::default()
+        .with_group_id(join.group_id.clone())
+        .with_group_instance_id(join.group_instance_id.clone())
+        .with_generation_id(initial.generation_id)
+        .with_member_id(initial.member_id.clone());
+    let r = conn.send(&heartbeat, 3).unwrap().recv().await.unwrap();
+    assert_eq!(r.error_code, 0);
+
     let replacement = conn.send(&join, 6).unwrap().recv().await.unwrap();
     assert_eq!(replacement.error_code, 0);
     assert_ne!(replacement.member_id, initial.member_id);
