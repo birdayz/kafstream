@@ -378,6 +378,11 @@ reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. R
   one of two and two of three partitions. The uninterrupted controls assigned every partition in the
   next generation. In simulation, 120554 still owes reads after a backward seek even though committed
   offsets are caught up.
+- **Mixed cooperative group (233092).** In a Java reduction, a static leader owns four partitions.
+  A static and a dynamic follower join. Deliver poll expiry to the leader after the generation 2
+  revocation. It rejoins with `skipAssignment=true` in the same generation. After successful
+  heartbeats from all three members the broker reports a stable group with only partitions 0 and 1
+  assigned. Without expiry the followers take 2 and 3 in generation 3.
 - **Refusing the first retry (155688, 160717).** In reduced Java flights, lose the replies after
   append, then reject the first record's retry with `InvalidTxnState` or `RecordListTooLarge`,
   respectively. The other records restart at sequence zero under a new epoch. Readback was
