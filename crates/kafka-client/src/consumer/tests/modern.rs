@@ -589,6 +589,28 @@ fn the_consumer_uses_poll_interval_jitter() {
 }
 
 #[test]
+fn a_failed_heartbeat_uses_poll_interval_jitter() {
+    let mut rig = joined(modern(false));
+    let mut waits = BTreeSet::new();
+    rig.sleep(BEAT);
+    for _ in 0..16 {
+        rig.respond(
+            "ModernHeartbeat",
+            beat_error(ResponseError::CoordinatorLoadInProgress),
+        );
+        let wait = if rig.in_flight("ModernHeartbeat") == 0 {
+            rig.core.wake_at(rig.now).unwrap() - rig.now
+        } else {
+            Duration::ZERO
+        };
+        waits.insert(wait);
+        rig.sleep(wait);
+        assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    }
+    assert_eq!(waits, set([Duration::ZERO, TIMES.retry_backoff_max]));
+}
+
+#[test]
 fn wrong_coordinators_do_not_raise_the_heartbeat_backoff() {
     // A jitter factor of one puts the first delay in [0, 2 * BACKOFF).
     let mut rig = joined(ConsumerConfig {
