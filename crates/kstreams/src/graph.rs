@@ -1986,6 +1986,10 @@ impl Graph {
             let done = core.traced(call.cause.as_ref(), next).await;
             output.slice.time = now;
             if let Err(e) = done {
+                if call.behind.is_some() {
+                    // A late record may have triggered this close. It cannot be blamed for it (W-7).
+                    return Err(e.context(HeldBack("a result that was due before".into())));
+                }
                 let (Some(origin), Some(raw)) = (&call.origin, &raw) else {
                     return Err(e.context("after a tick"));
                 };

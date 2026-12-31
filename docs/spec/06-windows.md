@@ -113,7 +113,8 @@ what cannot be taken back, such as an invoice or an alert, needs `closed()`.
 without it before, the windows whose time is up already have no result.
 
 An error in a step behind `closed()` fails the task, even with skip or dead letters (A-20): no record is to
-blame, as in T-14.
+blame, as in T-14. This includes a `map_async` call that exhausts its retries and the steps that process its
+answer, even when a late record triggered the close.
 
 Proven by `Windows.lean::closed_once`.
 Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result`,

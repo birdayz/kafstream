@@ -602,6 +602,12 @@ async fn a_cancelled_change_cannot_be_skipped() {
 
 #[tokio::test(start_paused = true)]
 async fn a_skipped_change_does_not_skip_a_close() {
+    check_close(false, false).await;
+    check_close(false, true).await;
+    check_close(true, false).await;
+}
+
+async fn check_close(timeout: bool, fail_after_answer: bool) {
     struct Fail;
     impl Processor for Fail {
         type Key = Windowed<String>;
@@ -621,7 +627,12 @@ async fn a_skipped_change_does_not_skip_a_close() {
     }
     let setup = Setup::new();
     let t = Topology::new("app");
-    t.on_error(kstreams::OnError::Skip);
+    if fail_after_answer {
+        setup.cluster.create_topic("dead", 1);
+        t.on_error(kstreams::OnError::dead_letters("dead"));
+    } else {
+        t.on_error(kstreams::OnError::Skip);
+    }
     let counts = t
         .stream(IN)
         .window(kstreams::Hopping::new(
@@ -634,7 +645,33 @@ async fn a_skipped_change_does_not_skip_a_close() {
         .changes()
         .process_with(Fail)
         .to(Topic::new("changes"));
-    counts.closed_after(Duration::ZERO).to(Topic::new("out"));
+    let closed = counts.closed_after(Duration::ZERO);
+    let out = Topic::new("out");
+    if timeout || fail_after_answer {
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let target = |r: &Record<Windowed<String>, u64>| {
+            r.key().key() == "z" && r.key().end().as_millis() == 3000
+        };
+        closed
+            .records()
+            .map_async(4, once.clone(), move |once, r| async move {
+                if timeout && target(&r) && once.swap(false, Relaxed) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(r)
+            })
+            .try_map(move |r| {
+                anyhow::ensure!(
+                    !(fail_after_answer && target(&r) && once.swap(false, Relaxed)),
+                    "after the call"
+                );
+                Ok(r)
+            })
+            .values()
+            .to(out);
+    } else {
+        closed.to(out);
+    }
     let mut batch = kafka_client::records::BatchBuilder::default();
     // The advance closes only a's first window. The late z has to close both of its own.
     for (key, time) in [(b"a", 1500), (b"z", 1500), (b"b", 3500), (b"z", 1500)] {
@@ -643,8 +680,14 @@ async fn a_skipped_change_does_not_skip_a_close() {
     setup.cluster.append_batch("in", 0, batch);
     let mut config = Config::new(Cluster::address(), "unused");
     config.idle_after = None;
+    // Even the first retry pause exceeds the call limit. The service is back on replay.
+    config.call_timeout = Duration::from_millis(30);
     let stats = setup.run_with(t, |w| w.with_round(1), config).await;
-    assert_eq!((stats.failed, stats.input, stats.restarts), (1, 4, 0));
+    assert_eq!((stats.failed, stats.input), (1, 4));
+    assert_eq!(stats.restarts, u64::from(timeout || fail_after_answer));
+    if fail_after_answer {
+        assert_eq!(setup.cluster.read("dead", 0).unwrap().len(), 1);
+    }
     let rows = setup.cluster.read("out", 0).unwrap();
     let mut closed = Vec::new();
     for row in rows {

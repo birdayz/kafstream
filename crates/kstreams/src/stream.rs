@@ -356,7 +356,8 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// ```
     ///
     /// A call that fails is repeated for up to [`Config::call_timeout`](crate::Config::call_timeout). Then it is an
-    /// error of the record, see [`OnError`](crate::OnError).
+    /// error of the record, see [`OnError`](crate::OnError). For a tick or a result of `closed()`, an error in the
+    /// call or after its answer fails the task instead.
     ///
     /// **A call can happen more than once** for the same record: after an error, or after a crash. Its result still
     /// counts once. So use it for questions. What changes something in another system belongs in a

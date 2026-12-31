@@ -271,9 +271,10 @@ orders
 - A slice has at least four times as many records as calls that can be open, or only as many if that would take
   more than a second. At its end, some places are empty while the last calls are open.
 - A call that fails or does not answer is repeated for up to `Config::call_timeout`, 30 s, with a third of it
-  for each attempt. Then it is an error of the record (A-20). If the service is away, the task stops there and
-  begins again after the last checkpoint. An error that will not go away should be returned as a value, such as
-  `Ok(None)`: then it is not repeated, and the next step can decide.
+  for each attempt. Then the error policy of the record applies (A-20). After a tick or a held-back result such
+  as `closed()`, the task fails instead (T-14, W-7), also on an error after the answer. An error that will not
+  go away should be returned as a value, such as `Ok(None)`: then it is not repeated, and the next step can
+  decide.
 - **After an error or a crash, a call can happen again for the same record.** The result still counts once, but
   the answer may be another one. So it is for questions. What changes something in another system belongs in a
   sink ([08](08-outputs.md)).
@@ -284,8 +285,9 @@ orders
 
 Checked by `calls.rs::results_are_in_order_and_not_too_many_calls_are_open`,
 `calls.rs::calls_are_repeated_until_time_is_up`, `calls.rs::results_go_on_with_their_key_and_state`,
-`calls.rs::a_call_that_fails_is_an_error_of_its_record`, `task.rs::slices_have_several_rounds_of_calls`,
-`sim.rs::output_is_correct_after_any_faults` and `sim.rs::a_checkpoint_with_open_calls_is_found`.
+`calls.rs::a_call_that_fails_is_an_error_of_its_record`, `functions.rs::a_skipped_change_does_not_skip_a_close`,
+`task.rs::slices_have_several_rounds_of_calls`, `sim.rs::output_is_correct_after_any_faults` and
+`sim.rs::a_checkpoint_with_open_calls_is_found`.
 
 *Why the client is an argument:* an async closure that captures it does not promise that its future can move
 between threads, and stable Rust has no way to ask for that. As an argument it works, and nobody has to write
