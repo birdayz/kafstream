@@ -27,7 +27,6 @@ use crate::store::{AHEAD, Cache, KeyRange, Needed, Slot, StateStore};
 use crate::stream::Rest;
 use crate::telemetry::{Cause, Spans, Tracing};
 use crate::tick::{Fired, Ticked};
-use crate::topology::TaskProcessor;
 use crate::value::is_bytes;
 use crate::world::Bug;
 use crate::{Error, Key, Result, Value};
@@ -1599,24 +1598,26 @@ impl Parts {
     }
 }
 
-impl TaskProcessor for Graph {
-    fn set_schemas(&mut self, schemas: &Arc<Schemas>) {
+impl Graph {
+    pub fn set_schemas(&mut self, schemas: &Arc<Schemas>) {
         self.core.parts.schemas.get_or_init(|| schemas.clone());
     }
 
-    fn needs_schemas(&self, source: usize) -> bool {
+    /// Whether the schemas of the records have to be loaded before anything else is done with them.
+    pub fn needs_schemas(&self, source: usize) -> bool {
         self.core.parts.sources[source].needs_schemas
     }
 
-    fn external_sinks(&self) -> &[Binding] {
+    pub fn external_sinks(&self) -> &[Binding] {
         &self.core.parts.external
     }
 
-    fn stores(&self) -> Vec<&dyn StateStore> {
+    pub fn stores(&self) -> Vec<&dyn StateStore> {
         self.core.stores.iter().map(|s| &*s.store).collect()
     }
 
-    fn set_complete(&mut self, complete: bool) {
+    /// Whether all state is in memory, so that nobody has to wait for it.
+    pub fn set_complete(&mut self, complete: bool) {
         let core = self.core();
         core.complete = complete;
         core.stores
@@ -1624,18 +1625,22 @@ impl TaskProcessor for Graph {
             .for_each(|s| s.store.set_complete(complete));
     }
 
-    fn connect(&mut self, loaders: Vec<Loader>) {
+    /// Where each of the stores gets what is not in memory.
+    pub fn connect(&mut self, loaders: Vec<Loader>) {
         for (s, loader) in self.core().stores.iter_mut().zip(loaders) {
             s.loader = Some(Arc::new(loader));
         }
     }
 
     #[inline]
-    fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
+    /// Called for each record of a chunk before `process`, to name the keys it will need with
+    /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
+    pub fn prefetch(&mut self, source: usize, record: &RawRecord<'_>) -> Result<()> {
         self.prefetch_all(source, std::slice::from_ref(record))
     }
 
-    fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
+    /// The same for many of them.
+    pub fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1670,7 +1675,14 @@ impl TaskProcessor for Graph {
     }
 
     #[inline]
-    fn process(&mut self, source: usize, r: &RawRecord<'_>, output: &mut Output) -> Result<bool> {
+    /// Called for the same records in the same order. Returns whether something is left to do that may wait. Then
+    /// `settle` does it, before anything else happens.
+    pub fn process(
+        &mut self,
+        source: usize,
+        r: &RawRecord<'_>,
+        output: &mut Output,
+    ) -> Result<bool> {
         let from = &self.core.parts.sources[source];
         let cause = (self.tracing).start(self.at, source, from, self.core.partition, r);
         match cause {
@@ -1695,7 +1707,10 @@ impl TaskProcessor for Graph {
         Ok(false)
     }
 
-    fn may_wait(&self) -> bool {
+    /// Whether functions may have to wait for state that `prefetch` has not named. Then those for other keys can go on
+    /// meanwhile (F-6): instead of `process`, there is `note_time` and `start` for each record, and `poll_next` until all
+    /// of them are done.
+    pub fn may_wait(&self) -> bool {
         // Other keys than that of the record are not known before.
         let may_wait = |s: &StorePart| {
             matches!(s.kind, StoreKind::Map { .. }) || s.scopes.iter().any(|scope| *scope != 0)
@@ -1703,16 +1718,18 @@ impl TaskProcessor for Graph {
         self.core.parts.stores.iter().any(may_wait)
     }
 
-    fn note_time(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
+    /// Moves the time of the task on to that of this record.
+    pub fn note_time(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
         self.extract(source, record, output);
     }
 
-    fn has_room(&self, record: &RawRecord<'_>, most: usize) -> bool {
+    /// Whether the record can start, if there are `most` at the same time.
+    pub fn has_room(&self, record: &RawRecord<'_>, most: usize) -> bool {
         let key = record.key.filter(|_| self.core.bug != Some(Bug::SameKey));
         self.lanes.has_room(key, most)
     }
 
-    fn start(&mut self, source: usize, r: &RawRecord<'_>, output: &Output) {
+    pub fn start(&mut self, source: usize, r: &RawRecord<'_>, output: &Output) {
         let from = &self.core.parts.sources[source];
         let cause = (self.tracing).start(self.at, source, from, self.core.partition, r);
         let mut apart = self.spare.pop().unwrap_or_default();
@@ -1743,7 +1760,12 @@ impl TaskProcessor for Graph {
         self.chunk_is_over = true;
     }
 
-    fn poll_next(&mut self, cx: &mut Context<'_>, output: &mut Output) -> Poll<Option<Result<()>>> {
+    /// Waits until the first of those that have started is done. `None` if there are none.
+    pub fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut Output,
+    ) -> Poll<Option<Result<()>>> {
         // They may use it when it is their turn.
         std::mem::swap(&mut *self.core.main.borrow_mut(), output);
         let done = self.lanes.poll_next(cx);
@@ -1765,7 +1787,8 @@ impl TaskProcessor for Graph {
         Poll::Ready(Some(Ok(())))
     }
 
-    fn timestamp(&self, source: usize, r: &RawRecord<'_>) -> i64 {
+    /// What decides about the order of records from several sources (T-6).
+    pub fn timestamp(&self, source: usize, r: &RawRecord<'_>) -> i64 {
         let from = &self.core.parts.sources[source];
         let origins = self.core.parts.origins();
         let read = || from.times.iter().find_map(|t| t(&origins, r));
@@ -1775,15 +1798,16 @@ impl TaskProcessor for Graph {
         }
     }
 
-    fn has_ticks(&self) -> bool {
+    pub fn has_ticks(&self) -> bool {
         !self.core.parts.ticks.is_empty()
     }
 
-    fn tick_ids(&self) -> Vec<Option<u32>> {
+    /// For each of them, see `Tick::id`.
+    pub fn tick_ids(&self) -> Vec<Option<u32>> {
         self.core.parts.ticks.iter().map(|t| t.id).collect()
     }
 
-    fn advance_record(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
+    pub fn advance_record(&mut self, source: usize, record: &RawRecord<'_>, output: &mut Output) {
         let from = &self.core.parts.sources[source];
         // Most records do not cause a tick, and then their time is known soon enough when they are processed.
         if !from.extracts_time {
@@ -1797,27 +1821,30 @@ impl TaskProcessor for Graph {
         self.extract(source, record, output);
     }
 
-    fn due(&self, start: usize, before: i64, now: i64) -> Option<usize> {
+    pub fn due(&self, start: usize, before: i64, now: i64) -> Option<usize> {
         self.next_tick(start, before, now, |_| false)
     }
 
-    fn sent_time(&self, now: i64) -> i64 {
+    /// Whether everything that is sent from here on has at least this time, except for late records.
+    pub fn sent_time(&self, now: i64) -> i64 {
         match self.core.bug {
             Some(Bug::IgnoreGates) => now,
             _ => time_behind(now, &self.core.parts.sent_behind, &self.core.gates),
         }
     }
 
-    fn trace(&mut self, spans: Arc<Spans>, one_in: u64) {
+    /// From here on there are spans, and for every so many records that have no trace it starts one. Not for 0.
+    pub fn trace(&mut self, spans: Arc<Spans>, one_in: u64) {
         self.tracing = Tracing::new(spans, one_in);
     }
 
-    fn set_round(&mut self, windows: usize, bug: Option<Bug>) {
+    /// How many windows a tick closes at once.
+    pub fn set_round(&mut self, windows: usize, bug: Option<Bug>) {
         let core = self.core();
         (core.round, core.bug) = (windows, bug);
     }
 
-    fn tick<'x>(
+    pub fn tick<'x>(
         &'x mut self,
         i: usize,
         partitions: i32,
@@ -1858,12 +1885,14 @@ impl TaskProcessor for Graph {
         })
     }
 
-    fn repairs(&self) -> Vec<usize> {
+    /// The sinks with values that can be written again, see `repair`.
+    pub fn repairs(&self) -> Vec<usize> {
         let repairs = &self.core.parts.repairs;
         repairs.iter().map(|(sink, ..)| *sink).collect()
     }
 
-    fn repair<'x>(
+    /// Writes the value again that a key of a table has now.
+    pub fn repair<'x>(
         &'x mut self,
         sink: usize,
         key: &'x [u8],
@@ -1882,11 +1911,13 @@ impl TaskProcessor for Graph {
         })
     }
 
-    fn calls(&mut self) -> Option<&mut Calls> {
+    /// Calls that have to be finished before the next checkpoint, if there can be any.
+    pub fn calls(&mut self) -> Option<&mut Calls> {
         Some(&mut self.calls).filter(|c| c.has_steps())
     }
 
-    fn finish<'x>(
+    /// Goes on with a result.
+    pub fn finish<'x>(
         &'x mut self,
         answered: Answered,
         output: &'x mut Output,
@@ -1938,7 +1969,8 @@ impl TaskProcessor for Graph {
         })
     }
 
-    fn track_tables(&mut self) {
+    /// Tables are also written between two checkpoints.
+    pub fn track_tables(&mut self) {
         for (s, part) in self.core.stores.iter().zip(&self.core.parts.stores) {
             if part.flush.is_some() {
                 s.store.track();
@@ -1946,11 +1978,13 @@ impl TaskProcessor for Graph {
         }
     }
 
-    fn has_unsent_tables(&self, output: &Output) -> bool {
+    /// Whether there is something for `send_tables(When::Early)`.
+    pub fn has_unsent_tables(&self, output: &Output) -> bool {
         self.core.stores.iter().any(|s| s.store.unsent()) || output.has_newest()
     }
 
-    fn send_tables(&mut self, output: &mut Output, when: When) {
+    /// Writes what has changed in tables. Before each checkpoint this is called for both kinds of outputs.
+    pub fn send_tables(&mut self, output: &mut Output, when: When) {
         for (s, part) in self.core.stores.iter().zip(&self.core.parts.stores) {
             if let Some(flush) = &part.flush {
                 flush(&self.core.parts, &*s.store, output, when, self.timestamp);

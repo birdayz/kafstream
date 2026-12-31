@@ -515,7 +515,7 @@ Checked by `api.rs::bad_records_can_be_skipped_or_put_aside`, `api.rs::bad_recor
 
 **A-21** (done) With `Skip` and `DeadLetters`, what other branches of the topology did with the record stays. An
 error in one use of a cloned stream also skips the uses after it.
-Checked by `api.rs::an_error_does_not_undo_other_branches`.
+Checked by `api.rs::an_error_does_not_undo_other_branches`, `processors.rs::later_uses_wait_for_the_processor`.
 
 ## Tests
 

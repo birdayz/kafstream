@@ -28,7 +28,7 @@ use crate::sink::{ExactlyOnceSink, Pending, SinkTask, SinkWriter, decode};
 use crate::state::{DbOptions, SinkStorage, TaskDb};
 use crate::store::Cache;
 use crate::time::{Clock, Mark, Partition, quiet};
-use crate::topology::{StoreInfo, TaskProcessor};
+use crate::topology::StoreInfo;
 use crate::wal::Wal;
 use crate::window::session;
 use crate::world::World;

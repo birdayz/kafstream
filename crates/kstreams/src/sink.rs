@@ -759,7 +759,7 @@ fn batch_size(queue: &VecDeque<Pending>, limit: usize, checkpoints: usize) -> us
 /// A write encodes up to some ten megabytes, which is fine.
 const BLOCKS: Duration = Duration::from_secs(1);
 
-/// Runs what a sink does, and says so if it blocks the thread: all sinks share a few of them (P-8).
+/// Warns when a sink blocks a shared Tokio thread (H-1, P-8).
 async fn unblocked<T>(
     warned: &mut bool,
     id: &TaskId,
@@ -774,8 +774,8 @@ async fn unblocked<T>(
         if took >= BLOCKS && !*warned {
             *warned = true;
             tracing::warn!(
-                "{id}: sink {name:?} has blocked its thread for {took:?}. Other sinks cannot write meanwhile. Use \
-                 `tokio::task::spawn_blocking` for what cannot be awaited"
+                "{id}: sink {name:?} blocked a Tokio thread for {took:?}. Partitions, checkpoints and other sinks \
+                 on that thread have to wait. Use `tokio::task::spawn_blocking` for what cannot be awaited"
             );
         }
         result

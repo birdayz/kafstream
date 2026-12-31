@@ -59,7 +59,7 @@ impl Processor for Pulse {
         if let Some(key) = beats.last.as_ref() {
             cx.send(key.clone(), *count).await;
         }
-        // Force misses after both a state change and a send.
+        // Wait for state after both a state change and a send.
         ensure!(
             beats.check.get(&0).await.copied().unwrap_or(0) + 1 == *count,
             "tick state differs"

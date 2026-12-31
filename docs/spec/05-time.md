@@ -130,9 +130,9 @@ Checked by `windows.rs::a_time_that_cannot_be_right_is_an_error_of_the_record`,
 *Why:* somebody writes microseconds or nanoseconds. Such a window would never end, and its state would stay for
 good. The largest number of all has kept a task busy forever, also after a restart.
 
-**T-8** (done) Advance time **before** processing each record. `cx.time()` sees that time, also on a retry for
-missing state. Looking ahead and prefetching cannot advance it. For a single-source slice, compute the minimum
-of the other sources once. The default path then adds a few comparisons per record, no clock call or allocation.
+**T-8** (done) Advance time **before** processing each record. `cx.time()` sees that time, also after waiting
+for state. Looking ahead and prefetching cannot advance it. For a single-source slice, compute the minimum of
+the other sources once. The default path then adds a few comparisons per record, no clock call or allocation.
 Check instructions and CPU per record before and after (P-1, budget 5%).
 
 `TestDriver` uses the same rules with its own clock (A-22). Allow setting its starting time and `idle_after`.
@@ -264,9 +264,9 @@ struct Scores {
 // Inside a Processor with State = Scores, Key = String and Out = u64:
 fn tick_every(&self) -> Option<Duration> { Some(Duration::from_secs(10)) }
 
-fn on_tick(&self, scores: &mut PartitionOf<Scores>, cx: &mut TickContext<'_, String, u64>) -> Result<()> {
+async fn on_tick(&self, scores: &mut PartitionOf<Scores>, cx: &mut TickContext<'_, String, u64>) -> Result<()> {
     if let Some(leader) = scores.best.as_ref() {
-        cx.send(leader.name.clone(), leader.points);
+        cx.send(leader.name.clone(), leader.points).await;
     }
     Ok(())
 }

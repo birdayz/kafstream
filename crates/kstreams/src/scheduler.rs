@@ -338,7 +338,6 @@ pub(crate) async fn pass_turn() {
 }
 
 #[cfg(test)]
-#[expect(clippy::disallowed_methods, reason = "this is about threads")]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
@@ -361,93 +360,101 @@ mod tests {
         let _here = runtime.enter();
         let scheduler = Scheduler::new(8);
         let workers = scheduler.start(8);
-        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let counts: Vec<_> = (0..12).map(|_| Arc::new(AtomicUsize::new(0))).collect();
-        for (i, count) in counts.iter().cloned().enumerate() {
-            let (now, most) = (now.clone(), most.clone());
-            let backlog = Arc::<Backlog>::default();
-            backlog.set(i as u64 / 4 * 100);
-            let work = async move {
-                loop {
-                    most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
-                    std::thread::sleep(MS / 5);
-                    now.fetch_sub(1, Relaxed);
-                    count.fetch_add(1, Relaxed);
-                    match i % 4 {
-                        0 => tokio::time::sleep(MS / 10).await,
-                        1 => tokio::spawn(async {}).await.unwrap(),
-                        2 => tokio::task::yield_now().await,
-                        _ => pass_turn().await,
-                    }
-                }
-            };
-            drop(scheduler.spawn(work, backlog, Arc::default()));
-        }
+        let now = Arc::new(AtomicUsize::new(0));
         for n in [3, 1, 2, 8, 1, 3, 1, 5, 100] {
             scheduler.limit(n);
-            // Whoever has a turn ends it first.
-            std::thread::sleep(50 * MS);
-            most.store(0, Relaxed);
-            let before: Vec<_> = counts.iter().map(|c| c.load(Relaxed)).collect();
-            std::thread::sleep(200 * MS);
-            let (most, n) = (most.load(Relaxed), n.min(8));
-            assert!(most <= n, "{most} of {n}");
-            for (i, c) in counts.iter().enumerate() {
-                assert!(
-                    c.load(Relaxed) > before[i],
-                    "number {i} stands still with {n}"
-                );
-            }
+            let tasks = (0..12).map(|i| {
+                let now = now.clone();
+                let work = async move {
+                    for _ in 0..10 {
+                        assert!(now.fetch_add(1, Relaxed) < n.min(8));
+                        std::thread::yield_now();
+                        now.fetch_sub(1, Relaxed);
+                        match i % 4 {
+                            0 => tokio::time::sleep(MS).await,
+                            1 => tokio::spawn(async {}).await.unwrap(),
+                            2 => tokio::task::yield_now().await,
+                            _ => pass_turn().await,
+                        }
+                    }
+                };
+                scheduler.spawn(work, Arc::default(), Arc::default())
+            });
+            runtime
+                .block_on(futures::future::try_join_all(tasks))
+                .unwrap();
         }
-        // Then nothing goes on, and nothing is left.
+        // Dropping the workers drops even the tasks that have not had their turn yet.
+        let pending: Vec<_> = (0..12)
+            .map(|_| scheduler.spawn(std::future::pending::<()>(), Arc::default(), Arc::default()))
+            .collect();
         drop(workers);
-        std::thread::sleep(20 * MS);
-        let before = counts[0].load(Relaxed);
-        std::thread::sleep(20 * MS);
-        assert_eq!(counts[0].load(Relaxed), before);
-        assert!(counts.iter().all(|c| Arc::strong_count(c) == 1));
+        let results = runtime.block_on(futures::future::join_all(pending));
+        assert!(results.iter().all(Result::is_err));
     }
 
-    /// The one that is far behind gets more, but not everything, and whoever has little to do does not wait at all.
     #[tokio::test]
-    async fn those_that_are_behind_get_more() {
-        let scheduler = Scheduler::new(1);
-        let log = Arc::new(Mutex::new(Vec::new()));
-        for (name, behind) in [("a", 100), ("b", 100), ("far", 1000)] {
-            let (log, backlog) = (log.clone(), Arc::<Backlog>::default());
-            backlog.set(behind);
-            let work = async move {
-                loop {
-                    log.lock().push(name);
-                    std::thread::sleep(MS / 10);
-                    pass_turn().await;
-                }
+    async fn another_worker_can_finish_the_task() {
+        let scheduler = Scheduler::new(2);
+        let work = async {
+            let first = std::thread::current().id();
+            pass_turn().await;
+            (
+                first,
+                std::thread::current().id(),
+                tokio::runtime::Handle::current().id(),
+            )
+        };
+        let result = scheduler.spawn(work, Arc::default(), Arc::default());
+        let poll = |worker| {
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(turn) = scheduler.next(worker, &mut cx) else {
+                panic!("not ready")
             };
-            drop(scheduler.spawn(work, backlog, Arc::default()));
+            scheduler.run(turn);
+        };
+        poll(0);
+        let here = tokio::runtime::Handle::current();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _entered = here.enter();
+                poll(1);
+            });
+        });
+        let (first, second, runtime) = result.await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(runtime, here.id());
+    }
+
+    /// Equal turns of 1/512 s. Backlog gives weights 2:2:16:1, including the cap of 16.
+    #[test]
+    fn those_that_are_behind_get_more() {
+        let scheduler = Scheduler::new(1);
+        let add = |behind| {
+            let backlog = Arc::<Backlog>::default();
+            backlog.set(behind);
+            drop(scheduler.spawn(std::future::pending::<()>(), backlog, Arc::default()));
+        };
+        for behind in [128, 128, 1024, 1] {
+            add(behind);
         }
-        let _workers = scheduler.start(1);
-        tokio::time::sleep(100 * MS).await;
-        let little = scheduler.spawn(
-            {
-                let log = log.clone();
-                async move { log.lock().push("little") }
-            },
-            Arc::default(),
-            Arc::default(),
-        );
-        let before = log.lock().len();
-        little.await.unwrap();
-        let log = log.lock();
-        let at = log.iter().position(|l| *l == "little").unwrap();
-        assert!(at - before <= 2, "others came first: {:?}", &log[before..]);
-        let count = |name| log.iter().filter(|l| **l == name).count();
-        assert!(
-            count("far") > 3 * count("a"),
-            "{} {}",
-            count("far"),
-            count("a")
-        );
-        assert!(count("a") > 10 && count("b") > 10);
+        let mut tasks = scheduler.0.lock();
+        let mut turns = [0; 4];
+        for _ in 0..210 {
+            let id = tasks.choose().unwrap().id;
+            turns[id as usize] += 1;
+            tasks.has_used(id, Duration::from_nanos(1_953_125));
+            tasks.is_ready(id);
+        }
+        assert_eq!(turns, [20, 20, 160, 10]);
+        drop(tasks);
+        // A little new work comes first, but cannot save up the whole idle time.
+        add(0);
+        let mut tasks = scheduler.0.lock();
+        let little = tasks.choose().unwrap();
+        assert_eq!(little.id, 4);
+        assert_eq!(little.used, tasks.now - AHEAD);
+        tasks.all.clear();
     }
 
     #[tokio::test]

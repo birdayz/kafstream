@@ -20,6 +20,7 @@ import KStreams.Aborted
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Overlap
+import KStreams.Scheduler
 import KStreams.Repartition
 import KStreams.Sink
 import KStreams.Outbox
@@ -130,6 +131,12 @@ namespace KStreams
 #guard_msgs in #print axioms Overlap.overlap_correct
 /-- info: 'KStreams.Overlap.never_stuck' does not depend on any axioms -/
 #guard_msgs in #print axioms Overlap.never_stuck
+/-- info: 'KStreams.Scheduler.one_place' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Scheduler.one_place
+/-- info: 'KStreams.Scheduler.wake_counted' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Scheduler.wake_counted
+/-- info: 'KStreams.Scheduler.finite_wait' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Scheduler.finite_wait
 /-- info: 'KStreams.Repartition.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Repartition.exactly_once
 /-- info: 'KStreams.Repartition.one_task_per_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/

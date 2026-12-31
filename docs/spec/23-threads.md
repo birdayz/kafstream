@@ -1,6 +1,6 @@
 # 23 Threads
 
-**Kafstream runs on the caller's Tokio runtime.** It starts no threads and no runtime of its own.
+**`App` runs on the caller's Tokio runtime.** It starts no threads and no runtime of its own.
 
 ```rust
 #[tokio::main]
@@ -23,7 +23,8 @@ decides about the order, and leaves everything else to Tokio.
 **H-1** (done) **One runtime.** Connections, checkpoints, compactions, sinks and the functions of the user all
 run on the Tokio runtime that `run` is called on. The caller can start other threads, for example by turning on
 OpenTelemetry exporters. They do not run partitions.
-Checked by `ends.rs::nothing_is_left_after_a_clean_stop`.
+Checked by `ends.rs::nothing_is_left_after_a_clean_stop` (the runtime of the function),
+`scheduler.rs::another_worker_can_finish_the_task`.
 
 **H-2** (done) **A partition is one future.** It never runs on two threads at the same time, so there are no
 locks in the way of the functions. A partition that waits takes no thread, so there can be many more partitions
@@ -47,7 +48,9 @@ do:
   for in the end, because nobody can help with the work of one partition.
 - A partition that has waited for something comes first, before those that could run all the time. So a few new
   records are processed at once, also if others have a backlog of hours.
-- Nobody waits forever.
+- Nobody waits forever, as long as workers go on, turns take a measurable amount of time and only finitely many
+  tasks join the line. `Scheduler.lean::finite_wait` bounds how often others can go first. It counts time in
+  whole units, not floating point seconds.
 
 Checked by `scheduler.rs::those_that_are_behind_get_more`, `scheduler.rs::cpus_come_and_go`.
 
@@ -59,19 +62,22 @@ and large. Then the small ones could starve the large ones.
 
 **H-5** (done) **Waking is the only connection.** What a partition waits for wakes it with the `Waker` of the
 standard library, whether that comes from tokio, from a channel or from a library of the user. Then it is in the
-line again. A function can use sockets, timers and `tokio::spawn`.
+line again. A function can use sockets, timers and `tokio::spawn`. `Scheduler.lean::one_place` and
+`Scheduler.lean::wake_counted` show why a wake during a turn is neither lost nor counted twice.
 Checked by `scheduler.rs::cpus_come_and_go`.
 
 **H-6** (done) **A panic stops one partition.** It is an error like others, and the partition starts again after
 its last checkpoint.
 Checked by `scheduler.rs::a_panic_is_an_error_and_nothing_else_stops`.
 
-**H-7** (done) **Nothing is left behind.** When `run` has ended, or its future is dropped, nothing of the
-application goes on in the runtime.
+**H-7** (done) **Nothing is left behind.** When `run` ends or its future is dropped, the workers, checkpoints,
+flushes and sinks stop. Cancellation takes effect at the next yield. It cannot take back a request that has
+already left. Closing a database after a drop takes place in the background.
 Checked by `ends.rs::nothing_is_left_after_a_clean_stop`, `ends.rs::nothing_is_left_when_it_is_dropped`.
 
 **H-8** (done) **Exceptions need a reason, and a decision.** Whoever wants a thread, a runtime or a thread-local
-writes it down here first and gets approval before adding it.
+writes it down here first and gets approval before adding it. The synchronous `TestDriver` (A-22) already has
+its own runtime for tests that have none. `App` never uses it.
 No test: it is about how we work.
 
 ## What it costs

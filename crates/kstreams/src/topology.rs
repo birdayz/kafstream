@@ -4,29 +4,23 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::panic::Location;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use anyhow::bail;
 use atomic_refcell::AtomicRefCell;
-use futures::future::BoxFuture;
-use kafka_client::records::Record as RawRecord;
 use serde::{Deserialize, Serialize};
 
-use crate::avro::Schemas;
 use crate::every::Later;
 use crate::gate::Gate;
 use crate::graph::{
     self, Consumer, Flush, Graph, Outputs, Parts, Policy, Repair, Root, SourcePart, StoreKind,
     StorePart, Tee,
 };
-use crate::output::{Output, When};
 use crate::schemas::{self, TopicSchema};
 use crate::sink::Binding;
-use crate::state::Loader;
-use crate::store::{Cache, StateStore};
+use crate::store::Cache;
 use crate::stream::{Flow, Stream};
 use crate::table::Table;
-use crate::tick::{Tick, Ticked};
+use crate::tick::Tick;
 use crate::{
     ExactlyOnceSink, Key, KeySchema, Result, SchemaId, SchemaRegistry, SinkRecord, Store, Topic,
     Value, ValueSchema,
@@ -815,189 +809,6 @@ fn in_order(mut subs: Vec<SubTopology>) -> Result<Vec<SubTopology>> {
         out.push(subs.remove(ready));
     }
     Ok(out)
-}
-
-/// The work of one task. Each task has its own instance, so there is no need for locks.
-pub trait TaskProcessor: Send {
-    #[doc(hidden)]
-    fn set_schemas(&mut self, _schemas: &Arc<Schemas>) {}
-
-    /// Whether the schemas of the records have to be loaded before anything else is done with them.
-    #[doc(hidden)]
-    fn needs_schemas(&self, _source: usize) -> bool {
-        false
-    }
-
-    #[doc(hidden)]
-    fn external_sinks(&self) -> &[Binding] {
-        &[]
-    }
-
-    fn stores(&self) -> Vec<&dyn StateStore> {
-        Vec::new()
-    }
-
-    /// Where each of the stores gets what is not in memory.
-    #[doc(hidden)]
-    fn connect(&mut self, _loaders: Vec<Loader>) {}
-
-    /// Called for each record of a chunk before `process`, to name the keys it will need with
-    /// [`Cache::want`]. `source` is the index of the topic in the sub-topology.
-    fn prefetch(&mut self, _source: usize, _record: &RawRecord<'_>) -> Result<()> {
-        Ok(())
-    }
-
-    /// The same for many of them.
-    #[doc(hidden)]
-    fn prefetch_all(&mut self, source: usize, records: &[RawRecord<'_>]) -> Result<()> {
-        records.iter().try_for_each(|r| self.prefetch(source, r))
-    }
-
-    /// What decides about the order of records from several sources (T-6).
-    #[doc(hidden)]
-    fn timestamp(&self, _source: usize, record: &RawRecord<'_>) -> i64 {
-        record.timestamp
-    }
-
-    /// Called for the same records in the same order. Returns whether something is left to do that may wait. Then
-    /// `settle` does it, before anything else happens.
-    fn process(
-        &mut self,
-        source: usize,
-        record: &RawRecord<'_>,
-        output: &mut Output,
-    ) -> Result<bool>;
-
-    /// Whether all state is in memory, so that nobody has to wait for it.
-    #[doc(hidden)]
-    fn set_complete(&mut self, complete: bool) {
-        for s in self.stores() {
-            s.set_complete(complete);
-        }
-    }
-
-    /// Whether functions may have to wait for state that `prefetch` has not named. Then those for other keys can go on
-    /// meanwhile (F-6): instead of `process`, there is `note_time` and `start` for each record, and `poll_next` until all
-    /// of them are done.
-    #[doc(hidden)]
-    fn may_wait(&self) -> bool {
-        false
-    }
-
-    /// Moves the time of the task on to that of this record.
-    #[doc(hidden)]
-    fn note_time(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &mut Output) {}
-
-    /// Whether the record can start, if there are `most` at the same time.
-    #[doc(hidden)]
-    fn has_room(&self, _record: &RawRecord<'_>, _most: usize) -> bool {
-        true
-    }
-
-    #[doc(hidden)]
-    fn start(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &Output) {
-        unreachable!()
-    }
-
-    /// Waits until the first of those that have started is done. `None` if there are none.
-    #[doc(hidden)]
-    fn poll_next(
-        &mut self,
-        _cx: &mut Context<'_>,
-        _output: &mut Output,
-    ) -> Poll<Option<Result<()>>> {
-        Poll::Ready(None)
-    }
-
-    /// Calls that have to be finished before the next checkpoint, if there can be any.
-    #[doc(hidden)]
-    fn calls(&mut self) -> Option<&mut crate::calls::Calls> {
-        None
-    }
-
-    /// Goes on with a result.
-    #[doc(hidden)]
-    fn finish<'x>(
-        &'x mut self,
-        _answered: crate::calls::Answered,
-        _output: &'x mut Output,
-    ) -> BoxFuture<'x, Result<()>> {
-        unreachable!()
-    }
-
-    #[doc(hidden)]
-    fn has_ticks(&self) -> bool {
-        false
-    }
-
-    /// For each of them, see `Tick::id`.
-    #[doc(hidden)]
-    fn tick_ids(&self) -> Vec<Option<u32>> {
-        Vec::new()
-    }
-
-    #[doc(hidden)]
-    fn advance_record(&mut self, _source: usize, _record: &RawRecord<'_>, _output: &mut Output) {}
-
-    /// Whether everything that is sent from here on has at least this time, except for late records.
-    #[doc(hidden)]
-    fn sent_time(&self, now: i64) -> i64 {
-        now
-    }
-
-    #[doc(hidden)]
-    fn due(&self, _start: usize, _before: i64, _now: i64) -> Option<usize> {
-        None
-    }
-
-    /// The sinks with values that can be written again, see `repair`.
-    #[doc(hidden)]
-    fn repairs(&self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    /// Writes the value again that a key of a table has now.
-    #[doc(hidden)]
-    fn repair<'x>(
-        &'x mut self,
-        _sink: usize,
-        _key: &'x [u8],
-        _output: &'x mut Output,
-    ) -> BoxFuture<'x, Result<()>> {
-        unreachable!()
-    }
-
-    /// From here on there are spans, and for every so many records that have no trace it starts one. Not for 0.
-    #[doc(hidden)]
-    fn trace(&mut self, _spans: Arc<crate::telemetry::Spans>, _one_in: u64) {}
-
-    /// How many windows a tick closes at once.
-    #[doc(hidden)]
-    fn set_round(&mut self, _windows: usize, _bug: Option<crate::runtime::Bug>) {}
-
-    #[doc(hidden)]
-    fn tick<'x>(
-        &'x mut self,
-        _i: usize,
-        _partitions: i32,
-        _output: &'x mut Output,
-    ) -> BoxFuture<'x, Result<Ticked>> {
-        unreachable!()
-    }
-
-    /// Tables are also written between two checkpoints.
-    #[doc(hidden)]
-    fn track_tables(&mut self) {}
-
-    /// Whether there is something for `send_tables(When::Early)`.
-    #[doc(hidden)]
-    fn has_unsent_tables(&self, _output: &Output) -> bool {
-        false
-    }
-
-    /// Writes what has changed in tables. Before each checkpoint this is called for both kinds of outputs.
-    #[doc(hidden)]
-    fn send_tables(&mut self, _output: &mut Output, _when: When) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

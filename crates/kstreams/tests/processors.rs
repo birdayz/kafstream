@@ -160,6 +160,29 @@ fn errors_of_a_processor_are_handled_like_others() {
     assert_eq!(error, Some("ann wants to spend 9000"));
 }
 
+#[test]
+fn later_uses_wait_for_the_processor() {
+    let t = Topology::new("shop");
+    t.on_error(OnError::Skip);
+    let events = t.stream(EVENTS);
+    let OutStreams {
+        contents,
+        largest,
+        never,
+    } = events.clone().process_with(Carts { limit: 100 }).split();
+    contents.to(CONTENTS);
+    largest.ignore();
+    never.ignore();
+    events.map(|_| "after".to_string()).to(CONTENTS);
+    let mut app = TestDriver::new(t);
+    app.send(EVENTS, "ben", add("car", 9000));
+    assert!(app.received(CONTENTS).is_empty());
+    app.send(EVENTS, "ann", add("book", 20));
+    app.send(EVENTS, "ann", Event::Show);
+    let got: Vec<_> = app.received(CONTENTS).into_iter().map(|(_, v)| v).collect();
+    assert_eq!(got, ["after", "book=20", "after"]);
+}
+
 /// The end of the range is not part of it, unless it is asked for.
 #[test]
 fn ranges_of_a_map() {

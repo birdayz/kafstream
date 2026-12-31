@@ -36,8 +36,10 @@ Checked by `processor.rs::get_keeps_the_value_it_read`, `processor.rs::a_range_k
 
 **F-3** (done) **A range loads in pieces.** `next` and `next_back` load the next piece when it is needed, and
 only a small part of what is behind it stays in memory. So it does not matter how long the range is, and who
-stops after the first entry has loaded one piece. `drain` also removes the entries that it gives out.
-Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ranges_of_a_map`.
+stops after the first entry has loaded one piece. `drain` also removes the entries that it gives out. A join
+that needs a whole range at once continues from the end of each piece until it has all of them.
+Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ranges_of_a_map`,
+`store.rs::a_whole_range_can_take_several_loads`.
 
 **F-4** (done) **Sending waits.** At most some megabytes of a task are on their way to the brokers. When there
 is more, `send` of a `Processor` waits until there is room. What a plain function returns for one record, such
@@ -61,6 +63,7 @@ after the other. The result is the same as if the records were processed one aft
 All of them are part of the same partition future (H-2). They are not tasks of their own, and never run at the
 same moment. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
 Checked by `lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
+`sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 **F-7** (done) **Only what can wait is async.** `map`, `filter`, `aggregate` and all others stay plain
@@ -71,9 +74,9 @@ others have seen the record (A-21).
 
 What is put aside for a `Processor` keeps the number of the step, not a counted reference to it. Otherwise every
 core changes the same counter twice per record. The topology owns the steps as long as any partition runs.
-Checked by `processors.rs::each_stream_calls_its_own_processor` and
-`sim.rs::output_is_correct_after_any_faults`. The simulation caught a bug where only the step itself waited and
-the result depended on what was in memory.
+Checked by `processors.rs::each_stream_calls_its_own_processor`,
+`processors.rs::later_uses_wait_for_the_processor` and `sim.rs::output_is_correct_after_any_faults`. The
+simulation caught a bug where only the step itself waited and the result depended on what was in memory.
 
 **F-8** (done) **A function can go on on another thread after each `await`.** So what it holds has to be `Send`,
 and the compiler checks that. It must not block, as everywhere in async Rust: `tokio::task::spawn_blocking` is
@@ -81,7 +84,7 @@ for that.
 No test: the compiler sees to it.
 
 **F-9** (done) **Tasks move between threads.** They run wherever there is room (H-3).
-Checked by `scheduler.rs::cpus_come_and_go`.
+Checked by `scheduler.rs::another_worker_can_finish_the_task`.
 
 ## Why not something else
 

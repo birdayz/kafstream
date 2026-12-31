@@ -24,6 +24,7 @@ import KStreams.Aborted
 import KStreams.Events
 import KStreams.Stores
 import KStreams.Overlap
+import KStreams.Scheduler
 import KStreams.Repartition
 import KStreams.Sink
 import KStreams.Outbox

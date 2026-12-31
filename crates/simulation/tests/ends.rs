@@ -32,7 +32,14 @@ async fn left(stops: bool) -> usize {
     };
     let before = alive();
     let t = Topology::new("app");
-    t.stream(IN).count("counts").to(OUT);
+    let runtime = tokio::runtime::Handle::current().id();
+    t.stream(IN)
+        .map(move |v| {
+            assert_eq!(tokio::runtime::Handle::current().id(), runtime);
+            v
+        })
+        .count("counts")
+        .to(OUT);
     let config = Config::new(Cluster::address(), "unused");
     let app = App::new(t, config)
         .world(World::simulated(Arc::new(wire), sim.clock(), 1))
@@ -45,12 +52,26 @@ async fn left(stops: bool) -> usize {
     match stops {
         true => app.run_until(tokio::time::sleep(some_time)).await.unwrap(),
         false => {
-            let run = app.run_until(std::future::pending());
-            let _ = tokio::time::timeout(some_time, run).await.unwrap_err();
+            // Drop the application between staging a checkpoint and committing it.
+            let staged = async {
+                while stats.stage.quantile(1.0) == 0.0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                result = app.run_until(std::future::pending()) => panic!("ended: {result:?}"),
+                result = tokio::time::timeout(some_time, staged) => result.unwrap(),
+            }
+            assert_eq!(stats.checkpoint.quantile(1.0), 0.0);
         }
     }
     assert_eq!(stats.snapshot().input, 3);
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    // Give detached checkpoints time to finish, with all connections intact.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if !stops {
+        assert_eq!(stats.checkpoint.quantile(1.0), 0.0, "committed after drop");
+    }
     // The simulated cables stay until then.
     host.set(Health::Killed);
     tokio::time::sleep(Duration::from_secs(1)).await;

@@ -318,21 +318,18 @@ impl<V: Value> Cache<V> {
         range: &KeyRange,
     ) -> Result<impl Iterator<Item = (&[u8], &V)>, Needed> {
         let KeyRange { from, to } = range;
-        let is_empty = to.as_ref().is_some_and(|to| to <= from);
-        let known = self.complete
-            || is_empty
-            || match (self.known_from(from), to) {
-                (Some(None), _) => true,
-                (Some(Some(end)), Some(to)) => to <= end,
-                _ => false,
-            };
-        match known {
-            true => Ok(self.entries_of(from, to.as_deref())),
-            false => Err(Needed {
-                range: range.clone(),
+        if let Some(end) = self.known_to(from)
+            && to.as_ref().is_none_or(|to| end < to)
+        {
+            return Err(Needed {
+                range: KeyRange {
+                    from: end,
+                    to: to.clone(),
+                },
                 limit: usize::MAX,
-            }),
+            });
         }
+        Ok(self.entries_of(from, to.as_deref()))
     }
 
     /// What is in memory of a range.
@@ -993,6 +990,35 @@ mod tests {
                 left = left.saturating_sub(bytes);
                 left > 0
             })
+        }
+    }
+
+    /// An interval join needs the whole range, but a load stops after a MiB (F-3).
+    #[test]
+    fn a_whole_range_can_take_several_loads() {
+        for to in [Some(Bytes::from_static(b"z")), None] {
+            let mut store = Cache::<Vec<u8>>::new();
+            store.set_complete(false);
+            let all = KeyRange {
+                from: Bytes::from_static(b"a"),
+                to,
+            };
+            let mut from = all.from.clone();
+            for &key in b"bc" {
+                let mut piece = store.range(&all).err().unwrap().range;
+                assert_eq!(piece.from, from);
+                assert_eq!(piece.to, all.to);
+                store.add_loaded(&[key], Some(&vec![key; 1 << 20])).unwrap();
+                from = vec![key, 0].into();
+                piece.to = Some(from.clone());
+                store.loaded_range(piece);
+            }
+            let last = store.range(&all).err().unwrap().range;
+            assert_eq!(last.from, from);
+            assert_eq!(last.to, all.to);
+            store.loaded_range(last);
+            let got: Vec<_> = store.range(&all).unwrap().map(|(_, v)| v[0]).collect();
+            assert_eq!(got, b"bc");
         }
     }
 

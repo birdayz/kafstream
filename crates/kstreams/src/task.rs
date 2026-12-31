@@ -37,7 +37,7 @@ use crate::state::{Changes, DbOptions, Loader, TaskDb, Waits};
 use crate::telemetry::{Spans, TaskStats};
 use crate::tick::Ticked;
 use crate::time::{Clock, Partition, Saved, metadata, parse};
-use crate::topology::{SubTopology, TaskProcessor};
+use crate::topology::SubTopology;
 use crate::wal::Place;
 use crate::world::Bug;
 use crate::{Result, Timestamp};
@@ -466,12 +466,7 @@ async fn run_with(
         Ok(()) => task.finish().await,
         Err(e) => Err(e),
     };
-    if let Some(checkpoint) = &task.checkpoint {
-        checkpoint.abort();
-    }
-    if let Some(flush) = &task.flush {
-        flush.abort();
-    }
+    task.abort_writes();
     if let Some(writer) = &mut task.writer {
         writer.stop().await;
     }
@@ -509,7 +504,23 @@ impl Drop for Running<'_> {
     }
 }
 
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Dropping `run_until` skips the normal stop. Dropping a JoinHandle alone detaches its work.
+        self.abort_writes();
+    }
+}
+
 impl Task {
+    fn abort_writes(&mut self) {
+        if let Some(checkpoint) = self.checkpoint.take() {
+            checkpoint.abort();
+        }
+        if let Some(flush) = self.flush.take() {
+            flush.abort();
+        }
+    }
+
     async fn run(&mut self, stop: &mut watch::Receiver<bool>) -> Result<()> {
         // All of them at the same time, because they share an object.
         let interval = self.cx.config.checkpoint_interval;
@@ -1111,7 +1122,7 @@ impl Task {
             self.warned = true;
             tracing::warn!(
                 "{}: the functions took {:?} for each record of {:?}. Nothing else can use the thread meanwhile, so \
-                 they must not wait for anything",
+                 they must not block it. Await I/O and use `tokio::task::spawn_blocking` for blocking work",
                 self.id,
                 started.elapsed().saturating_sub(waited) / count as u32,
                 self.sources[source].topic
