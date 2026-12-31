@@ -429,10 +429,13 @@ the end of faults. The group still commits other offsets, so the inactivity time
 
 Reproduce the handoff, not the full schedule, on Java and Kafka 4.4.0. Add one dynamic follower
 while the static leader owns all partitions. Interrupt the leader after cooperative revocation
-but before the follow-up join. On return it saw `skipAssignment=true` in the same generation.
+but before the follow-up join. For 329139 and 890073, stop and restart the static leader with
+the same instance ID, using respectively one two-partition topic and two topics with three and
+one partitions. For 749563, invoke the leader’s poll-expiry handler with one two-partition topic.
+On return the leader saw `skipAssignment=true` in the same generation.
 After successful heartbeats the broker reported a stable group with the follower empty and only
 partition 0 of each topic assigned. In all three uninterrupted controls the follower received the
-remaining partitions in the next generation. This does not satisfy the liveness rule.
+remaining partitions in the next generation. The interrupted cases still fail K-26 (`GetsOn`).
 
 Seed 898987 passed. Its dynamic KIP-848 consumer could spend up to 15 seconds processing a poll
 with an 11,446 ms poll interval. It committed only occasionally, reading 2,801 records with 839
