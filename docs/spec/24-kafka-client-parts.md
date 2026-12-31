@@ -155,8 +155,11 @@ loop {
 **K-25** (building) **The newest protocol that both sides know.** The client uses Kafka 4 transactions
 (KIP-890) when the broker has enabled them, supports broker-assigned groups (KIP-848) on request and
 uses topic IDs and fetch sessions. Older brokers use earlier versions. Checking all fallbacks down to
-Kafka 2.1 is still open.
-Checked by `transactions_v2.rs::transactions_v2_fence_the_previous_epoch`,
+Kafka 2.1 is still open. A static classic member must not silently lose its instance ID. It needs
+JoinGroup v5, SyncGroup v3, Heartbeat v3 and OffsetCommit v7 or later. Reject an earlier version
+before sending the request.
+Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
+`transactions_v2.rs::transactions_v2_fence_the_previous_epoch`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 

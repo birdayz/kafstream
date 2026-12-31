@@ -227,10 +227,7 @@ impl Driver {
             }
             Order::Sync(request) => self.ask_soon(id, &request, fit_sync, Answer::Sync),
             Order::Heartbeat(request) => {
-                let fit = |request: &mut HeartbeatRequest, version| {
-                    needs_static(request.group_instance_id.is_some(), version, 3)
-                };
-                self.ask_soon(id, &request, fit, Answer::Heartbeat);
+                self.ask_soon(id, &request, fit_heartbeat, Answer::Heartbeat);
             }
             Order::Leave(request) => self.ask_soon(id, &request, fit_leave, |_| Answer::Leave),
             Order::ModernHeartbeat(request) => {
@@ -373,6 +370,10 @@ fn fit_sync(request: &mut SyncGroupRequest, version: i16) -> Result<()> {
     needs_static(request.group_instance_id.is_some(), version, 3)
 }
 
+fn fit_heartbeat(request: &mut HeartbeatRequest, version: i16) -> Result<()> {
+    needs_static(request.group_instance_id.is_some(), version, 3)
+}
+
 fn fit_leave(request: &mut LeaveGroupRequest, version: i16) -> Result<()> {
     if version < 5 {
         request.members.iter_mut().for_each(|m| m.reason = None);
@@ -488,6 +489,49 @@ pub(super) fn topics_of(metadata: &Metadata, wanted: Option<&BTreeSet<String>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Java: JoinGroupRequestTest.testRequestVersionCompatibilityFailBuild
+    /// Java: SyncGroupRequestTest.testRequestVersionCompatibilityFailBuild
+    /// Java: HeartbeatRequestTest.testRequestVersionCompatibilityFailBuild
+    /// Java: OffsetCommitRequestTest.testVersionSupportForGroupInstanceId
+    #[test]
+    fn static_members_need_versions_that_carry_the_instance_id() {
+        use kafka_protocol::protocol::{Decodable, Encodable, Message, StrBytes};
+
+        macro_rules! check {
+            ($request:ty, $fit:ident, $since:literal) => {
+                for id in [None, Some(StrBytes::from_static_str("instance"))] {
+                    let versions = <$request>::VERSIONS;
+                    for v in versions.min..=versions.max {
+                        let mut request = <$request>::default().with_group_instance_id(id.clone());
+                        let result = $fit(&mut request, v);
+                        if id.is_some() && v < $since {
+                            assert!(
+                                matches!(result, Err(Error::UnsupportedVersion(_))),
+                                "{} v{v}",
+                                stringify!($request)
+                            );
+                        } else {
+                            result.unwrap();
+                            let mut bytes = bytes::BytesMut::new();
+                            request.encode(&mut bytes, v).unwrap();
+                            let parsed = <$request>::decode(&mut bytes.freeze(), v).unwrap();
+                            assert_eq!(
+                                parsed.group_instance_id,
+                                id,
+                                "{} v{v}",
+                                stringify!($request)
+                            );
+                        }
+                    }
+                }
+            };
+        }
+        check!(JoinGroupRequest, fit_join, 5);
+        check!(SyncGroupRequest, fit_sync, 3);
+        check!(HeartbeatRequest, fit_heartbeat, 3);
+        check!(OffsetCommitRequest, fit_commit, 7);
+    }
 
     /// Whatever the version, a request can be written.
     #[test]
