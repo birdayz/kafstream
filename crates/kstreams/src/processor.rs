@@ -675,10 +675,11 @@ mod tests {
         assert_eq!(map.drain(..).next_back().await.unwrap().0, 7);
         assert_eq!(map.drain(..).next().await.unwrap().0, 5);
         map.put(&5, value.clone());
+        assert_eq!(map.drain(..).next().await.unwrap().0, 5);
+        // The prefix is empty at construction, but not when the drain first reads it.
         let mut drain = map.drain(..);
         other.put(&1, value);
         assert_eq!(drain.next().await.unwrap().0, 1);
-        assert_eq!(drain.next().await.unwrap().0, 5);
         assert!(drain.next().await.is_none());
     }
 

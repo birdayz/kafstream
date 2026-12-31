@@ -564,18 +564,24 @@ mod tests {
             from: Bytes::new(),
             to: Some(vec![end].into()),
         };
-        for portion in (0..end).step_by(KEEP) {
-            // Forget a live entry outside the drain. The database still has all the earlier portions.
-            cache
-                .add_loaded(&[end], Some(&u64::from(end).to_be_bytes()))
-                .unwrap();
-            assert!(cache.drop_old(1, 0, usize::MAX, &mut |_| true));
-            let mut drain = Drain::<Raw, u64>::new(store.clone(), due.clone(), 0);
-            for i in portion..portion + KEEP as u8 {
-                let (key, value) = drain.next().await.unwrap();
-                assert_eq!((key.0, value), (vec![i], u64::from(i)));
-            }
-        }
+        waits
+            .unless_failed(async {
+                for portion in (0..end).step_by(KEEP) {
+                    // Forget a live entry outside the drain. The database still has all the earlier portions.
+                    cache
+                        .add_loaded(&[end], Some(&u64::from(end).to_be_bytes()))
+                        .unwrap();
+                    assert!(cache.drop_old(1, 0, usize::MAX, &mut |_| true));
+                    let mut drain = Drain::<Raw, u64>::new(store.clone(), due.clone(), 0);
+                    for i in portion..portion + KEEP as u8 {
+                        let (key, value) = drain.next().await.unwrap();
+                        assert_eq!((key.0, value), (vec![i], u64::from(i)));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
         assert_eq!(waits.loaded(), usize::from(end));
         db.close().await.unwrap();
     }
