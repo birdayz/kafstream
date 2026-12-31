@@ -77,8 +77,8 @@ proof.
 | Write-ahead log | C-8 to C-10, C-14, C-17, C-19 | As C-1 to C-7; nothing is deleted or forgotten that somebody needs; readers see what is committed | done |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
-| Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | done |
-| Connection setup | K-14 | A refused version probe cannot make a connection ready or fail a pending request with its broker error | `KafkaVersions.lean` |
+| Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | Excludes renumbered nontransactional retries (K-26, seed 13634) |
+| Connection setup | K-14 | A refusal never makes a connection ready; only UnsupportedVersion above v0 retries, and an unencodable retry sends nothing | `KafkaVersions.lean` |
 | Producer write deadlines | K-28 | No write at or after the batch deadline or after sealing; sealing requires all acknowledgements | `Resend.lean` |
 | Producer shutdown | K-26 | Even without an answer, the retry loop wakes at its deadline and stops | done |
 | Late requests | K-16 | What a coordinator accepts belongs to the transaction that is open | done |

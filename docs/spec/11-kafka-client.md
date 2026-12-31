@@ -148,6 +148,9 @@ its last checkpoint. So it does right away after any other error, such as anothe
 - An abort or a commit waits until everything is acknowledged. A copy that arrives later cannot append
   the same batch again, but it can affect verification of the next batch (K-16).
 
+The proof does not cover renumbering an outstanding nontransactional retry after a later refusal. That
+can duplicate a record even with idempotence enabled (K-26, seeds 13634, 16841 and 29650).
+
 Proven by `Resend.lean::refused_retry_does_not_reuse_numbers`, `Resend.lean::in_order`, `Resend.lean::complete`, `Resend.lean::late_copies_do_nothing` and
 `Resend.lean::way_forward` and `Resend.lean::a_new_producer_cannot_start_with_a_gap`.
 Checked by `cold.rs::a_refused_retry_cannot_acknowledge_different_records`,
@@ -280,9 +283,10 @@ because it names one transaction.
 
 **K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.1.1 for now, towards the brokers and
 towards the application: the same defaults, the same reaction to each error, the same result of an assignment.
-The Java client is the oracle even when it has a bug. Check disputed behaviour against that release. A
-matching Java failure is evidence of parity, not a passing correctness check (K-26). Distinguish what the
-client did from what the broker did and what the application asked for.
+For observable client behaviour, Java 4.1.1 is the oracle. Check disputed behaviour against that release,
+including bugs. Distinguish client actions from broker replies and application choices. Record any difference
+as a parity gap, even if a correctness rule requires it (K-8). Matching Java never waives a correctness
+rule or turns a failed history check into a pass (K-26).
 
 How it does that is our own business: it is `async`, on tokio, without threads of its own. Every test of the
 Java client is ported or skipped for a written reason, and `dev/java-tests.py` counts those that are open. Its

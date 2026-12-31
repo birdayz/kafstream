@@ -175,24 +175,6 @@ Proven by `ProducerOrder.lean::known_copies_do_not_change_first_appearances` and
 Checked by `check.rs::a_retried_batch_keeps_the_order_of_its_records`,
 `check.rs::reordered_first_appearances_are_found`, and `check.rs::reordered_acknowledged_offsets_are_found`.
 
-**Known counterexamples on Kafka 4.1.1.** Java is the reference for client behaviour (K-19), not a
-reason to waive a history check. These seeds still fail. Replay one with
-`cargo run --profile sim -p kafka-sim -- --seed 16841 --twice --keep --history`.
-
-- **Duplicates (13634, 16841, 29650).** For a nontransactional idempotent producer, let the broker
-  append a batch but return `NotEnoughReplicasAfterAppend`. Acknowledge one or two subsequent batches
-  in the same flight. Refuse a later batch before append with `RecordListTooLarge`, `InvalidRecord` or
-  `InvalidTopicException`, respectively. Java's `TransactionManager` bumps the epoch and renumbers
-  the pending retry from zero. With these responses injected in front of a real broker, a Java consumer
-  read `[442, 444, 442, 450]`, `[56, 62, 68, 56]` and `[2782, 2784, 2786, 2782]` in the reduced cases.
-  Without the later refusals the retries kept their original offsets.
-- **Stable groups with missing partitions (16648, 27821).** Restart a classic static leader before its
-  session expires. It can stop after cooperative revocation but before the follow-up join, or with an
-  empty assignment while topic metadata is unavailable. Even after metadata recovers, Kafka can return
-  `skipAssignment=true` in the same generation. In both Java reproductions the broker reported a stable
-  group with partitions still unassigned. Without the interrupted cooperative join the next generation
-  assigned all partitions.
-
 Generated workers and consumers use session timeouts inside the classic broker defaults (6,000 to 1,800,000 ms).
 Out-of-range timeouts belong in the rejection tests, not in workloads that must make progress.
 An independent consumer can seek backwards during the workload. Once all writers have finished and
@@ -286,3 +268,21 @@ transaction markers indefinitely. Setup and cleanup failures are reported separa
 It compares the first unequal answer or connection outcome
 in causal order. It reports untested API/version pairs and names any allowed difference, its broker and
 version, and why that difference does not invalidate the client check.
+
+**Known counterexamples on Kafka 4.1.1.** Java is the reference for client behaviour (K-19), not a
+reason to waive a history check. These seeds still fail. Replay one with
+`cargo run --profile sim -p kafka-sim -- --seed 16841 --twice --keep --history`.
+
+- **Duplicates (13634, 16841, 29650).** For a nontransactional idempotent producer, let the broker
+  append a batch but return `NotEnoughReplicasAfterAppend`. Acknowledge one or two subsequent batches
+  in the same flight. Refuse a later batch before append with `RecordListTooLarge`, `InvalidRecord` or
+  `InvalidTopicException`, respectively. Java's `TransactionManager` bumps the epoch and renumbers
+  the pending retry from zero. With these responses injected in front of a real broker, a Java consumer
+  read `[442, 444, 442, 450]`, `[56, 62, 68, 56]` and `[2782, 2784, 2786, 2782]` in the reduced cases.
+  Without the later refusals the retries kept their original offsets.
+- **Stable groups with missing partitions (16648, 27821).** Restart a classic static leader before its
+  session expires. It can stop after cooperative revocation but before the follow-up join, or with an
+  empty assignment while topic metadata is unavailable. Even after metadata recovers, Kafka can return
+  `skipAssignment=true` in the same generation. In both Java reproductions the broker reported a stable
+  group with partitions still unassigned. Without the interrupted cooperative join the next generation
+  assigned all partitions.
