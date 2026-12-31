@@ -116,10 +116,9 @@ async fn produce_ours(
     settings: &[(&str, &str)],
     steps: &[Step],
 ) -> Vec<(i32, i64)> {
-    let mut config = ProducerConfig::default();
-    for (name, value) in settings {
-        assert!(config.set(name, value).unwrap(), "{name}");
-    }
+    let mut settings = settings.iter().copied().collect();
+    let config = ProducerConfig::from_settings(&mut settings).unwrap();
+    settings.finish().unwrap();
     let transactional = config.transactional_id.is_some();
     let producer = Producer::new(broker.client("ours-producer").await, config).unwrap();
     if transactional {

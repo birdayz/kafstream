@@ -154,8 +154,19 @@ struct World {
 impl World {
     /// With the topic `test`, which has 2 partitions.
     fn new(config: ProducerConfig) -> Self {
-        config.check().expect("the settings fit together");
-        let queues = Arc::new(Queues::new(config, 1));
+        Self::with_backoff(config, Duration::ZERO, Duration::ZERO)
+    }
+
+    fn with_backoff(config: ProducerConfig, first: Duration, most: Duration) -> Self {
+        // Requests in this world only end when the test supplies an answer.
+        let client = crate::ClientConfig {
+            request_timeout: Duration::ZERO,
+            retry_backoff: first,
+            retry_backoff_max: most,
+            ..Default::default()
+        };
+        config.check(&client).expect("the settings fit together");
+        let queues = Arc::new(Queues::new(config, &client, 1));
         let world = World {
             now: Instant::now(),
             sender: Sender::new(queues.clone()).unwrap(),

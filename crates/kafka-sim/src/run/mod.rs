@@ -625,24 +625,28 @@ impl Me {
             host: hosts()[&self.name].clone(),
             cluster: self.w.cluster.clone(),
         };
+        let plan = self.w.plan.clients.iter().find(|c| c.name == self.name);
         let network = Arc::new(Faulty {
             inner: Arc::new(wire),
             faults: self.w.faults.clone(),
             client: self.name,
             buffer: self.w.plan.buffer,
-            clock: (self.w.plan.clients.iter())
-                .find(|c| c.name == self.name)
-                .map_or(0, |c| c.clock),
+            clock: plan.map_or(0, |c| c.clock),
         });
         loop {
             let connect = async {
-                let client = Client::new(ClientConfig {
+                let mut config = ClientConfig {
                     client_id: format!("client-{}", self.name),
                     network: network.clone(),
                     // Allow periodic refreshes well before the history's progress bound.
                     metadata_max_age: Duration::from_secs(30),
                     ..ClientConfig::new(&Cluster::address())
-                })?;
+                };
+                if let Some(Role::Records(records)) = plan.map(|c| &c.role) {
+                    config.request_timeout =
+                        Duration::from_millis(records.request_timeout_ms.into());
+                }
+                let client = Client::new(config)?;
                 client.update_metadata(&[]).await?;
                 Ok(client)
             };

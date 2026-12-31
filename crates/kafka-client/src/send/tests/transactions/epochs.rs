@@ -170,7 +170,6 @@ fn a_batch_that_we_gave_up_on_blocks_only_its_epoch() {
     for v2 in BOTH {
         let config = ProducerConfig {
             max_in_flight_requests_per_connection: 5,
-            request_timeout: ms(10_000),
             delivery_timeout: Some(ms(15_000)),
             ..config(false)
         };

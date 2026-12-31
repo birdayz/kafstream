@@ -125,9 +125,12 @@ enum Turn {
 impl Sender {
     pub fn new(queues: Arc<Queues>) -> Result<Self> {
         let config = &queues.config;
-        let txn = config
-            .is_idempotent()
-            .then(|| Transactions::new(config.transactional_id.clone(), config.retry_backoff));
+        let txn = config.is_idempotent().then(|| {
+            Transactions::new(
+                config.transactional_id.clone(),
+                queues.retry_backoff.min(queues.retry_backoff_max),
+            )
+        });
         let sender = Sender {
             compress: Compress::new(config)?,
             txn,
@@ -426,7 +429,7 @@ impl Sender {
 
     /// Gives up on batches that are too old. What that means for others is found out in the next step, so that comes at once.
     fn expire(&mut self, now: Instant, step: &mut Step) {
-        let timeout = self.config().delivery_timeout();
+        let timeout = self.queues.delivery_timeout;
         for id in self.active.clone() {
             let part = self.parts.get_mut(&id).expect("active parts exist");
             while let Some(b) = part.sent.first() {
@@ -686,7 +689,7 @@ impl Sender {
         let mut out = BytesMut::with_capacity(256 + 128 * request.batches.len());
         text(&mut out, id);
         out.put_i16(config.acks.code());
-        out.put_i32(config.request_timeout.as_millis() as i32);
+        out.put_i32(self.queues.request_timeout.as_millis() as i32);
         len(&mut out, topics.len());
         for (topic, batches) in topics {
             if version >= 13 {
@@ -855,7 +858,7 @@ impl Sender {
             }
             return;
         }
-        let too_old = b.is_older_than(config.delivery_timeout(), now);
+        let too_old = b.is_older_than(self.queues.delivery_timeout, now);
         let again = !too_old
             && b.attempts < config.retries
             && match &mut self.txn {
@@ -893,7 +896,7 @@ impl Sender {
                 part.partition.name()
             );
             b.in_flight = false;
-            b.not_before = Some(now + backoff(config, &self.queues, b.attempts));
+            b.not_before = Some(now + backoff(&self.queues, b.attempts));
             b.attempts += 1;
             part.partition.waiting.fetch_add(1, Relaxed);
             return;
@@ -1039,8 +1042,8 @@ fn expired(batch: &Batch, now: Instant) -> Error {
 }
 
 /// Growing pauses, and a bit of chance, so that not all come back at the same time.
-fn backoff(config: &ProducerConfig, queues: &Queues, attempts: u32) -> Duration {
-    let (first, most) = (config.retry_backoff, config.retry_backoff_max);
+fn backoff(queues: &Queues, attempts: u32) -> Duration {
+    let (first, most) = (queues.retry_backoff, queues.retry_backoff_max);
     if first >= most {
         return most;
     }

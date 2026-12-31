@@ -131,16 +131,19 @@ impl ClientConfig {
         c.bootstrap_servers = all.list("bootstrap.servers").unwrap_or_default();
         c.client_id = all.text("client.id").unwrap_or_default();
         or(
-            all.millis("request.timeout.ms", ..)?,
+            all.millis("request.timeout.ms", ..=i32::MAX as u64)?,
             &mut c.request_timeout,
         );
         or(
             all.millis("default.api.timeout.ms", ..)?,
             &mut c.default_api_timeout,
         );
-        or(all.millis("retry.backoff.ms", ..)?, &mut c.retry_backoff);
         or(
-            all.millis("retry.backoff.max.ms", ..)?,
+            all.millis("retry.backoff.ms", ..=i64::MAX as u64)?,
+            &mut c.retry_backoff,
+        );
+        or(
+            all.millis("retry.backoff.max.ms", ..=i64::MAX as u64)?,
             &mut c.retry_backoff_max,
         );
         if c.retry_backoff > c.retry_backoff_max {

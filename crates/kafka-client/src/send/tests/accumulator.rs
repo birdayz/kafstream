@@ -18,7 +18,6 @@ fn config(batch_size: usize, buffer_memory: usize, linger: Duration) -> Producer
         batch_size,
         buffer_memory,
         linger,
-        request_timeout: Duration::ZERO,
         delivery_timeout: Some(ms(3200).max(linger)),
         enable_idempotence: Some(false),
         ..Default::default()
@@ -27,7 +26,11 @@ fn config(batch_size: usize, buffer_memory: usize, linger: Duration) -> Producer
 
 /// The partitions 0 and 1 are at broker 0, and partition 2 is at broker 1.
 fn world(config: ProducerConfig) -> World {
-    let w = World::new(config);
+    with_backoff(config, ms(100), ms(1000))
+}
+
+fn with_backoff(config: ProducerConfig, first: Duration, most: Duration) -> World {
+    let w = World::with_backoff(config, first, most);
     w.set_topic(TOPIC, 3);
     w.set_leader(&tp(2), Some(1), None);
     w
@@ -325,12 +328,14 @@ fn a_request_takes_along_what_waits_for_the_same_broker() {
 #[test]
 fn a_retry_does_not_hold_up_other_partitions() {
     let (linger, backoff) = (EVER / 16, EVER / 8);
-    let mut w = world(ProducerConfig {
-        retry_backoff: backoff,
-        retry_backoff_max: 10 * backoff,
-        delivery_timeout: Some(EVER),
-        ..config(1024 + HEADER, 10 * 1024, linger)
-    });
+    let mut w = with_backoff(
+        ProducerConfig {
+            delivery_timeout: Some(EVER),
+            ..config(1024 + HEADER, 10 * 1024, linger)
+        },
+        backoff,
+        10 * backoff,
+    );
     drop(w.append(&tp(0)));
     w.sleep(linger + ms(1));
     assert_eq!(send(&mut w), [(0, vec![0])]);
@@ -355,8 +360,6 @@ fn fails_and_waits(w: &mut World, pause: Duration, broker: i32) {
 
 fn with_retries() -> World {
     let mut w = world(ProducerConfig {
-        retry_backoff: ms(100),
-        retry_backoff_max: ms(1000),
         delivery_timeout: Some(EVER),
         ..config(1024 + HEADER, 10 * 1024, EVER / 16)
     });
@@ -760,10 +763,14 @@ fn a_batch_that_waits_for_a_retry_expires() {
 /// Java: RecordAccumulatorTest.testReadyAndDrainWhenABatchIsBeingRetried
 #[test]
 fn a_newer_leader_ends_the_pause() {
-    let mut w = World::new(ProducerConfig {
-        delivery_timeout: Some(EVER),
-        ..config(10, 10 * 1024, ms(10))
-    });
+    let mut w = World::with_backoff(
+        ProducerConfig {
+            delivery_timeout: Some(EVER),
+            ..config(10, 10 * 1024, ms(10))
+        },
+        ms(100),
+        ms(1000),
+    );
     let new_epoch = |w: &World, epoch| w.set_leader(&tp(0), Some(BROKER), Some(epoch));
     let seen = |w: &World| {
         let batch = &w.part(&tp(0)).sent[0];

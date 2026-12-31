@@ -158,11 +158,15 @@ fn empty_offsets_still_need_an_open_transactional_producer() {
 fn init_transactions_can_be_called_again_after_a_lost_request() {
     let lost = [nth(1, ApiKey::InitProducerId, Happens::Silent)];
     run(&lost, async |world| {
-        let producer = world.producer(ProducerConfig {
-            max_block: ms(500),
-            request_timeout: ms(800),
-            ..transactional()
-        });
+        let client = world.client_with(|config| config.request_timeout = ms(800));
+        let producer = Producer::new(
+            client,
+            ProducerConfig {
+                max_block: ms(500),
+                ..transactional()
+            },
+        )
+        .unwrap();
         assert!(is_expired(producer.init_transactions().await));
         producer.init_transactions().await.unwrap();
         producer.begin().await.unwrap();

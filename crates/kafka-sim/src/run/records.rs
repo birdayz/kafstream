@@ -37,7 +37,6 @@ fn config(me: &Me, plan: &Records) -> ProducerConfig {
         linger: ms(plan.linger_ms),
         buffer_memory: plan.buffer_memory as usize,
         max_block: ms(plan.max_block_ms),
-        request_timeout: ms(plan.request_timeout_ms),
         delivery_timeout: Some(ms(plan.delivery_timeout_ms)),
         max_in_flight_requests_per_connection: plan.in_flight as usize,
         compression: CODECS[usize::from(plan.codec) % CODECS.len()],

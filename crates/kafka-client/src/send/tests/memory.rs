@@ -13,7 +13,7 @@ fn memory(total: usize) -> Arc<Memory> {
         buffer_memory: total,
         ..Default::default()
     };
-    Queues::new(config, 1).memory
+    Queues::new(config, &crate::ClientConfig::default(), 1).memory
 }
 
 /// Memory that is there right now.

@@ -6,6 +6,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
 };
+use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{Notify, Semaphore};
@@ -17,7 +18,7 @@ use super::outcome::{Outcome, Sent};
 use super::partitioner::{Dice, Stickies};
 use super::topics::{Partitions, Topics};
 use crate::compression::KafkaCompression;
-use crate::{Error, Result};
+use crate::{ClientConfig, Error, Result};
 
 pub(super) struct Topic {
     pub name: Arc<str>,
@@ -59,6 +60,10 @@ impl Partition {
 
 pub(super) struct Queues {
     pub config: ProducerConfig,
+    pub request_timeout: Duration,
+    pub delivery_timeout: Duration,
+    pub retry_backoff: Duration,
+    pub retry_backoff_max: Duration,
     topics: Topics,
     ids: AtomicU32,
     pub dice: Dice,
@@ -83,8 +88,12 @@ pub(super) enum Refusal {
 }
 
 impl Queues {
-    pub fn new(config: ProducerConfig, seed: u64) -> Self {
+    pub fn new(config: ProducerConfig, client: &ClientConfig, seed: u64) -> Self {
         Queues {
+            request_timeout: client.request_timeout,
+            delivery_timeout: config.delivery_timeout(client),
+            retry_backoff: client.retry_backoff,
+            retry_backoff_max: client.retry_backoff_max,
             topics: Topics::default(),
             ids: AtomicU32::new(0),
             dice: Dice::new(seed),

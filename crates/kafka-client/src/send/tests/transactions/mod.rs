@@ -26,10 +26,7 @@ fn config(transactional: bool) -> ProducerConfig {
         transactional_id: transactional.then(|| ID.into()),
         linger: Duration::ZERO,
         buffer_memory: 1 << 20,
-        request_timeout: ms(1000),
         delivery_timeout: Some(ms(3000)),
-        retry_backoff: Duration::ZERO,
-        retry_backoff_max: Duration::ZERO,
         max_in_flight_requests_per_connection: 1,
         ..Default::default()
     }

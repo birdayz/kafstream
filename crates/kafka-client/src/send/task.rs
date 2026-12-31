@@ -230,7 +230,7 @@ impl Task {
                     } else {
                         Duration::ZERO
                     };
-                    let budget = config.delivery_timeout().saturating_add(transaction);
+                    let budget = self.queues.delivery_timeout.saturating_add(transaction);
                     drop_deadline = Some(later(Instant::now(), budget));
                 }
                 self.handle(event);
@@ -373,7 +373,7 @@ impl Task {
                 lane: self.lane.lane(),
                 id: self.queues.config.transactional_id.clone(),
                 transaction_timeout: self.queues.config.transaction_timeout,
-                timeout: self.queues.config.request_timeout,
+                timeout: self.queues.request_timeout,
             };
             let request = call.request.clone();
             let ask = async move {
@@ -423,7 +423,7 @@ impl Task {
         };
         let topic_id = |t: &str| metadata.topic_id(t).unwrap_or_default();
         let body = self.sender.body(request, version, topic_id);
-        let timeout = config.request_timeout;
+        let timeout = self.queues.request_timeout;
         // Queued here and not in the future, so that everything stays in its order.
         let reply = if config.acks.code() == 0 {
             let written = conn.start_unanswered::<ProduceRequest>(version, body, timeout);

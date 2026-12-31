@@ -102,10 +102,7 @@ fn only_the_first_partition_of_a_transaction_comes_back_quickly() {
         (E::CoordinatorLoadInProgress, false, 100),
         (E::CoordinatorNotAvailable, false, 100),
     ] {
-        let mut w = initialize(World::new(ProducerConfig {
-            retry_backoff: ms(100),
-            ..config(true)
-        }));
+        let mut w = initialize(World::with_backoff(config(true), ms(100), ms(100)));
         w.sender.begin().unwrap();
         if is_second {
             add(&mut w, &foo(0));

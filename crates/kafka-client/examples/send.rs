@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use kafka_client::client::Client;
 use kafka_client::send::{Producer, ProducerConfig, Record};
-use kafka_client::{Error, Result};
+use kafka_client::{ClientConfig, Error, Result};
 use tokio::time::Instant;
 
 fn main() -> Result<()> {
@@ -27,17 +27,25 @@ fn main() -> Result<()> {
         ("txn", 0),
     ];
     let mut wait = false;
-    let mut config = ProducerConfig::default();
+    let brokers = std::env::var("KAFKA_BROKERS").expect("KAFKA_BROKERS");
+    let mut pairs = vec![
+        ("bootstrap.servers", brokers.as_str()),
+        ("client.id", "bench"),
+    ];
     for arg in &args[2..] {
         let (name, value) = arg.split_once('=').expect("name=value");
         if let Some((_, own)) = own.iter_mut().find(|(n, _)| *n == name) {
             *own = value.parse().expect("a number");
         } else if name == "wait" {
             wait = value == "true";
-        } else if !config.set(name, value)? {
-            return Err(Error::protocol(format!("no such setting: {name}")));
+        } else {
+            pairs.push((name, value));
         }
     }
+    let mut settings = pairs.into_iter().collect();
+    let client = ClientConfig::from_settings(&mut settings)?;
+    let mut config = ProducerConfig::from_settings(&mut settings)?;
+    settings.finish()?;
     let [count, size, tasks, threads, keys, txn] = own.map(|(_, n)| n);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads as usize)
@@ -51,9 +59,9 @@ fn main() -> Result<()> {
     };
     if txn > 0 {
         config.transactional_id = Some(topic.clone());
-        return runtime.block_on(transactions(topic, partitions, config, load, txn));
+        return runtime.block_on(transactions(topic, partitions, client, config, load, txn));
     }
-    runtime.block_on(run(topic, partitions, config, load, tasks))
+    runtime.block_on(run(topic, partitions, client, config, load, tasks))
 }
 
 #[derive(Clone, Copy)]
@@ -67,12 +75,13 @@ struct Load {
 async fn run(
     topic: String,
     partitions: i32,
+    client: ClientConfig,
     config: ProducerConfig,
     load: Load,
     tasks: u64,
 ) -> Result<()> {
-    let brokers = std::env::var("KAFKA_BROKERS").expect("KAFKA_BROKERS");
-    let client = Client::connect(&brokers, "bench").await?;
+    let client = Client::new(client)?;
+    client.update_metadata(&[]).await?;
     client.create_topic(&topic, partitions, 1, &[]).await?;
     let producer = Producer::new(client, config)?;
     producer.partitions(&topic).await?;
@@ -128,12 +137,13 @@ async fn run(
 async fn transactions(
     topic: String,
     partitions: i32,
+    client: ClientConfig,
     config: ProducerConfig,
     load: Load,
     txn: u64,
 ) -> Result<()> {
-    let brokers = std::env::var("KAFKA_BROKERS").expect("KAFKA_BROKERS");
-    let client = Client::connect(&brokers, "bench").await?;
+    let client = Client::new(client)?;
+    client.update_metadata(&[]).await?;
     client.create_topic(&topic, partitions, 1, &[]).await?;
     let producer = Producer::new(client, config)?;
     producer.init_transactions().await?;

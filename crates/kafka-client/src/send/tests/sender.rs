@@ -13,10 +13,7 @@ pub(super) fn config() -> ProducerConfig {
     ProducerConfig {
         linger: Duration::ZERO,
         buffer_memory: 1 << 20,
-        request_timeout: DELIVERY_TIMEOUT,
         delivery_timeout: Some(DELIVERY_TIMEOUT),
-        retry_backoff: Duration::ZERO,
-        retry_backoff_max: Duration::ZERO,
         enable_idempotence: Some(false),
         ..Default::default()
     }
@@ -26,14 +23,6 @@ pub(super) fn config() -> ProducerConfig {
 fn in_order() -> ProducerConfig {
     ProducerConfig {
         max_in_flight_requests_per_connection: 1,
-        ..config()
-    }
-}
-
-fn with_backoff() -> ProducerConfig {
-    ProducerConfig {
-        retry_backoff: ms(10),
-        retry_backoff_max: ms(100),
         ..config()
     }
 }
@@ -351,7 +340,7 @@ fn the_sender_wakes_up_when_a_batch_expires() {
 /// Java: SenderTest.testProducerBatchRetriesWhenPartitionLeaderChanges
 #[test]
 fn a_new_leader_gets_a_batch_at_once() {
-    let mut w = World::new(with_backoff());
+    let mut w = World::with_backoff(config(), ms(10), ms(100));
     w.set_leader(&tp(0), Some(BROKER), Some(100));
     let mut sent = w.append(&tp(0));
     w.run_once();
@@ -380,7 +369,7 @@ fn a_new_leader_gets_a_batch_at_once() {
 #[test]
 fn a_broker_may_say_who_the_new_leader_is() {
     for is_told in [false, true] {
-        let mut w = World::new(with_backoff());
+        let mut w = World::with_backoff(config(), ms(10), ms(100));
         w.set_topic(TOPIC, 3);
         for (i, epoch) in [(0, 100), (1, 200), (2, 300)] {
             w.set_leader(&tp(i), Some(BROKER), Some(epoch));

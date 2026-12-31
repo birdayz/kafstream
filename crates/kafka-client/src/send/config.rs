@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use crate::compression::KafkaCompression;
-use crate::{Error, Result};
+use crate::settings::Settings;
+use crate::{ClientConfig, Error, Result};
 
 /// Who has to have a record before it counts as written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,14 +48,10 @@ pub struct ProducerConfig {
     /// The longest time that a call waits for memory, metadata or the coordinator of the transactions.
     pub max_block: Duration,
     pub max_request_size: usize,
-    /// For one attempt.
-    pub request_timeout: Duration,
     /// For all attempts, from the call of [`send`](super::Producer::send) on. Without a value, 2 minutes, or more if
-    /// `linger` and `request_timeout` need that.
+    /// `linger` and the client’s `request_timeout` need that.
     pub delivery_timeout: Option<Duration>,
     pub retries: u32,
-    pub retry_backoff: Duration,
-    pub retry_backoff_max: Duration,
     pub max_in_flight_requests_per_connection: usize,
     pub compression: KafkaCompression,
     /// The effort, from 1 to 9. Without a value, this and the others have the default of their codec.
@@ -83,11 +80,8 @@ impl Default for ProducerConfig {
             buffer_memory: 32 << 20,
             max_block: Duration::from_secs(60),
             max_request_size: 1 << 20,
-            request_timeout: Duration::from_secs(30),
             delivery_timeout: None,
             retries: i32::MAX as u32,
-            retry_backoff: Duration::from_millis(100),
-            retry_backoff_max: Duration::from_secs(1),
             max_in_flight_requests_per_connection: 5,
             compression: KafkaCompression::None,
             compression_gzip_level: None,
@@ -109,85 +103,81 @@ impl ProducerConfig {
         }
     }
 
-    /// Reads one setting as it is in a properties file. Returns false if this is not a setting of a producer.
-    pub fn set(&mut self, name: &str, value: &str) -> Result<bool> {
-        // Java also takes texts as they are.
-        let text = value;
-        let value = value.trim();
-        let bad = |why: &str| Error::Config(format!("{name}={value}: {why}"));
-        let int = |min: i64, max: i64| match value.parse::<i64>() {
-            Ok(n) if (min..=max).contains(&n) => Ok(n),
-            Ok(_) => Err(bad(&format!("has to be between {min} and {max}"))),
-            Err(_) => Err(bad("has to be a number")),
-        };
-        let small = i64::from(i32::MAX);
-        let millis = |max: i64| int(0, max).map(|n| Duration::from_millis(n as u64));
-        let flag = || match value.to_ascii_lowercase().as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => Err(bad("has to be true or false")),
-        };
-        match name {
-            "acks" => {
-                self.acks = match text {
-                    "all" | "-1" => Acks::All,
-                    "1" => Acks::Leader,
-                    "0" => Acks::None,
-                    _ => return Err(bad("has to be all, -1, 0 or 1")),
-                }
-            }
-            "enable.idempotence" => self.enable_idempotence = Some(flag()?),
-            "transactional.id" => {
-                if text.is_empty() {
-                    return Err(bad("must not be empty"));
-                }
-                self.transactional_id = Some(text.to_string());
-            }
-            "transaction.timeout.ms" => self.transaction_timeout = millis(small)?,
-            "batch.size" => self.batch_size = int(0, small)? as usize,
-            "linger.ms" => self.linger = millis(i64::MAX)?,
-            "buffer.memory" => self.buffer_memory = int(0, i64::MAX)? as usize,
-            "max.block.ms" => self.max_block = millis(i64::MAX)?,
-            "max.request.size" => self.max_request_size = int(0, small)? as usize,
-            "request.timeout.ms" => self.request_timeout = millis(small)?,
-            "delivery.timeout.ms" => self.delivery_timeout = Some(millis(small)?),
-            "retries" => self.retries = int(0, small)? as u32,
-            "retry.backoff.ms" => self.retry_backoff = millis(i64::MAX)?,
-            "retry.backoff.max.ms" => self.retry_backoff_max = millis(i64::MAX)?,
-            "max.in.flight.requests.per.connection" => {
-                self.max_in_flight_requests_per_connection = int(1, small)? as usize
-            }
-            "compression.type" => {
-                self.compression = match text {
-                    "none" => KafkaCompression::None,
-                    "gzip" => KafkaCompression::Gzip,
-                    "snappy" => KafkaCompression::Snappy,
-                    "lz4" => KafkaCompression::Lz4,
-                    "zstd" => KafkaCompression::Zstd,
-                    _ => return Err(bad("has to be none, gzip, snappy, lz4 or zstd")),
-                }
-            }
-            "compression.gzip.level" => {
-                self.compression_gzip_level = match int(-1, 9)? {
-                    -1 => None,
-                    0 => return Err(bad("has to be -1 or between 1 and 9")),
-                    level => Some(level as i32),
-                }
-            }
-            "compression.lz4.level" => self.compression_lz4_level = Some(int(1, 17)? as i32),
-            "compression.zstd.level" => {
-                self.compression_zstd_level = Some(int(-131_072, 22)? as i32)
-            }
-            "partitioner.ignore.keys" => self.partitioner_ignore_keys = flag()?,
-            "partitioner.adaptive.partitioning.enable" => {
-                self.partitioner_adaptive_partitioning = flag()?
-            }
-            "partitioner.availability.timeout.ms" => {
-                self.partitioner_availability_timeout = millis(i64::MAX)?
-            }
-            _ => return Ok(false),
+    /// Takes producer settings only. Pass the same [`Settings`] to [`ClientConfig::from_settings`]
+    /// for the request timeout, retry backoffs and other shared settings.
+    pub fn from_settings(all: &mut Settings) -> Result<Self> {
+        const INT: u64 = i32::MAX as u64;
+        const LONG: u64 = i64::MAX as u64;
+        let mut c = Self::default();
+        if let Some(value) = all.exact("acks") {
+            c.acks = match value.as_str() {
+                "all" | "-1" => Acks::All,
+                "1" => Acks::Leader,
+                "0" => Acks::None,
+                _ => return Err(Error::Config("acks has to be all, -1, 0 or 1".into())),
+            };
         }
-        Ok(true)
+        c.enable_idempotence = all.flag("enable.idempotence")?;
+        c.transactional_id = all.exact("transactional.id");
+        c.transaction_timeout = all
+            .millis("transaction.timeout.ms", ..=INT)?
+            .unwrap_or(c.transaction_timeout);
+        c.batch_size = all
+            .number("batch.size", ..=i32::MAX as usize)?
+            .unwrap_or(c.batch_size);
+        c.linger = all.millis("linger.ms", ..=LONG)?.unwrap_or(c.linger);
+        c.buffer_memory = all
+            .number("buffer.memory", ..=i64::MAX as usize)?
+            .unwrap_or(c.buffer_memory);
+        c.max_block = all.millis("max.block.ms", ..=LONG)?.unwrap_or(c.max_block);
+        c.max_request_size = all
+            .number("max.request.size", ..=i32::MAX as usize)?
+            .unwrap_or(c.max_request_size);
+        c.delivery_timeout = all.millis("delivery.timeout.ms", ..=INT)?;
+        c.retries = all
+            .number("retries", ..=i32::MAX as u32)?
+            .unwrap_or(c.retries);
+        c.max_in_flight_requests_per_connection = all
+            .number(
+                "max.in.flight.requests.per.connection",
+                1..=i32::MAX as usize,
+            )?
+            .unwrap_or(c.max_in_flight_requests_per_connection);
+        if let Some(value) = all.exact("compression.type") {
+            c.compression = match value.as_str() {
+                "none" => KafkaCompression::None,
+                "gzip" => KafkaCompression::Gzip,
+                "snappy" => KafkaCompression::Snappy,
+                "lz4" => KafkaCompression::Lz4,
+                "zstd" => KafkaCompression::Zstd,
+                _ => {
+                    return Err(Error::Config(
+                        "compression.type has to be none, gzip, snappy, lz4 or zstd".into(),
+                    ));
+                }
+            };
+        }
+        c.compression_gzip_level = match all.number("compression.gzip.level", -1..=9)? {
+            Some(-1) => None,
+            Some(0) => {
+                return Err(Error::Config(
+                    "compression.gzip.level has to be -1 or between 1 and 9".into(),
+                ));
+            }
+            level => level,
+        };
+        c.compression_lz4_level = all.number("compression.lz4.level", 1..=17)?;
+        c.compression_zstd_level = all.number("compression.zstd.level", -131_072..=22)?;
+        c.partitioner_ignore_keys = all
+            .flag("partitioner.ignore.keys")?
+            .unwrap_or(c.partitioner_ignore_keys);
+        c.partitioner_adaptive_partitioning = all
+            .flag("partitioner.adaptive.partitioning.enable")?
+            .unwrap_or(c.partitioner_adaptive_partitioning);
+        c.partitioner_availability_timeout = all
+            .millis("partitioner.availability.timeout.ms", ..=LONG)?
+            .unwrap_or(c.partitioner_availability_timeout);
+        Ok(c)
     }
 
     pub fn is_idempotent(&self) -> bool {
@@ -195,25 +185,25 @@ impl ProducerConfig {
         self.enable_idempotence.unwrap_or(possible)
     }
 
-    pub fn delivery_timeout(&self) -> Duration {
-        let default = Duration::from_secs(120).max(self.least_delivery_timeout());
+    pub fn delivery_timeout(&self, client: &ClientConfig) -> Duration {
+        let default = Duration::from_secs(120).max(self.least_delivery_timeout(client));
         self.delivery_timeout.unwrap_or(default)
     }
 
-    fn least_delivery_timeout(&self) -> Duration {
-        let least = self.linger.saturating_add(self.request_timeout);
+    fn least_delivery_timeout(&self, client: &ClientConfig) -> Duration {
+        let least = self.linger.saturating_add(client.request_timeout);
         least.min(Duration::from_millis(i32::MAX as u64))
     }
 
     /// Whether the settings fit together.
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self, client: &ClientConfig) -> Result<()> {
         let bad = |why: &str| Err(Error::Config(why.to_string()));
         let delivery_timeout = self.delivery_timeout.unwrap_or_default();
         let limited = [
             ("batch.size", self.batch_size as u128),
             ("max.request.size", self.max_request_size as u128),
             ("retries", u128::from(self.retries)),
-            ("request.timeout.ms", self.request_timeout.as_millis()),
+            ("request.timeout.ms", client.request_timeout.as_millis()),
             ("delivery.timeout.ms", delivery_timeout.as_millis()),
             (
                 "transaction.timeout.ms",
@@ -245,7 +235,7 @@ impl ProducerConfig {
         if self.max_in_flight_requests_per_connection == 0 {
             return bad("max.in.flight.requests.per.connection must be at least 1");
         }
-        if self.delivery_timeout() < self.least_delivery_timeout() {
+        if self.delivery_timeout(client) < self.least_delivery_timeout(client) {
             return bad("delivery.timeout.ms must be at least linger.ms + request.timeout.ms");
         }
         Ok(())

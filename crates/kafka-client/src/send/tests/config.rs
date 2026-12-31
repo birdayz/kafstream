@@ -4,11 +4,11 @@ use super::super::config::Acks;
 use super::*;
 
 fn read(all: &[(&str, &str)]) -> Result<ProducerConfig> {
-    let mut config = ProducerConfig::default();
-    for (name, value) in all {
-        assert!(config.set(name, value)?, "{name} is not known");
-    }
-    config.check()?;
+    let mut settings = all.iter().copied().collect();
+    let config = ProducerConfig::from_settings(&mut settings)?;
+    let client = crate::ClientConfig::from_settings(&mut settings)?;
+    settings.finish()?;
+    config.check(&client)?;
     Ok(config)
 }
 
@@ -16,6 +16,44 @@ fn error_of(all: &[(&str, &str)]) -> String {
     match read(all) {
         Err(Error::Config(e)) => e,
         other => panic!("{all:?}: {other:?}"),
+    }
+}
+
+#[test]
+fn producer_and_client_share_one_file_in_either_order() {
+    use crate::{ClientConfig, settings::Settings};
+    let input = "bootstrap.servers=broker:9092\nrequest.timeout.ms=800\nretry.backoff.ms=13\n\
+                 retry.backoff.max.ms=21\nlinger.ms=5\ndelivery.timeout.ms=805\nacks=1";
+    for first in [true, false] {
+        let mut settings = Settings::parse(input).unwrap();
+        let (client, producer) = if first {
+            let producer = ProducerConfig::from_settings(&mut settings).unwrap();
+            (
+                ClientConfig::from_settings(&mut settings).unwrap(),
+                producer,
+            )
+        } else {
+            let client = ClientConfig::from_settings(&mut settings).unwrap();
+            (
+                client,
+                ProducerConfig::from_settings(&mut settings).unwrap(),
+            )
+        };
+        settings.finish().unwrap();
+        assert_eq!(producer.acks, Acks::Leader);
+        producer.check(&client).unwrap();
+        let queues = Queues::new(producer.clone(), &client, 1);
+        assert_eq!(queues.request_timeout, ms(800));
+        assert_eq!(queues.delivery_timeout, ms(805));
+        assert_eq!(
+            (queues.retry_backoff, queues.retry_backoff_max),
+            (ms(13), ms(21))
+        );
+        let longer = ClientConfig {
+            request_timeout: ms(801),
+            ..client
+        };
+        assert!(matches!(producer.check(&longer), Err(Error::Config(_))));
     }
 }
 
@@ -97,7 +135,13 @@ fn all_attempts_need_time_for_at_least_one() {
     };
     assert!(error_of(&all("1000")).contains("delivery.timeout.ms"));
     let config = read(&all("999")).unwrap();
-    assert_eq!(config.delivery_timeout(), ms(1000));
+    assert_eq!(
+        config.delivery_timeout(&crate::ClientConfig {
+            request_timeout: ms(1),
+            ..Default::default()
+        }),
+        ms(1000)
+    );
 }
 
 /// `KafkaProducer.configureDeliveryTimeout`, which has no test for this in Java.
@@ -105,15 +149,26 @@ fn all_attempts_need_time_for_at_least_one() {
 fn the_time_for_all_attempts_has_a_limit() {
     let most = ms(i32::MAX as u64);
     let config = read(&[("linger.ms", "200000")]).unwrap();
-    assert_eq!(config.delivery_timeout(), ms(230_000));
+    assert_eq!(
+        config.delivery_timeout(&crate::ClientConfig::default()),
+        ms(230_000)
+    );
     let forever = i64::MAX.to_string();
     let config = read(&[("linger.ms", &forever)]).unwrap();
-    assert_eq!(config.delivery_timeout(), most);
+    assert_eq!(
+        config.delivery_timeout(&crate::ClientConfig::default()),
+        most
+    );
     let all = [
         ("linger.ms", &forever[..]),
         ("delivery.timeout.ms", "2147483647"),
     ];
-    assert_eq!(read(&all).unwrap().delivery_timeout(), most);
+    assert_eq!(
+        read(&all)
+            .unwrap()
+            .delivery_timeout(&crate::ClientConfig::default()),
+        most
+    );
     // And nothing overflows with it.
     let mut w = World::new(ProducerConfig {
         linger: Duration::MAX,
@@ -156,7 +211,10 @@ fn settings_have_the_defaults_and_limits_of_java() {
     let config = read(&defaults).unwrap();
     assert_eq!(config, ProducerConfig::default());
     assert!(config.is_idempotent());
-    assert_eq!(config.delivery_timeout(), ms(120_000));
+    assert_eq!(
+        config.delivery_timeout(&crate::ClientConfig::default()),
+        ms(120_000)
+    );
 
     let bad = [
         ("acks", &["2", "ALL", ""][..]),
@@ -184,12 +242,10 @@ fn settings_have_the_defaults_and_limits_of_java() {
             assert!(error_of(&[(name, value)]).contains(name));
         }
     }
-    let mut config = ProducerConfig::default();
-    assert!(!config.set("fetch.min.bytes", "1").unwrap());
+    assert!(error_of(&[("fetch.min.bytes", "1")]).contains("fetch.min.bytes"));
     // Only numbers and switches may have space around them.
-    assert!(config.set("transactional.id", " a ").unwrap());
+    let config = read(&[("transactional.id", " a "), ("batch.size", " 7 ")]).unwrap();
     assert_eq!(config.transactional_id.as_deref(), Some(" a "));
-    assert!(config.set("batch.size", " 7 ").unwrap());
     assert_eq!(config.batch_size, 7);
 }
 
@@ -208,10 +264,6 @@ fn limits_also_count_for_the_fields() {
             ..default()
         },
         ProducerConfig {
-            request_timeout: long,
-            ..default()
-        },
-        ProducerConfig {
             transaction_timeout: long,
             ..default()
         },
@@ -220,9 +272,12 @@ fn limits_also_count_for_the_fields() {
             ..default()
         },
     ];
+    let mut client = crate::ClientConfig::default();
     for config in bad {
-        assert!(matches!(config.check(), Err(Error::Config(_))));
+        assert!(matches!(config.check(&client), Err(Error::Config(_))));
     }
+    client.request_timeout = long;
+    assert!(matches!(default().check(&client), Err(Error::Config(_))));
 }
 
 /// Each codec has a level of its own, and the order of the settings does not matter.

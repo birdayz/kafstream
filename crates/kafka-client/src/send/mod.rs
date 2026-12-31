@@ -152,8 +152,8 @@ struct Handle {
 impl Producer {
     /// Fails if the settings do not fit together. Does not wait for anything, but needs a tokio runtime.
     pub fn new(client: Client, config: ProducerConfig) -> Result<Self> {
-        config.check()?;
-        let queues = Arc::new(Queues::new(config, client.random()));
+        config.check(client.config())?;
+        let queues = Arc::new(Queues::new(config, client.config(), client.random()));
         let (commands, rx) = mpsc::unbounded_channel();
         let following = Arc::new(Following::new(&client));
         let finished = Promise::default();

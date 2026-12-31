@@ -176,11 +176,7 @@ fn a_batch_that_was_split_is_forgotten() {
 #[test]
 fn a_commit_does_not_wait_for_more_records() {
     let linger = ms(50);
-    let c = ProducerConfig {
-        linger,
-        request_timeout: ms(1000),
-        ..config()
-    };
+    let c = ProducerConfig { linger, ..config() };
     let mut w = initialized(c, false);
     begin(&mut w, &tp(0));
     let _records = [w.append(&tp(0)), w.append(&tp(0))];

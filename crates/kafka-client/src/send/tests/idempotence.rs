@@ -107,11 +107,14 @@ fn without_permission_for_an_id_it_can_be_tried_again() {
 #[test]
 fn there_is_a_pause_before_the_id_is_asked_for_again() {
     let backoff = ms(50);
-    let mut w = world(ProducerConfig {
-        retry_backoff: backoff,
-        retry_backoff_max: backoff,
-        ..config()
-    });
+    let mut w = World::with_backoff(
+        ProducerConfig {
+            enable_idempotence: Some(true),
+            ..config()
+        },
+        backoff,
+        backoff,
+    );
     let start = w.now;
     for i in 0..2 {
         w.prepare_producer_id(E::CoordinatorLoadInProgress, -1, -1);

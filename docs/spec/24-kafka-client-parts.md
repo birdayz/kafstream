@@ -24,7 +24,10 @@ anywhere. Dropping the last handle ends the task.
 
 **K-22** (building) **Settings have the names, defaults and limits of Java**, as fields of plain structs:
 `linger.ms` is `linger: Duration`. They can also be read from pairs of names and values as in a properties file, and
-an unknown name is an error. Where a Java default makes no sense for us, the rule and the documentation say so.
+an unknown name is an error. The client and the producer take their names from the same settings, in either
+order. The client's request timeout and retry backoffs apply to metadata and to batches alike. The request
+timeout also sets the minimum delivery timeout together with linger. Where a Java default makes no sense for
+us, the rule and the documentation say so.
 
 **K-23** (building) **`Producer::send` is one `async` function that returns when there is room, with a future for the
 result.**

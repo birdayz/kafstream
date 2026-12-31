@@ -13,7 +13,6 @@ fn config(batch_size: usize, linger: Duration) -> ProducerConfig {
     ProducerConfig {
         batch_size,
         linger,
-        request_timeout: Duration::ZERO,
         delivery_timeout: Some(ms(3200)),
         enable_idempotence: Some(false),
         ..Default::default()
