@@ -49,8 +49,11 @@ Checked by `output.rs::records_without_a_key_are_spread`.
 **M-10** (done) If the sources of a task share state for each key, as in a join, the task compares the first
 1,000 keys of each source with M-8 when it starts. If one is in the wrong partition, the producer of that topic
 uses another partitioner. The task then fails, and the error says so. With a single source it only matters that
-a key is always in the same partition, whichever that is.
-Checked by `order.rs::a_topic_with_another_partitioner_is_refused`.
+a key is always in the same partition, whichever that is. All readers of one source must agree on how many bytes
+to leave out of the partition key (`Key::TAIL`), even for a single partition. Reject a topology that mixes them:
+the same key also decides which records cannot run together (F-6).
+Checked by `order.rs::a_topic_with_another_partitioner_is_refused`,
+`topology.rs::readers_agree_on_the_partition_key`.
 
 *Why:* in Kafka Streams, a join with such a topic silently finds nothing.
 

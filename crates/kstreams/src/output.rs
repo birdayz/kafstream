@@ -9,9 +9,8 @@ use kafka_client::partitioner::murmur2_kafka;
 use kafka_client::producer::{Producer, Topic};
 use kafka_client::records::{BatchBuilder, HeadersRef};
 use opentelemetry::trace::SpanContext;
-use tokio::time::Instant;
 
-use crate::activity::Activity;
+use crate::activity::{Activity, Spent};
 use crate::exit::Exit;
 use crate::schemas::{Mark, Marks};
 use crate::sink::stage_record;
@@ -83,10 +82,7 @@ impl Way {
             return;
         }
         let _wait = self.counts.spent.waiting(Activity::Output);
-        let started = Instant::now();
-        let result = self.exit.send(batches).await;
-        self.waits.add(started);
-        if let Err(e) = result {
+        if let Err(e) = self.exit.send(batches).await {
             self.waits.fail(e).await
         }
     }
@@ -511,6 +507,10 @@ impl Output {
         if let Some(way) = self.exit.clone() {
             way.wait(self.take_full()).await;
         }
+    }
+
+    pub(crate) fn spent(&self) -> Option<Arc<Spent>> {
+        self.exit.as_ref().map(|way| way.counts.spent.clone())
     }
 
     /// The same for whoever must not hold this while it waits.

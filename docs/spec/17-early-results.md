@@ -40,11 +40,13 @@ Checked by `early.rs::a_stream_is_sent_at_once`.
 So C-1 to C-7 and their proofs hold as they are. All tasks still read committed records only.
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
-**O-43** (done) Records are sent after each slice (A-51), when its records are completely done. All tasks of an
-instance together send 400 such requests per second at most, so with 8 tasks each one waits 20 ms after a
-request, and with 32 tasks 80 ms. After a quiet time the first result does not wait. While two requests of a
-task are under way, the next results collect.
-Checked by `early.rs::a_stream_is_sent_at_once`.
+**O-43** (done) After a slice (A-51), send what is left in partially filled batches. All tasks of an instance
+together send 400 such requests per second at most, so with 8 tasks each one waits 20 ms after a request, and
+with 32 tasks 80 ms. After a quiet time the first result does not wait. While two requests of a task are under
+way, the next results collect. Full batches can leave during a slice, even in the middle of a callback (F-4),
+without waiting for this timer. A `read_uncommitted` reader can see them then. The transaction still commits
+only at the checkpoint.
+Checked by `early.rs::a_stream_is_sent_at_once`, `functions.rs::sending_waits_if_too_much_is_on_its_way`.
 
 *Why a limit for the instance:* what early results cost depends on the number of requests and hardly on the data
 ([BENCHMARKS.md](../../BENCHMARKS.md#early-results)). Like this, few tasks are fast, and many are not expensive.

@@ -104,6 +104,12 @@ impl Spent {
         self.0.lock().reason = reason;
     }
 
+    /// Called while running, at slice boundaries (A-51). Only count time actually parked
+    /// for state, once even if several reads overlapped in a tick or in different lanes.
+    pub fn state_time(&self) -> Duration {
+        self.0.lock().times[State as usize]
+    }
+
     /// All of it, up to now.
     pub fn all(&self) -> [(Activity, Duration); Activity::ALL.len()] {
         let now = self.0.lock();
@@ -155,6 +161,29 @@ mod tests {
 
     use super::*;
     use crate::scheduler::{Scheduler, pass_turn};
+
+    #[tokio::test(start_paused = true)]
+    async fn each_attempt_starts_again() {
+        let scheduler = Scheduler::new(1);
+        let _workers = scheduler.start(1);
+        let spent = Arc::<Spent>::default();
+        let first = spent.clone();
+        let stop = async move {
+            first.waits_for(Output);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        scheduler
+            .spawn(stop, Arc::default(), spent.clone())
+            .await
+            .unwrap();
+        let start = tokio::time::sleep(Duration::from_secs(2));
+        scheduler
+            .spawn(start, Arc::default(), spent.clone())
+            .await
+            .unwrap();
+        assert_eq!(spent.all()[Start as usize].1, Duration::from_secs(2));
+        assert_eq!(spent.all()[Output as usize].1, Duration::from_secs(1));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_has_a_reason() {

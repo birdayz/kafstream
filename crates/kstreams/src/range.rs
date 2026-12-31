@@ -498,6 +498,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_live_entry_after_deletions() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = crate::state::tests::open(&objects).await;
+        let mut changes = Changes::default();
+        let cache = Arc::new(AtomicRefCell::new(Cache::<Shared<u64>>::new()));
+        cache.set_complete(false);
+        for i in 0..30u8 {
+            changes.push(FIRST_STORE, &[i], Some(&u64::from(i)));
+            if usize::from(i) < FIRST {
+                cache.borrow_mut().put(&[i], None);
+            }
+        }
+        db.apply(1, &changes.freeze()).await.unwrap();
+        let waits = Arc::<Waits>::default();
+        let loader = Loader::new(db.clone(), FIRST_STORE, 4, waits.clone(), counts());
+        let store = Handle {
+            cache,
+            loader: Some(Arc::new(loader)),
+        };
+        let mut entries = Range::<Raw, u64>::new(
+            store,
+            KeyRange {
+                from: Bytes::new(),
+                to: None,
+            },
+            0,
+        );
+        assert_eq!(*entries.next().await.unwrap().1, FIRST as u64);
+        assert!((FIRST + 1..=FIRST + MOST).contains(&waits.loaded()));
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_dirty_tail_is_read_in_pieces_too() {
         for back in [false, true] {
             let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

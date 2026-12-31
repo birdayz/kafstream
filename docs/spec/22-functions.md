@@ -35,12 +35,13 @@ Checked by `processor.rs::get_keeps_the_value_it_read`, `processor.rs::a_range_k
 `sim.rs::output_is_correct_after_any_faults`.
 
 **F-3** (done) **A range loads in pieces.** `next` and `next_back` load the next piece when it is needed, and
-only a small part of what is behind it stays in memory. So it does not matter how long the range is, and who
-stops after the first entry has loaded one piece. `drain` also removes the entries that it gives out. A join
-that needs a whole range at once continues from the end of each piece until it has all of them.
+only a small part of what is behind it stays in memory. A lookup stops at the first piece containing a live
+entry. It can skip several pieces if their entries have been deleted. `drain` also removes the entries that it
+gives out. A join that needs a whole range at once continues from the end of each piece until it has all of
+them.
 Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ranges_of_a_map`,
 `store.rs::a_whole_range_can_take_several_loads`, `range.rs::a_long_range_loads_and_keeps_only_a_piece`,
-`range.rs::a_dirty_tail_is_read_in_pieces_too`.
+`range.rs::a_dirty_tail_is_read_in_pieces_too`, `range.rs::first_live_entry_after_deletions`.
 
 **F-4** (done) **Sending waits.** A `Processor` waits at `send` when four batches of Kafka output are ready.
 Each overlapping record may hold one batch of its own before it has to wait for its turn. Count headers and the

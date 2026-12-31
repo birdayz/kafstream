@@ -199,8 +199,8 @@ impl Topology {
         drop(b);
         let store = self.store(store.into(), &Flow::from(source), at);
         let (table, step) = Table::of_topic(self, source, store);
-        let s = &mut self.build.borrow_mut().sources[source];
-        s.tail = K::TAIL;
+        let mut build = self.build.borrow_mut();
+        let s = build.reader::<K>(source);
         if s.timestamp_by.is_none() {
             s.times.push(can_read::<V>(s.at.is_some()));
         }
@@ -295,8 +295,8 @@ impl Topology {
     #[track_caller]
     pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, Flow::from(source), move |next: Consumer<V>| {
-            let s = &mut self.build.borrow_mut().sources[source];
-            s.tail = K::TAIL;
+            let mut build = self.build.borrow_mut();
+            let s = build.reader::<K>(source);
             if s.timestamp_by.is_none() {
                 s.times.push(can_read::<V>(s.at.is_some()));
             }
@@ -548,8 +548,8 @@ impl Topology {
 
     /// Everything in this topic goes to that sink, also records without a value.
     pub(crate) fn forward<K: Key>(&self, source: usize, external: usize) {
-        let s = &mut self.build.borrow_mut().sources[source];
-        s.tail = K::TAIL;
+        let mut build = self.build.borrow_mut();
+        let s = build.reader::<K>(source);
         s.times.push(Arc::new(|_, r| Some(r.timestamp)));
         s.roots.insert(s.tables, graph::forward(external));
         s.tables += 1;
@@ -583,6 +583,18 @@ impl Topology {
 }
 
 impl Build {
+    fn reader<K: Key>(&mut self, source: usize) -> &mut SourceDef {
+        let s = &mut self.sources[source];
+        if !s.roots.is_empty() && s.tail != K::TAIL {
+            self.problems.push(format!(
+                "topic {:?} is read with different partition keys",
+                s.topic
+            ));
+        }
+        s.tail = K::TAIL;
+        s
+    }
+
     fn source(
         &mut self,
         name: &str,
@@ -939,6 +951,26 @@ mod tests {
         app.send(OTHER, "k", 10u64);
         app.send(IN, "k", 100u64);
         assert_eq!(app.received(OUT), [("k".to_string(), 111)]);
+    }
+
+    #[test]
+    fn readers_agree_on_the_partition_key() {
+        let windowed = Topic::<crate::Windowed<String>, u64>::new("in");
+        let raw = Topic::<Vec<u8>, u64>::new("in");
+        for table in [false, true] {
+            let t = Topology::new("app");
+            t.stream(windowed).without_window().count("counts");
+            if table {
+                t.table("raw", raw);
+            } else {
+                t.stream(raw).for_each(|_| {});
+            }
+            let error = t.subs().err().expect("conflicting readers").to_string();
+            assert!(
+                error.contains("topic \"in\" is read with different partition keys"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

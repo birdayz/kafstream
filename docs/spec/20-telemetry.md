@@ -134,11 +134,11 @@ one of these, so they add up to the time that it is here (`kstreams.activity`):
 | `cpu` | could run, but others have the CPUs | more CPUs or instances |
 | `state` | loads entries that are not in memory | more memory |
 | `calls` | waits for `map_async` or for a future of the `Processor` | more calls at once, or check what the processor awaits |
-| `output` | Kafka or another system has not taken what it sends | |
+| `output` | waits for output, including a full lane waiting for its turn | |
 | `memory` | does not read, because the memory is almost full (E-6) | more memory or instances |
 | `input` | there are records, but they are not here yet | |
 | `idle` | there are none | |
-| `start` | takes over from whoever had it before | |
+| `start` | starts an attempt, including a restart | |
 
 When several functions wait together, count the time the task waits only once, not the sum of their waits. A
 processor or tick waiting on its own future counts as `calls`, unless a send or state read is still pending in
@@ -147,7 +147,7 @@ any lane. Output takes precedence over state.
 **The first two are what matters most.** A task uses one CPU at most. If it is always busy and records are
 waiting, more instances do not make it faster. If many tasks wait for a CPU, they do.
 Checked by `activity.rs::waiting_has_a_reason`, `activity.rs::waiting_for_a_cpu_is_seen`,
-`state.rs::overlapping_waits_only_count_once`, `state.rs::a_pending_read_keeps_its_label` and
+`activity.rs::each_attempt_starts_again`, `state.rs::a_pending_read_keeps_its_label` and
 `telemetry.rs::an_application_can_be_watched`.
 
 *What it does not see:* if other processes take the CPU away, a task is `busy` while it stands still.

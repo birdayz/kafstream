@@ -568,6 +568,10 @@ impl<'c> Cx<'c> {
             let Some(lane) = self.lane else {
                 return self.output.leave().await;
             };
+            let spent = self.main.borrow().spent();
+            let _waiting = spent
+                .as_ref()
+                .map(|s| s.waiting(crate::activity::Activity::Output));
             lane.turn().await;
             let out = {
                 let mut main = self.main.borrow_mut();

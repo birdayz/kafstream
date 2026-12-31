@@ -355,11 +355,15 @@ record is processed again, so a service can use it to recognize a request that i
 
 **A-51** (done) **Slices.** What Kafka returns is processed in slices, and between two of them the task can take
 a checkpoint, or stop. The engine measures how long the functions take and chooses the size, such that a slice
-takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. Waiting for state does
-not count, because it takes the same time for many keys. The first slice of a task has 64 records.
+takes about 100 ms. So fast code gets thousands of records at once, and slow code a few. Count timers and other
+user futures, also with several keys in flight. Subtract only the time the task is waiting for state (`state` in
+X-9), once even if several reads overlap. Waiting for output counts towards the slice: it can depend on the
+speed of another callback. With `map_async`, use the whole elapsed time and the minimum number of calls in A-52
+instead. The first slice of a task has at most 64 records.
 
 The same measure will limit the batches of sinks (O-27).
-Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`.
+Checked by `sim.rs::slow_code_still_takes_checkpoints`, `task.rs::slices_take_about_the_same_time`,
+`functions.rs::one_slow_key_keeps_slices_small`, `state.rs::a_pending_read_keeps_its_label`.
 
 *Why:* a chunk can have thousands of records. With code that needs 50 ms for each, there would be minutes
 without a checkpoint, all of that would be done again after a crash, and a transaction can time out meanwhile.

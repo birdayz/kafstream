@@ -319,7 +319,11 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
             r: Record<String, u64>,
             cx: &mut kstreams::Context<'_, u64>,
         ) -> Result<()> {
-            if r.value == 1 {
+            if r.value == 4 {
+                for _ in 0..200 {
+                    cx.send(r.value).await;
+                }
+            } else if r.value == 1 {
                 state.entries.put(&1, 42);
             } else {
                 assert_eq!(state.entries.get(&1).await, Some(&42));
@@ -334,8 +338,14 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
     let cluster = Cluster::start(sim.clone());
     cluster.create_topic("in", 1);
     let store = Arc::new(InMemory::new());
-    for (time, value) in [(1, 1u64), (1001, 2)] {
-        cluster.append("in", 0, time, Some(b"k"), Some(&value.to_be_bytes()));
+    for (time, value) in [(1, 1u64), (1001, 2), (1001, 3)] {
+        let mut batch = kafka_client::records::BatchBuilder::default();
+        batch.push(time, Some(b"k"), Some(&value.to_be_bytes()));
+        if value == 3 {
+            // While k sleeps for two seconds, a full output lane waits for its turn (F-4).
+            batch.push(time, Some(b"other"), Some(&4u64.to_be_bytes()));
+        }
+        cluster.append_batch("in", 0, batch);
         let t = Topology::new("timers");
         t.stream(IN).process_with(Pause).to(OUT);
         let wire = Wire {
@@ -344,7 +354,8 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
             cluster: cluster.clone(),
         };
         let world = World::simulated(Arc::new(wire), sim.clock(), 1)
-            .with_scan_pause(Duration::from_secs(10));
+            .with_scan_pause(Duration::from_secs(10))
+            .with_batch_bytes(4096);
         let mut config = Config::new(Cluster::address(), "unused");
         config.idle_after = None;
         let app = App::new(t, config).world(world).object_store(store.clone());
@@ -352,12 +363,13 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
         app.run_until(tokio::time::sleep(Duration::from_secs(20)))
             .await
             .unwrap();
-        assert_eq!(stats.snapshot().input, 1);
-        if value == 2 {
+        assert_eq!(stats.snapshot().input, if value == 3 { 2 } else { 1 });
+        if value >= 2 {
             assert!(stats.snapshot().loaded > 0);
             measured.reset();
             meters.force_flush().unwrap();
             let mut calls = 0.0;
+            let mut output = 0.0;
             for r in measured.get_finished_metrics().unwrap() {
                 for s in r
                     .scope_metrics()
@@ -369,15 +381,22 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
                                 if p.attributes().any(|a| a.value.as_str() == "calls") {
                                     calls += p.value();
                                 }
+                                if p.attributes().any(|a| a.value.as_str() == "output") {
+                                    output += p.value();
+                                }
                             }
                         }
                     }
                 }
             }
-            assert!(
-                (3.0..3.1).contains(&calls),
-                "{calls} seconds waiting for the processor"
-            );
+            if value == 2 {
+                assert!(
+                    (3.0..3.1).contains(&calls),
+                    "{calls} seconds waiting for the processor"
+                );
+            } else {
+                assert!(output >= 2.0, "{output} seconds waiting for output");
+            }
         }
     }
 }

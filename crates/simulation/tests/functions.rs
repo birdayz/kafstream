@@ -342,6 +342,55 @@ async fn sending_waits_if_too_much_is_on_its_way() {
     assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
 }
 #[tokio::test(start_paused = true)]
+async fn one_slow_key_keeps_slices_small() {
+    struct Slow;
+    impl Processor for Slow {
+        type Key = String;
+        type In = u64;
+        type Out = u64;
+        type State = Links;
+
+        async fn process(
+            &self,
+            state: &mut Links,
+            r: Record<String, u64>,
+            _: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            if r.value == 0 {
+                state.next.put(&0, 1);
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    setup.input(0..1);
+    setup.run(Slow, |w| w).await;
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    for _ in 0..256 {
+        batch.push(setup.sim.now_ms(), Some(b"k"), Some(&1u64.to_be_bytes()));
+    }
+    setup.cluster.append_batch("in", 0, batch);
+    let largest = Arc::<AtomicUsize>::default();
+    let record = largest.clone();
+    let stats = setup
+        .run(Slow, |w| {
+            w.with_scan_pause(Duration::from_secs(20))
+                .with_checkpoint_observer(Arc::new(move |_, _, _, advances| {
+                    record.fetch_max(
+                        advances.iter().filter(|(_, row)| row.is_some()).count(),
+                        Relaxed,
+                    );
+                }))
+        })
+        .await;
+    assert_eq!((stats.input, stats.restarts), (256, 0));
+    // The first slice has 64 records. Even with lanes the timer has to shrink the following ones.
+    assert_eq!(largest.load(Relaxed), 64);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_full_lane_waits_for_the_earlier_key() {
     struct Two {
         cluster: Arc<Cluster>,

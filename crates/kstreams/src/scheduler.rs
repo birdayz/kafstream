@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::Result;
-use crate::activity::Spent;
+use crate::activity::{Activity, Spent};
 
 type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -188,6 +188,7 @@ impl Scheduler {
                 drop(work);
                 None
             } else {
+                spent.waits_for(Activity::Start);
                 let id = all.next;
                 all.next += 1;
                 let bell = Bell {

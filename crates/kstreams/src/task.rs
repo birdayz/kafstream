@@ -849,7 +849,7 @@ impl Task {
     /// Processes the next slice of a chunk (A-51 in `docs/spec`).
     async fn process(&mut self, source: usize, fetched: Fetched) -> Result<()> {
         let started = Instant::now();
-        let before = (self.waits.loaded(), self.waits.time());
+        let before = (self.waits.loaded(), self.counts.spent.state_time());
         self.limit_calls();
         let wall = self.cx.world.now();
         let end = self.clock.sources[source].end();
@@ -868,9 +868,7 @@ impl Task {
             self.counts.waits_for(Activity::State);
             let new = records.iter().flat_map(Clone::clone);
             let source = &mut self.sources[source];
-            let since = Instant::now();
             load_schemas(&self.cx, source, fetched.next_offset, new).await?;
-            self.waits.add(since);
         }
         // A batch may start before the position, if we continue in the middle of it.
         let (mut skip, mut count) = (0, 0);
@@ -915,14 +913,14 @@ impl Task {
         if let Some(preload) = &mut self.preload {
             preload.processed(count, self.waits.loaded() - before.0);
         }
-        let waited = self.waits.time() - before.1;
+        let waited = self.counts.spent.state_time() - before.1;
         self.slice_done(source, count, started, waited, more).await
     }
 
     /// The same for several sources: the oldest record of all of them comes first (T-6).
     async fn process_merged(&mut self) -> Result<()> {
         let started = Instant::now();
-        let before = (self.waits.loaded(), self.waits.time());
+        let before = (self.waits.loaded(), self.counts.spent.state_time());
         self.limit_calls();
         let wall = self.cx.world.now();
         let chunks: Vec<_> = self.sources.iter_mut().map(|s| s.chunk.take()).collect();
@@ -952,9 +950,7 @@ impl Task {
                 self.counts.waits_for(Activity::State);
                 let new = records.iter().flat_map(Clone::clone);
                 let source = &mut self.sources[i];
-                let since = Instant::now();
                 load_schemas(&self.cx, source, chunk.next_offset, new).await?;
-                self.waits.add(since);
             }
             let new = move |r: &kafka_client::Result<RawRecord<'_>>| {
                 r.as_ref().is_ok_and(|r| r.offset < position)
@@ -1027,7 +1023,7 @@ impl Task {
         if let Some(preload) = &mut self.preload {
             preload.processed(count, self.waits.loaded() - before.0);
         }
-        let waited = self.waits.time() - before.1;
+        let waited = self.counts.spent.state_time() - before.1;
         self.slice_done(0, count, started, waited, more).await
     }
 
@@ -1074,14 +1070,12 @@ impl Task {
             }
         } else {
             self.counts.waits_for(Activity::State);
-            let started = Instant::now();
             let parallel = self.cx.config.parallel_loads.max(1);
             let mut all = 0;
             for (store, id) in self.processor.stores().into_iter().zip(&self.store_ids) {
                 all += self.db.load_wanted(*id, store, parallel).await?;
             }
             self.waits.add_loaded(all as usize);
-            self.waits.add(started);
         }
         self.set_complete();
         if !self.complete && self.processor.may_wait() {
@@ -1121,10 +1115,10 @@ impl Task {
         for (i, s) in self.sources.iter().enumerate() {
             self.clock.reached(i, s.position);
         }
-        let since = self.waits.time();
+        let since = self.counts.spent.state_time();
         self.observe();
         let ticks = self.between_slices(before).await?;
-        let waited = waited + self.waits.time() - since;
+        let waited = waited + self.counts.spent.state_time() - since;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
             Some(c) => slice_with_calls(self.slice, count, started.elapsed(), c.parallel()),
@@ -1271,7 +1265,6 @@ impl Task {
         });
         loop {
             self.counts.waits_for(Activity::Calls);
-            let started = Instant::now();
             let answered = tokio::select! {
                 biased;
                 a = std::future::poll_fn(|cx| match self.processor.calls() {
@@ -1281,7 +1274,6 @@ impl Task {
                 // Whoever has the task next begins again after the last checkpoint.
                 () = &mut too_late => bail!("asked to stop, and calls of map_async are still open"),
             };
-            self.waits.add(started);
             let Some(answered) = answered else {
                 return Ok(());
             };
@@ -1364,23 +1356,11 @@ impl Task {
     /// Goes on with functions that have waited, until the first one of them is done, or until all of them wait again. Returns
     /// false if none is done.
     async fn next_done(&mut self, wait: bool) -> Result<bool> {
-        let mut idle: Option<Instant> = None;
-        let next = std::future::poll_fn(|cx| {
-            if let Some(since) = idle.take() {
-                self.waits.add(since);
-            }
-            self.waits.overlap.store(true, Relaxed);
-            let done = self.processor.poll_next(cx, &mut self.output);
-            self.waits.overlap.store(false, Relaxed);
-            match done {
-                Poll::Pending if wait => {
-                    idle = Some(Instant::now());
-                    Poll::Pending
-                }
-                Poll::Pending => Poll::Ready(None),
-                Poll::Ready(done) => Poll::Ready(done),
-            }
-        });
+        let next =
+            std::future::poll_fn(|cx| match self.processor.poll_next(cx, &mut self.output) {
+                Poll::Pending if !wait => Poll::Ready(None),
+                done => done,
+            });
         let done = next.await.transpose()?.is_some();
         if done && self.output.has_much() {
             self.output.leave().await;

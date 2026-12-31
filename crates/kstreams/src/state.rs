@@ -39,7 +39,6 @@ use slatedb::{
 };
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
-use tokio::time::Instant;
 
 use crate::activity::Activity;
 use crate::layout::{Layout, SubInfo};
@@ -650,32 +649,16 @@ pub struct Loader {
     counts: Arc<TaskStats>,
 }
 
-/// What the functions of a task have waited for, all together.
+/// Entries loaded and errors encountered while waiting in the functions of a task.
 #[derive(Default)]
 pub(crate) struct Waits {
     /// Entries of its state that were loaded one by one.
     loaded: AtomicUsize,
-    nanos: AtomicU64,
-    /// Several wait at the same time, so the time of each of them says nothing.
-    pub overlap: AtomicBool,
     /// Why one of them will never go on.
     failed: Mutex<Option<Error>>,
 }
 
 impl Waits {
-    pub fn add(&self, since: Instant) {
-        // While polling lanes, next_done measures only the time they all wait together.
-        if self.overlap.load(Relaxed) {
-            return;
-        }
-        self.nanos
-            .fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
-    }
-
-    pub fn time(&self) -> Duration {
-        Duration::from_nanos(self.nanos.load(Relaxed))
-    }
-
     pub fn add_loaded(&self, entries: usize) {
         self.loaded.fetch_add(entries, Relaxed);
     }
@@ -734,9 +717,7 @@ impl Loader {
     /// task starts again: nobody could do anything about it.
     pub(crate) async fn wait<T>(&self, work: impl Future<Output = Result<T>>) -> T {
         let _wait = self.counts.spent.waiting(Activity::State);
-        let started = Instant::now();
         let result = work.await;
-        self.waits.add(started);
         match result {
             Ok(done) => done,
             Err(e) => self.fail(e.context("cannot read the state")).await,
@@ -1179,22 +1160,9 @@ pub(crate) mod tests {
         assert_eq!(both.await, (1, 2));
         spent.stops(false);
         tokio::time::advance(second).await;
+        assert_eq!(spent.state_time(), second * 2);
         assert_eq!(spent.all()[Activity::State as usize].1, second * 2);
         assert_eq!(spent.all()[Activity::Calls as usize].1, second);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn overlapping_waits_only_count_once() {
-        let waits = Waits::default();
-        let start = Instant::now();
-        let second = Duration::from_secs(1);
-        tokio::time::advance(second).await;
-        waits.overlap.store(true, Relaxed);
-        waits.add(start);
-        waits.add(start);
-        waits.overlap.store(false, Relaxed);
-        waits.add(start);
-        assert_eq!(waits.time(), second);
     }
 
     #[tokio::test(start_paused = true)]
