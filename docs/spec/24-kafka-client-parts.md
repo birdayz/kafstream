@@ -342,3 +342,11 @@ reason to waive a history check. These seeds still fail. Replay one with
   recovers, Kafka can return `skipAssignment=true` in the same generation. In all four Java cases the
   broker reported a stable group with partitions still unassigned. Without the interrupted cooperative
   join the next generation assigned all partitions.
+- **Interrupted cooperative transfers (118029, 120554, 129321).** In reduced Java cases, expire the
+  static leader's poll timer after revocation (118029), restart it between joins with two topics
+  (120554), or let a third member join during the follow-up rebalance and restart the leader after
+  another revocation (129321). The leader rejoined with `skipAssignment=true` in generations 2, 2
+  and 3, respectively. After heartbeats, the broker reported stable groups owning only two of three,
+  one of two and two of three partitions. The uninterrupted controls assigned every partition in the
+  next generation. In simulation, 120554 still owes reads after a backward seek even though committed
+  offsets are caught up.
