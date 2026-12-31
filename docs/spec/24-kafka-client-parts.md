@@ -389,6 +389,12 @@ reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. R
   revocation. It rejoins with `skipAssignment=true` in the same generation. After successful
   heartbeats from all three members the broker reports a stable group with only partitions 0 and 1
   assigned. Without expiry the followers take 2 and 3 in generation 3.
+- **Static leader restart (244143).** In simulation a transactional offset commit fails with
+  `IllegalGeneration` and the application stops during cleanup. Reproduce the membership part
+  in Java with two dynamic followers and seven partitions across three topics. Restart the static
+  leader after revocation but before the follow-up join. It rejoins generation 2 with
+  `skipAssignment=true`. After heartbeats the stable group still owns only partition 0 of each
+  topic. Without restart, generation 3 assigns the other four partitions to the followers.
 - **Refusing the first retry (155688, 160717).** In reduced Java flights, lose the replies after
   append, then reject the first record's retry with `InvalidTxnState` or `RecordListTooLarge`,
   respectively. The other records restart at sequence zero under a new epoch. Readback was
