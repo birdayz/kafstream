@@ -765,7 +765,7 @@ async fn offset_fetch_error_level_depends_on_version() {
     for version in 1..=9 {
         let mock = Mock::new();
         mock.versions::<OffsetFetchRequest>(version, version);
-        for _ in 0..2 {
+        for _ in 0..3 {
             mock.on::<OffsetFetchRequest>(move |_, _| match version {
                 1 => single(
                     0,
@@ -790,6 +790,12 @@ async fn offset_fetch_error_level_depends_on_version() {
             .await
             .unwrap();
         assert_eq!(outcomes(&groups)["g"], Some(InvalidGroupId));
+        let error = mock
+            .client()
+            .latest_committed_offsets("g", &[("t", 0), ("t", 1), ("t", 2), ("t", 3)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(InvalidGroupId), "v{version}: {error}");
         mock.done();
     }
 }
