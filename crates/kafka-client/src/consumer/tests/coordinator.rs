@@ -1305,6 +1305,41 @@ fn the_application_hears_that_another_member_has_its_instance_id() {
     assert!(!error.is_retriable());
 }
 
+fn leader_waiting_for_metadata() -> (Rig, u64) {
+    let mut rig = Rig::subscribed(config(), RebalanceProtocol::Cooperative);
+    rig.poll().unwrap();
+    let join = rig.waiting.pop().unwrap();
+    assert!(matches!(join.order, Order::Join(..)));
+    let members: &[(&str, &[&str])] = &[(MEMBER, &["test1"]), ("other", &["test2"])];
+    let reply = leader(1, MEMBER, members);
+    rig.core.answer(join.id, rig.now, Ok(Answer::Join(reply)));
+    let refresh = rig.core.jobs(|_| Some(0)).pop().unwrap();
+    assert!(matches!(refresh.order, Order::Refresh));
+    (rig, refresh.id)
+}
+
+#[test]
+fn a_leader_finishes_assigning_before_its_heartbeat() {
+    let (mut rig, refresh) = leader_waiting_for_metadata();
+    rig.sleep(HEARTBEAT);
+    assert_eq!(rig.in_flight("Heartbeat"), 0);
+    let metadata = Answer::Topics(rig.metadata[0].clone());
+    rig.core.answer(refresh, rig.now, Ok(metadata));
+    rig.serve();
+    assert!(rig.sent.ends_with(&["Sync", "Heartbeat"]), "{:?}", rig.sent);
+}
+
+#[test]
+fn a_reset_during_assignment_does_not_wait_for_an_unsent_sync() {
+    let (mut rig, refresh) = leader_waiting_for_metadata();
+    rig.core.classic.reset_and_rejoin("lost membership", true);
+    let metadata = Answer::Topics(rig.metadata[0].clone());
+    rig.core.answer(refresh, rig.now, Ok(metadata));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Sync"), 0);
+    assert_eq!(rig.in_flight("Join"), 1);
+}
+
 /// Java: AbstractCoordinatorTest.testHeartbeatSentWhenCompletingRebalance
 /// Java: AbstractCoordinatorTest.testHeartbeatRebalanceInProgressResponseDuringRebalancing
 #[test]

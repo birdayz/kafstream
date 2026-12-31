@@ -224,7 +224,15 @@ impl Classic {
         };
         self.request_rejoin(reason);
         self.step = Step::Idle;
-        self.leading = None;
+        // Only a local assignment has no JoinGroup or SyncGroup reply left to finish the join.
+        if self.leading.take().is_some() {
+            self.join = Join::None;
+        }
+    }
+
+    fn heartbeat_enabled(&self) -> bool {
+        // In Java the leader holds the coordinator monitor until it queues SyncGroup.
+        self.leading.is_none() && matches!(self.member, Member::Completing | Member::Stable)
     }
 
     fn is_rebalancing(&self) -> bool {
@@ -336,7 +344,7 @@ impl Core {
         if let Step::Committing { until, .. } = classic.step {
             at.push(until);
         }
-        if matches!(classic.member, Member::Completing | Member::Stable) {
+        if classic.heartbeat_enabled() {
             at.extend([classic.heartbeat.next(), classic.heartbeat.session_ends()]);
             if !self.in_poll {
                 at.push(classic.heartbeat.poll_until());
@@ -796,9 +804,7 @@ impl Core {
     // Heartbeats, also while the application is busy.
 
     fn beat(&mut self, now: Instant) {
-        if !matches!(self.classic.member, Member::Completing | Member::Stable)
-            || self.classic.heartbeat_failure.is_some()
-        {
+        if !self.classic.heartbeat_enabled() || self.classic.heartbeat_failure.is_some() {
             return;
         }
         if self.in_poll {

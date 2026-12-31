@@ -277,6 +277,19 @@ fn a_group_drains_its_replay_before_closing() {
 }
 
 #[test]
+fn a_leader_can_rejoin_after_a_delayed_metadata_refresh() {
+    use kafka_sim::history::{Tp, What};
+
+    let outcome = twice(&Plan::new(28989));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(outcome.events.iter().any(|e| e.client == 3
+        && matches!(
+            &e.what, What::Assigned { generation, parts, .. }
+                if *generation > 1 && parts.contains(&Tp(0, 0))
+        )));
+}
+
+#[test]
 fn a_version_probe_cannot_fence_a_transactional_group_member() {
     use kafka_sim::history::{Outcome, What};
 

@@ -58,6 +58,26 @@ theorem lookup_retries_keep_request (request : GroupRequest) (waits : List (Nat 
   | nil => rfl
   | cons t rest ih => exact ih (failedLookup request t.1 t.2)
 
+-- K-24. Between JoinGroup and SyncGroup a leader can be waiting on metadata alone.
+inductive JoinStep where
+  | idle | joining | assigning | syncing | stable
+  deriving DecidableEq
+
+def heartbeatEnabled : JoinStep → Bool
+  | .syncing | .stable => true
+  | _ => false
+
+theorem leader_waits_until_sync :
+    heartbeatEnabled .assigning = false ∧ heartbeatEnabled .syncing = true := ⟨rfl, rfl⟩
+
+def resetJoin : JoinStep → JoinStep
+  | .assigning | .stable => .idle
+  | step => step
+
+theorem reset_only_waits_for_a_reply (step : JoinStep) :
+    resetJoin step ≠ .idle ↔ step = .joining ∨ step = .syncing := by
+  cases step <;> decide
+
 -- A local refusal replaces both network hops. Earlier replies can only delay it.
 def refusedAt (sent previous hop : Nat) : Nat := max previous (sent + hop + hop)
 

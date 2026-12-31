@@ -510,6 +510,10 @@ namespace KStreams
 /-- info: 'KStreams.Poll.report_missing_leader_once' does not depend on any axioms -/
 #guard_msgs in #print axioms Poll.report_missing_leader_once
 
+/-- info: 'KStreams.ConsumerTimers.leader_waits_until_sync' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerTimers.leader_waits_until_sync
+/-- info: 'KStreams.ConsumerTimers.reset_only_waits_for_a_reply' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerTimers.reset_only_waits_for_a_reply
 /-- info: 'KStreams.ConsumerTimers.overdue_after_reply' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ConsumerTimers.overdue_after_reply
 /-- info: 'KStreams.ConsumerTimers.no_early_rediscovery' depends on axioms: [propext] -/

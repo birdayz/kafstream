@@ -72,6 +72,16 @@ Proven by `OffsetLookup.lean::other_reset_does_not_block`, `OffsetLookup.lean::s
 `OffsetLookup.lean::first_attempt_needs_no_backoff`. Checked by `network.rs::a_partial_reset_does_not_hold_back_fetches`,
 `network.rs::a_reset_follows_the_leader` and `positions.rs::only_the_missing_position_is_asked_for_again`.
 
+A classic leader finishes computing its assignment before the next heartbeat, including any metadata
+refresh it needs. In Java 4.1.1 `onLeaderElected` holds the coordinator monitor through that refresh.
+Once `SyncGroup` is sent, heartbeats can run before the answer. Losing membership while still computing
+cancels the local assignment and its pending join together. An actual `JoinGroup` or `SyncGroup` request
+still has to finish before a new one starts.
+Proven by `ConsumerTimers.lean::leader_waits_until_sync` and `ConsumerTimers.lean::reset_only_waits_for_a_reply`.
+Checked by `coordinator.rs::a_leader_finishes_assigning_before_its_heartbeat`,
+`coordinator.rs::a_reset_during_assignment_does_not_wait_for_an_unsent_sync` and
+`histories.rs::a_leader_can_rejoin_after_a_delayed_metadata_refresh`.
+
 With `group.protocol=consumer`, an overdue interval commit does not reset its timer while a previous interval
 commit is outstanding. After the reply, the next poll can commit the newest consumed positions if the interval is
 already overdue. Ordinary broker errors, including retriable ones, do not reset the interval on reply. Rediscovery
