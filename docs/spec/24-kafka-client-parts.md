@@ -408,3 +408,39 @@ reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. R
   for the broker to accept the temporary leave (epoch −2) between polls. The next two assignments
   both restarted at 51. A control committing each poll resumed at 59 and 67. This is different from
   a broker leaving a partition unassigned.
+
+**Watchdog cases from the million-seed sweep.** The CLI allows 60 seconds of wall time for a
+seed, including both executions with `--twice`. This is not a Kafka timeout. Replay the original
+plan with the same checks outside that watchdog, for example:
+
+```sh
+SEED=749563 cargo test --locked --profile sim -p kafka-sim --features containers --test histories -- the_same_seed_does_the_same --exact
+```
+
+All four saved plans finished twice at `79d6bd9` and again at `ac6ffef`. Their printed histories
+matched across revisions. The first three fail `GetsOn` after three simulated hours following
+the end of faults. The group still commits other offsets, so the inactivity timer does not fire.
+
+| Seed | Interruption of the static cooperative leader | Partitions left behind (committed → end) |
+|---|---|---|
+| 329139 | Killed, then restarted before session expiry | t0/1: 1 → 186 |
+| 749563 | Poll expired during processing | t0/1: 81 → 113 |
+| 890073 | Application restarted between shifts | t0/1: 0 → 38, t0/2: 7 → 183 |
+
+Reproduce the handoff, not the full schedule, on Java and Kafka 4.4.0. Add one dynamic follower
+while the static leader owns all partitions. Interrupt the leader after cooperative revocation
+but before the follow-up join. On return it saw `skipAssignment=true` in the same generation.
+After successful heartbeats the broker reported a stable group with the follower empty and only
+partition 0 of each topic assigned. In all three uninterrupted controls the follower received the
+remaining partitions in the next generation. This does not satisfy the liveness rule.
+
+Seed 898987 passed. Its dynamic KIP-848 consumer could spend up to 15 seconds processing a poll
+with an 11,446 ms poll interval. It committed only occasionally, reading 2,801 records with 839
+distinct IDs before catching up. The run ended after 2,518.801 simulated seconds with no tasks or
+connections left. In a Java 4.4.0 control starting at offset 64, let the poll interval expire after
+each 12-record batch. Without commits three polls started at 64; committing each batch gave 64,
+76 and 88.
+
+This completes seeds 0 through 999999 at `79d6bd9`: 999,893 passed. The first reported violations
+were 68 `GetsOn`, 20 `NoErrors`, 17 `Acknowledged`, one `Reading` and one `AtMostOnce`. No seed
+failed repeatability. These totals describe the frozen revision, not a sweep of the current client.
