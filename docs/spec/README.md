@@ -23,7 +23,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `key_by` planned |
 | [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf, JSON and Avro | done |
 | [19 Elasticity](19-elasticity.md) | Uses the memory and CPU that the container has, and more if it gets more while it runs | done |
-| [21 At least once](21-at-least-once.md) | Results that do not wait for a checkpoint, and can come again after a crash | building |
+| [21 At least once](21-at-least-once.md) | Results that do not wait for a checkpoint, and can come again after a crash | done, repairs planned |
 | [22 Functions](22-functions.md) | Each function runs once, and can wait in the middle | done |
 | [23 Threads](23-threads.md) | One tokio runtime, and who decides what runs next | done |
 | [20 Telemetry](20-telemetry.md) | Logs, metrics and traces, with OpenTelemetry | done |
@@ -41,13 +41,10 @@ built. If the code does something else than a rule says, one of them is wrong an
 Done: the application refuses to start if a source has another number of partitions than before (R-5), the time
 of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), own aggregations (A-28 to A-30),
 functions that run once (F-\*), one tokio runtime (H-\*), joins (J-\*), sending less often (A-31), sinks that
-write at least once (O-24), and the number of partitions of a `key_by` (R-14).
+write at least once (O-24), the number of partitions of a `key_by` (R-14), and [at least
+once](21-at-least-once.md) as another choice for Kafka output (L-1 to L-8).
 
-Next, in this order:
-
-1. **At least once** ([21](21-at-least-once.md)) as another choice, for results through many steps within
-   milliseconds.
-2. Tables that every task has as a whole, and fewer requests to object storage while nothing happens.
+Next: tables that every task has as a whole, and fewer requests to object storage while nothing happens.
 
 **Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),

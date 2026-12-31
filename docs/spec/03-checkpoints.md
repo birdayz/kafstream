@@ -1,8 +1,9 @@
 # 03 Checkpoints
 
-Everything a task does between two checkpoints becomes visible at once, or not at all: its state, its position
-in the input, its output, its time and its alarms. This is always on. Readers of an output topic will be able to
-look at results before that, see [17](17-early-results.md).
+By default everything a task does between two checkpoints becomes visible at once, or not at all: its state, its
+position in the input, its output, its time and its alarms. Only ordinary Kafka output can leave the
+transaction, with [at least once](21-at-least-once.md). Readers of an output topic will be able to look at
+results before that, see [17](17-early-results.md).
 
 ## Steps
 
@@ -17,7 +18,7 @@ look at results before that, see [17](17-early-results.md).
 committed checkpoints are applied, and nobody reads the others.
 Checked by `state.rs::recovers_from_a_crash_at_any_point`, `Task.lean::takeover`, `Wal.lean::takeover`.
 
-**C-2** (done) The committed output has the results of each input record once, in order.
+**C-2** (done) The transactional output has the results of each input record once, in order.
 Checked by `crash.rs::at_every_step_of_a_checkpoint`, `crash.rs::at_random`, `Task.lean::exactly_once`.
 
 **C-3** (done) The actual keys of the database never have changes that are not committed.
@@ -47,8 +48,8 @@ the first step the old owner cannot write state, after the second one it cannot 
 database when it has the offsets, because what they name is a part of the state (C-8).
 Checked by `protocol.rs::exactly_once_in_every_interleaving`, `state.rs::a_new_owner_fences_the_old_one`.
 
-**C-7** (done) So any number of owners at the same time do no harm. A task can move without waiting for its old
-owner, and the group membership does not have to be exact.
+**C-7** (done) So any number of owners at the same time do no harm. With exactly once a task can move without
+waiting for its old owner, and the group membership does not have to be exact.
 Checked by `Task.lean::way_forward`.
 
 **C-13** (done) **A new owner works only if the database is still its own.** After it has read the offsets, it

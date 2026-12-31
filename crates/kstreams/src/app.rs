@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use kafka_client::fetcher::{FetchConfig, Fetcher, IsolationLevel};
 use kafka_client::group::{self, Assignor, GroupConfig};
-use kafka_client::{Client, Security};
+use kafka_client::{Client, ClientConfig, Security};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use slatedb::db_cache::{CachedEntry, DbCache};
@@ -40,6 +40,21 @@ use crate::topology::{SubTopology, Topology};
 use crate::wal::Wal;
 use crate::world::{Bug, World};
 use crate::{Compression, Result, SchemaRegistry, Timestamp};
+
+/// How Kafka results are delivered. The task always checkpoints its state and input positions together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Guarantee {
+    /// Committed readers see each result once, at the checkpoint.
+    #[default]
+    ExactlyOnce,
+    /// Committed readers can see results before the checkpoint, including across `key_by`.
+    /// A crash or forced takeover can repeat them. Downstream counts can stay too high.
+    /// `confirmed()`, table `group_by` and session tables remain transactional.
+    /// A replay that writes different keys may leave old values in a table topic.
+    /// Ordering across owners needs monotonic clocks within 5% and at most two seconds from the
+    /// last client write check to append, including pauses and buffers. See L-4 in `docs/spec`.
+    AtLeastOnce,
+}
 
 /// Settings of an [`App`]. Most of them have good defaults:
 ///
@@ -80,7 +95,9 @@ pub struct Config {
     /// How state is compressed in object storage, or [`Compression::NONE`]. It can be changed at any time, also while other
     /// instances have another one.
     pub compression: Compression,
-    /// Output becomes visible and input counts as processed once per interval.
+    /// When Kafka readers see results and whether they can see them again after a crash.
+    pub guarantee: Guarantee,
+    /// Input counts as processed and transactional output becomes visible once per interval.
     pub checkpoint_interval: Duration,
     /// Allow this much delay before advancing time on a quiet outside topic. None disables this.
     pub idle_after: Option<Duration>,
@@ -126,6 +143,7 @@ impl Config {
             schema_registry: None,
             state: state.into(),
             compression: Compression::default(),
+            guarantee: Guarantee::default(),
             checkpoint_interval: Duration::from_secs(1),
             idle_after: Some(Duration::from_secs(30)),
             apply_every: 10,
@@ -177,6 +195,8 @@ pub(crate) struct Shared {
     pub app_id: String,
     pub config: Config,
     pub client: Client,
+    /// Only for nontransactional results. These connections have a short TCP timeout (L-4).
+    pub ordinary: Option<Client>,
     /// Only for the consumer group. A broker answers the requests of a connection in their order, and some of them wait for
     /// other instances.
     pub group_client: Client,
@@ -424,6 +444,13 @@ impl App {
             .collect();
 
         let group_client = connect().await?;
+        let ordinary = match config.guarantee {
+            Guarantee::ExactlyOnce => None,
+            Guarantee::AtLeastOnce => Some(Client::new(ClientConfig {
+                patience: Some(Duration::from_secs(2)),
+                ..client.config().clone()
+            })?),
+        };
         let (machine, threads) = world.resources(config.memory, config.threads);
         let memory = stats.memory.clone();
         let mut control = Control::default();
@@ -460,6 +487,7 @@ impl App {
             fetcher: Arc::new(Fetcher::new(client.clone(), fetch)),
             client,
             group_client,
+            ordinary,
             store,
             layout,
             partitions,

@@ -17,12 +17,12 @@ has seen. That has three well-known problems, which T-2 to T-5 avoid:
 time of its source partitions. Each partition also starts at zero. Neither time goes back. A crash undoes only
 what was not committed. The statistics show each task's committed time.
 
-Each input offset has metadata `t1:checkpoint:task_time:partition_time sub-topology`, with `:sent_time` before
-the space if that is lower than the task time (W-15). Take all of them together when the checkpoint **starts**,
-not when it finishes (C-4). After takeover (C-6), restore the greatest checkpoint number and task time, and each
-partition's own time with its own offset. Read the old `checkpoint sub-topology` with both times zero. Reject a
-wrong name or unknown format. Old binaries cannot read the new format: stop them before upgrading. If one says
-that the offset “was not committed by kstreams” after the upgrade, check the binary version first.
+Each input offset has metadata `t2:checkpoint:task_time:partition_time:sent_time sub-topology`, with room for
+places in the log and unfinished ticks before the space. `t3` has the same fields but says somebody may still
+send nontransactional results (L-4). Take all of them together when the checkpoint **starts**, not when it
+finishes (C-4). After takeover (C-6), restore the greatest checkpoint number and task time, and each partition's
+own time with its own offset. Reject a wrong name or unknown format. Upgrade all binaries before enabling at
+least once.
 
 A new source (S-15) starts at its first available offset and time zero. Like an empty partition, it holds up
 further progress until its time catches up. Its backlog can already be late. The guarantees below are for

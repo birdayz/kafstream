@@ -190,6 +190,7 @@ And for how its owners see to it that only one of them sends (`Lease.lean`):
 | Theorem | Meaning |
 |---|---|
 | `one_at_a_time` | At any moment, only one owner may send results (L-4) |
+| `bounded_append`, `bounded_wait`, `no_late_value` | Even with the clock error and delay of V-A11, a late append cannot follow the next owner |
 | `in_blocks` | Nothing of an old owner comes after something of a newer one |
 | `can_begin` | A new owner can always begin, after a fixed time at the latest |
 | `impatient_ones_overlap` | Without the wait, two of them send at the same time |

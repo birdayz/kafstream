@@ -22,7 +22,10 @@ impl State {
         let mut at = None;
         for ((_, partition), (_, metadata)) in pending {
             // `t2:<epoch>:<task time>:… <sub-topology>`
-            let numbers = metadata.strip_prefix("t2:").and_then(|m| m.split_once(':'));
+            let numbers = metadata
+                .strip_prefix("t2:")
+                .or_else(|| metadata.strip_prefix("t3:"))
+                .and_then(|m| m.split_once(':'));
             let (epoch, _) = numbers.context("checkpoint metadata")?;
             let here: (u64, i32) = (epoch.parse()?, *partition);
             ensure!(

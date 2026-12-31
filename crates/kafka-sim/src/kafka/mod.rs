@@ -651,7 +651,11 @@ impl Cluster {
             .filter(|((_, p), _)| *p == partition)
             .filter_map(|(_, (_, meta))| {
                 let (fields, by) = meta.split_once(' ')?;
-                let epoch = fields.strip_prefix("t2:")?.split_once(':')?.0;
+                let epoch = fields
+                    .strip_prefix("t2:")
+                    .or_else(|| fields.strip_prefix("t3:"))?
+                    .split_once(':')?
+                    .0;
                 (by == sub).then(|| epoch.parse().expect("checkpoint metadata"))
             })
             .max()

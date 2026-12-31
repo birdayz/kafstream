@@ -1,21 +1,89 @@
-//! The producer of a task, and who may use it.
-//!
-//! Between two checkpoints, the task and its functions send with it. While a checkpoint ends the transaction, nothing of the next
-//! one can be sent, so everybody else has to wait for it.
+//! A task's transactional producer and, for L-1, a second one for ordinary results.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use kafka_client::producer::{OffsetCommit, Producer};
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OwnedMutexGuard};
+use tokio::time::Instant;
 
 use crate::Result;
 use crate::output::Batches;
 
-#[derive(Clone)]
-pub(crate) struct Exit(Arc<Mutex<Option<Producer>>>);
+#[derive(Clone, Default)]
+pub(crate) struct Exit {
+    transaction: Arc<Mutex<Option<Producer>>>,
+    ordinary: Option<Arc<Ordinary>>,
+}
 
-pub(crate) type Committing = (Producer, OwnedMutexGuard<Option<Producer>>);
+struct Ordinary {
+    producer: Mutex<Producer>,
+    // Never held across an await. Only the holder of the transactional producer updates this.
+    lease: parking_lot::Mutex<Lease>,
+}
+
+struct Lease {
+    until: Option<Instant>,
+    last: Arc<Snapshot>,
+}
+
+/// The exact positions and metadata to repeat between checkpoints. Never the live task's state.
+pub(crate) struct Snapshot {
+    pub group: String,
+    pub partition: i32,
+    pub positions: Vec<(String, i64, String)>,
+}
+
+impl Snapshot {
+    fn activate(&mut self) {
+        for (_, _, metadata) in &mut self.positions {
+            debug_assert!(metadata.starts_with("t2:") || crate::time::active(metadata));
+            metadata.replace_range(..2, "t3");
+        }
+    }
+
+    async fn commit(&self, producer: &mut Producer) -> Result<Instant> {
+        let offsets: Vec<_> = self
+            .positions
+            .iter()
+            .map(|(topic, offset, metadata)| OffsetCommit {
+                topic,
+                partition: self.partition,
+                offset: *offset,
+                metadata,
+            })
+            .collect();
+        // A late success must not buy another three seconds (L-4).
+        let until = Instant::now() + Duration::from_secs(3);
+        producer.commit(&self.group, &offsets).await?;
+        Ok(until)
+    }
+}
+
+pub(crate) struct Committing {
+    pub producer: Producer,
+    slot: OwnedMutexGuard<Option<Producer>>,
+    ordinary: Option<Arc<Ordinary>>,
+}
+
+impl Committing {
+    /// Restore the producer only on success. A failed or cancelled commit leaves the slot empty (C-4).
+    pub async fn commit(mut self, mut snapshot: Snapshot) -> Result<()> {
+        if self.ordinary.is_some() {
+            snapshot.activate();
+        }
+        let until = snapshot.commit(&mut self.producer).await?;
+        if let Some(ordinary) = self.ordinary {
+            *ordinary.lease.lock() = Lease {
+                until: Some(until),
+                last: Arc::new(snapshot),
+            };
+        }
+        *self.slot = Some(self.producer);
+        Ok(())
+    }
+}
 
 /// The waiting task must collect the checkpoint's own error.
 #[derive(Debug)]
@@ -29,45 +97,118 @@ impl std::fmt::Display for CheckpointFailed {
 
 impl Exit {
     pub fn new(producer: Producer) -> Self {
-        Exit(Arc::new(Mutex::new(Some(producer))))
+        Exit {
+            transaction: Arc::new(Mutex::new(Some(producer))),
+            ordinary: None,
+        }
+    }
+
+    pub fn with_ordinary(mut self, producer: Producer, mut last: Snapshot) -> Self {
+        last.activate();
+        self.ordinary = Some(Arc::new(Ordinary {
+            producer: Mutex::new(producer),
+            lease: parking_lot::Mutex::new(Lease {
+                until: None,
+                last: Arc::new(last),
+            }),
+        }));
+        self
     }
 
     pub fn is_open(&self) -> bool {
         self.take().is_some()
     }
 
-    /// Between checkpoints. A cancelled wait for a broker just releases the lock.
-    pub fn take(&self) -> Option<MappedMutexGuard<'_, Producer>> {
-        MutexGuard::try_map(self.0.try_lock().ok()?, Option::as_mut).ok()
+    pub fn transaction(&self) -> Option<MappedMutexGuard<'_, Producer>> {
+        MutexGuard::try_map(self.transaction.try_lock().ok()?, Option::as_mut).ok()
     }
 
-    /// Take the producer out until the commit succeeds (C-4). On any error, panic or cancellation the
-    /// slot stays empty. An unanswered commit could still publish anything sent with the same producer.
+    /// Ordinary results can leave while the checkpoint is writing.
+    pub fn take(&self) -> Option<MappedMutexGuard<'_, Producer>> {
+        match &self.ordinary {
+            Some(ordinary) => Some(MutexGuard::map(ordinary.producer.try_lock().ok()?, |p| p)),
+            None => self.transaction(),
+        }
+    }
+
     pub fn checkpoint(&self, waits: &crate::state::Waits) -> Result<Committing> {
         waits.check()?;
         let mut slot = self
-            .0
+            .transaction
             .clone()
             .try_lock_owned()
             .context("checkpoint already running")?;
         let producer = slot.take().context("the last checkpoint failed")?;
-        Ok((producer, slot))
+        Ok(Committing {
+            producer,
+            slot,
+            ordinary: self.ordinary.clone(),
+        })
     }
 
-    /// Only a confirmed commit makes the producer available again (C-4).
-    pub async fn commit(
-        (mut producer, mut slot): Committing,
-        group: &str,
-        offsets: &[OffsetCommit<'_>],
-    ) -> Result<()> {
-        producer.commit(group, offsets).await?;
+    /// Only the sender holds the ordinary producer. The checkpoint never needs it after taking
+    /// the transactional slot, so a sender can wait for that slot to renew, also inside a callback.
+    pub async fn deadline(&self) -> Result<Instant> {
+        let ordinary = self.ordinary.as_ref().expect("ordinary send");
+        // Allow time to send rather than handing the client a nearly expired deadline.
+        let usable = || {
+            ordinary
+                .lease
+                .lock()
+                .until
+                .filter(|end| *end > Instant::now() + Duration::from_secs(1))
+        };
+        if let Some(end) = usable() {
+            return Ok(end);
+        }
+        let mut slot = self.transaction.lock().await;
+        // The checkpoint we waited for may itself have granted a new lease.
+        if let Some(end) = usable() {
+            return Ok(end);
+        }
+        let mut producer = slot.take().context(CheckpointFailed)?;
+        let last = ordinary.lease.lock().last.clone();
+        let until = last.commit(&mut producer).await?;
+        ordinary.lease.lock().until = Some(until);
         *slot = Some(producer);
+        anyhow::ensure!(
+            Instant::now() < until,
+            "send lease expired while committing"
+        );
+        Ok(until)
+    }
+
+    pub fn independent(&self) -> bool {
+        self.ordinary.is_some()
+    }
+
+    pub fn began(&self) -> bool {
+        self.ordinary
+            .as_ref()
+            .is_some_and(|o| o.lease.lock().until.is_some())
+    }
+
+    /// A final checkpoint may say nobody is sending only after this producer is sealed (L-5).
+    pub async fn flush(&mut self, last: bool) -> Result<()> {
+        if let Some(ordinary) = &self.ordinary {
+            let mut producer = ordinary.producer.lock().await;
+            producer.flush().await?;
+            if last {
+                producer.seal()?;
+            }
+        }
+        if last {
+            self.ordinary = None;
+        }
         Ok(())
     }
 
-    /// Sends results, and waits until all of them are on their way.
     pub async fn send(&self, batches: Batches) -> Result<()> {
-        let mut slot = self.0.lock().await;
+        if let Some(ordinary) = &self.ordinary {
+            let mut producer = ordinary.producer.lock().await;
+            return batches.send_via(&mut producer, Some(self)).await;
+        }
+        let mut slot = self.transaction.lock().await;
         let producer = slot.as_mut().context(CheckpointFailed)?;
         batches.send(producer).await
     }
@@ -143,9 +284,9 @@ mod tests {
         for (tick, value) in [(false, 1u64), (false, 2), (true, 1)] {
             let mut graph = (subs[0].processor)(0);
             graph.set_schemas(&Arc::new(crate::avro::Schemas::own()));
-            let exit = Exit(Arc::default());
+            let exit = Exit::default();
             // As in checkpoint(): the producer is out of the slot and the checkpoint holds the lock.
-            let _slot = exit.0.lock().await;
+            let _slot = exit.transaction.lock().await;
             let waits = Arc::<crate::state::Waits>::default();
             let way = Way {
                 exit: exit.clone(),
@@ -153,7 +294,7 @@ mod tests {
                 waits: waits.clone(),
             };
             let mut out = Output::new([("out".into(), 1)])
-                .with_early(0, [true].into_iter())
+                .with_early(0, false, [true].into_iter())
                 .with_exit(way);
             let run = async {
                 if tick {
@@ -186,7 +327,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_wait_cannot_be_ignored() {
-        let exit = Exit(Arc::default());
+        let exit = Exit::default();
         for checkpoint in [true, false] {
             let waits = crate::state::Waits::default();
             let work = async {
@@ -215,6 +356,8 @@ mod tests {
     async fn a_failed_commit_does_not_let_waiting_senders_through() -> Result<()> {
         let client = Client::connect(&std::env::var("KAFKA_BROKERS")?, "test").await?;
         let id = format!("commit-{}", std::time::UNIX_EPOCH.elapsed()?.as_nanos());
+        // With transaction v2 Kafka checks the topic before checking the producer epoch.
+        client.create_topic(&id, 1, 1, &[]).await?;
         let producer = || {
             Producer::transactional(
                 client.clone(),
@@ -229,20 +372,21 @@ mod tests {
         let mut waiting = std::pin::pin!(exit.send(Batches(vec![])));
         assert!(futures::poll!(&mut waiting).is_pending());
         let _successor = producer().await?;
+        let topic = id.clone();
         let checkpoint = tokio::spawn(async move {
-            let offset = OffsetCommit {
-                topic: &id,
+            let snapshot = Snapshot {
+                positions: vec![(id.clone(), 1, String::new())],
+                group: id,
                 partition: 0,
-                offset: 1,
-                metadata: "",
             };
-            Exit::commit(committing, &id, &[offset]).await?;
+            committing.commit(snapshot).await?;
             Ok(())
         });
         let failure = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await?
             .unwrap_err();
         let cause = crate::task::checkpoint_error(failure, &mut Some(checkpoint)).await;
+        client.delete_topic(&topic).await?;
         let error = cause
             .downcast_ref::<kafka_client::Error>()
             .context("lost the commit failure")?;

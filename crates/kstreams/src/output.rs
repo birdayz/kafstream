@@ -25,7 +25,9 @@ pub(crate) const BATCH_BYTES: usize = 900 << 10;
 pub struct Output {
     pub(crate) slice: crate::time::Slice,
     sinks: Vec<Sink>,
-    /// The partition of the task, in all topics that are early.
+    /// Only the task partition can have early results in exactly-once mode.
+    shared: bool,
+    /// The task partition. Used for records without a key.
     own: usize,
     /// Stop adding records to a batch when it reaches this size.
     batch_bytes: usize,
@@ -120,8 +122,7 @@ struct Sink {
     parts: Vec<BatchBuilder>,
     /// Bytes at the end of each key that say nothing about its partition.
     tail: usize,
-    /// Only this task writes to its partition of this topic. So nobody has to wait if its transaction is open for a
-    /// long time, and results are sent before the checkpoint (O-47).
+    /// May send before the checkpoint (O-47, L-1).
     early: bool,
     /// Says which schema the values have.
     mark: Option<Arc<Mark>>,
@@ -180,8 +181,14 @@ impl Output {
         self
     }
 
-    pub(crate) fn with_early(mut self, own: i32, early: impl Iterator<Item = bool>) -> Self {
+    pub(crate) fn with_early(
+        mut self,
+        own: i32,
+        shared: bool,
+        early: impl Iterator<Item = bool>,
+    ) -> Self {
         self.own = own as usize;
+        self.shared = shared;
         for (sink, early) in self.sinks.iter_mut().zip(early) {
             sink.early = early;
         }
@@ -237,8 +244,8 @@ impl Output {
                 let of = key.len().saturating_sub(*tail);
                 partition_for(&key[..of], parts.len())
             }
-            // Without a key, any partition will do, so take the one where nobody else writes.
-            None if *early => self.own,
+            // Prefer the task partition. A shared destination may have fewer partitions.
+            None if *early => self.own % parts.len(),
             None => self.records as usize % parts.len(),
         };
         match (mark, value) {
@@ -534,32 +541,40 @@ impl Output {
 
     /// Whether there is something that does not have to wait for the checkpoint.
     pub(crate) fn has_early(&self) -> bool {
-        let waits = |s: &Sink| s.early && !s.parts[self.own].is_empty();
+        let waits = |s: &Sink| {
+            s.early
+                && if self.shared {
+                    s.parts.iter().any(|b| !b.is_empty())
+                } else {
+                    !s.parts[self.own].is_empty()
+                }
+        };
         self.sinks.iter().any(waits)
     }
 
     /// The same, after the batches that are full.
     pub(crate) fn take_early(&mut self) -> Batches {
-        for s in self.sinks.iter_mut().filter(|s| s.early) {
-            let b = &mut s.parts[self.own];
-            if !b.is_empty() {
-                self.full
-                    .push((s.topic.clone(), self.own as i32, std::mem::take(b)));
-            }
-        }
-        self.take_full()
+        self.take_parts(true)
     }
 
     pub(crate) fn take_all(&mut self) -> Batches {
         self.full.append(&mut self.confirmed);
         self.confirmed_bytes = 0;
-        for s in &mut self.sinks {
-            for (p, b) in s
-                .parts
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, b)| !b.is_empty())
-            {
+        self.take_parts(false)
+    }
+
+    fn take_parts(&mut self, early_only: bool) -> Batches {
+        for s in self.sinks.iter_mut().filter(|s| !early_only || s.early) {
+            let parts = if early_only && !self.shared {
+                self.own..self.own + 1
+            } else {
+                0..s.parts.len()
+            };
+            for p in parts {
+                let b = &mut s.parts[p];
+                if b.is_empty() {
+                    continue;
+                }
                 self.full
                     .push((s.topic.clone(), p as i32, std::mem::take(b)));
             }
@@ -609,16 +624,26 @@ impl Batches {
     }
 
     /// Sends as many batches as possible per request. A request has one batch per partition at most.
-    pub(crate) async fn send(mut self, producer: &mut Producer) -> Result<()> {
+    pub(crate) async fn send(self, producer: &mut Producer) -> Result<()> {
+        self.send_via(producer, None).await
+    }
+
+    pub(crate) async fn send_via(
+        mut self,
+        producer: &mut Producer,
+        exit: Option<&Exit>,
+    ) -> Result<()> {
         while !self.0.is_empty() {
             let mut seen = std::collections::HashSet::new();
             let (mut now, later) = self
                 .0
                 .into_iter()
                 .partition::<Vec<_>, _>(|(t, p, _)| seen.insert((t.clone(), *p)));
-            producer
-                .send(now.iter_mut().map(|(t, p, b)| (&*t, *p, b)))
-                .await?;
+            let batches = now.iter_mut().map(|(t, p, b)| (&*t, *p, b));
+            match exit {
+                Some(exit) => producer.send_until(batches, exit.deadline().await?).await?,
+                None => producer.send(batches).await?,
+            }
             self.0 = later;
         }
         Ok(())
@@ -628,6 +653,28 @@ impl Batches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_batches_can_go_to_other_partitions() {
+        let mut out = Output::new([("a".into(), 2), ("b".into(), 1)]).with_early(
+            3,
+            true,
+            [true, false].into_iter(),
+        );
+        for k in 0..16u8 {
+            out.send(0, 0, Some(&[k]), None, HeadersRef::default());
+        }
+        out.send(0, 0, None, None, HeadersRef::default());
+        out.send(1, 0, None, None, HeadersRef::default());
+        assert!(out.has_early());
+        let early = out.take_early();
+        assert_eq!(early.0.len(), 2);
+        assert!(early.0.iter().all(|(t, ..)| &**t == "a"));
+        assert!(!out.has_early());
+        let rest = out.take_all();
+        assert_eq!(rest.0.len(), 1);
+        assert_eq!(&*rest.0[0].0, "b");
+    }
 
     #[test]
     fn even_an_empty_record_takes_room() {

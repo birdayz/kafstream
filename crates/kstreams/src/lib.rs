@@ -2,7 +2,7 @@
 //!
 //! If you know [`Iterator`], you know most of this library: a [`Stream`] has `filter`, `map` and
 //! `flat_map`, with your own types. What is different: it never ends, it runs on many machines, and each
-//! record counts exactly once.
+//! record counts exactly once by default. See [`Guarantee`] for lower latency across `key_by`.
 //!
 //! ```
 //! use kstreams::{Json, Key, Topic, Topology};
@@ -134,7 +134,7 @@ mod window;
 mod world;
 
 pub use aggregate::{Aggregate, Reversible};
-pub use app::{App, Config, Histogram, Stats, StatsSnapshot, TaskId};
+pub use app::{App, Config, Guarantee, Histogram, Stats, StatsSnapshot, TaskId};
 pub use compression::{Codec, Compression};
 pub use every::{Sending, ToTopic};
 pub use groups::Groups;

@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use kafka_client::client::{CommittedOffset, EARLIEST};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{Fetched, PartitionStream};
-use kafka_client::producer::{OffsetCommit, Producer};
+use kafka_client::producer::Producer;
 use kafka_client::records::{Batch, Record as RawRecord};
 use parking_lot::Mutex;
 use schema_registry::wire::{self, VALUE_HEADER};
@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use crate::activity::Activity;
 use crate::app::{Shared, TaskId};
 use crate::calls::Limits;
-use crate::exit::{CheckpointFailed, Committing, Exit};
+use crate::exit::{CheckpointFailed, Committing, Exit, Snapshot};
 use crate::graph::Graph;
 use crate::memory::{OLDEST, Order, Share, Starting, TURN};
 use crate::output::{Output, Way, When, partition_for};
@@ -35,7 +35,7 @@ use crate::sink::{Pending, Writer};
 use crate::state::{Changes, DbOptions, Loader, TaskDb, Waits};
 use crate::telemetry::{Spans, TaskStats};
 use crate::tick::Ticked;
-use crate::time::{Clock, Partition, Saved, metadata, parse};
+use crate::time::{Clock, Partition, Saved, active, metadata, parse};
 use crate::topology::SubTopology;
 use crate::wal::Place;
 use crate::world::Bug;
@@ -90,9 +90,9 @@ async fn open_db(
     let claim: Claim = Arc::new(move || {
         let (cx, sources, id, claimed) = of.clone();
         Box::pin(async move {
-            let (producer, committed) = claim(&cx, &sources, &id).await?;
+            let (producer, committed, ready) = claim(&cx, &sources, &id).await?;
             let Checkpoint { epoch, places, .. } = last_checkpoint(&id.sub, &committed)?;
-            *claimed.lock() = Some((producer, committed));
+            *claimed.lock() = Some((producer, committed, ready));
             Ok(Committed { epoch, places })
         })
     });
@@ -214,6 +214,11 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let started = Instant::now();
     let mut asked = stop.clone();
+    tokio::select! {
+        biased;
+        () = stopped(&mut asked) => return Ok(()),
+        _ = tokio::time::timeout(Duration::from_secs(2), handoff(&cx, &sub.sources, id.partition)) => {}
+    }
     let turn = tokio::select! {
         turn = cx.memory.start() => turn,
         () = stopped(&mut asked) => return Ok(()),
@@ -233,7 +238,23 @@ pub(crate) async fn run(
     result.and(closed)
 }
 
-type Claimed = (Producer, BTreeMap<(String, i32), CommittedOffset>);
+type Claimed = (
+    Producer,
+    BTreeMap<(String, i32), CommittedOffset>,
+    Option<Instant>,
+);
+
+/// Give a clean stop a chance before fencing either the database or the transaction. Only the
+/// stable read *after* the claim decides whether we can start (L-4, L-5).
+async fn handoff(cx: &Shared, sources: &[String], partition: i32) {
+    let parts: Vec<_> = sources.iter().map(|t| (t.as_str(), partition)).collect();
+    while let Ok(offsets) = cx.client.latest_committed_offsets(&cx.app_id, &parts).await {
+        if !offsets.values().any(|c| active(&c.metadata)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 
 /// Takes over the right to commit, and then finds out what is committed.
 async fn claim(cx: &Shared, sources: &[String], id: &TaskId) -> Result<Claimed> {
@@ -242,12 +263,17 @@ async fn claim(cx: &Shared, sources: &[String], id: &TaskId) -> Result<Claimed> 
     let timeout = cx.transaction_timeout();
     let codec = KafkaCompression::Lz4;
     let mut producer = Producer::transactional(cx.client.clone(), &txn_id, timeout, codec).await?;
+    let claimed = Instant::now();
     producer.clear_offsets(app).await?;
     let parts: Vec<_> = (sources.iter())
         .map(|t| (t.as_str(), id.partition))
         .collect();
     let committed = cx.client.committed_offsets(app, &parts).await?;
-    Ok((producer, committed))
+    let ready = committed
+        .values()
+        .any(|c| active(&c.metadata))
+        .then_some(claimed + Duration::from_secs(6));
+    Ok((producer, committed, ready))
 }
 
 async fn run_with(
@@ -262,7 +288,7 @@ async fn run_with(
         bool,
     ),
     (db, recovered): (TaskDb, Recovered),
-    (producer, committed): Claimed,
+    (producer, committed, ready): Claimed,
     started: Instant,
 ) -> Result<()> {
     let saved_time = last_checkpoint(&id.sub, &committed)?;
@@ -270,6 +296,14 @@ async fn run_with(
     let saved = db.recover_output().await?;
     let stores = db.open_stores(epoch, &sub.stores).await?;
     drop(turn);
+    // Also on a switch back to exactly once. A stop here must leave the previous marker intact.
+    if let Some(ready) = ready {
+        tokio::select! {
+            biased;
+            () = stopped(&mut stop) => return Ok(()),
+            () = tokio::time::sleep_until(ready) => {}
+        }
+    }
     if epoch > 0 {
         for name in &stores.new {
             tracing::warn!(
@@ -305,12 +339,45 @@ async fn run_with(
     let spans = Spans::new(&cx.app_id);
     processor.trace(spans.clone(), cx.config.trace_one_in);
     processor.set_schemas(&cx.schemas);
-    // Each task has a partition of its own in these topics (O-47).
+    // A nontransactional result cannot hold up the committed readers of other tasks (O-47, L-1).
     let partitions = cx.partitions[&sub.sources[0]];
     let early: Vec<_> = (sub.sinks.iter().zip(&sub.own_sinks))
         .zip(&sub.early_sinks)
-        .map(|((topic, own), early)| *own && *early && cx.partitions[topic] == partitions)
+        .map(|((topic, own), early)| {
+            *early && (cx.ordinary.is_some() || (*own && cx.partitions[topic] == partitions))
+        })
         .collect();
+    let mut exit = Exit::new(producer);
+    if let Some(client) = &cx.ordinary
+        && early.contains(&true)
+    {
+        let ordinary = Producer::idempotent(client.clone(), KafkaCompression::Lz4).await?;
+        let positions = sources.iter().map(|s| {
+            let prior = committed.get(&(s.topic.clone(), id.partition));
+            let meta = prior.map(|c| c.metadata.clone()).unwrap_or_else(|| {
+                metadata(
+                    &Saved {
+                        epoch,
+                        time: saved_time.time,
+                        sent: saved_time.sent,
+                        places: saved_time.places.clone(),
+                        unfinished: saved_time.unfinished.clone(),
+                        ..Saved::default()
+                    },
+                    &id.sub,
+                )
+            });
+            (s.topic.clone(), s.position, meta)
+        });
+        exit = exit.with_ordinary(
+            ordinary,
+            Snapshot {
+                group: cx.app_id.clone(),
+                partition: id.partition,
+                positions: positions.collect(),
+            },
+        );
+    }
     // Otherwise the checkpoint is soon enough.
     let often = early.contains(&true) && cx.config.checkpoint_interval > cx.world.table_interval;
     if often {
@@ -369,7 +436,6 @@ async fn run_with(
         .times
         .lock()
         .insert(id.clone(), Timestamp::from_millis(clock.now));
-    let exit = Exit::new(producer);
     let way = Way {
         exit: exit.clone(),
         waits: waits.clone(),
@@ -388,7 +454,7 @@ async fn run_with(
             .with_tails(&sub.tails)
             .with_marks(&cx.marks)
             .with_spans(spans)
-            .with_early(id.partition, early.into_iter())
+            .with_early(id.partition, exit.independent(), early.into_iter())
             .with_batch_bytes(cx.world.batch_bytes)
             .with_exit(way)
             .with_outbox(external_count),
@@ -530,7 +596,7 @@ impl Task {
         loop {
             // On retry, do not build the same oversized transaction out of many small slices (A-51).
             if self.retry && self.progressed && self.may_checkpoint() {
-                self.start_checkpoint(false)?;
+                self.start_checkpoint(false).await?;
             }
             self.look_at_memory();
             let hold = self.cx.memory.on_hold();
@@ -580,19 +646,19 @@ impl Task {
                 }
                 // Only what is in the database can be dropped.
                 () = tokio::time::sleep_until(self.last_commit + SOONEST),
-                    if hold && written && self.may_checkpoint() => self.start_checkpoint(false)?,
+                    if hold && written && self.may_checkpoint() => self.start_checkpoint(false).await?,
                 () = self.cx.memory.changes(), if !may_process => {}
                 _ = timer.tick(), if self.may_checkpoint() => {
                     if self.progressed {
-                        self.start_checkpoint(false)?;
+                        self.start_checkpoint(false).await?;
                     } else if self.unapplied_bytes > 0 && self.cx.memory.is_tight() {
                         // A quiet task cannot drop them otherwise.
-                        self.start_checkpoint(false)?;
+                        self.start_checkpoint(false).await?;
                     } else if self.should_flush() {
                         // Nothing else will come that does it.
                         match self.applied == self.epoch {
                             true => self.start_flush(),
-                            false => self.start_checkpoint(false)?,
+                            false => self.start_checkpoint(false).await?,
                         }
                     } else if self.last_commit.elapsed() >= idle
                         && (self.clock.now > self.committed_time
@@ -800,7 +866,7 @@ impl Task {
         let repairs = self.output.take_all();
         if !repairs.is_empty() {
             self.output.records = 0;
-            let mut producer = self.exit.take().expect("no checkpoint is running");
+            let mut producer = self.exit.transaction().expect("no checkpoint is running");
             repairs.send(&mut producer).await?;
             producer.flush().await?;
             producer.abort().await?;
@@ -833,7 +899,9 @@ impl Task {
         };
         if !batches.is_empty() {
             self.counts.waits_for(Activity::Output);
-            batches.send(&mut producer).await?;
+            batches
+                .send_via(&mut producer, self.exit.independent().then_some(&self.exit))
+                .await?;
         }
         Ok(())
     }
@@ -850,7 +918,12 @@ impl Task {
         }
         // Without changes that are only in the log, the next start has less to do.
         if self.progressed || self.applied < self.epoch {
-            self.start_checkpoint(true)?;
+            self.start_checkpoint(true).await?;
+        } else if self.exit.began() {
+            self.exit.flush(true).await?;
+            self.commit_time()?;
+        }
+        if self.checkpoint.is_some() {
             let done = wait(&mut self.checkpoint).await;
             self.checkpoint_done(done)?;
         }
@@ -1485,7 +1558,7 @@ impl Task {
             "cannot commit time alone after processing or a tick effect"
         );
         let committing = self.exit.checkpoint(&self.waits)?;
-        let offsets = self.offsets(&committing.0);
+        let offsets = self.offsets(&committing.producer);
         self.last_commit = Instant::now();
         let places = self.named();
         self.checkpoint = Some(tokio::spawn(async move {
@@ -1527,13 +1600,22 @@ impl Task {
     }
 
     /// `last` also brings the actual keys of the database up to date.
-    fn start_checkpoint(&mut self, last: bool) -> Result<()> {
-        let (mut producer, slot) = self.exit.checkpoint(&self.waits)?;
+    async fn start_checkpoint(&mut self, last: bool) -> Result<()> {
+        self.waits.check()?;
         let started = Instant::now();
         if !self.cx.world.has(Bug::ForgetUnsent) {
             self.processor.send_tables(&mut self.output, When::Early);
         }
         self.processor.send_tables(&mut self.output, When::Late);
+        if self.exit.independent() {
+            let ordinary = self.output.take_early();
+            if !ordinary.is_empty() {
+                self.exit.send(ordinary).await?;
+            }
+            // No offset or state can commit before the corresponding results are acknowledged.
+            self.exit.flush(last).await?;
+        }
+        let mut committing = self.exit.checkpoint(&self.waits)?;
         self.epoch += 1;
         let epoch = self.epoch;
         let mut changes = Changes::default();
@@ -1591,7 +1673,7 @@ impl Task {
         stats.processed(0, started.elapsed());
 
         self.last_commit = started;
-        let offsets = self.offsets(&producer);
+        let offsets = self.offsets(&committing.producer);
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
         let mut places = self.named();
@@ -1617,8 +1699,8 @@ impl Task {
                 Ok(())
             };
             let send = async {
-                batches.send(&mut producer).await?;
-                Ok(producer.flush().await?)
+                batches.send(&mut committing.producer).await?;
+                Ok(committing.producer.flush().await?)
             };
             let stage = async {
                 let r = db.stage(epoch, &changes, &outbox).await;
@@ -1638,7 +1720,7 @@ impl Task {
                 // As if nobody had waited for the object.
                 places = vec!["0-0.0.0".parse()?];
             }
-            offsets.commit((producer, slot), &places).await?;
+            offsets.commit(committing, &places).await?;
             sending.arrived();
             if !sink_first {
                 dispatch()?;
@@ -1770,18 +1852,15 @@ impl Offsets {
                 unfinished,
                 ..*saved
             };
-            (topic, *offset, metadata(&saved, &self.id.sub))
+            (topic.clone(), *offset, metadata(&saved, &self.id.sub))
         });
-        let positions: Vec<_> = positions.collect();
-        let offsets = positions.iter();
-        let offsets = offsets.map(|(topic, offset, metadata)| OffsetCommit {
-            topic,
-            partition: self.id.partition,
-            offset: *offset,
-            metadata,
-        });
-        let offsets: Vec<_> = offsets.collect();
-        Exit::commit(committing, &self.group, &offsets).await
+        committing
+            .commit(Snapshot {
+                group: self.group.clone(),
+                partition: self.id.partition,
+                positions: positions.collect(),
+            })
+            .await
     }
 }
 

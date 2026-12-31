@@ -8,8 +8,8 @@ Each owner claims the right to commit, and only the last one that did has it. So
 has claimed the task before that, and may send results for some time (`L`). Each commit also says whether somebody sends. The last one
 of a clean stop says that nobody does any more. A new owner that finds this begins at once. Any other waits (`W`) after its claim.
 
-There is no network in here, and no message that arrives late. What such a message can do is shown by
-`Early.without_fencing_it_stays_wrong`. That is why the wait is longer than the time that an owner may send.
+Count a send at its effect in the log. `bounded_append` below covers a late answer, clock error, and the time from the last
+client check through the network to that effect. In this interpretation `L` includes the maximum delay.
 -/
 
 namespace KStreams.Lease
@@ -40,8 +40,7 @@ inductive Event
   | claim
   /-- The first commit of an owner. It says that somebody sends. -/
   | begin (o : Nat)
-  /-- Any other commit, or just the question whether it could. In reality it may send for a bit less, because it counts from the
-  moment when it has asked. -/
+  /-- Any other commit, possibly of the same checkpoint. -/
   | renew (o : Nat)
   | send (o : Nat)
   /-- The last commit, when everything has arrived. Whoever has not begun yet must not do it, because the one before could still
@@ -316,6 +315,29 @@ theorem can_begin (L W : Nat) (w : World) (o : Nat) (last : w.Last o) (later : (
   simp only [step, last, later, or_true, and_self, ite_true]
   show (if o = o then _ else _ : Owner).began = true
   rw [ite_eq_left rfl]
+
+/-- The model allows effects for up to 5200 real ms from a decision and waits at least 5700 real ms from a claim.
+These are conservative even if the old clock is 5% slow and the new clock 5% fast. The interval from the request
+until the last check includes any delay before the reply. The effect can be another 2000 ms later (V-A11). -/
+theorem bounded_append {request decision reply check append : Nat}
+    (asked : request ≤ decision) (answered : decision ≤ reply) (confirmed : reply ≤ check)
+    (beforeDeadline : 95 * (check - request) < 100 * 3000) (delay : append ≤ check + 2000) :
+    append < decision + 5200 := by omega
+
+theorem bounded_wait {claim start : Nat} (waited : 100 * 6000 ≤ 105 * (start - claim)) :
+    claim + 5700 ≤ start := by omega
+
+/-- Even a copy admitted under an earlier commit cannot append after another owner begins. The last decision
+can only be newer. A sealed producer has no further effects: flush and idempotence (V-A10). -/
+theorem no_late_value (events : List Event) (x y request decision reply check : Nat)
+    (w : World) (state : w = run 5200 5700 events) (older : x < y) (began : (w.owner y).began = true)
+    (active : (w.owner x).began = true) (unsealed : (w.owner x).gone = false)
+    (lease : decision + 5200 ≤ (w.owner x).lease) (asked : request ≤ decision)
+    (answered : decision ≤ reply) (confirmed : reply ≤ check)
+    (beforeDeadline : 95 * (check - request) < 100 * 3000) (delay : w.now ≤ check + 2000) : False := by
+  have g : Good 5200 5700 w := state.symm ▸ good (by decide : 5200 ≤ 5700) events
+  have limit := bounded_append asked answered confirmed beforeDeadline delay
+  exact over (by decide) g older began ⟨active, unsealed, by omega⟩
 
 /-- Why the wait is needed: another one claims the task, and the first one does not know yet. -/
 theorem impatient_ones_overlap :

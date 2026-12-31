@@ -64,6 +64,8 @@ impl<'t, K: Key, V: Value> Table<'t, K, V> {
         let kind = StoreKind::Keyed;
         let members = topology.add_store::<Member<G, V>>(store, kind, &self.flow, at);
         let (sink, source) = topology.repartition::<G>(name, &self.flow, at);
+        // Retractions cannot be repeated after a crash (L-6).
+        topology.sink_waits(sink);
         self.when_touched(move |cx, rest, look| {
             let key = K::read(rest.key.unwrap_or_default())?;
             let mut new = None;

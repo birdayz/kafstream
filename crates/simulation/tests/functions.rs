@@ -183,6 +183,7 @@ async fn functions_run_once_also_if_their_state_is_not_in_memory() {
 
 /// Sends more than may wait, and looks how much of it has arrived before it ends.
 struct Much {
+    ordinary: bool,
     cluster: Arc<Cluster>,
     arrived: Arc<AtomicUsize>,
 }
@@ -328,10 +329,18 @@ impl Processor for Much {
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         for n in 0..10_000 {
+            if self.ordinary && n == 5_000 {
+                // The second half needs a new lease, still inside this callback.
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
             cx.send(n).await;
         }
-        let sent = self.cluster.raw("out", 0)?;
-        let records = sent.iter().filter(|r| matches!(r, Raw::Record(..))).count();
+        let records = if self.ordinary {
+            self.cluster.read("out", 0)?.len()
+        } else {
+            let sent = self.cluster.raw("out", 0)?;
+            sent.iter().filter(|r| matches!(r, Raw::Record(..))).count()
+        };
         self.arrived.store(records, Relaxed);
         Ok(())
     }
@@ -339,17 +348,30 @@ impl Processor for Much {
 
 #[tokio::test(start_paused = true)]
 async fn sending_waits_if_too_much_is_on_its_way() {
-    let setup = Setup::new();
-    setup.input(0..1);
-    let arrived = Arc::<AtomicUsize>::default();
-    let much = Much {
-        cluster: setup.cluster.clone(),
-        arrived: arrived.clone(),
-    };
-    setup.run(much, |w| w.with_batch_bytes(4096)).await;
-    let arrived = arrived.load(Relaxed);
-    assert!(arrived > 5_000, "only {arrived} have arrived");
-    assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
+    use kstreams::Guarantee;
+    for guarantee in [Guarantee::ExactlyOnce, Guarantee::AtLeastOnce] {
+        let setup = Setup::new();
+        setup.input(0..1);
+        let arrived = Arc::<AtomicUsize>::default();
+        let much = Much {
+            ordinary: guarantee == Guarantee::AtLeastOnce,
+            cluster: setup.cluster.clone(),
+            arrived: arrived.clone(),
+        };
+        let t = Topology::new("app");
+        t.stream(IN).process_with(much).to(OUT);
+        let config = Config {
+            guarantee,
+            ..Config::new(Cluster::address(), "unused")
+        };
+        let stats = setup
+            .run_with(t, |w| w.with_batch_bytes(4096), config)
+            .await;
+        assert_eq!(stats.restarts, 0);
+        let arrived = arrived.load(Relaxed);
+        assert!(arrived > 5_000, "only {arrived} have arrived");
+        assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
+    }
 }
 #[tokio::test(start_paused = true)]
 async fn aliases_cannot_share_a_map() {

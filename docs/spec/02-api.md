@@ -111,8 +111,8 @@ Checked by `api.rs::key_by_moves_records_to_a_new_key`, `crash.rs::at_random_wit
 
 **A-53** (done) **`to` can write another key than that of the stream**: `to(TOPIC.with_key(|v| ..))`. It is the
 same `to`, without a topic in between. The stream ends there, so no task needs all records of the new key. Two
-things follow from the new keys. Several tasks write to each partition, so the output waits for the checkpoint,
-as it always does then (O-47). And records of a key are in order if they come from the same key of the stream,
+things follow from the new keys. Several tasks write to each partition, so with exactly once the output waits
+for the checkpoint (O-47, L-1). And records of a key are in order if they come from the same key of the stream,
 and mixed with those of others. Tables do not have it: after a crash they would need all records of a key.
 Checked by `api.rs::a_topic_can_have_another_key_than_the_stream`, `early.rs::output_with_other_keys_waits_too`,
 `sim.rs::output_is_correct_after_any_faults`.
@@ -524,7 +524,7 @@ topology says:
 |---|---|
 | `Retry` (default) | The task goes back to its last checkpoint and tries again. The partition does not move on, others do. Nothing gets lost |
 | `Skip` | A warning with topic, partition and offset, then the next record |
-| `DeadLetters(topic)` | The original record goes to that topic, with the headers `kstreams.error`, `kstreams.topic`, `kstreams.partition` and `kstreams.offset`, in the same transaction |
+| `DeadLetters(topic)` | The original record goes to that topic, with the headers `kstreams.error`, `kstreams.topic`, `kstreams.partition` and `kstreams.offset`, in the same transaction by default (L-1) |
 
 This policy only applies to errors of an input record. A tick (T-14) or a held-back result such as a closed
 window (W-7) can be due when a record arrives, but skipping that record cannot fix the error. A failure

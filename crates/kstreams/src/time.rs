@@ -185,6 +185,11 @@ pub(crate) fn places(metadata: &str) -> Result<Vec<Place>> {
     list.map(|p| format!("{instance}-{p}").parse()).collect()
 }
 
+/// An unsealed owner may still append ordinary results (L-4). Older binaries must reject the marker.
+pub(crate) fn active(metadata: &str) -> bool {
+    metadata.starts_with("t3:")
+}
+
 pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<Saved> {
     let read = || {
         let (numbers, by) = metadata.split_once(' ')?;
@@ -202,7 +207,7 @@ pub(crate) fn parse(sub: &str, topic: &str, p: i32, metadata: &str) -> Result<Sa
             places: places(metadata).ok()?,
             unfinished: unfinished.collect::<Result<_, _>>().ok()?,
         };
-        if version != Some("t2") {
+        if version != Some("t2") && !active(metadata) {
             return None;
         }
         (time >= 0 && source >= 0 && (0..=time).contains(&sent)).then_some((saved, by))

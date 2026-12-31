@@ -4,8 +4,10 @@ Stream processing for Rust, as a library on top of Kafka. Topologies, tasks and 
 like in Kafka Streams. State lives in SlateDB on object storage instead of changelog topics, and
 topologies can write to Iceberg.
 
-**Status:** prototype. It processes exactly once, also when instances get killed. There are aggregations, windows and
-joins. What it does and will do is in the
+**Status:** prototype. Exactly once is the default, also when instances get killed.
+For lower latency through `key_by`, set `config.guarantee = Guarantee::AtLeastOnce`. A crash can then repeat
+results and leave downstream counts too high. See [delivery guarantees](docs/spec/21-at-least-once.md) for
+the clock and network assumptions. There are aggregations, windows and joins. What it does and will do is in the
 [specification](docs/spec/README.md), measurements are in [BENCHMARKS.md](BENCHMARKS.md). The checkpoint
 protocol and the topology are [proven correct](proofs/README.md) in Lean, as a model.
 

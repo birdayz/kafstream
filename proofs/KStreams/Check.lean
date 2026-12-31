@@ -377,6 +377,12 @@ namespace KStreams
 #guard_msgs in #print axioms Lease.in_blocks
 /-- info: 'KStreams.Lease.can_begin' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Lease.can_begin
+/-- info: 'KStreams.Lease.bounded_wait' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Lease.bounded_wait
+/-- info: 'KStreams.Lease.bounded_append' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Lease.bounded_append
+/-- info: 'KStreams.Lease.no_late_value' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Lease.no_late_value
 /-- info: 'KStreams.Lease.impatient_ones_overlap' does not depend on any axioms -/
 #guard_msgs in #print axioms Lease.impatient_ones_overlap
 /-- info: 'KStreams.Lease.stopping_before_the_begin_says_nothing' does not depend on any axioms -/

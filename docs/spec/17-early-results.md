@@ -1,5 +1,7 @@
 # 17 Early results
 
+This chapter describes the default, exactly once. For the other choice see [21](21-at-least-once.md).
+
 **The first step is built.** The [second one](#second-step-early-through-key_by) is planned.
 
 A task sends results **as soon as they exist**, while the transaction is still open, and the checkpoint confirms
@@ -231,7 +233,8 @@ after the new one, and its old value stays the last one in the topic for good. T
 brokers accept it. It would also need a version in each record, and a topic of its own.
 
 *A switch for the whole application*, like `at_least_once` in Kafka Streams: then the topics of `key_by` would
-have records twice as well. A total behind it would be too high after a crash, and would **stay** too high.
+have records twice as well. A total behind it can be too high after a crash, and **stay** too high. This is the
+trade-off in [21](21-at-least-once.md).
 
 *A retraction for each record*, as Flink and others send for changes of tables: we do that where the data itself
 changes (W-14). After a crash it is not needed, since one marker takes back everything since the last

@@ -40,6 +40,7 @@ proof.
 | State machine | Rules | What is proven | Proof |
 |---|---|---|---|
 | Checkpoint and takeover | C-1 to C-7 | Exactly once; no state is lost; readers see committed state; no dead ends | done |
+| At least once | L-1 to L-5 | No loss, replay in order for repeatable results, one owner at a time even with bounded delays | done |
 | Topology | M-4 to M-8 | Nothing is lost or duplicated between tasks; the result does not depend on timing | done |
 | Aggregation | A-18, A-19 | Totals are right, in the state and in the topic, for both ways to send | done |
 | Cache of the state | S-3 | Entries that were dropped come back with the same value | done |
@@ -99,6 +100,7 @@ proof.
 | V-A9 | Kafka | A fetch lists the aborted transactions that overlap with what it returns, with their first offset, and none that ended before. Checked by `conformance.rs::transactions`. |
 | V-A10 | Kafka | A partition takes only the next batch of a producer, recognizes its last 5, and keeps what it has acknowledged when the leader moves. Checked by `conformance.rs::batches_that_come_again_are_recognized`, and with leaders that move by `dev/rolling.sh`. |
 | V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction. Checked by `conformance.rs::pending_offsets_are_not_visible`. |
+| V-A11 | At least once | Bounds on elapsed time and on late appends, including buffers and pauses (L-4). Deployment assumption, not a guarantee of either broker. |
 
 ## Deterministic simulation
 

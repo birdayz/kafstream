@@ -228,6 +228,7 @@ pub(crate) fn sent_time(meta: &str) -> i64 {
 
 pub(crate) fn committed_time(meta: &str) -> i64 {
     meta.strip_prefix("t2:")
+        .or_else(|| meta.strip_prefix("t3:"))
         .unwrap()
         .split(':')
         .nth(1)
