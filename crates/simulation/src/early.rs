@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 
 use crate::Cluster;
+use crate::app::{CHANGES, TOTALS};
 use crate::kafka::{Raw, Seen};
 
 /// When all input is processed. Ticks can still go on.
@@ -30,6 +31,16 @@ fn check_partition(
     p: i32,
     is_table: &impl Fn(&str) -> bool,
 ) -> Result<()> {
+    // L-1: the count and its changes use an idempotent producer without transactions.
+    if matches!(topic, CHANGES | TOTALS) {
+        let all = cluster.raw(topic, p)?;
+        ensure!(
+            all.iter()
+                .all(|r| matches!(r, Raw::Record(id, _) if *id >= 0)),
+            "{topic}/{p}: transaction marker or record without producer ID"
+        );
+        return Ok(());
+    }
     // `KStreams.Early.read` in the proofs.
     let (mut sure, mut early) = (Vec::new(), Vec::new());
     let mut last = BTreeMap::new();

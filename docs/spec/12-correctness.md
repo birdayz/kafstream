@@ -173,7 +173,13 @@ This connects the proofs to the code.
 
 **V-19** (building) Topologies, data and settings are random too, within what is supported. So combinations come
 up that nobody has thought of, such as a session window behind a join with a cache of three entries. Runs of whole
-applications use both Kafka transaction protocols, V1 and V2.
+applications use both Kafka transaction protocols, V1 and V2, and both delivery guarantees. With at least
+once, a count after the generated transformations goes to an ordinary stream and table, with a producer ID but
+no transaction markers (L-1). The stream can repeat but must not skip a change. Both final values must match
+the reference (L-2, L-3). Dead letters and results with other keys can repeat too. Check the other branches,
+including ticks and external sinks, against confirmed results as before. The random at-least-once runs do not
+yet include joins, windows, schema changes or repartitioning: what is late and which records come again
+downstream can differ on replay.
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as a commit that forgets where changes are
 (C-17), an object that is deleted although a commit names it (C-9), using the clock too late (T-3), asking for

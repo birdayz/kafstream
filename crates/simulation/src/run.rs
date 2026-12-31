@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use kstreams::runtime::{Bug, Files, Machine, World, partition_for};
-use kstreams::{App, Codec, Compression, Config, SchemaRegistry};
+use kstreams::{App, Codec, Compression, Config, Guarantee, SchemaRegistry};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -777,7 +777,7 @@ fn is_number(value: &[u8]) -> bool {
     value.len() == 8
 }
 
-/// Records that nobody can read are dead letters, once, and those without a value are not.
+/// Records that nobody can read are dead letters, and those without a value are not.
 fn check_unreadable(cluster: &Cluster, shape: &Shape) -> Result<()> {
     let mut want = Vec::new();
     for topic in &INPUTS[..shape.inputs] {
@@ -808,6 +808,10 @@ fn check_unreadable(cluster: &Cluster, shape: &Shape) -> Result<()> {
         got.extend(all.into_iter().flatten());
     }
     got.sort();
+    if shape.guarantee == Guarantee::AtLeastOnce {
+        // The source topic, partition and offset uniquely identify a record.
+        got.dedup();
+    }
     want.sort();
     ensure!(got == want, "dead letters for {got:?}, not for {want:?}");
     Ok(())
@@ -822,10 +826,14 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     let v2 = sim.dice().bool();
     cluster.set_transaction_v2(v2);
     cluster.set_min_session_timeout(Duration::from_secs(2));
-    let shape = Shape::random(&mut sim.dice());
+    let mut shape = Shape::random(&mut sim.dice());
+    if sim.dice().u8(..4) == 0 {
+        shape.at_least_once();
+    }
     let (partitions, records, seconds, instances, config) = {
         let mut dice = sim.dice();
         let mut config = Config::new(Cluster::address(), "unused");
+        config.guarantee = shape.guarantee;
         config.checkpoint_interval = Duration::from_millis(dice.u64(20..1500));
         config.idle_after = Some(Duration::from_secs(2));
         config.apply_every = dice.u64(1..6);

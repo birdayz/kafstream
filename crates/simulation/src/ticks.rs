@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use kstreams::{
-    Context, Map, PartitionOf, Processor, Record, State, Stores, Stream, TickContext, Topic, Value,
+    Context, Guarantee, Map, PartitionOf, Processor, Record, State, Stores, Stream, TickContext,
+    Topic, Value,
 };
 
 use crate::kafka::{Moved, Watcher};
@@ -17,9 +18,10 @@ use crate::{Cluster, app::INPUTS};
 const OUT: Topic<String, u64> = Topic::new("ticks");
 const IN_PORTIONS: Topic<String, u64> = Topic::new("ticks-in-portions");
 
-pub(crate) fn branch(s: Stream<'_, String, u64>, period: i64) {
-    s.clone().process_with(Portions(period)).to(IN_PORTIONS);
-    s.process_with(Pulse(period))
+pub(crate) fn branch(s: Stream<'_, String, u64>, period: i64, guarantee: Guarantee) {
+    let portions = s.clone().process_with(Portions(period)).to(IN_PORTIONS);
+    let pulse = s
+        .process_with(Pulse(period))
         .process("last-pulse", |state: &mut State<u64>, r, cx| {
             ensure!(state.unwrap_or_default() < r.value, "duplicate tick");
             **state = Some(r.value);
@@ -27,6 +29,11 @@ pub(crate) fn branch(s: Stream<'_, String, u64>, period: i64) {
             Ok(())
         })
         .to(OUT);
+    // Ticks depend on the exact advances inside committed checkpoints.
+    if guarantee == Guarantee::AtLeastOnce {
+        portions.confirmed();
+        pulse.confirmed();
+    }
 }
 
 struct Pulse(i64);

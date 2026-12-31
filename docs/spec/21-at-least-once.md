@@ -41,13 +41,14 @@ the same input produces the same stream of results on replay, a record that come
 same value and the same place in the order. This needs the same input order, times and answers to calls, not
 just deterministic functions. Tables may combine different sets of changes (O-44). Proven by
 `AtLeastOnce.lean::nothing_lost`, `AtLeastOnce.lean::same_records`, `AtLeastOnce.lean::can_finish`.
-Checked by `at_least_once.rs::offsets_wait_for_the_acknowledgement`, `at_least_once.rs::no_gaps_after_a_crash`.
+Checked by `at_least_once.rs::offsets_wait_for_the_acknowledgement`, `at_least_once.rs::no_gaps_after_a_crash`,
+`sim.rs::output_is_correct_after_any_faults`.
 
 **L-3** (done) **The last value of a key is not an old one.** For a key of one task, if the same results come
 again, they come in their order, up to the newest one and beyond it. So who reads the topic as a table has the
 right value again as soon as the task is where it was before the crash. Proven by
 `AtLeastOnce.lean::last_value_is_right`.
-Checked by `at_least_once.rs::no_gaps_after_a_crash`.
+Checked by `at_least_once.rs::no_gaps_after_a_crash`, `sim.rs::output_is_correct_after_any_faults`.
 
 **L-4** (done) **Only one owner of a task sends.** With transactions, the broker refuses an old owner. Without
 them, Redpanda takes whatever it sends, and so does Apache Kafka, at least until the new owner has written to
@@ -94,7 +95,7 @@ transaction:
 
 These come up to one checkpoint interval later, as always. Sinks into other systems (O-1, O-24) still receive
 only committed checkpoints, with the same guarantees as before.
-Checked by `at_least_once.rs::through_key_by_before_the_checkpoint`.
+Checked by `at_least_once.rs::through_key_by_before_the_checkpoint`, `sim.rs::output_is_correct_after_any_faults`.
 
 **L-7** (done) **What needs the time of a task is not faster.** The time behind a `key_by` goes on when the
 tasks before it have committed (T-4). So the results of `closed()` and ticks still need up to one checkpoint

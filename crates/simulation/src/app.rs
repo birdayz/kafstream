@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, ensure};
 use fastrand::Rng;
 use kstreams::testing::TestDriver;
-use kstreams::{Context, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology};
+use kstreams::{
+    Context, Guarantee, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology,
+};
 
 use crate::iceberg;
 use crate::joins::{self, Joins};
@@ -21,6 +23,8 @@ pub type In = Topic<String, u64>;
 
 pub const INPUTS: [&str; 2] = ["in", "more"];
 const DEAD: &str = "dead";
+pub(crate) const CHANGES: &str = "ordinary-changes";
+pub(crate) const TOTALS: &str = "ordinary-totals";
 /// Everything that the ends get too, with keys that are not those of the tasks.
 pub(crate) const OTHER_KEYS: &str = "other-keys";
 
@@ -148,6 +152,7 @@ pub struct Sent {
 /// What an application does.
 #[derive(Debug, Clone)]
 pub struct Shape {
+    pub(crate) guarantee: Guarantee,
     pub inputs: usize,
     before: Vec<Step>,
     moves: bool,
@@ -234,6 +239,7 @@ impl Shape {
             _ => End::Max,
         };
         Shape {
+            guarantee: Guarantee::ExactlyOnce,
             inputs: random.usize(1..=2),
             before: steps(random),
             moves: random.bool(),
@@ -252,6 +258,18 @@ impl Shape {
         }
     }
 
+    pub(crate) fn at_least_once(&mut self) {
+        self.guarantee = Guarantee::AtLeastOnce;
+        // Keep the reference independent of timing and of duplicates in intermediate topics.
+        self.moves = false;
+        self.windows = None;
+        self.joins = None;
+        self.sales = None;
+        // Exercise the checkpoint outbox alongside ordinary output in every such run.
+        self.external |= 1;
+        self.loose = (0, false);
+    }
+
     pub fn topology(&self) -> Topology {
         self.topology_with_sinks(None, |_, _| None)
     }
@@ -268,7 +286,7 @@ impl Shape {
             s = s.merge(t.stream(In::new(INPUTS[1])));
         }
         if let Some(period) = self.period {
-            crate::ticks::branch(s.clone(), period);
+            crate::ticks::branch(s.clone(), period, self.guarantee);
         }
         if let Some(windows) = &self.windows {
             windows.branch(s.clone());
@@ -290,6 +308,11 @@ impl Shape {
         if self.dedupes {
             // Many come more than once, and which of them is the first one makes no difference.
             s = s.map(|v| v % 200).dedupe_by("seen", FOREVER, |v| *v);
+        }
+        if self.guarantee == Guarantee::AtLeastOnce {
+            let counts = s.clone().count("ordinary");
+            counts.changes().to(In::new(CHANGES));
+            counts.to(In::new(TOTALS));
         }
         if self.other_keys {
             let other = In::new(OTHER_KEYS).with_key(|v| format!("o{}", v % 5));
@@ -315,7 +338,10 @@ impl Shape {
                         }
                     }
                 }
-                s.to(out);
+                let to = s.to(out);
+                if self.guarantee == Guarantee::AtLeastOnce {
+                    to.confirmed();
+                }
             };
             let every = |to: kstreams::Sending<'_>| {
                 if let Some(ms) = self.every {
@@ -334,7 +360,12 @@ impl Shape {
                         }
                     }
                 }
-                every(t.to(out));
+                let to = t.to(out);
+                every(if self.guarantee == Guarantee::AtLeastOnce {
+                    to.confirmed()
+                } else {
+                    to
+                });
             };
             match end {
                 End::Stream => stream(s),
@@ -453,7 +484,7 @@ impl Shape {
         all.chain(loose).collect()
     }
 
-    /// Compares the committed output with that of the test driver. `read` returns what is in a topic.
+    /// Compares visible output with that of the test driver. `read` returns what is in a topic.
     pub fn check(&self, input: &[Sent], read: impl Fn(&str) -> Result<Vec<Seen>>) -> Result<()> {
         // What is late depends on when the tasks run.
         let shape = Shape {
@@ -478,6 +509,20 @@ impl Shape {
             reference.send(topic, sent.key.clone(), sent.value);
         }
         dead.extend(reference.received(In::new(DEAD)));
+        let repeats = self.guarantee == Guarantee::AtLeastOnce;
+        if repeats {
+            let want: BTreeMap<_, _> = reference.received(In::new(TOTALS)).into_iter().collect();
+            let changes = read(CHANGES)?
+                .into_iter()
+                .map(entry)
+                .collect::<Result<_>>()?;
+            check_counts(changes, &want)?;
+            let last = read(TOTALS)?
+                .into_iter()
+                .map(entry)
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            ensure!(last == want, "{TOTALS}: {last:?}, expected {want:?}");
+        }
         for (i, end) in self.ends.iter().enumerate() {
             let topic = self.output(i);
             let want = reference.received(In::named(topic.clone()));
@@ -493,9 +538,10 @@ impl Shape {
                         &topic,
                         last.into_iter().collect(),
                         want.into_iter().collect(),
+                        false,
                     )?;
                 }
-                false => same(&topic, got.clone(), want)?,
+                false => same(&topic, got.clone(), want, false)?,
             }
             if !matches!(end, End::Stream | End::Sum | End::Buckets) {
                 in_order(&topic, &got, end.is_table())?;
@@ -504,13 +550,18 @@ impl Shape {
         if self.other_keys {
             let got = read(OTHER_KEYS)?.into_iter().map(entry);
             let got = got.collect::<Result<_>>()?;
-            same(OTHER_KEYS, got, reference.received(In::new(OTHER_KEYS)))?;
+            same(
+                OTHER_KEYS,
+                got,
+                reference.received(In::new(OTHER_KEYS)),
+                repeats,
+            )?;
         }
         let got = read(DEAD)?
             .into_iter()
             .map(entry)
             .collect::<Result<Vec<_>>>()?;
-        same(DEAD, got, dead)
+        same(DEAD, got, dead, repeats)
     }
 }
 
@@ -520,8 +571,13 @@ fn entry(r: Seen) -> Result<(String, u64)> {
     Ok((key, <u64 as kstreams::Value>::read(&value)?))
 }
 
-/// The same records, in any order.
-fn same(topic: &str, mut got: Vec<(String, u64)>, mut want: Vec<(String, u64)>) -> Result<()> {
+/// The same records in any order. When repeats are allowed, only expected rows can have extra copies.
+fn same(
+    topic: &str,
+    mut got: Vec<(String, u64)>,
+    mut want: Vec<(String, u64)>,
+    repeats: bool,
+) -> Result<()> {
     got.sort();
     want.sort();
     if got == want {
@@ -530,6 +586,12 @@ fn same(topic: &str, mut got: Vec<(String, u64)>, mut want: Vec<(String, u64)>) 
     let mut count: BTreeMap<_, i64> = BTreeMap::new();
     got.iter().for_each(|r| *count.entry(r).or_default() += 1);
     want.iter().for_each(|r| *count.entry(r).or_default() -= 1);
+    if repeats {
+        count.retain(|row, n| *n < 0 || want.binary_search(row).is_err());
+        if count.is_empty() {
+            return Ok(());
+        }
+    }
     let wrong: Vec<_> = count.iter().filter(|c| *c.1 != 0).collect();
     let some: Vec<_> = wrong.iter().take(6).collect();
     anyhow::bail!(
@@ -538,6 +600,34 @@ fn same(topic: &str, mut got: Vec<(String, u64)>, mut want: Vec<(String, u64)>) 
         want.len(),
         wrong.len()
     )
+}
+
+/// L-2 and L-3. A key can go back on replay, but it has to pass every count again.
+fn check_counts(got: Vec<(String, u64)>, want: &BTreeMap<String, u64>) -> Result<()> {
+    let mut last = BTreeMap::new();
+    for (key, value) in got {
+        let before = last.insert(key.clone(), value).unwrap_or(0);
+        let end = want.get(&key).copied().unwrap_or(0);
+        ensure!(
+            (1..=end).contains(&value) && value <= before + 1,
+            "{CHANGES}: {key} goes from {before} to {value}, expected up to {end}"
+        );
+    }
+    ensure!(&last == want, "{CHANGES}: {last:?}, expected {want:?}");
+    Ok(())
+}
+
+#[test]
+fn a_replay_can_rewind_but_not_skip_or_end_early() {
+    let want = BTreeMap::from([("a".to_string(), 3)]);
+    let check = |values: &[u64]| {
+        let got = values.iter().map(|n| ("a".to_string(), *n)).collect();
+        check_counts(got, &want)
+    };
+    check(&[1, 2, 1, 2, 3]).unwrap();
+    assert!(check(&[1, 3]).is_err());
+    assert!(check(&[1, 2, 3, 2]).is_err());
+    assert!(check(&[1, 2, 3, 4, 3]).is_err());
 }
 
 /// Values of a key only grow, and by one if every change is there.
