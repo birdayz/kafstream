@@ -1,182 +1,276 @@
-# kstreams-rs
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/wordmark-on-dark.svg">
+    <img alt="kafstream" src="assets/brand/wordmark-on-light.svg" width="460">
+  </picture>
+</p>
 
-Stream processing for Rust, as a library on top of Kafka. Topologies, tasks and co-partitioning work
-like in Kafka Streams. State lives in SlateDB on object storage instead of changelog topics, and
-topologies can write to Iceberg.
+<p align="center">Stateful stream processing for Apache Kafka and Redpanda in Rust.</p>
 
-**Status:** prototype. Exactly once is the default, also when instances get killed.
-For lower latency through `key_by`, set `config.guarantee = Guarantee::AtLeastOnce`. A crash can then repeat
-results and leave downstream counts too high. See [delivery guarantees](docs/spec/21-at-least-once.md) for
-the clock and network assumptions. There are aggregations, windows and joins. What it does and will do is in the
-[specification](docs/spec/README.md), measurements are in [BENCHMARKS.md](BENCHMARKS.md). The checkpoint
-protocol and the topology are [proven correct](proofs/README.md) in Lean, as a model.
+<p align="center">
+  <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg"></a>
+  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-e65d30.svg">
+  <a href="#contributing"><img alt="AI-friendly contributions" src="https://img.shields.io/badge/AI-friendly-3556d6.svg"></a>
+</p>
 
-```rust,no_run
-use kstreams::{App, Config, Json, Topic, Topology};
+<p align="center">
+  <a href="#quick-start">Quick start</a> · <a href="#opentelemetry-and-grafana">OpenTelemetry</a> · <a href="#protobuf">Protobuf</a> · <a href="#schema-registry">Schema Registry</a> · <a href="#performance">Performance</a> · <a href="#documentation">Documentation</a>
+</p>
+
+kafstream is a Rust library that follows the Kafka Streams model of topologies, tasks and partitions.
+State lives in [SlateDB](https://slatedb.io/) on object storage. A new instance can take over a task
+without a persistent volume or a Kafka changelog topic.
+
+Kafka output is **exactly once by default**. You can also write to [Apache Iceberg](docs/spec/08-outputs.md#iceberg)
+and [PostgreSQL](docs/spec/08-outputs.md#postgres). Metrics, logs and traces use OpenTelemetry throughout.
+
+## Quick start
+
+From the repository root, run either example with Rust and Cargo. Both use `TestDriver` and need no broker:
+
+```sh
+cargo run -p kstreams --example shop        # Join orders, customers and payments
+cargo run -p kstreams --example page_views  # Count page views and group visits into sessions
+```
+
+Add the `kstreams` crate and its OpenTelemetry exporter to your application’s `Cargo.toml`:
+
+```toml
+[dependencies]
+kstreams = { git = "https://github.com/birdayz/kafstream" }
+kstreams-otel = { git = "https://github.com/birdayz/kafstream" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+This topology reads JSON orders, groups paid orders by customer and writes each customer's total in cents.
+`key_by` sends orders through a repartition topic so all orders for a customer reach the same task.
+
+```rust
+use kstreams::{Json, Topic, Topology, testing::TestDriver};
 use serde::{Deserialize, Serialize};
 
 #[derive(Json, Serialize, Deserialize)]
-struct Order { customer: String, cents: u64, paid: bool }
-
-#[derive(Json, Serialize, Deserialize, Default, Debug, PartialEq)]
-struct Totals { orders: u64, cents: u64 }
+struct Order {
+    customer: String,
+    cents: i64,
+    paid: bool,
+}
 
 const ORDERS: Topic<(), Order> = Topic::new("orders");
-const TOTALS: Topic<String, Totals> = Topic::new("totals");
+const TOTALS: Topic<String, i64> = Topic::new("totals");
 
 fn topology() -> Topology {
-    let t = Topology::new("order-totals");
+    let t = Topology::new("customer-totals");
     t.stream(ORDERS)
-        .filter(|o| o.paid)
-        .key_by("by-customer", |o| o.customer.clone())
-        .aggregate("customers", |t: &mut Totals, o| {
-            t.orders += 1;
-            t.cents += o.cents;
-        })
+        .filter(|order| order.paid)
+        .key_by("by-customer", |order| order.customer.clone())
+        .aggregate("customers", |total: &mut i64, order| *total += order.cents)
         .to(TOTALS);
     t
 }
 
-#[tokio::main]
-async fn main() -> kstreams::Result<()> {
-    App::new(topology(), Config::new("localhost:9092", "s3://bucket/state")).run().await
+fn main() {
+    let mut app = TestDriver::new(topology());
+    for (cents, paid) in [(500, true), (300, false), (700, true)] {
+        app.send(ORDERS, (), Order { customer: "alice".into(), cents, paid });
+    }
+    assert_eq!(app.received(TOTALS), [("alice".into(), 1200)]);
 }
 ```
 
-If you know `Iterator`, you know most of it. Tests need no Kafka:
+A table combines updates to the same key. Use `.changes().to(TOTALS)` instead of `.to(TOTALS)`
+if consumers need every change.
+
+## OpenTelemetry and Grafana
+
+kafstream uses the OpenTelemetry API directly. A sampled record keeps its trace across `key_by`,
+even when the next task runs on another machine. Spans from your own code appear in the same trace.
+Use your own SDK or send metrics, logs and traces over OTLP/HTTP with `kstreams-otel`.
+
+To run the same topology against Kafka, replace `main` with:
 
 ```rust,ignore
-let mut app = TestDriver::new(topology());
-app.send(ORDERS, (), Order { customer: "alice".into(), cents: 500, paid: true });
-assert_eq!(app.received(TOTALS), [("alice".into(), Totals { orders: 1, cents: 500 })]);
-```
+use kstreams::{App, Config};
 
-## Windows
-
-```rust,ignore
-views
-    .window(Tumbling::new(Duration::from_mins(1)))   // or Hopping, Session, Calendar::daily("Europe/Berlin")
-    .count("views")
-    .closed()                                        // one value per window, when it is over
-    .to(VIEWS_PER_MINUTE);
-```
-
-Without `closed()`, a topic or a table of a database always has the current values. Late records correct them for 7 days,
-which costs little because the state is in object storage. Time follows the records and does not stand still when there are
-none. `cargo run -p kstreams --example page_views` shows all kinds of windows, without Kafka.
-
-## Joins
-
-```rust,ignore
-let customers = t.table("customers", CUSTOMERS);
-orders.join(&customers, |order, customer| Invoice::new(order, customer));  // or left_join
-customers.outer_join(&addresses, |customer, address| ..);                  // a table again
-views.near(clicks, Duration::from_mins(10)).join("clicked", |view, click| ..);
-```
-
-`cargo run -p kstreams --example shop` shows them, without Kafka. Topics that are read together are read in the order of the times in their records. So a replay joins each order with the
-customer as it was then.
-
-## Schema registry
-
-```rust,ignore
-let registry = SchemaRegistry::new("http://localhost:8081").context("staging");
-let config = Config { schema_registry: Some(registry), ..Config::from_env()? };
-```
-
-The schemas of all topics are registered when the application starts. Each record has the ID of its schema in a header, so
-that tools such as [kaf](https://github.com/birdayz/kaf) can show it. Protobuf needs `Topology::descriptors`, and JSON
-`#[derive(schemars::JsonSchema)]`. Avro needs `#[derive(kstreams::Avro, apache_avro::AvroSchema)]`, and values are read with the schema of whoever has
-written them. For old consumers, `.to(topic).schema_id(SchemaId::Prefix)` writes it before the value.
-
-## Where state is
-
-![How the log works: each second, an instance writes the changes of all its tasks into one object. The Kafka commit names it. Later, each task writes its own SlateDB files.](docs/wal.svg)
-
-All tasks of an instance share a write-ahead log, and each task has a SlateDB of its own. Both are in object storage, so an
-instance needs no disk, and any other one can take over its tasks. More in the
-[specification](docs/spec/16-wal.md).
-
-| Crate | What it is |
-|---|---|
-| `kafka-client` | Our own Kafka client on `kafka-protocol`: fetch, transactional producer, consumer groups |
-| `kstreams` | The library |
-| `kstreams-iceberg` | Iceberg sink: appends every change, or keeps one row per key |
-| `kstreams-otel` | Sends logs, metrics and traces to an OpenTelemetry collector |
-| `kstreams-cli` | The `kstreams` command, which looks into applications and their state |
-| `schema-registry` | Client for the schema registries of Confluent and Redpanda |
-| `orders` | Example application, load generator and checker |
-| `simulation` | Runs whole applications with faults in simulated time, repeatable from a seed. `dev/simulate.sh` runs many |
-| `testcontainers-redpanda` | Redpanda module for testcontainers, for tests. To be moved to `testcontainers-modules` |
-
-## Try it
-
-```sh
-docker compose up -d   # Kafka (Redpanda), object storage, an Iceberg catalog, and Grafana
-. dev/env.sh           # tells applications where they are
-```
-
-**Your own application** sees them with two variables, and one line sends its logs, metrics and traces:
-
-```toml
-kstreams = { git = "https://github.com/birdayz/kafstream" }
-kstreams-otel = { git = "https://github.com/birdayz/kafstream" }
-```
-
-```rust,ignore
 #[tokio::main]
 async fn main() -> kstreams::Result<()> {
-    let _telemetry = kstreams_otel::init("my-app")?;
-    let (brokers, state) = (std::env::var("KAFKA_BROKERS")?, std::env::var("KSTREAMS_STATE")?);
-    // Traces every record that comes without a trace. That is for trying it only.
-    let config = Config { trace_one_in: 1, ..Config::new(brokers, state) };
+    let _telemetry = kstreams_otel::init("customer-totals")?;
+    let config = Config { trace_one_in: 1_000, ..Config::from_env()? };
     App::new(topology(), config).run().await
 }
 ```
 
-```sh
-docker compose exec redpanda rpk topic create orders -p 4   # has to exist before the application starts
-cargo run
-echo '{"customer":"alice","cents":500,"paid":true}' | docker compose exec -T redpanda rpk topic produce orders
-```
+Set `KAFKA_BROKERS`, `KSTREAMS_STATE` (for example `s3://bucket/state`) and `OTEL_EXPORTER_OTLP_ENDPOINT`.
+The input topic must already exist. `trace_one_in` starts a trace for about one in 1,000 records
+without a trace. By default, kafstream only follows incoming traces.
 
-It can be in any directory: the variables are all it needs. In a container, use `--network host`. Then open
-**<http://127.0.0.1:13000>** and choose the application at the top:
+The [Grafana dashboard](dashboards/README.md) shows which tasks are falling behind and how much time
+they spend processing records, waiting for CPU or loading state. Compare those tasks with checkpoint
+latency, memory use and S3 requests, or follow a log entry to the trace of a single record.
 
-- **What limits it:** which tasks are the furthest behind, what they do or wait for, and what helps.
-- Records and lag, checkpoints, state and memory, object storage.
-- Its logs. Those that belong to a record have a link to its trace.
-- Its traces: a record through all steps, also after a `key_by` and in the calls of `map_async`.
+<p align="center">
+  <img alt="Grafana showing lag and time spent waiting for CPU and loading state for each customer partition" src="docs/grafana.png" width="860">
+</p>
 
-The dashboard is [`dashboards/kstreams.json`](dashboards/README.md), and works in your own Grafana too. What the application
-sends, and where to, is in the [specification](docs/spec/20-telemetry.md).
+### Run the dashboard locally
 
-**The example** makes orders and writes the totals to an Iceberg table:
+The [`orders`](crates/orders) example includes a generator, a stream processor and a checker.
+From the repository root, start a fresh Docker Compose stack and generate 10,000 Protobuf orders per second:
 
 ```sh
-cargo build --release
-export PATH=$PWD/target/release:$PATH
+docker compose up -d
+. dev/env.sh
+cargo build --locked --release -p orders -p kstreams-cli
+export PATH="$PWD/target/release:$PATH"
 
-orders gen --topic shop-orders --records 3000000 --rate 10000 &
-orders run --app shop --topic shop-orders --output shop-totals --rekey --trace-one-in 10000 \
-    --iceberg shop.totals --upsert --progress &
-
-kstreams show shop   # everything that is committed
-kstreams get shop customers c00000042
-kstreams scan shop customers --top amount_cents
-uv run --with duckdb dev/iceberg-check.py shop.totals --upsert
+orders gen --topic shop-orders --partitions 4 --records 1000000 --rate 10000
 ```
 
-An Iceberg row has the key, the fields of the value, and `_timestamp`. Within one sink, `_task` (the task's
-partition), `_checkpoint` and `_row` together identify it. Without `--upsert` the table keeps the history,
-including deletions marked with `_tombstone`. Do not use these five names or Iceberg's metadata names for fields.
+While the generator runs, start the processor in a second terminal at the repository root:
 
-Tests: `cargo test`. With Docker, `cargo test -p kafka-sim --features containers` checks what we expect from Kafka
-against Redpanda and Apache Kafka. With the stack running, `cargo test --release -- --ignored --test-threads 1` also runs
-those that kill instances, for about seven minutes. The proofs: `cd proofs && lake build`.
+```sh
+. dev/env.sh
+target/release/orders run --app order-totals --topic shop-orders --output shop-totals \
+    --trace-one-in 1000 --progress
+```
+
+Open [Grafana](http://127.0.0.1:13000) and select **orders**. When the generator finishes and lag
+reaches zero, check the results in the first terminal:
+
+```sh
+orders check --output shop-totals --records 1000000
+kstreams show order-totals
+kstreams get order-totals customers c00000042
+```
+
+Stop the processor with `Ctrl+C`. To use your own Grafana, [import](dashboards/README.md)
+[`dashboards/kstreams.json`](dashboards/kstreams.json).
+
+## Protobuf
+
+Generated [prost](https://github.com/tokio-rs/prost) messages work directly as topic values and in state.
+A registry is optional. Save [shop.proto](crates/orders/proto/shop.proto) as `proto/shop.proto` and add
+`prost = "0.14"` to `[dependencies]` and `prost-build = "0.14"` to `[build-dependencies]`.
+With `protoc` installed, generate the Rust types in `build.rs`:
+
+```rust,ignore
+// build.rs
+fn main() -> std::io::Result<()> {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    prost_build::Config::new()
+        .enable_type_names()
+        .file_descriptor_set_path(out.join("descriptors.pb"))
+        .compile_protos(&["proto/shop.proto"], &["proto"])
+}
+```
+
+`enable_type_names()` generates `prost::Name`. For plain Protobuf, omit `file_descriptor_set_path`.
+The [orders build script](crates/orders/build.rs) uses `protox` instead of `protoc`.
+
+```rust,ignore
+use kstreams::{Topic, Topology};
+
+mod shop {
+    include!(concat!(env!("OUT_DIR"), "/shop.v1.rs"));
+}
+
+const ORDERS: Topic<String, shop::Order> = Topic::new("shop-orders");
+const TOTALS: Topic<String, shop::Totals> = Topic::new("shop-totals");
+
+fn topology() -> Topology {
+    let t = Topology::new("shop");
+    t.stream(ORDERS)
+        .filter(|order| order.status() == shop::Status::Paid)
+        .aggregate("customers", |total: &mut shop::Totals, order| {
+            total.orders += 1;
+            total.amount_cents += order.amount_cents;
+        })
+        .to(TOTALS);
+    t
+}
+```
+
+Here the input is already keyed by customer, so there is no repartition step.
+
+## Schema Registry
+
+kafstream supports Confluent Schema Registry and Redpanda Schema Registry. For the Protobuf example,
+pass the descriptor set to the topology and configure the registry at startup:
+
+```rust,ignore
+use kstreams::{App, Config, SchemaRegistry};
+
+#[tokio::main]
+async fn main() -> kstreams::Result<()> {
+    let descriptors = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
+    let mut config = Config::from_env()?;
+    config.schema_registry = Some(SchemaRegistry::new("http://localhost:8081").context("staging"));
+    App::new(topology().descriptors(descriptors), config).run().await
+}
+```
+
+Alternatively, `Config::from_env()` reads `SCHEMA_REGISTRY_URL` and `SCHEMA_REGISTRY_CONTEXT`.
+At startup, kafstream registers the output value schema under `shop-totals-value` in the selected context.
+
+By default, the `__value_schema_id` Kafka header carries the schema GUID and, for Protobuf, the message
+indexes. The payload stays plain Protobuf. Tools such as [kaf](https://github.com/birdayz/kaf) can resolve
+the schema, and existing Protobuf consumers can still decode the value. For consumers that expect a numeric
+ID in the payload, use `.to(TOTALS).schema_id(kstreams::SchemaId::Prefix)`.
+
+For JSON Schema, also derive `schemars::JsonSchema` on JSON values. Avro values use
+`#[derive(kstreams::Avro, apache_avro::AvroSchema)]`. See [Schema Registry](docs/spec/18-schema-registry.md)
+for authentication, schema evolution and lookup-only mode.
+
+## State and recovery
+
+Each task has its own SlateDB database. Tasks on the same instance share a write-ahead log in object storage.
+At each checkpoint, a task commits its Kafka output and input offsets in one transaction. The offset metadata
+identifies exactly which parts of the log belong to that task.
+
+![Three tasks share a write-ahead log in S3. Kafka's committed offsets tell a replacement instance which changes to replay on top of each task's SlateDB files.](docs/wal.svg)
+
+Use `read_committed` to consume exactly-once results. For lower latency across `key_by`,
+`config.guarantee = kstreams::Guarantee::AtLeastOnce` lets downstream tasks read before the checkpoint.
+After a crash, duplicates can leave downstream counts too high. See [delivery guarantees](docs/spec/21-at-least-once.md).
+
+## Performance
+
+The [customer totals benchmark](BENCHMARKS.md#same-cpu-budget) processed 60 million Protobuf orders
+for 100,000 customers across 16 partitions. The application used exactly-once delivery and emitted one
+update per changed customer at each one-second checkpoint.
+
+| Application CPUs | Orders/s | Application CPU time per order |
+| ---: | ---: | ---: |
+| 1 | 1.68 million | 567 ns |
+| 2 | 3.24 million | 578 ns |
+| 4 | 5.75 million | 544 ns |
+| 8 | 7.04 million | 635 ns |
+
+Writing every change instead reduced throughput on four CPUs from 5.75 to 3.43 million orders/s.
+
+Each figure is the median of three runs on a shared Ryzen 9 3900X, including startup and shutdown.
+Redpanda 26.3.2 and the S3 server ran on separate cores of the same host, without replication or `fsync`.
+
+[Reproduce the benchmark](BENCHMARKS.md#repeating-it) · [Recovery](BENCHMARKS.md#takeover-by-a-new-machine) · [Tracing overhead](BENCHMARKS.md#tracing)
+
+## Documentation
+
+- [API](docs/spec/02-api.md) · [Processors](docs/spec/02-api.md#processors) · [State](docs/spec/04-state.md) · [Windows](docs/spec/06-windows.md) · [Joins](docs/spec/07-joins.md) · [Outputs](docs/spec/08-outputs.md)
+- [Operations](docs/spec/09-operations.md) · [Telemetry](docs/spec/20-telemetry.md) · [Checkpoint protocol](docs/spec/03-checkpoints.md) · [Write-ahead log](docs/spec/16-wal.md)
+- [Specification](docs/spec/README.md) · [Lean proofs](proofs/README.md) · [Deterministic simulation](docs/spec/13-simulation.md)
+
+## Contributing
+
+**AI-friendly.** We judge pull requests on their merits, whether the code was written by a person,
+an AI or both. Contributors and maintainers may use AI throughout the PR process, including review
+and revisions.
+
+Read [AGENTS.md](AGENTS.md) before changing behavior. Start with the specification, model state machines
+and protocols in Lean, then write the test and implementation. Run `cargo test`, `python3 dev/check-spec.py`
+and `cd proofs && lake build`.
 
 ## License
 
-`MIT OR Apache-2.0`, at your option. `kafka-client` also contains code ported from
-[franz-go](https://github.com/twmb/franz-go), see
-[LICENSE-franz-go](crates/kafka-client/LICENSE-franz-go).
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. `kafka-client` also includes code
+ported from [franz-go](https://github.com/twmb/franz-go). See [LICENSE-franz-go](crates/kafka-client/LICENSE-franz-go).

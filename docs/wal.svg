@@ -1,1 +1,97 @@
-<svg role='img' aria-label='How the log works' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 820 630' font-family='sans-serif' font-size='14' fill='#223'><defs><marker id='a' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='6' markerHeight='6' orient='auto'><path d='M0 0L10 5L0 10z' fill='#456'/></marker></defs><rect width='820' height='630' fill='#fff'/><g stroke='#456' stroke-width='2' fill='none'><path d='M140 262V205H680V262M410 262V205'/><path d='M270 205V153' marker-end='url(#a)'/><path d='M745 230V153' marker-end='url(#a)'/><path d='M140 340V415' marker-end='url(#a)'/><path d='M410 340V415' marker-end='url(#a)'/><path d='M680 340V415' marker-end='url(#a)'/><path d='M590 100H523' stroke-dasharray='5 4' marker-end='url(#a)'/></g><rect x='20' y='20' width='500' height='130' rx='10' fill='#fff4dc' stroke='#e0a030'/><text x='36' y='46' font-size='17' font-weight='bold'>The log, in S3</text><text x='36' y='66'>One per instance. Each object has the changes of all its tasks.</text><g stroke='#e0a030' fill='#fff'><rect x='36' y='84' width='70' height='46' rx='5'/><rect x='116' y='84' width='70' height='46' rx='5'/><rect x='196' y='84' width='70' height='46' rx='5' fill='#ffd98a'/></g><g text-anchor='middle'><text x='71' y='112'>41</text><text x='151' y='112'>42</text><text x='231' y='112' font-weight='bold'>43</text></g><text x='280' y='112' fill='#667'>newest</text><rect x='590' y='20' width='210' height='130' rx='10' fill='#e8e4fb' stroke='#7a68d8'/><text x='606' y='46' font-size='17' font-weight='bold'>Kafka</text><text x='606' y='70'>Output, offsets, and where</text><text x='606' y='88'>the changes of a task are:</text><text x='606' y='110' font-weight='bold'>task 1: in 41, 42, 43</text><text x='606' y='136' fill='#667'>This decides what counts.</text><text x='284' y='184' font-weight='bold'>1. Every second: write the changes</text><text x='732' y='184' text-anchor='end' font-weight='bold'>2. Commit</text><rect x='20' y='230' width='780' height='110' rx='10' fill='#e3f1fb' stroke='#3a8cc8'/><text x='36' y='254' font-size='17' font-weight='bold'>Instance</text><g fill='#fff' stroke='#3a8cc8'><rect x='40' y='264' width='200' height='60' rx='8'/><rect x='310' y='264' width='200' height='60' rx='8'/><rect x='580' y='264' width='200' height='60' rx='8'/></g><g text-anchor='middle'><g font-weight='bold'><text x='140' y='290'>Task 1</text><text x='410' y='290'>Task 2</text><text x='680' y='290'>Task 3</text></g><g fill='#667'><text x='140' y='310'>state in memory</text><text x='410' y='310'>state in memory</text><text x='680' y='310'>state in memory</text></g></g><text x='154' y='368' font-weight='bold'>3. Every 10 s: roll up,</text><text x='154' y='387'>each key only once</text><text x='424' y='368' font-weight='bold'>4. About every minute:</text><text x='424' y='387'>write files to S3</text><g fill='#def3e4' stroke='#3a9a5c'><path d='M40 430V490A100 12 0 0 0 240 490V430'/><ellipse cx='140' cy='430' rx='100' ry='12'/><path d='M310 430V490A100 12 0 0 0 510 490V430'/><ellipse cx='410' cy='430' rx='100' ry='12'/><path d='M580 430V490A100 12 0 0 0 780 490V430'/><ellipse cx='680' cy='430' rx='100' ry='12'/></g><g text-anchor='middle'><g font-weight='bold'><text x='140' y='466'>SlateDB 1</text><text x='410' y='466'>SlateDB 2</text><text x='680' y='466'>SlateDB 3</text></g><g fill='#667'><text x='140' y='485'>files in S3</text><text x='410' y='485'>files in S3</text><text x='680' y='485'>files in S3</text></g></g><rect x='20' y='530' width='780' height='82' rx='10' fill='#fde8e6' stroke='#d0605a'/><text x='36' y='556' font-size='17' font-weight='bold'>After a crash</text><text x='36' y='578'>New owner of task 1 = files of SlateDB 1 + the log entries that Kafka names</text><text x='36' y='598' fill='#667'>Usually a minute of changes at most. Nothing that was committed is lost.</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 640" role="img" aria-labelledby="title desc">
+  <title id="title">How kafstream checkpoints state</title>
+  <desc id="desc">Three tasks share a write-ahead log in S3. Each task commits its log references, input offsets and output in Kafka. It flushes its own SlateDB files to S3. After a crash the new owner replays only the changes referenced by Kafka.</desc>
+  <style>
+    text { font: 15px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; fill: #57606a }
+    .heading { font-size: 19px; font-weight: 650; fill: #11162a }
+    .label { font-weight: 600; fill: #11162a }
+    .value { font: 600 15px 'SFMono-Regular', Consolas, monospace; fill: #11162a }
+    .canvas { fill: #fff }
+    .panel { fill: #f6f7f9; stroke: #cfd4dc }
+    .item { fill: #fff; stroke: #cfd4dc }
+    .focus { fill: #e2e9ff; stroke: #3556d6 }
+    .line { fill: none; stroke: #3556d6; stroke-width: 1.8; stroke-linejoin: round }
+    .accent { fill: #3556d6 }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #9ba6b8 }
+      .heading, .label, .value { fill: #fff }
+      .canvas { fill: #0f1115 }
+      .panel { fill: #161920; stroke: #343a46 }
+      .item { fill: #1e222b; stroke: #414958 }
+      .focus { fill: #232c45; stroke: #7c9cff }
+      .line { stroke: #7c9cff }
+      .accent { fill: #7c9cff }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="accent" d="M0 0 10 5 0 10 2 5Z"/>
+    </marker>
+    <g id="task">
+      <rect class="item" x="-114" y="294" width="228" height="68" rx="8"/>
+      <text y="343">State in memory</text>
+    </g>
+    <g id="files">
+      <path class="panel" d="M-114 463v57a114 12 0 0 0 228 0v-57"/>
+      <ellipse class="item" cy="463" rx="114" ry="12"/>
+      <text y="516">Files in S3</text>
+    </g>
+  </defs>
+  <rect class="canvas" width="860" height="640" rx="12"/>
+
+  <rect class="panel" x="20" y="18" width="442" height="134" rx="10"/>
+  <text class="heading" x="42" y="53">Write-ahead log in S3</text>
+  <text x="42" y="78">One object per checkpoint for all three tasks</text>
+  <g text-anchor="middle">
+    <rect class="item" x="42" y="94" width="78" height="38" rx="6"/>
+    <rect class="item" x="132" y="94" width="78" height="38" rx="6"/>
+    <rect class="focus" x="222" y="94" width="78" height="38" rx="6"/>
+    <text class="value" x="81" y="118">41</text>
+    <text class="value" x="171" y="118">42</text>
+    <text class="value accent" x="261" y="118">43</text>
+  </g>
+  <text class="accent" x="314" y="118">Latest write</text>
+
+  <rect class="panel" x="520" y="18" width="320" height="134" rx="10"/>
+  <text class="heading" x="542" y="53">Kafka</text>
+  <text x="542" y="78">Output, offsets and log references</text>
+  <text class="value" x="542" y="118">Task 1: 41, 42, 43</text>
+  <path class="line" d="M520 113H465" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+
+  <rect class="panel" x="20" y="238" width="820" height="146" rx="10"/>
+  <text class="heading" x="42" y="272">One kafstream instance</text>
+  <g class="line" marker-end="url(#arrow)">
+    <path d="M158 238V218H702V238 M430 218V238" marker-end="none"/>
+    <path d="M261 218V155"/>
+    <path d="M680 218V155"/>
+    <path d="M158 384V448"/>
+    <path d="M430 384V448"/>
+    <path d="M702 384V448"/>
+  </g>
+  <text class="label" x="277" y="179"><tspan class="accent">1.</tspan> Write changes</text>
+  <text x="277" y="201">Every second by default</text>
+  <text class="label" x="664" y="179" text-anchor="end"><tspan class="accent">2.</tspan> Commit in Kafka</text>
+  <text x="664" y="201" text-anchor="end">One transaction per task</text>
+  <text class="label" x="175" y="412"><tspan class="accent">3.</tspan> Apply changes</text>
+  <text x="175" y="433">Every 10 checkpoints</text>
+  <text class="label" x="447" y="412"><tspan class="accent">4.</tspan> Flush files</text>
+  <text x="447" y="433">About once a minute</text>
+  <g text-anchor="middle">
+    <g transform="translate(158)">
+      <use href="#task"/><text class="label" y="320">Task 1</text>
+      <use href="#files"/><text class="label" y="496">SlateDB 1</text>
+    </g>
+    <g transform="translate(430)">
+      <use href="#task"/><text class="label" y="320">Task 2</text>
+      <use href="#files"/><text class="label" y="496">SlateDB 2</text>
+    </g>
+    <g transform="translate(702)">
+      <use href="#task"/><text class="label" y="320">Task 3</text>
+      <use href="#files"/><text class="label" y="496">SlateDB 3</text>
+    </g>
+  </g>
+  <rect class="panel" x="20" y="554" width="820" height="70" rx="10"/>
+  <path class="accent" d="M42 575h6l10 14-10 14h-6l10-14Z"/>
+  <text class="label" x="74" y="584">After a crash</text>
+  <text x="74" y="606">The new owner of task 1 opens SlateDB 1 and replays its changes from objects 41, 42 and 43.</text>
+</svg>
