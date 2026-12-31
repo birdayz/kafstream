@@ -9,11 +9,9 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic;
-use kafka_protocol::messages::offset_fetch_response::OffsetFetchResponseGroup;
 use kafka_protocol::messages::{
     ConsumerGroupHeartbeatRequest, HeartbeatRequest, JoinGroupRequest, LeaveGroupRequest,
-    MetadataRequest, OffsetCommitRequest, OffsetFetchRequest, OffsetFetchResponse,
-    SyncGroupRequest,
+    MetadataRequest, OffsetCommitRequest, OffsetFetchRequest, SyncGroupRequest,
 };
 use kafka_protocol::protocol::Request;
 use parking_lot::Mutex;
@@ -223,7 +221,9 @@ impl Driver {
                 });
             }
             Order::Join(request, timeout) => {
-                self.ask(id, &request, timeout, fit_join, Answer::Join);
+                self.ask(id, &request, timeout, fit_join, |_, resp| {
+                    Ok(Answer::Join(resp))
+                });
             }
             Order::Sync(request) => self.ask_soon(id, &request, fit_sync, Answer::Sync),
             Order::Heartbeat(request) => {
@@ -240,11 +240,9 @@ impl Driver {
             Order::FetchOffsets(request) => {
                 let group = request.groups[0].group_id.clone();
                 let timeout = self.request_timeout;
-                self.ask(id, &request, timeout, fit_fetch, move |mut resp| {
-                    if resp.groups.is_empty() {
-                        resp = modern_offsets(resp, group);
-                    }
-                    Answer::FetchOffsets(resp)
+                self.ask(id, &request, timeout, fit_fetch, move |version, resp| {
+                    crate::client::offset_fetch::group(version, resp, group)
+                        .map(Answer::FetchOffsets)
                 });
             }
             Order::Reset(None, asked) => {
@@ -306,7 +304,9 @@ impl Driver {
     ) where
         R::Response: Send + 'static,
     {
-        self.ask(id, request, self.request_timeout, fit, answer);
+        self.ask(id, request, self.request_timeout, fit, move |_, resp| {
+            Ok(answer(resp))
+        });
     }
 
     /// Writes a request for the coordinator right now, so that they arrive in the order of the calls. `fit` makes it one that
@@ -317,20 +317,23 @@ impl Driver {
         request: &R,
         timeout: Duration,
         fit: impl FnOnce(&mut R, i16) -> Result<()>,
-        answer: impl FnOnce(R::Response) -> Answer + Send + 'static,
+        answer: impl FnOnce(i16, R::Response) -> Result<Answer> + Send + 'static,
     ) where
         R::Response: Send + 'static,
     {
-        let start = || -> Result<Reply<R::Response>> {
+        let start = || -> Result<(i16, Reply<R::Response>)> {
             let conn = self.conn.as_ref().ok_or(Error::Closed)?;
             // The newer ones name topics by their IDs, which we do not always have.
             let version = conn.version_in::<R>(0..=newest::<R>())?;
             let mut request = request.clone();
             fit(&mut request, version)?;
-            conn.start(&request, version, timeout)
+            Ok((version, conn.start(&request, version, timeout)?))
         };
         let reply = start();
-        self.answer(id, async move { Ok(answer(reply?.recv().await?)) });
+        self.answer(id, async move {
+            let (version, reply) = reply?;
+            answer(version, reply.recv().await?)
+        });
     }
 }
 
@@ -423,33 +426,6 @@ fn fit_fetch(request: &mut OffsetFetchRequest, version: i16) -> Result<()> {
         request.require_stable = false;
     }
     Ok(())
-}
-
-fn modern_offsets(
-    resp: OffsetFetchResponse,
-    group: kafka_protocol::messages::GroupId,
-) -> OffsetFetchResponse {
-    use kafka_protocol::messages::offset_fetch_response::{
-        OffsetFetchResponsePartitions, OffsetFetchResponseTopics,
-    };
-    let topics = resp.topics.into_iter().map(|t| {
-        let partitions = t.partitions.into_iter().map(|p| {
-            OffsetFetchResponsePartitions::default()
-                .with_partition_index(p.partition_index)
-                .with_committed_offset(p.committed_offset)
-                .with_committed_leader_epoch(p.committed_leader_epoch)
-                .with_metadata(p.metadata)
-                .with_error_code(p.error_code)
-        });
-        OffsetFetchResponseTopics::default()
-            .with_name(t.name)
-            .with_partitions(partitions.collect())
-    });
-    let group = OffsetFetchResponseGroup::default()
-        .with_group_id(group)
-        .with_error_code(resp.error_code)
-        .with_topics(topics.collect());
-    OffsetFetchResponse::default().with_groups(vec![group])
 }
 
 fn positions(found: BTreeMap<(Arc<str>, i32), FoundOffset>) -> Answer {

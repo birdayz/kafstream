@@ -24,8 +24,7 @@ use kafka_protocol::messages::offset_fetch_response::{
 };
 use kafka_protocol::messages::{
     ConsumerGroupHeartbeatResponse, HeartbeatResponse, JoinGroupRequest, JoinGroupResponse,
-    LeaveGroupResponse, OffsetCommitResponse, OffsetFetchResponse, SyncGroupRequest,
-    SyncGroupResponse,
+    LeaveGroupResponse, OffsetCommitResponse, SyncGroupRequest, SyncGroupResponse,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -498,7 +497,7 @@ macro_rules! outcomes {
 }
 
 outcomes!(Join JoinGroupResponse, Sync SyncGroupResponse, Heartbeat HeartbeatResponse,
-    Commit OffsetCommitResponse, FetchOffsets OffsetFetchResponse, ListOffsets BTreeMap<TopicPartition, Position>,
+    Commit OffsetCommitResponse, FetchOffsets OffsetFetchResponseGroup, ListOffsets BTreeMap<TopicPartition, Position>,
     ModernHeartbeat ConsumerGroupHeartbeatResponse, Resolve BTreeMap<uuid::Uuid, String>);
 
 impl From<LeaveGroupResponse> for Outcome {
@@ -588,7 +587,7 @@ fn offsets_response(
     tp: &TopicPartition,
     error: Option<ResponseError>,
     offset: OffsetAndMetadata,
-) -> OffsetFetchResponse {
+) -> OffsetFetchResponseGroup {
     let partition = OffsetFetchResponsePartitions::default()
         .with_partition_index(tp.1)
         .with_committed_offset(offset.offset)
@@ -598,13 +597,11 @@ fn offsets_response(
     let topic = OffsetFetchResponseTopics::default()
         .with_name(topic_name(&tp.0))
         .with_partitions(vec![partition]);
-    let group = OffsetFetchResponseGroup::default().with_topics(vec![topic]);
-    OffsetFetchResponse::default().with_groups(vec![group])
+    OffsetFetchResponseGroup::default().with_topics(vec![topic])
 }
 
-fn offsets_error(error: ResponseError) -> OffsetFetchResponse {
-    let group = OffsetFetchResponseGroup::default().with_error_code(error.code());
-    OffsetFetchResponse::default().with_groups(vec![group])
+fn offsets_error(error: ResponseError) -> OffsetFetchResponseGroup {
+    OffsetFetchResponseGroup::default().with_error_code(error.code())
 }
 
 fn offset(tp: TopicPartition, offset: i64) -> Offsets {

@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use kafka_client::OffsetAndMetadata;
 use kafka_client::admin::{
     Admin, GroupState, GroupType, ListGroupOffsetsOptions, ListGroupsOptions,
 };
+use kafka_client::{Consumer, ConsumerConfig, Error, OffsetAndMetadata};
 use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::consumer_group_describe_response as consumer;
 use kafka_protocol::messages::consumer_protocol_assignment::TopicPartition as Assigned;
@@ -647,6 +647,264 @@ async fn errors_of_listing_offsets_of_a_group() {
         &[GroupAuthorizationFailed, UnknownMemberId, StaleMemberEpoch],
     )
     .await;
+}
+
+/// Java: OffsetFetchResponseTest.testGroupWithSingleGroup
+#[tokio::test(start_paused = true)]
+async fn offset_fetch_preserves_the_committed_position() {
+    for version in 1..=9 {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(version, version);
+        mock.on::<OffsetFetchRequest>(move |_, req| {
+            assert_eq!(req.require_stable, version >= 7);
+            if version < 8 {
+                let mut resp = single(0, &[(0, 10, 0)]);
+                let p = &mut resp.topics[0].partitions[0];
+                if version >= 5 {
+                    p.committed_leader_epoch = 5;
+                }
+                p.metadata = Some(str_bytes("metadata"));
+                resp
+            } else {
+                let mut resp = batched(&[("g", 0, &[(0, 10, 0)])]);
+                let p = &mut resp.groups[0].topics[0].partitions[0];
+                p.committed_leader_epoch = 5;
+                p.metadata = Some(str_bytes("metadata"));
+                resp
+            }
+        });
+        let mut consumer = Consumer::new(mock.client(), ConsumerConfig::group("g")).unwrap();
+        let offsets = consumer.committed(&[tp("t", 0)]).await.unwrap();
+        let position = OffsetAndMetadata {
+            offset: 10,
+            leader_epoch: (version >= 5).then_some(5),
+            metadata: "metadata".into(),
+        };
+        assert_eq!(
+            offsets,
+            BTreeMap::from([(tp("t", 0), Some(position))]),
+            "v{version}"
+        );
+        mock.done();
+    }
+}
+
+/// Java: OffsetFetchResponseTest.testGroupWithMultipleGroups
+#[tokio::test(start_paused = true)]
+async fn offset_fetch_uses_the_requested_group() {
+    for version in [8, 9] {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(version, version);
+        for _ in 0..3 {
+            mock.on::<OffsetFetchRequest>(|_, _| {
+                batched(&[("b", 0, &[(0, 40, 0), (1, 41, 0)]), ("a", 0, &[(0, 10, 0)])])
+            });
+        }
+        let mut consumer = Consumer::new(mock.client(), ConsumerConfig::group("a")).unwrap();
+        let offsets = consumer.committed(&[tp("t", 0)]).await.unwrap();
+        assert_eq!(offsets, BTreeMap::from([(tp("t", 0), committed(10))]));
+        let direct = mock.client().all_committed_offsets("a").await.unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[&tp("t", 0)].offset, 10);
+        let groups = mock
+            .admin()
+            .list_group_offsets([("a", None), ("b", None)])
+            .await
+            .unwrap();
+        assert_eq!(groups["a"].as_ref().unwrap(), &offsets);
+        assert_eq!(groups["b"].as_ref().unwrap()[&tp("t", 0)], committed(40));
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ambiguous_offset_fetch_is_not_empty() {
+    for groups in [vec![], vec!["b"], vec!["a", "a"], vec!["b", "a", "b"]] {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(8, 9);
+        for _ in 0..3 {
+            let groups = groups.clone();
+            mock.on::<OffsetFetchRequest>(move |_, _| {
+                batched(
+                    &groups
+                        .iter()
+                        .map(|&g| (g, 0, &[(0, 7, 0)][..]))
+                        .collect::<Vec<_>>(),
+                )
+            });
+        }
+        let mut consumer = Consumer::new(mock.client(), ConsumerConfig::group("a")).unwrap();
+        assert!(matches!(
+            consumer.committed(&[tp("t", 0)]).await,
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            mock.client().all_committed_offsets("a").await,
+            Err(Error::Protocol(_))
+        ));
+        let admin = mock
+            .admin()
+            .list_group_offsets([("a", None)])
+            .await
+            .unwrap();
+        let error = admin["a"].as_ref().unwrap_err();
+        if groups.len() > 1 {
+            assert!(matches!(error, Error::Protocol(_)));
+        } else {
+            assert_eq!(error.code(), Some(ResponseError::UnknownServerError));
+        }
+        mock.done();
+    }
+}
+
+/// Java: OffsetFetchResponseTest.testGroupWithSingleGroupWithTopLevelError
+#[tokio::test(start_paused = true)]
+async fn offset_fetch_error_level_depends_on_version() {
+    use ResponseError::*;
+
+    for version in 1..=9 {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(version, version);
+        for _ in 0..2 {
+            mock.on::<OffsetFetchRequest>(move |_, _| match version {
+                1 => single(
+                    0,
+                    &[
+                        (0, 1, 0),
+                        (1, -1, code(TopicAuthorizationFailed)),
+                        (2, -1, code(InvalidGroupId)),
+                        (3, -1, code(NotCoordinator)),
+                    ],
+                ),
+                2..=7 => single(code(InvalidGroupId), &[(0, 1, 0)]),
+                _ => batched(&[("g", code(InvalidGroupId), &[])]),
+            });
+        }
+        let ps = (0..4).map(|p| tp("t", p)).collect::<Vec<_>>();
+        let mut consumer = Consumer::new(mock.client(), ConsumerConfig::group("g")).unwrap();
+        let error = consumer.committed(&ps).await.unwrap_err();
+        assert_eq!(error.code(), Some(InvalidGroupId), "v{version}: {error}");
+        let groups = mock
+            .admin()
+            .list_group_offsets([("g", Some(ps))])
+            .await
+            .unwrap();
+        assert_eq!(outcomes(&groups)["g"], Some(InvalidGroupId));
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn offset_fetch_v1_rediscovers_the_coordinator() {
+    use ResponseError::*;
+
+    for admin in [false, true] {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(1, 1);
+        mock.on::<OffsetFetchRequest>(|_, _| single(0, &[(0, -1, code(NotCoordinator))]));
+        mock.on::<OffsetFetchRequest>(|_, _| single(0, &[(0, 12, 0)]));
+        let ps = vec![tp("t", 0)];
+        let offsets = if admin {
+            mock.admin()
+                .list_group_offsets([("g", Some(ps))])
+                .await
+                .unwrap()
+                .remove("g")
+                .unwrap()
+                .unwrap()
+        } else {
+            let mut consumer = Consumer::new(mock.client(), ConsumerConfig::group("g")).unwrap();
+            consumer.committed(&ps).await.unwrap()
+        };
+        assert_eq!(offsets[&tp("t", 0)], committed(12));
+        assert_eq!(mock.seen::<FindCoordinatorRequest>().len(), 2);
+        mock.done();
+    }
+    for version in [1, 2] {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(version, version);
+        mock.on::<OffsetFetchRequest>(move |_, _| {
+            let e = if version == 1 {
+                UnknownTopicOrPartition
+            } else {
+                NotCoordinator
+            };
+            single(
+                0,
+                &[
+                    (0, 12, 0),
+                    (1, -1, code(e)),
+                    (2, -1, code(TopicAuthorizationFailed)),
+                ],
+            )
+        });
+        let ps = (0..3).map(|p| tp("t", p)).collect();
+        let groups = mock
+            .admin()
+            .list_group_offsets([("g", Some(ps))])
+            .await
+            .unwrap();
+        assert_eq!(
+            groups["g"].as_ref().unwrap(),
+            &BTreeMap::from([(tp("t", 0), committed(12))])
+        );
+        mock.done();
+    }
+}
+
+/// Java: OffsetFetchRequestTest.testSingleGroup, OffsetFetchRequestTest.testSingleGroupWithAllTopics
+/// Java: OffsetFetchRequestTest.testThrowOnFetchStableOffsetsUnsupported
+#[tokio::test(start_paused = true)]
+async fn offset_fetch_request_versions() {
+    for version in 1..=9 {
+        let mock = Mock::new();
+        mock.versions::<OffsetFetchRequest>(version, version);
+        let client = mock.client();
+        for (all, stable) in [(true, false), (false, true), (false, false)] {
+            let supported = (!all || version >= 2) && (!stable || version >= 7);
+            if supported {
+                mock.on::<OffsetFetchRequest>(move |_, req| {
+                    assert_eq!(req.require_stable, stable);
+                    if version < 8 {
+                        assert_eq!(req.group_id, id("grp1"));
+                        assert_eq!(req.topics.is_none(), all);
+                        if let Some(topics) = req.topics {
+                            assert_eq!(topics[0].name, topic("foo"));
+                            assert_eq!(topics[0].partition_indexes, [0, 1, 2]);
+                        }
+                        single(0, &[])
+                    } else {
+                        assert_eq!(req.groups.len(), 1);
+                        let group = &req.groups[0];
+                        assert_eq!(group.group_id, id("grp1"));
+                        assert_eq!(group.topics.is_none(), all);
+                        if let Some(topics) = &group.topics {
+                            assert_eq!(topics[0].name, topic("foo"));
+                            assert_eq!(topics[0].partition_indexes, [0, 1, 2]);
+                        }
+                        batched(&[("grp1", 0, &[])])
+                    }
+                });
+            }
+            let ps = [("foo", 0), ("foo", 1), ("foo", 2)];
+            let result = if all {
+                client.all_committed_offsets("grp1").await
+            } else if stable {
+                client.committed_offsets("grp1", &ps).await
+            } else {
+                client.latest_committed_offsets("grp1", &ps).await
+            };
+            if supported {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(
+                    matches!(result, Err(Error::UnsupportedVersion(_))),
+                    "v{version}: {result:?}"
+                );
+            }
+        }
+        mock.done();
+    }
 }
 
 fn commit_response(partitions: &[(i32, i16)]) -> OffsetCommitResponse {

@@ -301,48 +301,39 @@ impl Client {
             req.with_group_id(GroupId(str_bytes(group)))
                 .with_topics(partitions.map(|_| topics.collect()))
         };
-        type Offset<'a> = (&'a str, i32, i64, Option<&'a str>);
-        // Topic, partition, offset and metadata, from both forms of the answer.
-        fn offsets(resp: &OffsetFetchResponse) -> Result<Vec<Offset<'_>>> {
-            let mut out = Vec::new();
-            check("OffsetFetch", resp.error_code)?;
-            for t in &resp.topics {
-                for p in &t.partitions {
+        let oldest = if require_stable {
+            7
+        } else if partitions.is_none() {
+            2
+        } else {
+            1
+        };
+        let offsets = |version, resp: OffsetFetchResponse| {
+            let group = super::offset_fetch::group(version, resp, GroupId(str_bytes(group)))?;
+            check("OffsetFetch", group.error_code)?;
+            let mut out = BTreeMap::new();
+            for topic in group.topics {
+                for p in topic.partitions {
                     check("OffsetFetch", p.error_code)?;
-                    let (at, metadata) = (p.committed_offset, p.metadata.as_deref());
-                    out.push((t.name.as_str(), p.partition_index, at, metadata));
-                }
-            }
-            for g in &resp.groups {
-                check("OffsetFetch", g.error_code)?;
-                for t in &g.topics {
-                    for p in &t.partitions {
-                        check("OffsetFetch", p.error_code)?;
-                        let (at, metadata) = (p.committed_offset, p.metadata.as_deref());
-                        out.push((t.name.as_str(), p.partition_index, at, metadata));
+                    if p.committed_offset >= 0 {
+                        let offset = CommittedOffset {
+                            offset: p.committed_offset,
+                            metadata: p.metadata.map_or_else(String::new, |m| m.to_string()),
+                        };
+                        out.insert((topic.name.0.to_string(), p.partition_index), offset);
                     }
                 }
             }
             Ok(out)
-        }
-        let call = || {
+        };
+        retry(|| {
             // From 10 on, topics have IDs instead of names.
             self.call(To::Coordinator(Coordinator::Group, group), req)
-                .versions(if require_stable { 7..=9 } else { 1..=9 })
-                .check(|resp| offsets(resp).map(drop))
+                .versions(oldest..=9)
                 .once()
-                .send()
-        };
-        let resp = retry(call).await?;
-        let known = offsets(&resp)?
-            .into_iter()
-            .filter(|(.., offset, _)| *offset >= 0);
-        let known = known.map(|(topic, partition, offset, metadata)| {
-            let metadata = metadata.unwrap_or_default().to_string();
-            let offset = CommittedOffset { offset, metadata };
-            ((topic.to_string(), partition), offset)
-        });
-        Ok(known.collect())
+                .send_with(offsets)
+        })
+        .await
     }
 
     /// Topics are created and deleted by the controller. Newer clusters do not say which one it is, and all brokers pass it on.

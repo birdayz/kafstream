@@ -49,6 +49,18 @@ is no `wakeup`: whoever stops waiting drops the future, and nothing is lost by t
 `max.poll.interval.ms` counts as in Java. Waiting for a position does not consume assignment events or keep
 waking the driver while nothing about the position has changed.
 
+For committed offsets, use the negotiated OffsetFetch version, not the shape of the reply. In v1 the first
+partition error other than `UNKNOWN_TOPIC_OR_PARTITION` or `TOPIC_AUTHORIZATION_FAILED` is the group
+error. In v2–7 use the top-level error. A group error supplies no offsets. From v8 look up each requested
+group by ID, never by position. Duplicate group IDs make the reply ambiguous; a missing group is an error,
+not an empty offset map. This applies to consumers, admin and the client's direct committed-offset calls.
+Asking for all topics requires v2; a mandatory stable read requires v7. A consumer requesting particular
+partitions can still ask an older broker without the stable flag, as in Java.
+Proven by `OffsetLookup.lean::other_groups_cannot_supply_offsets`, `OffsetLookup.lean::duplicate_groups_are_ambiguous`
+and `OffsetLookup.lean::v1_preserves_group_error`.
+Checked by `groups.rs::offset_fetch_uses_the_requested_group`, `groups.rs::ambiguous_offset_fetch_is_not_empty`,
+`groups.rs::offset_fetch_error_level_depends_on_version` and `groups.rs::offset_fetch_request_versions`.
+
 Offset and partition lookups report broker authentication failures instead of retrying them. An offset
 lookup spanning several leaders returns a terminal error as soon as it sees one, without waiting for
 other leaders. Proven by `OffsetLookup.lean::terminal_does_not_wait`.

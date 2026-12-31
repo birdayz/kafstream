@@ -137,17 +137,25 @@ where
         Call { once: true, ..self }
     }
 
-    async fn attempt(&self) -> Result<R::Response> {
+    async fn attempt(&self) -> Result<(i16, R::Response)> {
         let conn = self.client.conn_to(self.to, self.lane).await?;
         let version = conn.version_in::<R>(self.versions.clone())?;
         let reply = conn.start(&(self.request)(version), version, self.request_timeout)?;
         let resp = reply.recv().await?;
         (self.check)(&resp)?;
-        Ok(resp)
+        Ok((version, resp))
     }
 
     /// If it takes too long, the error is [`Error::GaveUp`] with what went wrong last.
     pub async fn send(self) -> Result<R::Response> {
+        self.send_with(|_, resp| Ok(resp)).await
+    }
+
+    /// Interpret the reply with the version negotiated for this attempt, before deciding to retry.
+    pub(super) async fn send_with<T>(
+        self,
+        read: impl Fn(i16, R::Response) -> Result<T>,
+    ) -> Result<T> {
         let end = Instant::now() + self.timeout;
         let mut last = Error::Timeout(name_of::<R>());
         let mut failures = 0;
@@ -155,7 +163,7 @@ where
             let Ok(result) = tokio::time::timeout_at(end, self.attempt()).await else {
                 return Err(Error::GaveUp(last.into()));
             };
-            let error = match result {
+            let error = match result.and_then(|(version, resp)| read(version, resp)) {
                 Ok(resp) => return Ok(resp),
                 Err(e) => e,
             };

@@ -52,4 +52,44 @@ theorem first_attempt_needs_no_backoff (now backoff : Nat) :
 theorem missing_leader_backs_off (now backoff : Nat) :
     retryAt now backoff false = now + backoff := rfl
 
+/-- Each batched result names a group and an offset. Never use another group's result. -/
+def selectOffset (wanted : Nat) (answers : List (Nat × Nat)) : Option Nat :=
+  if (answers.map Prod.fst).Nodup then
+    (answers.find? (fun p => p.1 == wanted)).map Prod.snd
+  else none
+
+theorem other_groups_cannot_supply_offsets (wanted offset : Nat) (answers : List (Nat × Nat))
+    (h : selectOffset wanted answers = some offset) : (wanted, offset) ∈ answers := by
+  unfold selectOffset at h
+  split at h
+  · cases e : answers.find? (fun p => p.1 == wanted) with
+    | none => simp [e] at h
+    | some p =>
+      have hit := List.find?_some e
+      have name : p.1 = wanted := eq_of_beq hit
+      have value : p.2 = offset := by simpa [e] using h
+      rw [← name, ← value]
+      exact List.mem_of_find?_eq_some e
+  · contradiction
+
+theorem duplicate_groups_are_ambiguous (wanted : Nat) (answers : List (Nat × Nat))
+    (h : ¬ (answers.map Prod.fst).Nodup) : selectOffset wanted answers = none := by
+  simp [selectOffset, h]
+
+/-- In v1 only unknown topics and topic denials stay local to the partition. -/
+inductive OffsetError where
+  | ok | unknownTopic | denied | group (code : Nat)
+
+def firstGroupError : List OffsetError → Option Nat
+  | [] => none
+  | .group code :: _ => some code
+  | _ :: rest => firstGroupError rest
+
+theorem v1_preserves_group_error (before after : List OffsetError) (code : Nat)
+    (h : firstGroupError before = none) :
+    firstGroupError (before ++ .group code :: after) = some code := by
+  induction before with
+  | nil => rfl
+  | cons e rest ih => cases e <;> simp_all [firstGroupError]
+
 end KStreams.OffsetLookup

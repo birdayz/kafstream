@@ -409,6 +409,13 @@ namespace KStreams
 /-- info: 'KStreams.OffsetLookup.missing_leader_backs_off' does not depend on any axioms -/
 #guard_msgs in #print axioms OffsetLookup.missing_leader_backs_off
 
+/-- info: 'KStreams.OffsetLookup.other_groups_cannot_supply_offsets' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms OffsetLookup.other_groups_cannot_supply_offsets
+/-- info: 'KStreams.OffsetLookup.duplicate_groups_are_ambiguous' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.duplicate_groups_are_ambiguous
+/-- info: 'KStreams.OffsetLookup.v1_preserves_group_error' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.v1_preserves_group_error
+
 /-- info: 'KStreams.ReplayDrain.completion_requires_an_acknowledged_replay' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ReplayDrain.completion_requires_an_acknowledged_replay
 /-- info: 'KStreams.ReplayDrain.retry_keeps_debt' depends on axioms: [propext] -/

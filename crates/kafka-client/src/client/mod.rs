@@ -1,6 +1,7 @@
 //! Finds brokers, leaders and coordinators, and keeps connections to them.
 
 mod call;
+pub(crate) mod offset_fetch;
 mod short;
 
 use std::collections::{BTreeMap, BTreeSet};

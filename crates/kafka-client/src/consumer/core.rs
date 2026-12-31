@@ -11,11 +11,11 @@ use kafka_protocol::messages::offset_commit_request::{
 use kafka_protocol::messages::offset_fetch_request::{
     OffsetFetchRequestGroup, OffsetFetchRequestTopics,
 };
+use kafka_protocol::messages::offset_fetch_response::OffsetFetchResponseGroup;
 use kafka_protocol::messages::{
     ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse, GroupId, HeartbeatRequest,
     HeartbeatResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, OffsetFetchResponse, SyncGroupRequest,
-    SyncGroupResponse,
+    OffsetCommitResponse, OffsetFetchRequest, SyncGroupRequest, SyncGroupResponse,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -83,7 +83,7 @@ pub(super) enum Answer {
     Leave,
     ModernHeartbeat(ConsumerGroupHeartbeatResponse),
     Commit(OffsetCommitResponse),
-    FetchOffsets(OffsetFetchResponse),
+    FetchOffsets(OffsetFetchResponseGroup),
     ListOffsets(BTreeMap<TopicPartition, Position>),
     ResetLeaders(BTreeSet<TopicPartition>),
     /// Those that the broker knows.
@@ -1065,11 +1065,9 @@ impl Core {
 
     fn check_offsets(
         &mut self,
-        resp: OffsetFetchResponse,
+        group: OffsetFetchResponseGroup,
     ) -> Result<BTreeMap<TopicPartition, Option<OffsetAndMetadata>>> {
         const CONTEXT: &str = "OffsetFetch";
-        let group = resp.groups.into_iter().next();
-        let group = group.ok_or_else(|| Error::protocol("no group in the answer"))?;
         crate::error::check(CONTEXT, group.error_code)?;
         let mut offsets = BTreeMap::new();
         let mut denied = BTreeSet::new();

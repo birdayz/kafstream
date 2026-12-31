@@ -509,43 +509,31 @@ impl Api for ListGroupOffsets {
         (version, response): (i16, OffsetFetchResponse),
     ) -> Result<Reply<String, GroupOffsets>> {
         let mut reply = Reply::default();
+        let mut groups =
+            crate::client::offset_fetch::groups(version, response, &group_id(&ids[0]))?;
         for id in ids {
-            let (code, offsets) = if version >= 8 {
-                let Some(g) = response.groups.iter().find(|g| g.group_id.0.as_str() == id) else {
-                    reply.done.push((id.clone(), Err(missing("OffsetFetch"))));
-                    continue;
-                };
-                let offsets = g.topics.iter().flat_map(|t| {
-                    t.partitions.iter().map(|p| {
-                        let offset = (p.committed_offset, p.committed_leader_epoch, &p.metadata);
-                        (&t.name, p.partition_index, p.error_code, offset)
-                    })
-                });
-                (g.error_code, offsets.collect::<Vec<_>>())
-            } else {
-                let offsets = response.topics.iter().flat_map(|t| {
-                    t.partitions.iter().map(|p| {
-                        let offset = (p.committed_offset, p.committed_leader_epoch, &p.metadata);
-                        (&t.name, p.partition_index, p.error_code, offset)
-                    })
-                });
-                (response.error_code, offsets.collect())
+            let Some(group) = groups.remove(&group_id(id)) else {
+                reply.done.push((id.clone(), Err(missing("OffsetFetch"))));
+                continue;
             };
-            if let Err(e) = check("OffsetFetch", code, None) {
+            if let Err(e) = check("OffsetFetch", group.error_code, None) {
                 coordinator_error(&mut reply, id, e);
                 continue;
             }
             // As in Java, a partition with an error is not in the result.
-            let offsets = offsets.into_iter().filter(|(_, _, error, _)| *error == 0);
-            let offsets = offsets.map(|(topic, partition, _, (offset, epoch, metadata))| {
-                let committed = (offset >= 0).then(|| OffsetAndMetadata {
-                    offset,
-                    leader_epoch: (epoch >= 0).then_some(epoch),
-                    metadata: metadata
-                        .as_ref()
-                        .map_or_else(String::new, |m| m.to_string()),
-                });
-                ((topic.0.to_string(), partition), committed)
+            let offsets = group.topics.iter().flat_map(|t| {
+                t.partitions.iter().filter(|p| p.error_code == 0).map(|p| {
+                    let committed = (p.committed_offset >= 0).then(|| OffsetAndMetadata {
+                        offset: p.committed_offset,
+                        leader_epoch: (p.committed_leader_epoch >= 0)
+                            .then_some(p.committed_leader_epoch),
+                        metadata: p
+                            .metadata
+                            .as_ref()
+                            .map_or_else(String::new, |m| m.to_string()),
+                    });
+                    ((t.name.0.to_string(), p.partition_index), committed)
+                })
             });
             reply.done.push((id.clone(), Ok(offsets.collect())));
         }
