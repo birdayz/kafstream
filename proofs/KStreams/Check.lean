@@ -430,6 +430,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.zero_refusal_disconnects' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.zero_refusal_disconnects
 
+/-- info: 'KStreams.KafkaVersions.unencodable_retry_stays_pending' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.unencodable_retry_stays_pending
+
 /-- info: 'KStreams.KafkaVersions.muted_never_dispatches' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.muted_never_dispatches
 

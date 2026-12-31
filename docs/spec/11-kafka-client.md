@@ -51,19 +51,25 @@ Checked by `network.rs::a_connection_does_not_depend_on_who_asked_first`,
 `network.rs::abandoned_connections_do_not_start`, `network.rs::dropping_the_last_subscription_stops_discovery`,
 `conn.rs::the_last_reply_closes_both_halves` and `conn.rs::an_abandoned_reply_does_not_wait_for_the_peer`.
 
-On a new connection, only a successful `ApiVersions` answer lets the client proceed. As in Java 4.1.1,
-`UnsupportedVersion` above version zero asks again on that connection at the advertised maximum, or at
-zero if no version is given. Every other refusal, including `UnsupportedVersion` at zero, disconnects.
-An error here is not an answer to a waiting request: it cannot, for example, fence a producer. The
-request follows its ordinary retry and timeout rules. This does not change explicit Admin requests.
-Proven by `KafkaVersions.lean::refusal_before_ready` and `KafkaVersions.lean::zero_refusal_disconnects`.
-Checked by `network.rs::a_broker_that_does_not_say_its_versions`,
-`network.rs::a_broker_that_does_not_know_our_way_to_ask_for_versions` and
-`histories.rs::a_version_probe_cannot_fence_a_transactional_group_member`.
-
 *Why it is a rule:* only one can connect to a broker at a time. When it was the first one who asked, and nobody
 polled it any more, all others waited for it forever. A task could neither start nor stop. The simulation found
 it.
+
+On a new connection, only a successful `ApiVersions` answer lets the client proceed. As in Java 4.1.1,
+`UnsupportedVersion` above version zero asks again on that connection at the advertised maximum, or at
+zero if no version is given. If the advertised version cannot be encoded, no retry goes on the wire and
+setup stays pending until disconnection or the setup deadline. Every other refusal, including
+`UnsupportedVersion` at zero, disconnects. The waiting request follows its ordinary retry and timeout
+rules. This does not change explicit Admin requests.
+Proven by `KafkaVersions.lean::refusal_before_ready`, `KafkaVersions.lean::zero_refusal_disconnects` and
+`KafkaVersions.lean::unencodable_retry_stays_pending`.
+Checked by `network.rs::a_broker_that_does_not_say_its_versions`,
+`network.rs::a_broker_that_does_not_know_our_way_to_ask_for_versions`,
+`network.rs::an_impossible_version_does_not_fail_the_waiting_request` and
+`histories.rs::a_version_probe_cannot_fence_a_transactional_group_member`.
+
+*Why:* the broker has not seen the waiting request. In seed 22561 a `ProducerFenced` error from the
+version probe used to stop a static member from leaving the group.
 
 **K-13** (open) **Keep the classic group as the default.** Our comparison on Kafka 4.4.0 is in [the KIP-1071
 experiment](../kip-1071.md). Both protocols moved the minimum number of tasks in that workload. Streams did not
@@ -274,6 +280,10 @@ because it names one transaction.
 
 **K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.1.1 for now, towards the brokers and
 towards the application: the same defaults, the same reaction to each error, the same result of an assignment.
+The Java client is the oracle even when it has a bug. Check disputed behaviour against that release. A
+matching Java failure is evidence of parity, not a passing correctness check (K-26). Distinguish what the
+client did from what the broker did and what the application asked for.
+
 How it does that is our own business: it is `async`, on tokio, without threads of its own. Every test of the
 Java client is ported or skipped for a written reason, and `dev/java-tests.py` counts those that are open. Its
 source is in `.reference/kafka` after `dev/java-client.sh`. The script checks the exact release and does not

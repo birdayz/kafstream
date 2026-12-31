@@ -435,6 +435,12 @@ impl Conn {
                 let mut keys = resp.api_keys.iter();
                 let known = keys.find(|k| k.api_key == ApiVersionsRequest::KEY);
                 version = known.map_or(0, |k| k.max_version);
+                if !(0..=API_VERSIONS).contains(&version) {
+                    // Java cannot build the retry and stays in CHECKING_API_VERSIONS.
+                    // Only the peer closing or the outer setup deadline ends the wait.
+                    self.tx.closed().await;
+                    return Err(Error::Closed);
+                }
                 continue;
             }
             if resp.error_code != 0 {

@@ -611,6 +611,17 @@ async fn a_broker_that_does_not_say_its_versions() {
     }
 }
 
+fn unsupported_versions(maximum: Option<i16>) -> ApiVersionsResponse {
+    let known = maximum.map(|max| {
+        ApiVersion::default()
+            .with_api_key(ApiKey::ApiVersions as i16)
+            .with_max_version(max)
+    });
+    ApiVersionsResponse::default()
+        .with_error_code(ResponseError::UnsupportedVersion.code())
+        .with_api_keys(known.into_iter().collect())
+}
+
 /// Java: NetworkClientTest.testUnsupportedApiVersionsRequestWithVersionProvidedByTheBroker
 /// Java: NetworkClientTest.testUnsupportedApiVersionsRequestWithoutVersionProvidedByTheBroker
 #[tokio::test(start_paused = true)]
@@ -627,16 +638,7 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
             if r.api != ApiKey::ApiVersions || !std::mem::take(&mut first) {
                 return None;
             }
-            let known = named.map(|max| {
-                ApiVersion::default()
-                    .with_api_key(ApiKey::ApiVersions as i16)
-                    .with_max_version(max)
-            });
-            // An unsupported version normally gets a version-zero answer (KIP-511).
-            let answer = ApiVersionsResponse::default()
-                .with_error_code(ResponseError::UnsupportedVersion.code())
-                .with_api_keys(known.into_iter().collect());
-            Some(r.answer_in(reply, &answer))
+            Some(r.answer_in(reply, &unsupported_versions(named)))
         });
         let client = net.client(|_| {});
         client.update_metadata(&[]).await.unwrap();
@@ -650,6 +652,71 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
         assert_eq!(asked[1], (ApiKey::ApiVersions, second));
         assert_eq!(asked[2].0, ApiKey::Metadata);
         assert_eq!(net.addresses().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_impossible_version_does_not_fail_the_waiting_request() {
+    for (maximum, disconnect) in [(5, false), (-1, false), (5, true), (-1, true)] {
+        let net = Net::new();
+        net.script(move |r| {
+            if r.id != 0 {
+                return Some(Do::Close(Bytes::new()));
+            }
+            let frame = r.frame(0, &unsupported_versions(Some(maximum)));
+            Some(if disconnect {
+                Do::Close(frame)
+            } else {
+                Do::Answer(frame)
+            })
+        });
+        let config = ClientConfig {
+            network: net.clone(),
+            ..ClientConfig::new("b0:9092")
+        };
+        let result = kafka_client::conn::Conn::connect(&config, "b0:9092").await;
+        if disconnect {
+            assert!(matches!(result, Err(Error::Closed)));
+        } else {
+            assert!(matches!(result, Err(Error::Timeout("a connection"))));
+        }
+        assert_eq!(net.count(ApiKey::ApiVersions), 1);
+    }
+}
+
+/// Java: RequestResponseTest.testApiVersionResponseParsing, RequestResponseTest.testApiVersionResponseParsingFallback
+/// Java: RequestResponseTest.testApiVersionResponseParsingFallbackException
+#[tokio::test(start_paused = true)]
+async fn a_version_reply_can_be_in_the_requested_version_or_zero_but_not_empty() {
+    for version in 0..=4 {
+        for reply in [Some(version), Some(0), None] {
+            let net = Net::new();
+            net.script(move |r| {
+                if r.version != version {
+                    return Some(r.answer_in(0, &unsupported_versions(Some(version))));
+                }
+                match reply {
+                    Some(v) => Some(r.answer_in(v, &versions(|_| None))),
+                    None => {
+                        let mut frame = BytesMut::new();
+                        frame.put_i32(4);
+                        frame.put_i32(r.id);
+                        Some(Do::Answer(frame.freeze()))
+                    }
+                }
+            });
+            let config = ClientConfig {
+                network: net.clone(),
+                ..ClientConfig::new("b0:9092")
+            };
+            let result = kafka_client::conn::Conn::connect(&config, "b0:9092").await;
+            if reply.is_some() {
+                assert!(result.unwrap().is_usable());
+            } else {
+                assert!(matches!(result, Err(Error::Protocol(_))));
+            }
+            assert_eq!(net.with(|s| s.seen.last().unwrap().version), version);
+        }
     }
 }
 
