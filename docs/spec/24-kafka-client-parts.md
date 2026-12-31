@@ -79,7 +79,8 @@ cancels the local assignment and its pending join together. An actual `JoinGroup
 still has to finish before a new one starts.
 Proven by `ConsumerTimers.lean::leader_waits_until_sync` and `ConsumerTimers.lean::reset_only_waits_for_a_reply`.
 Checked by `coordinator.rs::a_leader_finishes_assigning_before_its_heartbeat`,
-`coordinator.rs::a_reset_during_assignment_does_not_wait_for_an_unsent_sync` and
+`coordinator.rs::a_reset_during_assignment_does_not_wait_for_an_unsent_sync`,
+`coordinator.rs::a_reset_waits_for_the_outstanding_join_or_sync` and
 `histories.rs::a_leader_can_rejoin_after_a_delayed_metadata_refresh`.
 
 With `group.protocol=consumer`, an overdue interval commit does not reset its timer while a previous interval

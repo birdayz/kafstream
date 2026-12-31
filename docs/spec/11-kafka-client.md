@@ -154,7 +154,7 @@ its last checkpoint. So it does right away after any other error, such as anothe
   the same batch again, but it can affect verification of the next batch (K-16).
 
 The proof does not cover renumbering an outstanding nontransactional retry after a later refusal. That
-can duplicate a record even with idempotence enabled (K-26, seeds 13634, 16841 and 29650).
+can duplicate a record even with idempotence enabled (K-26, seeds 13634, 16841, 29650 and 57854).
 
 Proven by `Resend.lean::refused_retry_does_not_reuse_numbers`, `Resend.lean::in_order`, `Resend.lean::complete`, `Resend.lean::late_copies_do_nothing` and
 `Resend.lean::way_forward` and `Resend.lean::a_new_producer_cannot_start_with_a_gap`.
