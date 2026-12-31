@@ -541,6 +541,10 @@ namespace KStreams
 #guard_msgs in #print axioms ClassicGroupParity.invalidTimeoutDoesNotChangeId
 /-- info: 'ClassicGroupParity.below_minimum_preserves_member' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ClassicGroupParity.below_minimum_preserves_member
+/-- info: 'ClassicGroupParity.v0_can_sync_until_session_deadline' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.v0_can_sync_until_session_deadline
+/-- info: 'ClassicGroupParity.later_joins_use_rebalance_timeout' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.later_joins_use_rebalance_timeout
 
 /-- info: 'ClassicGroupParity.rejected_commit_is_live_but_unlisted' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ClassicGroupParity.rejected_commit_is_live_but_unlisted

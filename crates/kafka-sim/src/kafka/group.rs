@@ -566,7 +566,7 @@ impl Cluster {
         broker: i32,
         version: i16,
         client_id: StrBytes,
-        req: JoinGroupRequest,
+        mut req: JoinGroupRequest,
     ) -> Option<JoinGroupResponse> {
         let name = req.group_id.0.to_string();
         let instance = req.group_instance_id.as_deref().map(str::to_owned);
@@ -580,12 +580,12 @@ impl Cluster {
             return refuse(E::InvalidSessionTimeout, &id);
         }
         let displaced = Arc::new(OnceLock::new());
+        // JoinGroupRequest.maybeOverrideRebalanceTimeout runs before either coordinator path.
+        if version == 0 {
+            req.rebalance_timeout_ms = req.session_timeout_ms;
+        }
         let session = Duration::from_millis(req.session_timeout_ms as u64);
-        let rebalance = Duration::from_millis(if version == 0 {
-            req.session_timeout_ms
-        } else {
-            req.rebalance_timeout_ms.max(0)
-        } as u64);
+        let rebalance = Duration::from_millis(req.rebalance_timeout_ms.max(0) as u64);
         {
             let mut state = self.state();
             if state.group_broker(&name) != broker {
@@ -1026,6 +1026,71 @@ mod tests {
         assert_eq!(visible(), (E::GroupIdNotFound.code(), 0));
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(visible(), (0, 2));
+    }
+
+    /// Java: JoinGroupRequestTest.testRebalanceTimeoutDefaultsToSessionTimeoutV0
+    /// Java: RequestResponseTest.testJoinGroupRequestV0RebalanceTimeout
+    #[tokio::test(start_paused = true)]
+    async fn join_timeouts_on_the_wire() {
+        use kafka_protocol::protocol::{Decodable, Encodable};
+
+        for version in [0, 1] {
+            let cluster = Cluster::start(crate::Sim::new(1));
+            let broker = cluster.state().group_broker("g");
+            let request = JoinGroupRequest::default()
+                .with_group_id(StrBytes::from_static_str("g").into())
+                .with_session_timeout_ms(30_000)
+                .with_rebalance_timeout_ms(60_000)
+                .with_protocol_type(StrBytes::from_static_str("example"))
+                .with_protocols(vec![
+                    JoinGroupRequestProtocol::default()
+                        .with_name(StrBytes::from_static_str("range")),
+                ]);
+            let mut wire = bytes::BytesMut::new();
+            request.encode(&mut wire, version).unwrap();
+            let request = JoinGroupRequest::decode(&mut wire.freeze(), version).unwrap();
+            let joined = cluster
+                .join(broker, version, StrBytes::default(), request)
+                .await;
+            assert_eq!(joined.error_code, 0);
+            let state = cluster.state();
+            let member = &state.groups["g"].members[joined.member_id.as_str()];
+            assert_eq!(member.session_timeout, Duration::from_secs(30));
+            assert_eq!(
+                member.rebalance_timeout,
+                Duration::from_secs(if version == 0 { 30 } else { 60 })
+            );
+        }
+    }
+
+    /// Java: JoinGroupResponseTest.testProtocolNameBackwardCompatibility
+    /// Java: JoinGroupResponseTest.testProtocolNameComplianceWithVersion7AndAbove
+    #[test]
+    fn join_protocol_name_on_the_wire() {
+        use kafka_protocol::protocol::{Decodable, Encodable};
+
+        for version in 0..=9 {
+            for name in [None, Some(""), Some("range")] {
+                let group = Group {
+                    protocol_name: name.map(StrBytes::from_static_str),
+                    ..Group::default()
+                };
+                let response = group.joined("a", "a", version);
+                let mut wire = bytes::BytesMut::new();
+                response.encode(&mut wire, version).unwrap();
+                let parsed = JoinGroupResponse::decode(&mut wire.freeze(), version).unwrap();
+                let expected = if name == Some("range") {
+                    name
+                } else {
+                    (version < 7).then_some("")
+                };
+                assert_eq!(
+                    parsed.protocol_name.as_deref(),
+                    expected,
+                    "v{version} {name:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

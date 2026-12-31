@@ -459,26 +459,30 @@ pub async fn consumer_group_migration_keeps_offsets(env: &Env) {
         assert_eq!(result.error_code, 0, "{result:?}");
         assert_eq!(result.topics[0].partitions[0].committed_offset, 13);
     };
-    let rejoined = conn
-        .send(&join(joined.member_id.clone()), 3)
-        .unwrap()
-        .recv()
-        .await
-        .unwrap();
-    assert_eq!(rejoined.error_code, 0, "{rejoined:?}");
-    let sync = SyncGroupRequest::default()
-        .with_group_id(group_id.clone())
-        .with_member_id(joined.member_id.clone())
-        .with_generation_id(rejoined.generation_id);
-    let synced = conn.send(&sync, 3).unwrap().recv().await.unwrap();
-    assert_eq!(synced.error_code, 0, "{synced:?}");
-    assert_eq!(
-        Assignment::decode(synced.assignment)
+    // A v0 JoinGroup has no rebalance timeout on the wire. The coordinator must
+    // still give the classic member time to sync in a modern group.
+    for version in [3, 0] {
+        let rejoined = conn
+            .send(&join(joined.member_id.clone()), version)
             .unwrap()
-            .partitions
-            .len(),
-        2
-    );
+            .recv()
+            .await
+            .unwrap();
+        assert_eq!(rejoined.error_code, 0, "{rejoined:?}");
+        let sync = SyncGroupRequest::default()
+            .with_group_id(group_id.clone())
+            .with_member_id(joined.member_id.clone())
+            .with_generation_id(rejoined.generation_id);
+        let synced = conn.send(&sync, version).unwrap().recv().await.unwrap();
+        assert_eq!(synced.error_code, 0, "v{version}: {synced:?}");
+        assert_eq!(
+            Assignment::decode(synced.assignment)
+                .unwrap()
+                .partitions
+                .len(),
+            2
+        );
+    }
 
     read(true).await;
     assert_eq!(

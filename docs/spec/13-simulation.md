@@ -273,6 +273,9 @@ Checked by `produce_wire.rs::produce_wire_outcomes` and `tests.rs::unacknowledge
 
 **D-35** (done) Classic group requests follow Kafka’s versioned validation and rebalance rules.
 
+- JoinGroup v0 has no rebalance timeout. Use the session timeout for it before choosing the group protocol,
+  including for the deadline to sync a classic member in a modern group. From v1 use the supplied timeout.
+
 - Classic JoinGroup rejects an empty group ID and session timeouts outside Kafka 4.1.1's default inclusive range (6,000–1,800,000 ms) before coordinator/group lookup. A supplied member ID without a group is unknown. A new group requires a nonempty protocol type and at least one offered protocol; an active one requires the same type and a protocol common to the request and all current members. Rejected joins do not issue member IDs. Failed joins use an empty protocol name through v6 and a null protocol name in v7+.
 - From v4 a dynamic join with an empty member ID and compatible protocols announces an ID without making it an active group member. The announcement expires at its session deadline; a valid repeat JoinGroup activates that ID. A successful LeaveGroup may remove either an announcement or an active member; the announcement is not a valid member for Heartbeat or SyncGroup. Non-initial rebalances can finish before their deadline only after all active members have joined and no IDs remain announced. The initial rebalance is configured with zero delay for the reference run.
 - For a generation, each member votes for its first supported protocol among those advertised by every member. The most votes wins (simulator breaks tied votes by protocol name deterministically). Leader JoinGroup member metadata and DescribeGroups metadata use the selected protocol. A retry in CompletingRebalance, or a follower rejoining Stable, with identical protocol metadata returns the current generation. A Stable static member replacing its member ID keeps its old assignment/generation only if the selected protocol stays the same; from v9 a replaced leader sees itself and `skipAssignment`, and on older versions sees the old leader ID.
@@ -293,7 +296,9 @@ Checked by `parity_groups.rs::simple_group_publication` and `txn_offset_verifica
 
 Proven by `ClassicGroupParity.lean::new_join_owns_reply`, `ClassicGroupParity.lean::static_replacement_fences_old_join`, `ClassicGroupParity.lean::late_join_cannot_block_close`.
 Checked by `tests.rs::late_join_closes_before_a_reply` and `histories.rs::transactional_consumers_get_on_after_faults`.
-Checked by `group.rs::short_sessions_require_a_configured_broker`.
+Proven by `ClassicGroupParity.lean::v0_can_sync_until_session_deadline`.
+Checked by `group.rs::short_sessions_require_a_configured_broker`, `group.rs::join_timeouts_on_the_wire`,
+`group.rs::join_protocol_name_on_the_wire` and `consumer_groups.rs::consumer_group_migration_keeps_offsets`.
 Proven by `ClassicGroupParity.lean::below_minimum_preserves_member`, `ClassicGroupParity.lean::invalidTimeoutDoesNotChangeId`, `ClassicGroupParity.lean::last_leave_is_empty_before_next_request`.
 For a stable static leader’s replacement, Redpanda returns the new member as leader with the selected
 member metadata, even in versions 5–6; Apache through v8 instead reports the old leader without the member

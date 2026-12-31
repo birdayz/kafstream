@@ -33,6 +33,18 @@ theorem below_minimum_preserves_member (minimum millis : Nat) (h : millis < mini
       (.invalidSession, id) := by
   simp [sessionAllowed, Nat.not_le.mpr h, invalidTimeoutDoesNotChangeId]
 
+/-- The coordinator sets a deadline even when the join predates the rebalance field. -/
+def syncDeadline (now version session rebalance : Nat) : Nat :=
+  now + (if version = 0 then session else rebalance)
+
+theorem v0_can_sync_until_session_deadline (now elapsed session missing : Nat) :
+    now + elapsed < syncDeadline now 0 session missing ↔ elapsed < session := by
+  simp [syncDeadline]
+
+theorem later_joins_use_rebalance_timeout (now version session rebalance : Nat) :
+    syncDeadline now (version + 1) session rebalance = now + rebalance := by
+  simp [syncDeadline]
+
 theorem incompatibleDoesNotAnnounce (h d : Bool) (id : IdState) :
     admit true true true true h false d id = (.inconsistent, id) := by cases h <;> rfl
 
