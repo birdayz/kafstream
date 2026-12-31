@@ -29,7 +29,10 @@ impl<'t> ToTopic<'t> {
 
     /// Sends nothing before the checkpoint that confirms it.
     ///
-    /// For readers that cannot deal with results that are taken back after a crash, and that you cannot rely on to use
+    /// With [`AtLeastOnce`](crate::Guarantee::AtLeastOnce), this keeps the topic transactional:
+    /// `read_committed` readers see each result once, at the checkpoint.
+    ///
+    /// With the default guarantee this is for readers that cannot deal with results taken back after a crash and cannot use
     /// `read_committed`. They get everything later, on average by half of the
     /// [`checkpoint_interval`](crate::Config::checkpoint_interval).
     ///

@@ -81,8 +81,9 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// # Functions wait
 ///
 /// State does not have to fit in memory. [`Map::get`] and the `next` and `next_back` of a range wait for missing entries, and
-/// [`Context::send`] drains early Kafka output when too much is on its way. Other output, including confirmed topics,
-/// repartition topics and external sinks, must fit in memory for the whole slice. While a function waits, the thread
+/// [`Context::send`] drains early Kafka output when too much is on its way. Confirmed topics and external sinks must fit in
+/// memory for the whole slice. So must repartition topics unless the application uses
+/// [`AtLeastOnce`](crate::Guarantee::AtLeastOnce). While a function waits, the thread
 /// can do something else, such as processing other keys. These are ordinary futures: after each `await`, a function can go on on another thread, so what it holds has to be
 /// `Send`. And it must not block.
 ///

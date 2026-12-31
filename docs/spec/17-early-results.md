@@ -39,8 +39,10 @@ the time at which they are sent is another one.
 Checked by `early.rs::a_stream_is_sent_at_once`.
 
 **O-42** (done) **Nothing changes for the application.** There is no second producer and no new kind of commit.
-So C-1 to C-7 and their proofs hold as they are. All tasks still read committed records only.
-Checked by `sim.rs::output_is_correct_after_any_faults`.
+So C-1 to C-7 and their proofs hold as they are. All tasks read committed records only, also with
+`Guarantee::AtLeastOnce`. The application ignores `Config.fetch.isolation_level`.
+Checked by `at_least_once.rs::custom_fetch_still_skips_aborted_records`,
+`sim.rs::output_is_correct_after_any_faults`.
 
 **O-43** (done) After a slice (A-51), send what is left in partially filled batches. All tasks of an instance
 together send 400 such requests per second at most, so with 8 tasks each one waits 20 ms after a request, and

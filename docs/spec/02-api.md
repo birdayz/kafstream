@@ -135,7 +135,8 @@ Checked by `store.rs::state_counts_as_changed_only_if_it_was`,
 `api.rs::process_has_state_and_any_number_of_results`.
 
 **A-17** (done) `for_each` runs at least once per record: again after a crash, for everything since the last
-checkpoint. All other outputs are exactly-once (see [08](08-outputs.md)).
+checkpoint. Other Kafka outputs are exactly once by default (see [08](08-outputs.md)). With
+`Guarantee::AtLeastOnce`, ordinary results can repeat too (see [21](21-at-least-once.md)).
 No test: comes with the simulation.
 
 ## Tables

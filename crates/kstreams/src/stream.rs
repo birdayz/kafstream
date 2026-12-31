@@ -552,13 +552,14 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
 
     /// Writes the records to a topic. If it does not exist yet, it is created when the application starts.
     ///
-    /// They are sent at once, and the next checkpoint confirms them. **Each reader decides** with its `isolation.level`:
+    /// With the default [`ExactlyOnce`](crate::Guarantee::ExactlyOnce), **each reader decides** with its `isolation.level`:
     ///
     /// - `read_committed` gets each result exactly once, when it is confirmed.
     /// - `read_uncommitted` gets it after some milliseconds, and perhaps again after a crash. This is the default of the
     ///   Java client, so set the other one where it matters.
     ///
-    /// If you cannot rely on the readers for that, use [`confirmed`](crate::ToTopic::confirmed).
+    /// With [`AtLeastOnce`](crate::Guarantee::AtLeastOnce), both readers can see results before the checkpoint and
+    /// again after a crash. Use [`confirmed`](crate::ToTopic::confirmed) to keep this topic transactional.
     ///
     /// The records have the key of the stream, or another one with [`Topic::with_key`].
     pub fn to(self, topic: impl IntoTopic<K, V>) -> crate::ToTopic<'t>

@@ -3,6 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use kafka_client::compression::KafkaCompression;
+use kafka_client::fetcher::FetchConfig;
+use kafka_client::producer::Producer;
+use kafka_client::records::BatchBuilder;
+use kafka_client::{Client, Security};
 use kstreams::runtime::World;
 use kstreams::{App, Config, Guarantee, Session, Topic, Topology, Windowed};
 use simulation::host::Health;
@@ -53,6 +58,10 @@ impl Setup {
         };
         let config = Config {
             guarantee,
+            fetch: FetchConfig {
+                buffered: 4,
+                ..FetchConfig::default()
+            },
             apply_every: self.apply_every,
             checkpoint_interval: 20 * SECOND,
             session_timeout: 6 * SECOND,
@@ -99,6 +108,43 @@ impl Setup {
 
     fn progress(&self) -> (i64, String) {
         self.cluster.progress("app", "in", 0).0.unwrap()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn custom_fetch_still_skips_aborted_records() {
+    for guarantee in [Guarantee::ExactlyOnce, Guarantee::AtLeastOnce] {
+        let s = Setup::new();
+        let wire = Wire {
+            sim: s.sim.clone(),
+            host: Arc::new(Host::new("writer".into())),
+            cluster: s.cluster.clone(),
+        };
+        let client = Client::connect_on(
+            Arc::new(wire),
+            &Cluster::address(),
+            "writer",
+            Security::default(),
+        )
+        .await
+        .unwrap();
+        let mut writer =
+            Producer::transactional(client, "writer", 60 * SECOND, KafkaCompression::None)
+                .await
+                .unwrap();
+        let mut batch = BatchBuilder::default();
+        batch.push(s.sim.now_ms(), Some(b"k"), Some(&0u64.to_be_bytes()));
+        writer
+            .send([(&Arc::from("in"), 0, &mut batch)])
+            .await
+            .unwrap();
+        writer.abort().await.unwrap();
+        s.settled().await;
+        s.send(1);
+        let (_, app) = s.start(counts(), guarantee);
+        app.run_until(sleep(5 * SECOND)).await.unwrap();
+        s.settled().await;
+        assert_eq!(s.values("sure"), [1], "{guarantee:?}");
     }
 }
 

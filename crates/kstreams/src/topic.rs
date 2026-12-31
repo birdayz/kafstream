@@ -52,8 +52,9 @@ impl<K, V> Topic<K, V> {
     /// [`key_by`](crate::Stream::key_by). Records with the same new key are in order if they had the same key before, and
     /// otherwise mixed.
     ///
-    /// Several tasks write to each partition of such a topic. So the records are sent with the next checkpoint, and not at
-    /// once: an open transaction would hold up the readers of all others.
+    /// Several tasks write to each partition. By default the records wait for the next checkpoint so that an open
+    /// transaction does not hold up the readers of all others. With [`AtLeastOnce`](crate::Guarantee::AtLeastOnce)
+    /// they can leave at once and repeat after a crash, unless the topic is [`confirmed`](crate::ToTopic::confirmed).
     ///
     /// ```
     /// # use kstreams::{Topic, Topology, testing::TestDriver};

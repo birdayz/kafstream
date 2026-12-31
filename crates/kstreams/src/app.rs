@@ -123,6 +123,7 @@ pub struct Config {
     pub session_timeout: Duration,
     pub transaction_timeout: Duration,
     pub replication: i16,
+    /// Fetch tuning. Both guarantees read only committed records and ignore `fetch.isolation_level`.
     pub fetch: FetchConfig,
     /// How long to retry `map_async`. On timeout, [`OnError`](crate::OnError) applies to input records.
     /// For ticks and held-back results such as `closed()`, the task fails instead. Keep this below `transaction_timeout`.
@@ -465,9 +466,11 @@ impl App {
         let sources = tasks.len();
         (fetch.max_partition_fetch_bytes, fetch.fetch_max_bytes) =
             fetch_limits(&fetch, sources, target);
-        if world.has(Bug::ReadUncommitted) {
-            fetch.isolation_level = IsolationLevel::ReadUncommitted;
-        }
+        fetch.isolation_level = if world.has(Bug::ReadUncommitted) {
+            IsolationLevel::ReadUncommitted
+        } else {
+            IsolationLevel::ReadCommitted
+        };
         let tasks_running = Arc::new(AtomicU32::new(0));
         let wal = Wal::start(
             store.clone(),

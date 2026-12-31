@@ -162,8 +162,9 @@ impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     /// This saves a lot of records if keys change often. If every single change matters, use
     /// `changes().to(..)`.
     ///
-    /// Who reads the topic with `read_uncommitted` sees values before the checkpoint confirms them, see
-    /// [`Stream::to`]. If they do not count because of a crash, the confirmed ones are written again.
+    /// By default `read_uncommitted` readers see values before the checkpoint confirms them. After a crash the
+    /// confirmed values are written again. With [`AtLeastOnce`](crate::Guarantee::AtLeastOnce), even committed
+    /// readers can see early values and repeats. See [`Stream::to`].
     ///
     /// It can also be less often than that, see [`Sending::every`].
     #[track_caller]
