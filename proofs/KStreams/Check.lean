@@ -498,6 +498,8 @@ namespace KStreams
 #guard_msgs in #print axioms ConsumerTimers.overdue_after_reply
 /-- info: 'KStreams.ConsumerTimers.no_early_rediscovery' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ConsumerTimers.no_early_rediscovery
+/-- info: 'KStreams.ConsumerTimers.lookup_retries_keep_request' does not depend on any axioms -/
+#guard_msgs in #print axioms ConsumerTimers.lookup_retries_keep_request
 
 /-- info: 'KStreams.KafkaVersions.unacknowledged_produce_never_replies' does not depend on any axioms -/
 #guard_msgs in #print axioms KafkaVersions.unacknowledged_produce_never_replies

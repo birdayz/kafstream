@@ -32,8 +32,11 @@ the newer protocols are better at.
 **K-15** (done) If the group will never take a member, the application ends with the error: another protocol in
 the same group, a session timeout that the broker does not allow, no permission, or a group that is full.
 Everything else is tried again. A member that stops says goodbye, so that the others do not wait until its
-session is over.
-Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
+session is over. If the coordinator moves, retry a temporary lookup failure with backoff for about
+30 seconds before counting the request as failed. During this wait the member keeps its assignment and
+no attempt to leave is used up. Proven by `ConsumerTimers.lean::lookup_retries_keep_request`.
+Checked by `network.rs::a_moving_coordinator_does_not_cost_membership_or_leave_attempts`,
+`conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
 
 *Why:* these were tried again forever, and only the log said so.
 

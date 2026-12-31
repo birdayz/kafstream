@@ -42,4 +42,20 @@ theorem rediscovery_when_due (foundAt backoff now : Nat) (h : foundAt + backoff 
     mayDiscover (lost (found foundAt backoff)) now = true := by
   simp [mayDiscover, lost, found, h]
 
+-- K-15. Lookup retries precede the request; they are not retries of a heartbeat or a leave.
+structure GroupRequest where
+  member : Nat
+  attempts : Nat
+  coordinator : Coordinator
+
+def failedLookup (request : GroupRequest) (now backoff : Nat) : GroupRequest :=
+  { request with coordinator := .unknown (now + backoff) }
+
+theorem lookup_retries_keep_request (request : GroupRequest) (waits : List (Nat × Nat)) :
+    let next := waits.foldl (fun r t => failedLookup r t.1 t.2) request
+    (next.member, next.attempts) = (request.member, request.attempts) := by
+  induction waits generalizing request with
+  | nil => rfl
+  | cons t rest ih => exact ih (failedLookup request t.1 t.2)
+
 end KStreams.ConsumerTimers

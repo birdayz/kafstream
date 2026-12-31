@@ -146,6 +146,10 @@ async fn send<R: Request>(
 where
     R::Response: 'static,
 {
+    // Wait out an election before spending a leave attempt or giving up the current generation.
+    client
+        .coordinator(Coordinator::Group, &config.group)
+        .await?;
     let to = To::Coordinator(Coordinator::Group, &config.group);
     let conn = client.conn_to(to, Lane::Group).await?;
     request_timeout(&conn, req, max_version, timeout).await

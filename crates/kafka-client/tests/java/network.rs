@@ -1326,6 +1326,99 @@ async fn metadata_gets_old() {
     assert_eq!(net.count(ApiKey::Metadata), begin + 10);
 }
 
+/// The coordinator is elected after more lookups than there are attempts to leave (K-15).
+#[tokio::test(start_paused = true)]
+async fn a_moving_coordinator_does_not_cost_membership_or_leave_attempts() {
+    use kafka_client::group::{self, Assignor, GroupConfig};
+    use kafka_protocol::messages::{JoinGroupResponse, LeaveGroupResponse, SyncGroupResponse};
+    use tokio::sync::{Notify, watch};
+
+    struct Member(Arc<Notify>);
+    impl Assignor for Member {
+        fn metadata(&mut self) -> Bytes {
+            Bytes::new()
+        }
+        fn assign(&mut self, _: &[(String, Bytes)]) -> Vec<(String, Bytes)> {
+            unreachable!()
+        }
+        fn assigned(&mut self, _: Option<Bytes>) {}
+        fn confirmed(&mut self, _: Instant) {
+            self.0.notify_one();
+        }
+    }
+
+    let net = Net::new();
+    let unavailable = Arc::new(AtomicUsize::new(0));
+    let left = unavailable.clone();
+    net.script(move |r| match r.api {
+        ApiKey::FindCoordinator => {
+            let mut found = Found::default()
+                .with_key(text("g"))
+                .with_node_id(0.into())
+                .with_host(text("b0"))
+                .with_port(9092);
+            if left.load(Relaxed) > 0 {
+                left.fetch_sub(1, Relaxed);
+                found.error_code = ResponseError::CoordinatorNotAvailable.code();
+            }
+            Some(r.answer(&FindCoordinatorResponse::default().with_coordinators(vec![found])))
+        }
+        ApiKey::JoinGroup => Some(
+            r.answer(
+                &JoinGroupResponse::default()
+                    .with_member_id(text("m"))
+                    .with_leader(text("other")),
+            ),
+        ),
+        ApiKey::SyncGroup => Some(r.answer(&SyncGroupResponse::default())),
+        ApiKey::LeaveGroup => Some(r.answer(&LeaveGroupResponse::default())),
+        _ => None,
+    });
+    let client = net.client(|_| {});
+    let check = Arc::new(Notify::new());
+    let confirmed = Arc::new(Notify::new());
+    let config = GroupConfig {
+        group: "g".into(),
+        protocol: "p".into(),
+        instance_id: None,
+        session_timeout: 45 * SEC,
+        rebalance_timeout: 45 * SEC,
+        check: check.clone(),
+    };
+    let (stop, rx) = watch::channel(false);
+    let run = tokio::spawn(group::run(
+        client.clone(),
+        config,
+        Member(confirmed.clone()),
+        rx,
+    ));
+    tokio::time::timeout(SEC, confirmed.notified())
+        .await
+        .unwrap();
+    let election = || {
+        client.forget_coordinator(Coordinator::Group, "g");
+        unavailable.store(4, Relaxed);
+        Instant::now()
+    };
+    let begin = election();
+    check.notify_one();
+    tokio::time::timeout(SEC, confirmed.notified())
+        .await
+        .unwrap();
+    assert!(begin.elapsed() >= 4 * MS);
+    assert_eq!(net.count(ApiKey::JoinGroup), 1);
+    assert_eq!(net.count(ApiKey::Heartbeat), 1);
+    let begin = election();
+    stop.send(true).unwrap();
+    tokio::time::timeout(SEC, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(begin.elapsed() >= 4 * MS);
+    assert_eq!(net.count(ApiKey::LeaveGroup), 1);
+}
+
 /// The coordinator moves, and the request goes to the new one.
 #[tokio::test(start_paused = true)]
 async fn a_call_finds_the_new_coordinator() {
