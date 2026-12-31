@@ -77,12 +77,15 @@ impl Catalog for MemoryCatalog {
     async fn load(&self, table: &TableIdent) -> Result<Table> {
         let tables = self.tables.lock().expect("nothing panics");
         let metadata = tables.get(table).context("no such table")?.clone();
-        Ok(Table::builder()
+        let builder = Table::builder()
             .identifier(table.clone())
             .metadata(metadata)
             .file_io(self.files.clone())
-            .runtime(Runtime::current())
-            .build()?)
+            .runtime(Runtime::current());
+        // A scan past the cache's wall-time deadline wakes the reader an extra time (V-23).
+        #[cfg(feature = "simulation")]
+        let builder = builder.disable_cache();
+        Ok(builder.build()?)
     }
 
     async fn commit(

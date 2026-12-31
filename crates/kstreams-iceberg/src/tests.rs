@@ -127,6 +127,21 @@ async fn counts(c: &MemoryCatalog) -> Result<(usize, usize)> {
     Ok((table.metadata().snapshots().count(), files.len()))
 }
 
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn simulated_scans_do_not_cache_manifests() -> Result<()> {
+    let c = Arc::new(MemoryCatalog::default());
+    let mut w = open(&sink(c.clone(), false), &task(0), 0).await?;
+    assert_eq!(w.write(0, 1, &[row("a", 7)]).await?, Written::Applied);
+    let table = table(&c).await?;
+    let list = table.metadata().current_snapshot().unwrap().manifest_list();
+    // Detect a cache hit without waiting for the wall clock to trigger maintenance.
+    assert!(project(&table).await?.try_next().await?.is_some());
+    table.file_io().delete(list).await?;
+    assert!(project(&table).await.is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn reserved_column_names() -> Result<()> {
     use prost::Message;

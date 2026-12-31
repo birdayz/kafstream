@@ -223,13 +223,14 @@ No test: `clippy` and reviews.
 
 ### Iceberg
 
-**V-28** (done) Runs of the Iceberg sink use the real sink, file formats and reader. The catalog and table files
-can be slow or fail. A commit can reach the catalog even after the caller has timed out. The catalog suite
-checks V-A6 against both the memory and REST catalogs: creation can be repeated, a rejected commit has no
+**V-28** (done) Runs of the Iceberg sink use the real sink, file formats and reader. Simulated scans read
+manifests without a cache: cache maintenance would wake tasks according to wall time (V-23). The catalog and
+table files can be slow or fail. A commit can reach the catalog even after the caller has timed out. The catalog
+suite checks V-A6 against both the memory and REST catalogs: creation can be repeated, a rejected commit has no
 effect, a snapshot and properties change together, and only one of two commits for the same old snapshot can
 win.
-Checked by `iceberg.rs::tables_are_correct_after_any_faults`, `conformance.rs::memory_catalog` and
-`conformance.rs::lakekeeper`.
+Checked by `iceberg.rs::tables_are_correct_after_any_faults`, `conformance.rs::memory_catalog`,
+`conformance.rs::lakekeeper` and `tests.rs::simulated_scans_do_not_cache_manifests`.
 
 **V-29** (done) The Iceberg oracle checks every published snapshot, not just the final one. If a table gets more
 than 100 of them in a run, it only looks at the positions in all of them, and reads the rows of every tenth and
