@@ -2,6 +2,7 @@ import KStreams.Example
 import KStreams.Time
 import KStreams.TaskTime
 import KStreams.Ticks
+import KStreams.Drain
 import KStreams.Join
 import KStreams.TableJoin
 import KStreams.Windows
@@ -60,6 +61,11 @@ namespace KStreams
 #guard_msgs in #print axioms Assignment.reuse
 /-- info: 'KStreams.Assignment.weighted_step' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Assignment.weighted_step
+
+/-- info: 'KStreams.Drain.empty_prefix' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Drain.empty_prefix
+/-- info: 'KStreams.Drain.buffered_key_alone_is_not_enough' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Drain.buffered_key_alone_is_not_enough
 
 /-- info: 'KStreams.Ticks.exactly_once' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Ticks.exactly_once
