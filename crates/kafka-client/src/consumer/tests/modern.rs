@@ -311,6 +311,15 @@ fn the_broker_matches_a_pattern() {
     );
     rig.sleep(BEAT);
     assert!(rig.script.is_empty());
+    rig.core.unsubscribe(rig.now);
+    rig.serve();
+    let Order::ModernHeartbeat(goodbye) = &rig.waiting.last().unwrap().order else {
+        panic!()
+    };
+    assert_eq!(goodbye.member_epoch, -1);
+    assert_eq!(regex(goodbye).as_deref(), Some(""));
+    assert_eq!(goodbye.subscribed_topic_names, None);
+    assert_eq!(owned(goodbye), Some(Vec::new()));
 }
 
 fn names_of(all: &[&str]) -> BTreeSet<String> {
@@ -1117,7 +1126,7 @@ fn saying_goodbye() {
             group_instance_id: instance.map(Into::into),
             ..modern(false)
         });
-        // One is on its way, and that does not matter.
+        // Only a dynamic REMAIN_IN_GROUP waits for the pending heartbeat.
         rig.sleep(BEAT);
         assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
         rig.core.close(how, rig.now + BEAT, rig.now);
@@ -1131,16 +1140,69 @@ fn saying_goodbye() {
                 panic!()
             };
             assert_eq!(goodbye.member_epoch, epoch);
+            assert_eq!(goodbye.subscribed_topic_names, Some(Vec::new()));
+            assert_eq!(owned(goodbye), Some(Vec::new()));
+            assert_eq!(goodbye.rebalance_timeout_ms, -1);
             assert!(!rig.core.is_closed(rig.now));
             let goodbye = rig.waiting.pop().unwrap();
             rig.core
                 .answer(goodbye.id, rig.now, Outcome::from(beat(epoch)).0);
+        }
+        if how == LeaveGroup::Never && instance.is_none() {
+            assert!(!rig.core.is_closed(rig.now));
+            rig.respond("ModernHeartbeat", beat(1));
+            let Order::ModernHeartbeat(goodbye) = &rig.waiting.last().unwrap().order else {
+                panic!()
+            };
+            assert_eq!(goodbye.member_epoch, -1);
+            rig.respond("ModernHeartbeat", beat(-1));
+            assert!(rig.core.is_closed(rig.now));
+            continue;
         }
         assert!(rig.core.is_closed(rig.now));
         // The answer to the first one comes later and does nothing.
         rig.respond("ModernHeartbeat", target(8, &[(2, &[0])]));
         assert_eq!(rig.core.modern.member, Member::Unsubscribed);
     }
+}
+
+#[test]
+fn dynamic_remain_observes_the_close_budget() {
+    let mut rig = joined(modern(false));
+    rig.core.close(LeaveGroup::Never, rig.now + BEAT, rig.now);
+    rig.serve();
+    let Order::ModernHeartbeat(goodbye) = &rig.waiting.last().unwrap().order else {
+        panic!()
+    };
+    assert_eq!(goodbye.member_epoch, -1);
+    assert!(!rig.core.is_closed(rig.now));
+    rig.respond("ModernHeartbeat", beat(-1));
+    assert!(rig.core.is_closed(rig.now));
+
+    let mut rig = joined(modern(false));
+    rig.sleep(BEAT);
+    rig.core.close(LeaveGroup::Never, rig.now + BEAT, rig.now);
+    rig.serve();
+    assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    assert!(!rig.core.is_closed(rig.now));
+    rig.sleep(BEAT);
+    assert!(rig.core.is_closed(rig.now));
+    assert_eq!(rig.sent, ["ModernHeartbeat"]);
+}
+
+#[test]
+fn poll_expiry_keeps_the_subscription() {
+    let mut rig = joined(modern(false));
+    busy(&mut rig);
+    rig.jump(REBALANCE);
+    rig.sleep(Duration::ZERO);
+    let Order::ModernHeartbeat(goodbye) = &rig.waiting.last().unwrap().order else {
+        panic!()
+    };
+    assert_eq!(goodbye.member_epoch, -1);
+    assert_eq!(goodbye.subscribed_topic_names, None);
+    assert_eq!(owned(goodbye), Some(Vec::new()));
+    assert_eq!(rig.assigned().len(), 2);
 }
 
 /// Java: ConsumerMembershipManagerTest.testOnSubscriptionUpdatedTransitionsToJoiningOnPollIfNotInGroup

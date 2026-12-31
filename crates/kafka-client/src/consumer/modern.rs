@@ -147,6 +147,10 @@ impl Modern {
         )
     }
 
+    pub fn heartbeat_pending(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
     pub fn needs_coordinator(&self) -> bool {
         !self.is_silent()
     }
@@ -248,7 +252,7 @@ impl Core {
             );
             // Only a new call of the application begins again.
             self.polling = false;
-            self.send_goodbye(LeaveGroup::Default);
+            self.send_goodbye(LeaveGroup::Default, false);
             self.lose_everything(Member::Stale);
             return;
         }
@@ -258,7 +262,7 @@ impl Core {
             return;
         }
         self.modern.next_heartbeat = now + self.modern.interval;
-        let request = self.modern_heartbeat();
+        let request = self.modern_heartbeat(self.modern.epoch, false);
         if self.modern.member == Member::Acknowledging {
             self.modern.member = match self.modern.is_reconciled() {
                 true => Member::Stable,
@@ -270,16 +274,17 @@ impl Core {
         self.modern.in_flight = Some(id);
     }
 
-    fn modern_heartbeat(&mut self) -> ConsumerGroupHeartbeatRequest {
-        let all = self.modern.member == Member::Joining;
+    fn modern_heartbeat(&mut self, epoch: i32, unsubscribe: bool) -> ConsumerGroupHeartbeatRequest {
+        let all = epoch >= 0 && self.modern.member == Member::Joining;
         let (pattern, topics) = match self.subscriptions.kind() {
+            _ if unsubscribe => (None, BTreeSet::new()),
             Kind::RemotePattern(pattern) => (Some(pattern.clone()), BTreeSet::new()),
             _ => (None, self.subscriptions.subscription()),
         };
         let mut request = ConsumerGroupHeartbeatRequest::default()
             .with_group_id(self.group_id().unwrap_or_default())
             .with_member_id(str_bytes(&self.modern.id))
-            .with_member_epoch(self.modern.epoch)
+            .with_member_epoch(epoch)
             .with_instance_id(self.instance_id());
         if all {
             request.rack_id = self.config.client_rack.as_deref().map(str_bytes);
@@ -310,7 +315,11 @@ impl Core {
             request.server_assignor = assignor.as_deref().map(str_bytes);
             said.assignor = assignor.clone();
         }
-        let current = &self.modern.current;
+        let current = if epoch < 0 {
+            &None
+        } else {
+            &self.modern.current
+        };
         if all || said.assignment.as_ref() != Some(current) {
             let partitions = current.iter().flat_map(|c| &c.partitions);
             let partitions = partitions.map(|(topic, partitions)| {
@@ -629,7 +638,7 @@ impl Core {
 
     pub(super) fn leave_modern(&mut self, how: LeaveGroup) {
         if !self.modern.is_silent() {
-            self.send_goodbye(how);
+            self.send_goodbye(how, true);
         }
         if self.modern.member != Member::Fatal {
             self.modern.member = Member::Unsubscribed;
@@ -643,22 +652,17 @@ impl Core {
         self.modern_loss_told = false;
     }
 
-    fn send_goodbye(&mut self, how: LeaveGroup) {
+    fn send_goodbye(&mut self, how: LeaveGroup, unsubscribe: bool) {
         let is_static = self.config.group_instance_id.is_some();
         let epoch = match how {
             LeaveGroup::Always => LEAVE,
-            LeaveGroup::Never if !is_static => return,
             _ if is_static => LEAVE_FOR_A_WHILE,
             _ => LEAVE,
         };
         if !self.is_coordinator_known() {
             return;
         }
-        let request = ConsumerGroupHeartbeatRequest::default()
-            .with_group_id(self.group_id().unwrap_or_default())
-            .with_member_id(str_bytes(&self.modern.id))
-            .with_instance_id(self.instance_id())
-            .with_member_epoch(epoch);
+        let request = self.modern_heartbeat(epoch, unsubscribe);
         let purpose = Purpose::ModernHeartbeat { leaving: true };
         self.send(Order::ModernHeartbeat(request), purpose);
     }

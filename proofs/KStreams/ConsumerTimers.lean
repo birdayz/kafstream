@@ -118,4 +118,28 @@ theorem refusals_advance_time (sent previous hop : Nat) (positive : 0 < hop) :
   unfold refusedAt
   omega
 
+-- KIP-1092 with a known coordinator and a member still in the group.
+inductive CloseMode where
+  | normal | leave | remain
+  deriving DecidableEq
+
+inductive Goodbye where
+  | wait | finish | send (epoch : Int)
+
+def closingBeat (mode : CloseMode) (fixedMember pending expired : Bool) : Goodbye :=
+  if fixedMember && mode != .leave then .send (-2)
+  else if mode == .remain && pending then if expired then .finish else .wait
+  else .send (-1)
+
+theorem remain_waits_for_flight :
+    closingBeat .remain false true false = .wait ∧
+    closingBeat .remain false false false = .send (-1) ∧
+    closingBeat .remain false true true = .finish := ⟨rfl, rfl, rfl⟩
+
+theorem static_leave_epoch (pending expired : Bool) :
+    closingBeat .normal true pending expired = .send (-2) ∧
+    closingBeat .remain true pending expired = .send (-2) ∧
+    closingBeat .leave true pending expired = .send (-1) := by
+  cases pending <;> exact ⟨rfl, rfl, rfl⟩
+
 end KStreams.ConsumerTimers

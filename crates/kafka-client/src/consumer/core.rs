@@ -477,6 +477,11 @@ impl Core {
 
     /// Does everything that can be done now.
     pub fn advance(&mut self, now: Instant) {
+        // Once commits drain, do not start an ordinary heartbeat ahead of the leave.
+        if self.is_modern() && self.closing.is_some() && self.commits.is_empty() {
+            self.advance_closing(now);
+            return;
+        }
         if self.refresh_at.is_some_and(|at| at <= now) {
             self.refresh();
         }
@@ -629,9 +634,18 @@ impl Core {
         };
         let expired = now >= closing.until;
         if !closing.left && (expired || self.commits.is_empty()) {
+            self.commits.clear();
+            // Java's dynamic REMAIN_IN_GROUP disables the immediate leave path, but the
+            // ordinary urgent path still sends the leave when the pending heartbeat ends.
+            if closing.how == LeaveGroup::Never
+                && self.config.group_instance_id.is_none()
+                && self.modern.heartbeat_pending()
+            {
+                closing.left = expired;
+                return;
+            }
             closing.left = true;
             let how = closing.how;
-            self.commits.clear();
             if self.subscriptions.has_group_assignment() {
                 self.drop_partitions();
                 self.leave(how, "the consumer is being closed");

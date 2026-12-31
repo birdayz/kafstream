@@ -85,6 +85,7 @@ proof.
 | Late requests | K-16 | What a coordinator accepts belongs to the transaction that is open | done |
 | Consumer poll | K-24 | Across partitions the limit holds, and what was returned followed by what is left is exactly the visible input | `Poll.lean` |
 | Classic join | K-24 | A leader finishes assignment before heartbeating; a reset waits only for an outstanding JoinGroup or SyncGroup reply | `ConsumerTimers.lean` |
+| Consumer close | K-24 | Dynamic remain waits for the pending heartbeat only until close expires. A static default leave uses epoch −2. | `ConsumerTimers.lean` |
 | Consumer heartbeat | K-24 | An unchanged interval runs from send, a new one from reply; joining and acknowledging bypass both timers but never a pending heartbeat | `ConsumerTimers.lean` |
 | Shared OffsetFetch | K-24 | Only the same partition set shares an attempt. A retry leaves the duplicate to its deadline. | `OffsetLookup.lean` |
 | Consumer offset retries | K-24 | A broker timeout invalidates the coordinator on commit but not on fetch. Partition errors count once per failed request. | `OffsetLookup.lean` |

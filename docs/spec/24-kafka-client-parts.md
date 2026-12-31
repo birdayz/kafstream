@@ -151,6 +151,19 @@ Proven by `ConsumerTimers.lean::heartbeat_after_reply`, `ConsumerTimers.lean::he
 `modern.rs::some_errors_end_the_membership`, `modern.rs::the_consumer_uses_poll_interval_jitter` and
 `backoff.rs::heartbeat_jitter_uses_the_poll_interval`.
 
+KIP-1092 with broker assignment uses the ordinary incremental heartbeat fields on leave. Clear the
+assignment, and on close or unsubscribe clear the subscription too. After an acknowledged assignment
+this means sending empty lists rather than omitting the fields. Poll expiry retains the subscription.
+A static member uses epoch −2 unless explicitly leaving (−1). A dynamic member uses −1 **even for
+`REMAIN_IN_GROUP`** (`LeaveGroup::Never`). In Java 4.1.1 that option disables the immediate leave
+path but not the urgent heartbeat for state `LEAVING`. With a known coordinator and no pending
+heartbeat, the broker removes the member. With a heartbeat outstanding, wait for its reply within
+the close budget; if the budget runs out first, do not send a second heartbeat. Other leave modes
+can send immediately. This does not change classic membership.
+Proven by `ConsumerTimers.lean::remain_waits_for_flight` and `ConsumerTimers.lean::static_leave_epoch`.
+Checked by `modern.rs::saying_goodbye`, `modern.rs::dynamic_remain_observes_the_close_budget`
+and `modern.rs::poll_expiry_keeps_the_subscription`.
+
 With broker assignment, as in Java 4.1.1, the consumer can acknowledge a partial assignment and resolve
 more of the same target before that heartbeat returns. After a disconnect it repeats its full state once,
 then returns to incremental heartbeats. A reply with no assignment does not change the target.

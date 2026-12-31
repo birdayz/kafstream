@@ -136,7 +136,8 @@ pub enum LeaveGroup {
     #[default]
     Default,
     Always,
-    /// Its partitions stay with it until the session timeout is over.
+    /// Java `REMAIN_IN_GROUP`. With the consumer protocol in 4.1.1 a dynamic member can
+    /// still send a leave once its outstanding heartbeat finishes.
     Never,
 }
 
