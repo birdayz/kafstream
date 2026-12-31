@@ -197,6 +197,8 @@ struct Task {
     stop: watch::Receiver<bool>,
     /// There was a checkpoint since the start.
     got_on: Arc<AtomicBool>,
+    /// On retry, take one record per slice up to the first successful checkpoint (A-51).
+    retry: bool,
     counts: Arc<TaskStats>,
     backlog: Arc<Backlog>,
 }
@@ -208,6 +210,7 @@ pub(crate) async fn run(
     stop: watch::Receiver<bool>,
     got_on: Arc<AtomicBool>,
     backlog: Arc<Backlog>,
+    retry: bool,
 ) -> Result<()> {
     let started = Instant::now();
     let mut asked = stop.clone();
@@ -218,7 +221,7 @@ pub(crate) async fn run(
     // The order matters. First nobody else can write state, then nobody else can commit, and only then the offsets are
     // final. `TaskDb::open` does it. There is a proof in `proofs/`.
     let (db, recovered, claimed) = open_db(&cx, sub, &id).await?;
-    let run = (stop, got_on, turn, backlog);
+    let run = (stop, got_on, turn, backlog, retry);
     let result = run_with(cx, sub, id, run, (db.clone(), recovered), claimed, started).await;
     let result = match result {
         // Then the next start has nothing to do. Sinks may have written something at last.
@@ -251,11 +254,12 @@ async fn run_with(
     cx: Arc<Shared>,
     sub: &SubTopology,
     id: TaskId,
-    (mut stop, got_on, turn, backlog): (
+    (mut stop, got_on, turn, backlog, retry): (
         watch::Receiver<bool>,
         Arc<AtomicBool>,
         Starting,
         Arc<Backlog>,
+        bool,
     ),
     (db, recovered): (TaskDb, Recovered),
     (producer, committed): Claimed,
@@ -436,6 +440,7 @@ async fn run_with(
         warned: false,
         stop: stop.clone(),
         got_on,
+        retry,
         counts,
         backlog,
         cx,
@@ -543,6 +548,7 @@ impl Task {
                     < self.cx.world.sink_backlog_bytes
             });
             let room = sink_room_now
+                && self.output.confirmed_bytes < MAX_WAITING_OUTPUT
                 && may_process
                 && (self.exit.is_open() || self.output.waiting() < MAX_WAITING_OUTPUT);
             // Otherwise the scan of the state goes on first.
@@ -755,6 +761,7 @@ impl Task {
         let most = (part as usize).max(LEAST_SLICE);
         match &self.preload {
             _ if self.cx.world.has(Bug::WholeChunks) => usize::MAX,
+            _ if self.retry => 1,
             _ if self.cx.memory.on_hold() => self.slice.min(self.turn).min(most),
             Some(preload) => preload.slice().unwrap_or(1).min(self.slice).min(most),
             None => self.slice.min(most),
@@ -1655,6 +1662,7 @@ impl Task {
         };
         self.places.push((self.epoch, place));
         self.got_on.store(true, Relaxed);
+        self.retry = false;
         if applied {
             self.applied = self.epoch;
             if self.should_flush() {

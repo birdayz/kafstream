@@ -43,11 +43,13 @@ Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ran
 `store.rs::a_whole_range_can_take_several_loads`, `range.rs::a_long_range_loads_and_keeps_only_a_piece`,
 `range.rs::a_dirty_tail_is_read_in_pieces_too`, `range.rs::first_live_entry_after_deletions`.
 
-**F-4** (done) **Sending waits.** A `Processor` waits at `send` when four batches of Kafka output are ready.
-Each overlapping record may hold one batch of its own before it has to wait for its turn. Count headers and the
-records themselves too, and check the shared limit again when a record finishes. A single send can cross the
-limit. What a plain function returns for one record, such as that of `flat_map` or the closure of `process`, has
-to fit in memory.
+**F-4** (done) **Sending waits.** A `Processor` waits at `send` when four batches of Kafka output allowed to
+leave early are ready. Batches that wait for a checkpoint (O-47 and O-53) stay in memory instead (F-5). At 32
+MiB of those full batches a task waits for the next checkpoint before taking another slice. This is a threshold,
+not a hard limit: all the confirmed output of one slice must fit in memory. Each overlapping record may hold one
+batch of its own before it has to wait for its turn. Count headers and the records themselves too, and check the
+shared limit again when a record finishes. A single send can cross the limit. What a plain function returns for
+one record, such as that of `flat_map` or the closure of `process`, has to fit in memory.
 
 Always await a send to the end, including in a tick. Cancelling one that has started fails the task attempt,
 even under `OnError::Skip`: some of the work it had to finish may come from earlier records. This is a crash in
@@ -68,7 +70,9 @@ serially, even if a processor awaits a timer. The result is the same as if the r
 the other:
 
 - Functions for the same key never overlap. The key here is the part that decides the partition: two windows of
-  the same key can touch the same state after `without_window()`.
+  the same key can touch the same state after `without_window()`. A processor with a keyed map requires
+  canonical keys: writing the key again must give the same bytes. Reject other encodings before taking state.
+  `Key::write_part` must encode distinct keys as distinct, self-delimiting parts.
 - What a function sends is held back until all records before it are done.
 - State of the whole partition (`#[store(per_partition)]`) belongs to no key. A processor that has some waits
   until all records before it are done.
@@ -79,7 +83,7 @@ concurrent point reads within each batch of keys, not across the whole task. Sev
 batch. All of them are part of the same partition future (H-2). They are not tasks of their own, and never run
 at the same moment. The proof covers per-key state. The order of output and access to shared state are checked
 in tests. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
-Checked by `functions.rs::windows_of_the_same_key_do_not_overlap`,
+Checked by `functions.rs::windows_of_the_same_key_do_not_overlap`, `functions.rs::aliases_cannot_share_a_map`,
 `functions.rs::a_full_lane_waits_for_the_earlier_key`, `lanes.rs::they_overlap_and_end_in_their_order`,
 `lanes.rs::a_key_has_one_at_a_time`, `sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.

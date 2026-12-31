@@ -27,11 +27,14 @@ pub struct Output {
     sinks: Vec<Sink>,
     /// The partition of the task, in all topics that are early.
     own: usize,
-    /// Batches of this size are sent before the next checkpoint.
+    /// Stop adding records to a batch when it reaches this size.
     batch_bytes: usize,
-    /// Batches that are complete, in order.
+    /// Full batches that may leave early, in order.
     full: Vec<(Topic, i32, BatchBuilder)>,
     full_bytes: usize,
+    /// Full batches that must wait for the checkpoint (O-47, O-53).
+    confirmed: Vec<(Topic, i32, BatchBuilder)>,
+    pub(crate) confirmed_bytes: usize,
     /// Where they go. `None` in tests, which look at them.
     exit: Option<Arc<Way>>,
     scratch: BytesMut,
@@ -250,9 +253,14 @@ impl Output {
         self.records += 1;
         let size = parts[p].size();
         if size >= self.batch_bytes {
-            self.full_bytes += size;
-            self.full
-                .push((topic.clone(), p as i32, std::mem::take(&mut parts[p])));
+            let batch = (topic.clone(), p as i32, std::mem::take(&mut parts[p]));
+            if *early {
+                self.full_bytes += size;
+                self.full.push(batch);
+            } else {
+                self.confirmed_bytes += size;
+                self.confirmed.push(batch);
+            }
         }
     }
 
@@ -488,7 +496,7 @@ impl Output {
         buf.clear();
     }
 
-    /// Bytes that wait to be sent, without the batches that are still being filled.
+    /// Full batches waiting for an early send, in bytes.
     pub(crate) fn waiting(&self) -> usize {
         self.full_bytes
     }
@@ -543,6 +551,8 @@ impl Output {
     }
 
     pub(crate) fn take_all(&mut self) -> Batches {
+        self.full.append(&mut self.confirmed);
+        self.confirmed_bytes = 0;
         for s in &mut self.sinks {
             for (p, b) in s
                 .parts

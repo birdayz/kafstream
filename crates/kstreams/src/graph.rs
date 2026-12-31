@@ -694,7 +694,7 @@ impl<'c> Cx<'c> {
         self.stores[self.parts.store_at[store]].store.place(key)
     }
 
-    /// The keys of the first `n` entries in a range. Not more than those are loaded.
+    /// Up to `n` live keys. Each piece requests at most the missing count, but deletions can require more pieces.
     pub async fn first_keys<S: Value>(
         &mut self,
         store: usize,

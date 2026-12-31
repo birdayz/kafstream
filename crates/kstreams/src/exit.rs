@@ -152,7 +152,9 @@ mod tests {
                 counts: Arc::new(crate::telemetry::TaskStats::new(&[])),
                 waits: waits.clone(),
             };
-            let mut out = Output::new([("out".into(), 1)]).with_exit(way);
+            let mut out = Output::new([("out".into(), 1)])
+                .with_early(0, [true].into_iter())
+                .with_exit(way);
             let run = async {
                 if tick {
                     graph.tick(0, 1, &mut out).await?;

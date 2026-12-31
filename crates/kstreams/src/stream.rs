@@ -884,6 +884,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         let schedule = crate::tick::Schedule::new(topology, &processor, &stores, name, at);
         let processor = Arc::new(processor);
         let shares = topology.shares(&stores);
+        let keyed_map = topology.has_keyed_map(&stores);
         self.then(move |next| {
             if let Some(schedule) = schedule {
                 topology.tick(
@@ -896,6 +897,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                 processor,
                 stores,
                 shares,
+                keyed_map,
                 next,
             });
             Arc::new(move |cx, item| {
@@ -974,6 +976,7 @@ struct Processing<P: Processor> {
     stores: Vec<usize>,
     /// Some of its state belongs to no key.
     shares: bool,
+    keyed_map: bool,
     next: Consumer<P::Out>,
 }
 
@@ -987,6 +990,15 @@ impl<P: Processor> Processing<P> {
         let mut state = {
             let mut key = std::mem::take(cx.scratch());
             key.clear();
+            if self.keyed_map {
+                // Lanes use the wire key but a map prefix is made from the decoded key (F-6).
+                record.key().write(&mut key);
+                anyhow::ensure!(
+                    Some(&key[..]) == rest.key,
+                    "noncanonical key for a keyed map"
+                );
+                key.clear();
+            }
             record.key().write_part(&mut key);
             let state = P::State::take(&mut Access::new(cx, &self.stores, &key));
             *cx.scratch() = key;

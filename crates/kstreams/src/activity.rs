@@ -8,7 +8,7 @@ use tokio::time::Instant;
 /// What a task does, or what it waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activity {
-    /// Takes over from whoever had it before.
+    /// Starts an attempt, including a restart.
     Start,
     /// Runs, in functions of the application or for them.
     Busy,
@@ -18,7 +18,7 @@ pub(crate) enum Activity {
     State,
     /// Calls of `map_async` are open, or a function waits for something of its own.
     Calls,
-    /// Kafka or another system has not taken what it sends.
+    /// Waits to send, including a full lane waiting for an earlier record.
     Output,
     /// The memory is almost full.
     Memory,
@@ -161,6 +161,17 @@ mod tests {
 
     use super::*;
     use crate::scheduler::{Scheduler, pass_turn};
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_first_turn_counts_too() {
+        let scheduler = Scheduler::new(1);
+        let spent = Arc::<Spent>::default();
+        let done = scheduler.spawn(async {}, Arc::default(), spent.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let _workers = scheduler.start(1);
+        done.await.unwrap();
+        assert_eq!(spent.all()[Cpu as usize].1, Duration::from_secs(2));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn each_attempt_starts_again() {

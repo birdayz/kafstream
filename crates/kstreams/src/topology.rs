@@ -230,6 +230,13 @@ impl Topology {
         self.build.borrow().stores[store].info.name.clone()
     }
 
+    pub(crate) fn has_keyed_map(&self, stores: &[usize]) -> bool {
+        let b = self.build.borrow();
+        stores
+            .iter()
+            .any(|s| matches!(b.stores[*s].part.kind, StoreKind::Map { keyed: true }))
+    }
+
     /// Whether all keys of a task share something in these stores.
     pub(crate) fn shares(&self, stores: &[usize]) -> bool {
         let b = self.build.borrow();

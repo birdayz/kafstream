@@ -189,6 +189,7 @@ impl Scheduler {
                 None
             } else {
                 spent.waits_for(Activity::Start);
+                spent.waits_for_a_turn();
                 let id = all.next;
                 all.next += 1;
                 let bell = Bell {

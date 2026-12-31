@@ -362,7 +362,7 @@ impl<V: Value> Cache<V> {
         all.map(|(k, slot)| (k, self.value(slot).expect("only those that exist")))
     }
 
-    /// The keys of the first `n` entries in a range. If they are not in memory, not more than those are needed.
+    /// Up to `n` live keys, or the next piece to load. Deleted keys can make several pieces necessary.
     pub(crate) fn first_keys(
         &self,
         from: &[u8],

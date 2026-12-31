@@ -147,8 +147,8 @@ any lane. Output takes precedence over state.
 **The first two are what matters most.** A task uses one CPU at most. If it is always busy and records are
 waiting, more instances do not make it faster. If many tasks wait for a CPU, they do.
 Checked by `activity.rs::waiting_has_a_reason`, `activity.rs::waiting_for_a_cpu_is_seen`,
-`activity.rs::each_attempt_starts_again`, `state.rs::a_pending_read_keeps_its_label` and
-`telemetry.rs::an_application_can_be_watched`.
+`activity.rs::each_attempt_starts_again`, `activity.rs::waiting_for_the_first_turn_counts_too`,
+`state.rs::a_pending_read_keeps_its_label` and `telemetry.rs::an_application_can_be_watched`.
 
 *What it does not see:* if other processes take the CPU away, a task is `busy` while it stands still.
 `kstreams.cpu.throttled` shows that for the limit of the container.

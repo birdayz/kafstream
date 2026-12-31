@@ -58,13 +58,23 @@ impl Setup {
     }
 
     async fn run_app(&self, t: Topology, change: impl FnOnce(World) -> World) -> StatsSnapshot {
+        self.run_with(t, change, Config::new(Cluster::address(), "unused"))
+            .await
+    }
+
+    async fn run_with(
+        &self,
+        t: Topology,
+        change: impl FnOnce(World) -> World,
+        config: Config,
+    ) -> StatsSnapshot {
         let wire = Wire {
             sim: self.sim.clone(),
             host: Arc::new(Host::new("host".into())),
             cluster: self.cluster.clone(),
         };
         let world = World::simulated(Arc::new(wire), self.sim.clock(), 1);
-        let app = App::new(t, Config::new(Cluster::address(), "unused"))
+        let app = App::new(t, config)
             .world(change(world))
             .object_store(self.state.clone());
         let stats = app.stats();
@@ -341,6 +351,151 @@ async fn sending_waits_if_too_much_is_on_its_way() {
     assert!(arrived > 5_000, "only {arrived} have arrived");
     assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
 }
+#[tokio::test(start_paused = true)]
+async fn aliases_cannot_share_a_map() {
+    struct Increment;
+    impl Processor for Increment {
+        type Key = ();
+        type In = u64;
+        type Out = u64;
+        type State = Links;
+
+        async fn process(
+            &self,
+            state: &mut Links,
+            _: Record<(), u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            let n = state.next.get(&0).await.copied().unwrap_or_default();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            state.next.put(&0, n + 1);
+            cx.send(n + 1).await;
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let topology = || {
+        let t = Topology::new("app");
+        t.on_error(kstreams::OnError::Skip);
+        t.stream(Topic::<(), u64>::new("in"))
+            .process_with(Increment)
+            .to(Topic::new("out"));
+        t
+    };
+    let value = 1u64.to_be_bytes();
+    setup
+        .cluster
+        .append("in", 0, setup.sim.now_ms(), Some(b""), Some(&value));
+    setup.run_app(topology(), |w| w).await;
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    for key in [&b"a"[..], b"b", b""] {
+        batch.push(setup.sim.now_ms(), Some(key), Some(&value));
+    }
+    setup.cluster.append_batch("in", 0, batch);
+    let stats = setup
+        .run_app(topology(), |w| w.with_scan_pause(Duration::from_secs(10)))
+        .await;
+    assert_eq!((stats.failed, stats.input, stats.restarts), (2, 3, 0));
+    let got: Vec<_> = setup
+        .cluster
+        .read("out", 0)
+        .unwrap()
+        .into_iter()
+        .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+        .collect();
+    assert_eq!(got, [1, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_batches_wait_even_on_failure() {
+    struct FailOnce(Arc<Cluster>, AtomicUsize);
+    impl Processor for FailOnce {
+        type Key = String;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            _: &mut Nothing,
+            _: Record<String, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            for i in 0..2000 {
+                cx.send(i).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !self
+                    .0
+                    .raw("out", 0)?
+                    .iter()
+                    .any(|r| matches!(r, Raw::Record(..)))
+            );
+            anyhow::ensure!(self.1.fetch_add(1, Relaxed) > 0, "try again");
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    setup.input(0..1);
+    let t = Topology::new("app");
+    t.stream(IN)
+        .process_with(FailOnce(setup.cluster.clone(), AtomicUsize::new(0)))
+        .to(OUT)
+        .confirmed();
+    let stats = setup.run_app(t, |w| w.with_batch_bytes(4096)).await;
+    assert_eq!((stats.input, stats.restarts), (1, 1));
+    let rows = setup.cluster.read("out", 0).unwrap();
+    let sent = rows
+        .into_iter()
+        .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()));
+    assert!(sent.eq(0..2000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_expiring_the_first_slice() {
+    struct Slow;
+    impl Processor for Slow {
+        type Key = String;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            _: &mut Nothing,
+            r: Record<String, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            if r.value == 0 {
+                for n in 0..2000 {
+                    cx.send(n).await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    for n in 0..64u64 {
+        batch.push(setup.sim.now_ms(), Some(b"k"), Some(&n.to_be_bytes()));
+    }
+    setup.cluster.append_batch("in", 0, batch);
+    let t = Topology::new("app");
+    t.stream(IN).process_with(Slow).to(OUT);
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.transaction_timeout = Duration::from_secs(3);
+    let stats = setup
+        .run_with(t, |w| w.with_batch_bytes(4096), config)
+        .await;
+    assert!(stats.restarts > 0, "the first transaction must expire");
+    assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 2000);
+    // A fresh owner finds all 64 offsets committed, not just the first record with output.
+    assert_eq!(setup.run(Slow, |w| w).await.input, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn one_slow_key_keeps_slices_small() {
     struct Slow;

@@ -781,6 +781,7 @@ async fn supervise(
         return;
     };
     let mut pause = RESTART_DELAY;
+    let mut retry = false;
     while !*stop.borrow() {
         let got_on = Arc::new(AtomicBool::new(false));
         let run = {
@@ -790,7 +791,7 @@ async fn supervise(
             let spent = shared.stats.task(&id, &sub.sources).spent.clone();
             let backlog = Arc::<Backlog>::default();
             let said = backlog.clone();
-            let work = async move { task::run(shared, &sub, id, stop, got_on, said).await };
+            let work = async move { task::run(shared, &sub, id, stop, got_on, said, retry).await };
             scheduler.spawn(telemetry::untraced(work), backlog, spent)
         };
         // Also a panic in the code of the user is an error here.
@@ -816,6 +817,7 @@ async fn supervise(
             _ = stop.wait_for(|s| *s) => {}
         }
         pause = (pause * 2).min(LONGEST_DELAY);
+        retry = true;
     }
 }
 
