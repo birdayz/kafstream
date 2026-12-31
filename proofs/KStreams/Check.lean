@@ -456,10 +456,12 @@ namespace KStreams
 #guard_msgs in #print axioms KafkaVersions.v2_changes_the_identity
 /-- info: 'KStreams.KafkaVersions.v2_retry_uses_the_same_identity' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.v2_retry_uses_the_same_identity
-/-- info: 'KStreams.KafkaVersions.previous_epoch_cannot_reverse_a_decision' does not depend on any axioms -/
+/-- info: 'KStreams.KafkaVersions.previous_epoch_cannot_reverse_a_decision' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.previous_epoch_cannot_reverse_a_decision
-/-- info: 'KStreams.KafkaVersions.previous_epoch_waits_for_markers' does not depend on any axioms -/
+/-- info: 'KStreams.KafkaVersions.previous_epoch_waits_for_markers' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.previous_epoch_waits_for_markers
+/-- info: 'KStreams.KafkaVersions.next_abort_waits_for_markers' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.next_abort_waits_for_markers
 
 /-- info: 'KStreams.KafkaVersions.timestamp_lookup_respects_the_log_start' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.timestamp_lookup_respects_the_log_start

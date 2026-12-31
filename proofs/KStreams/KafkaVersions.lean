@@ -142,23 +142,35 @@ theorem v2_retry_uses_the_same_identity (prior current : ProducerIdentity) :
   simp [retryEnd]
 
 inductive EndReply where
-  | fenced | invalid | concurrent | replay (current : ProducerIdentity)
+  | fenced | wrongId | invalid | concurrent | replay (current : ProducerIdentity) | abort
 
-def previousEnd (current : ProducerIdentity) (decision : Option Bool) (marking commit : Bool) : EndReply :=
-  match decision with
-  | none => .fenced
-  | some decided =>
-    if decided != commit then .invalid else if marking then .concurrent else .replay current
+-- EndTxn with no open transaction. A pending completion takes precedence even over a new epoch.
+def endWithoutOpen (prior current request : ProducerIdentity) (decision : Option Bool)
+    (marking commit : Bool) : EndReply :=
+  if marking then .concurrent
+  else if request = prior then
+    match decision with
+    | none => .fenced
+    | some decided => if decided != commit then .invalid else .replay current
+  else if request = current then if commit then .invalid else .abort
+  else if request.id != current.id then .wrongId else .fenced
 
-theorem previous_epoch_cannot_reverse_a_decision (current : ProducerIdentity) (marking commit : Bool) :
-    previousEnd current (some commit) marking (!commit) = .invalid := by
-  cases commit <;> rfl
+theorem previous_epoch_cannot_reverse_a_decision (prior current : ProducerIdentity) (marking commit : Bool) :
+    endWithoutOpen prior current prior (some commit) marking (!commit) =
+      (if marking then .concurrent else .invalid) := by
+  cases commit <;> simp [endWithoutOpen]
 
-theorem previous_epoch_waits_for_markers (current : ProducerIdentity) (commit : Bool) :
-    previousEnd current (some commit) true commit = .concurrent ∧
-    previousEnd current (some commit) false commit = .replay current ∧
-    previousEnd current none false commit = .fenced := by
-  cases commit <;> exact ⟨rfl, rfl, rfl⟩
+theorem previous_epoch_waits_for_markers (prior current : ProducerIdentity) (commit : Bool) :
+    endWithoutOpen prior current prior (some commit) true commit = .concurrent ∧
+    endWithoutOpen prior current prior (some commit) false commit = .replay current ∧
+    endWithoutOpen prior current prior none false commit = .fenced := by
+  simp [endWithoutOpen]
+
+theorem next_abort_waits_for_markers (prior : ProducerIdentity) (rollover commit : Bool) :
+    let next := nextIdentity prior rollover
+    endWithoutOpen prior next next (some commit) true false = .concurrent ∧
+    endWithoutOpen prior next next (some commit) false false = .abort := by
+  simp [endWithoutOpen, v2_changes_the_identity]
 
 def timestampLookup (entries : List (Nat × Nat)) (start time : Nat) : Option (Nat × Nat) :=
   entries.find? (fun row => decide (start ≤ row.1 ∧ time ≤ row.2))

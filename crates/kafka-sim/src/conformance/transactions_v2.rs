@@ -111,13 +111,14 @@ async fn advance(conn: &Conn, txn: &str, id: Identity, commit: bool) -> Identity
     next
 }
 
-async fn assert_retry(conn: &Conn, txn: &str, id: Identity, commit: bool, next: Identity) {
+async fn end_after_markers(conn: &Conn, txn: &str, id: Identity, commit: bool, next: Identity) {
     let again = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let reply = end(conn, txn, id, commit).await;
             if reply.error_code != E::ConcurrentTransactions.code() {
                 return reply;
             }
+            assert_eq!((reply.producer_id.0, reply.producer_epoch), (-1, -1));
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -125,6 +126,10 @@ async fn assert_retry(conn: &Conn, txn: &str, id: Identity, commit: bool, next: 
     .unwrap();
     assert_eq!(again.error_code, 0, "{again:?}");
     assert_eq!((again.producer_id.0, again.producer_epoch), next);
+}
+
+async fn assert_retry(conn: &Conn, txn: &str, id: Identity, commit: bool, next: Identity) {
+    end_after_markers(conn, txn, id, commit, next).await;
     assert_eq!(
         end(conn, txn, id, !commit).await.error_code,
         E::InvalidTxnState.code()
@@ -236,7 +241,7 @@ pub async fn transactions_v2_fence_the_previous_epoch(env: &Env) {
         end(&coordinator, &txn, second, true).await.error_code,
         E::ProducerFenced.code()
     );
-    advance(&coordinator, &txn, third, false).await;
+    let fourth = advance(&coordinator, &txn, third, false).await;
     let offsets = c.committed_offsets(&group, &[(&topic, 0)]).await.unwrap();
     assert_eq!(offsets[&(topic.clone(), 0)].offset, 4);
 
@@ -266,6 +271,19 @@ pub async fn transactions_v2_fence_the_previous_epoch(env: &Env) {
         }
     }
     assert_eq!(visible, [b"visible".to_vec()]);
+
+    // Seed 7354: abort at the epoch just returned by a commit, before sending another batch.
+    // If the markers are still pending, only CONCURRENT_TRANSACTIONS can precede success.
+    assert_eq!(produce(&leader, &txn, &topic, 0, fourth, "last").await, 0);
+    assert_eq!(
+        produce(&untouched, &txn, &topic, 1, fourth, "other").await,
+        0
+    );
+    let committed = end(&coordinator, &txn, fourth, true).await;
+    assert_eq!(committed.error_code, 0);
+    let fifth = (committed.producer_id.0, committed.producer_epoch);
+    assert_eq!(fifth, (fourth.0, fourth.1 + 1));
+    end_after_markers(&coordinator, &txn, fifth, false, (fifth.0, fifth.1 + 1)).await;
 
     init_recovers_the_epoch_after_an_abort(env).await;
     produce_uses_the_first_verification_mode(env).await;

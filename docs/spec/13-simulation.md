@@ -303,10 +303,19 @@ Checked by `parity_groups.rs::classic_group_parity`, `parity_groups.rs::late_joi
 - In the Kafka 4.1 simulator, `TxnOffsetCommit` checks each named partition before using the group coordinator. Legacy v0–4 verifies the transactional ID and producer, then requires `AddOffsetsToTxn` enrollment of the target group; v0–3 reports a missing enrollment as `INVALID_TXN_STATE`, v4 as `TRANSACTION_ABORTABLE`. The coordinator clears enrollment at completion, and a fresh verification after the marker refuses the write even at the same producer epoch. This does not revoke a write already admitted before the marker (K-16). V5 enlists the group on demand. An unmatched producer ID reports `INVALID_PRODUCER_ID_MAPPING`; a mismatched producer epoch reports `INVALID_PRODUCER_EPOCH` on the verify/implicit-offset paths. No invalid user partition stages an offset or enlists a group.
 - Transactional membership is validated after verification/enrollment. No offsets are staged when it fails. A missing group rejects nonnegative generations with `ILLEGAL_GENERATION`. For existing classic groups, transactional commits may omit membership, but explicit member/instance fields are checked except for a negative generation against an empty group. Validation does not refresh the heartbeat or require the group to have finished rebalancing.
 - Produce uses the same coordinator identity and enrollment checks, mapping missing enrollment to `INVALID_TXN_STATE` through v10 and `TRANSACTION_ABORTABLE` from v11, and mapping an in-progress transaction decision to `NOT_ENOUGH_REPLICAS` through v11. Implicit enlistment (v12+ with transaction v2) does not turn a wrong producer ID into a stale epoch. An EndTxn v5 with the wrong producer ID cannot complete a transaction.
-- EndTxn v5 treats the same producer ID and exactly the preceding epoch as a retry while the coordinator is marking a decision or has finished it, even after an internal abort or a legacy EndTxn. Epoch `-1` precedes zero. The opposite decision returns `INVALID_TXN_STATE`. The same decision returns `CONCURRENT_TRANSACTIONS` while markers are pending and the current identity once done, without writing new markers. Empty and Ongoing fence the previous epoch. A rollover also accepts the original producer ID and epoch that ended the transaction (D-29).
+- While a completion is pending, EndTxn v5 returns `CONCURRENT_TRANSACTIONS` before checking the producer ID,
+  epoch or decision. This includes an abort at the epoch just returned by a commit (D-29). After completion,
+  the same ID and exactly the preceding epoch count as a retry, even after an internal abort or a legacy
+  EndTxn. Epoch `-1` precedes zero. The opposite decision returns `INVALID_TXN_STATE`. The same decision returns
+  the current identity without writing new markers. Empty and Ongoing fence the previous epoch. A rollover also
+  accepts the original producer ID and epoch that ended the transaction.
 
-Proven by `KafkaVersions.lean::previous_epoch_cannot_reverse_a_decision` and `KafkaVersions.lean::previous_epoch_waits_for_markers`.
-Checked by `transactions_v2.rs::init_recovers_the_epoch_after_an_abort` and `transactions_v2.rs::a_late_legacy_batch_blocks_the_next_sequence`.
+Proven by `KafkaVersions.lean::previous_epoch_cannot_reverse_a_decision`,
+`KafkaVersions.lean::previous_epoch_waits_for_markers` and `KafkaVersions.lean::next_abort_waits_for_markers`.
+Checked by `txn.rs::transaction_v2_end_requires_the_mapped_producer`,
+`transactions_v2.rs::transactions_v2_fence_the_previous_epoch`,
+`transactions_v2.rs::init_recovers_the_epoch_after_an_abort` and
+`transactions_v2.rs::a_late_legacy_batch_blocks_the_next_sequence`.
 
 Proven by `KafkaTxnVerification.lean::invalid_request_keeps_enrollment`, `KafkaTxnVerification.lean::accepted_stage_is_current` and `KafkaTxnVerification.lean::invalid_stage_keeps_enrollment`, `KafkaTxnVerification.lean::fresh_after_marker_cannot_stage`, `KafkaTxnVerification.lean::init_reuses_completed_fence_epoch`, `KafkaTxnVerification.lean::old_identity_recovers_rotation_once`.
 Checked by `txn.rs::init_validation_precedes_fencing_and_allocation`, `txn_offset_verification.rs::completed_legacy_transaction_rejects_a_fresh_offset_commit`, `transactions_v2.rs::init_recovers_the_epoch_after_an_abort`, `txn.rs::init_rotates_before_the_reserved_epoch`, `txn.rs::init_after_fencing_the_last_epoch`.

@@ -617,6 +617,11 @@ impl Cluster {
         }
         let mut state = self.state();
         let txn = state.txns.get(id).ok_or(E::InvalidProducerIdMapping)?;
+        // Kafka prepares completion before replying with the next identity. Until the markers
+        // are written it returns CONCURRENT_TRANSACTIONS even for that new identity.
+        if matches!(txn.phase, Phase::Ending(_)) {
+            return Err(E::ConcurrentTransactions);
+        }
         // Kafka recognizes a retry from the coordinator state and epoch, not the API
         // that made the decision. It may have been a legacy end or an internal abort.
         let previous_epoch =
@@ -625,22 +630,16 @@ impl Cluster {
             .completed_v2
             .is_some_and(|done| done.prior == producer && done.next.0 != producer.0);
         if (previous_epoch || rotated)
-            && let Phase::Ending(decision) | Phase::Done(decision) = txn.phase
+            && let Phase::Done(decision) = txn.phase
         {
             if decision != commit {
                 return Err(E::InvalidTxnState);
             }
-            return if matches!(txn.phase, Phase::Ending(_)) {
-                Err(E::ConcurrentTransactions)
-            } else {
-                Ok((txn.producer_id, txn.epoch))
-            };
+            return Ok((txn.producer_id, txn.epoch));
         }
         txn.validate_identity(producer)?;
-        match txn.phase {
-            Phase::Ending(_) => return Err(E::ProducerFenced),
-            Phase::Empty | Phase::Done(_) if commit => return Err(E::InvalidTxnState),
-            _ => {}
+        if commit && txn.is_settled() {
+            return Err(E::InvalidTxnState);
         }
         // Archive the writer's rows with their original epoch, before it changes for the markers.
         let marker_epoch = producer.1.checked_add(1).ok_or(E::InvalidProducerEpoch)?;
@@ -1276,18 +1275,15 @@ mod tests {
             Err(E::InvalidTxnState)
         );
         let next = cluster.end_txn_v2("tx", (pid, epoch), false).unwrap();
-        assert_eq!(
-            cluster.end_txn_v2("tx", next, false),
-            Err(E::ProducerFenced)
-        );
-        assert_eq!(
-            cluster.end_txn_v2("tx", (pid, epoch), true),
-            Err(E::InvalidTxnState)
-        );
-        assert_eq!(
-            cluster.end_txn_v2("tx", (pid, epoch), false),
-            Err(E::ConcurrentTransactions)
-        );
+        // Pending completion takes precedence over the identity and the proposed decision.
+        for by in [next, (pid, epoch), (pid + 1, epoch)] {
+            for commit in [false, true] {
+                assert_eq!(
+                    cluster.end_txn_v2("tx", by, commit),
+                    Err(E::ConcurrentTransactions)
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1308,6 +1304,10 @@ mod tests {
         let after = cluster.end_txn_v2("tx", before, true).unwrap();
         assert_ne!(after.0, before.0);
         assert_eq!(after.1, 0);
+        assert_eq!(
+            cluster.end_txn_v2("tx", after, false),
+            Err(E::ConcurrentTransactions)
+        );
         tokio::time::timeout(Duration::from_secs(1), async {
             while !cluster.is_settled() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
