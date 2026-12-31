@@ -1332,7 +1332,8 @@ fn a_leader_finishes_assigning_before_its_heartbeat() {
 #[test]
 fn a_reset_during_assignment_does_not_wait_for_an_unsent_sync() {
     let (mut rig, refresh) = leader_waiting_for_metadata();
-    rig.core.classic.reset_and_rejoin("lost membership", true);
+    rig.core.unsubscribe(rig.now);
+    rig.core.subscribe(names(&["test1"])).unwrap();
     let metadata = Answer::Topics(rig.metadata[0].clone());
     rig.core.answer(refresh, rig.now, Ok(metadata));
     rig.poll().unwrap();

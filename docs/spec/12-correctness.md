@@ -83,6 +83,7 @@ proof.
 | Producer shutdown | K-26 | Even without an answer, the retry loop wakes at its deadline and stops | done |
 | Late requests | K-16 | What a coordinator accepts belongs to the transaction that is open | done |
 | Consumer poll | K-24 | Across partitions the limit holds, and what was returned followed by what is left is exactly the visible input | `Poll.lean` |
+| Classic join | K-24 | A leader finishes assignment before heartbeating; a reset waits only for an outstanding JoinGroup or SyncGroup reply | `ConsumerTimers.lean` |
 | Consumer group timers | K-24 | An overdue interval survives an in-flight commit, and losing the coordinator does not bypass the lookup backoff | `ConsumerTimers.lean` |
 | Consumer group reconciliation | D-31 to D-33 | A partition being revoked or parked stays reserved; a stale heartbeat cannot commit offsets; a protocol change preserves offsets | partition-level model |
 | Encoding of keys | A-6 | Different keys have different encodings, in the same order | done |
