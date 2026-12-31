@@ -94,7 +94,7 @@ impl<V: Value> Walk<V> {
                 Some(known) => self.in_memory(known, order),
                 None => self.load_piece(order).await,
             };
-            self.step = (self.step * 4).min(MOST);
+            self.step = next_step(self.step);
             if !piece.is_empty() {
                 return piece;
             }
@@ -247,6 +247,10 @@ impl<V: Value> Walk<V> {
     }
 }
 
+fn next_step(step: usize) -> usize {
+    (step * 4).min(MOST)
+}
+
 /// The key that comes right after another one.
 fn after(key: &[u8]) -> Bytes {
     [key, &[0]].concat().into()
@@ -304,13 +308,26 @@ impl<'a, K: Key, V: Value> Range<'a, K, V> {
 pub struct Drain<'a, K, V> {
     walk: Walk<V>,
     prefix: usize,
+    front: Front,
     map: PhantomData<&'a mut V>,
     key: PhantomData<fn() -> K>,
+}
+
+/// Only a forward drain from the very beginning can establish an empty prefix.
+enum Front {
+    Start,
+    Following(u64),
+    Other,
 }
 
 impl<K: Key, V: Value> Drain<'_, K, V> {
     pub(crate) fn new(store: Handle<Shared<V>>, range: KeyRange, prefix: usize) -> Self {
         Drain {
+            front: if range.from.is_empty() {
+                Front::Start
+            } else {
+                Front::Other
+            },
             walk: Walk::new(store, range),
             prefix,
             map: PhantomData,
@@ -320,19 +337,39 @@ impl<K: Key, V: Value> Drain<'_, K, V> {
 
     /// The next entry, from the start. Waits if it is not in memory.
     pub async fn next(&mut self) -> Option<(K, V)> {
+        if let Front::Start = self.front {
+            // Look only on first use: another handle could have inserted something since drain().
+            let cache = self.walk.store.cache.borrow();
+            if let Some(last) = &cache.drained {
+                self.walk.left.from = after(last);
+                // As after passing the empty piece in memory.
+                self.walk.step = next_step(self.walk.step);
+            }
+            self.front = Front::Following(cache.writes);
+        }
         let next = self.walk.next().await?;
         Some(self.remove(next).await)
     }
 
     /// The next entry from the end.
     pub async fn next_back(&mut self) -> Option<(K, V)> {
+        self.front = Front::Other;
         let next = self.walk.next_back().await?;
         Some(self.remove(next).await)
     }
 
     async fn remove(&self, (key, value): (Bytes, Found<V>)) -> (K, V) {
         let store = &self.walk.store;
-        store.cache.borrow_mut().put(&key, None);
+        {
+            let mut cache = store.cache.borrow_mut();
+            let slot = cache.place(&key);
+            *cache.get_mut(slot) = None;
+            if let Front::Following(writes) = self.front
+                && cache.writes == writes
+            {
+                cache.drained = Some(key.clone());
+            }
+        }
         let value = match value {
             Found::InMemory(value) => match Arc::try_unwrap(value) {
                 Ok(value) => value,
@@ -377,7 +414,10 @@ mod tests {
         seed: u64,
     ) {
         let mut bound = || vec![random.u8(..60)];
-        let (from, to) = (bound(), bound());
+        let (mut from, to) = (bound(), bound());
+        if random.bool() {
+            from.clear();
+        }
         let to = random.bool().then_some(to);
         let range = KeyRange {
             from: from.clone().into(),
@@ -494,6 +534,55 @@ mod tests {
             })
             .await
             .unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_in_portions_skips_earlier_deletions() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = crate::state::tests::open(&objects).await;
+        let mut changes = Changes::default();
+        let end = (7 * KEEP) as u8;
+        for i in 0..=end {
+            changes.push(FIRST_STORE, &[i], Some(&u64::from(i)));
+        }
+        db.apply(1, &changes.freeze()).await.unwrap();
+        let waits = Arc::<Waits>::default();
+        let cache = Arc::new(AtomicRefCell::new(Cache::<Shared<u64>>::new()));
+        cache.set_complete(false);
+        let store = Handle {
+            cache: cache.clone(),
+            loader: Some(Arc::new(Loader::new(
+                db.clone(),
+                FIRST_STORE,
+                4,
+                waits.clone(),
+                counts(),
+            ))),
+        };
+        let due = KeyRange {
+            from: Bytes::new(),
+            to: Some(vec![end].into()),
+        };
+        waits
+            .unless_failed(async {
+                for portion in (0..end).step_by(KEEP) {
+                    // Forget a live entry outside the drain. The database still has all the earlier portions.
+                    cache
+                        .add_loaded(&[end], Some(&u64::from(end).to_be_bytes()))
+                        .unwrap();
+                    assert!(cache.drop_old(1, 0, usize::MAX, &mut |_| true));
+                    let mut drain = Drain::<Raw, u64>::new(store.clone(), due.clone(), 0);
+                    for i in portion..portion + KEEP as u8 {
+                        let (key, value) = drain.next().await.unwrap();
+                        assert_eq!((key.0, value), (vec![i], u64::from(i)));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(waits.loaded(), usize::from(end));
         db.close().await.unwrap();
     }
 

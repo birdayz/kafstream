@@ -46,6 +46,13 @@ Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ran
 `store.rs::a_whole_range_can_take_several_loads`, `range.rs::a_long_range_loads_and_keeps_only_a_piece`,
 `range.rs::a_dirty_tail_is_read_in_pieces_too`, `range.rs::first_live_entry_after_deletions`.
 
+When a tick drains a partition map from the start in portions (T-16), the next portion skips the empty prefix.
+The store remembers one key: the last one removed from the front, not the last one read ahead. Dropping other
+entries does not lose this information. A write into that prefix clears it. After a write through another handle,
+a drain must not extend the prefix from an old piece. Nothing has to survive a restart.
+Proven by `Drain.lean::empty_prefix`. Checked by `range.rs::draining_in_portions_skips_earlier_deletions`,
+`processor.rs::a_drain_cannot_hide_a_later_put`.
+
 **F-4** (done) **Sending waits.** A `Processor` waits at `send` when four batches of Kafka output allowed to
 leave early are ready. Batches that wait for a checkpoint (O-47 and O-53) stay in memory instead (F-5). At 32
 MiB of those full batches a task waits for the next checkpoint before taking another slice. This is a threshold,

@@ -412,8 +412,7 @@ impl<K: Key, V: Value> Map<K, V> {
         buf.clear_reads();
         Self::write_key(&self.prefix, key, &mut buf.key);
         let mut cache = self.store.cache.borrow_mut();
-        let slot = cache.place(&buf.key);
-        let entry = cache.get_mut(slot);
+        let entry = cache.for_put(&buf.key);
         match (entry.as_mut().and_then(|v| Arc::get_mut(&mut v.0)), value) {
             (Some(old), Some(new)) => *old = new,
             (_, value) => *entry = value.map(|v| Shared(Arc::new(v))),
@@ -656,6 +655,32 @@ mod tests {
         assert!(alive.upgrade().is_some());
         assert_eq!(*before, drained);
         assert!(map.get(&1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_drain_cannot_hide_a_later_put() {
+        let (mut map, mut other) = maps();
+        let value = Bytes::from_static(b"x");
+        for i in [1, 3, 5, 7] {
+            map.put(&i, value.clone());
+        }
+        {
+            let mut drain = map.drain(..);
+            assert_eq!(drain.next().await.unwrap().0, 1);
+            // A piece has 3 already. Taking it must not make the new entry invisible.
+            other.put(&2, value.clone());
+            assert_eq!(drain.next().await.unwrap().0, 3);
+        }
+        assert_eq!(map.drain(..).next().await.unwrap().0, 2);
+        assert_eq!(map.drain(..).next_back().await.unwrap().0, 7);
+        assert_eq!(map.drain(..).next().await.unwrap().0, 5);
+        map.put(&5, value.clone());
+        assert_eq!(map.drain(..).next().await.unwrap().0, 5);
+        // The prefix is empty at construction, but not when the drain first reads it.
+        let mut drain = map.drain(..);
+        other.put(&1, value);
+        assert_eq!(drain.next().await.unwrap().0, 1);
+        assert!(drain.next().await.is_none());
     }
 
     #[test]

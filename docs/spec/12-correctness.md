@@ -44,6 +44,7 @@ proof.
 | Topology | M-4 to M-8 | Nothing is lost or duplicated between tasks; the result does not depend on timing | done |
 | Aggregation | A-18, A-19 | Totals are right, in the state and in the topic, for both ways to send | done |
 | Cache of the state | S-3 | Entries that were dropped come back with the same value | done |
+| Draining in portions | F-3, T-16 | No live entry is skipped when a drain resumes after a write or an eviction | done |
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
 | Time of a task | T-1 to T-5 | The minimum is safe, committed time never goes back, and quiet chains can advance | done |

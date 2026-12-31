@@ -139,6 +139,10 @@ pub struct Cache<V> {
     complete: bool,
     /// Ranges of keys for which this is the case, by their first key.
     known: BTreeMap<Bytes, Option<Bytes>>,
+    /// Nothing lives up to and including this key. Unlike a loaded range, it needs no resident entries.
+    pub(crate) drained: Option<Bytes>,
+    /// A drain cannot trust an old piece after another handle has written to the map.
+    pub(crate) writes: u64,
     /// The entries by key, once somebody has asked for a range.
     order: OnceLock<BTreeMap<ShortKey, u32>>,
     /// `None` if none of the changes since the last checkpoint comes from a record with a trace.
@@ -203,6 +207,8 @@ impl<V: Value> Cache<V> {
             hand: 0,
             complete: true,
             known: BTreeMap::new(),
+            drained: None,
+            writes: 0,
             order: OnceLock::new(),
             traced: None,
         }
@@ -262,8 +268,20 @@ impl<V: Value> Cache<V> {
 
     /// Sets a value without looking at the old one, so the key does not have to be loaded.
     pub fn put(&mut self, key: &[u8], value: Option<V>) {
+        *self.for_put(key) = value;
+    }
+
+    /// Map writes, including those that change the existing allocation in place.
+    pub(crate) fn for_put(&mut self, key: &[u8]) -> &mut Option<V> {
+        self.writes = self
+            .writes
+            .checked_add(1)
+            .expect("less than 2^64 writes per task");
+        if self.drained.as_deref().is_some_and(|last| key <= last) {
+            self.drained = None;
+        }
         let slot = self.place(key);
-        *self.get_mut(slot) = value;
+        self.get_mut(slot)
     }
 
     /// The place of a key that nobody has to load.
