@@ -102,7 +102,9 @@ Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result
 first record comes after that has no result.
 
 The result has exactly the records that were processed before its time was up, whenever the work is done (W-10).
-So if a late record comes before the result was sent, the result is sent first, without it.
+So if a late record comes before the result was sent, the result is sent first, without it. For overlapping
+windows, a skipped error behind `changes()` must not skip the closed result of another window. A cancelled send
+fails the attempt even if another window also reports an error (F-4).
 
 *Why running values are the default:* most uses want to see the counter grow, and they need corrections. Only
 what cannot be taken back, such as an invoice or an alert, needs `closed()`.
@@ -116,7 +118,8 @@ blame, as in T-14.
 Proven by `Windows.lean::closed_once`.
 Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result`,
 `windows.rs::wrong_windows_are_rejected_at_startup`, `windows.rs::windows_do_what_the_rules_say`,
-`windows.rs::an_error_behind_closed_is_not_that_of_a_late_record`, `sim.rs::output_is_correct_after_any_faults`,
+`windows.rs::an_error_behind_closed_is_not_that_of_a_late_record`,
+`functions.rs::a_skipped_change_does_not_skip_a_close`, `sim.rs::output_is_correct_after_any_faults`,
 `sim.rs::a_late_record_in_a_result_is_found`.
 
 **W-8** (done) Results of `closed()` come in the order of the window ends, then of the keys, except for sessions

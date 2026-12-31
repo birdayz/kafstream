@@ -454,7 +454,7 @@ async fn confirmed_batches_wait_even_on_failure() {
 
 #[tokio::test(start_paused = true)]
 async fn dedupe_rejects_an_alias() {
-    struct Delay;
+    struct Delay(tokio::sync::Notify);
     impl Processor for Delay {
         type Key = ();
         type In = u64;
@@ -463,14 +463,22 @@ async fn dedupe_rejects_an_alias() {
 
         async fn process(
             &self,
-            _: &mut Nothing,
+            state: &mut Nothing,
             r: Record<(), u64>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
-            if r.value == 1 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            if r.value == 0 {
+                // Keep the scan open even after the dedupe entry expires.
+                *state.n = Some(0);
+            } else if r.value == 1 {
+                tokio::time::timeout(Duration::from_secs(1), self.0.notified())
+                    .await
+                    .expect("the two records must overlap");
             }
             cx.send(r.value).await;
+            if r.value == 2 {
+                self.0.notify_one();
+            }
             Ok(())
         }
     }
@@ -479,7 +487,7 @@ async fn dedupe_rejects_an_alias() {
         let t = Topology::new("app");
         t.on_error(kstreams::OnError::Skip);
         t.stream(Topic::<(), u64>::new("in"))
-            .process_with(Delay)
+            .process_with(Delay(Default::default()))
             .dedupe_by("ids", Duration::from_secs(30), |v| u64::from(*v != 0))
             .to(Topic::new("out"));
         t
@@ -505,6 +513,155 @@ async fn dedupe_rejects_an_alias() {
         .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
         .collect();
     assert_eq!(got, [0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_change_cannot_be_skipped() {
+    struct CancelOnce(AtomicUsize);
+    impl Processor for CancelOnce {
+        type Key = Windowed<String>;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            _: &mut Nothing,
+            r: Record<Self::Key, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            if r.value == 1 {
+                if self.0.fetch_add(1, Relaxed) == 0 {
+                    assert!(futures::poll!(Box::pin(cx.send(1))).is_pending());
+                } else {
+                    cx.send(1).await;
+                }
+            }
+            Ok(())
+        }
+    }
+    struct Wait;
+    impl Processor for Wait {
+        type Key = Windowed<String>;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            _: &mut Nothing,
+            r: Record<Self::Key, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            tokio::task::yield_now().await;
+            cx.send(r.value).await;
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let topology = || {
+        let t = Topology::new("app");
+        t.on_error(kstreams::OnError::Skip);
+        t.stream(IN)
+            .window(kstreams::Hopping::new(
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            ))
+            .aggregate_with("sum", kstreams::aggregate::sum(|v: &u64| *v))
+            .changes()
+            .process_with(CancelOnce(AtomicUsize::new(0)))
+            .process_as("wait", Wait)
+            .to(Topic::new("out"));
+        t
+    };
+    let config = || {
+        let mut config = Config::new(Cluster::address(), "unused");
+        config.idle_after = None;
+        config
+    };
+    setup
+        .cluster
+        .append("in", 0, 2500, Some(b"k"), Some(&u64::MAX.to_be_bytes()));
+    setup.run_with(topology(), |w| w, config()).await;
+    // [0, 2000) cancels its send. The overflow in [1000, 3000) must not hide that.
+    setup
+        .cluster
+        .append("in", 0, 1500, Some(b"k"), Some(&1u64.to_be_bytes()));
+    let stats = setup
+        .run_with(
+            topology(),
+            |w| w.with_scan_pause(Duration::from_secs(10)),
+            config(),
+        )
+        .await;
+    assert_eq!((stats.restarts, stats.failed), (1, 1));
+    let rows = setup.cluster.read("out", 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value.as_deref().unwrap(), &1u64.to_be_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_skipped_change_does_not_skip_a_close() {
+    struct Fail;
+    impl Processor for Fail {
+        type Key = Windowed<String>;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            _: &mut Nothing,
+            r: Record<Self::Key, u64>,
+            _: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            anyhow::ensure!(r.value == 1, "correction");
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let t = Topology::new("app");
+    t.on_error(kstreams::OnError::Skip);
+    let counts = t
+        .stream(IN)
+        .window(kstreams::Hopping::new(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        ))
+        .count("counts");
+    setup.cluster.create_topic("changes", 1);
+    counts
+        .changes()
+        .process_with(Fail)
+        .to(Topic::new("changes"));
+    counts.closed_after(Duration::ZERO).to(Topic::new("out"));
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    // The advance closes only a's first window. The late z has to close both of its own.
+    for (key, time) in [(b"a", 1500), (b"z", 1500), (b"b", 3500), (b"z", 1500)] {
+        batch.push(time, Some(key), Some(&1u64.to_be_bytes()));
+    }
+    setup.cluster.append_batch("in", 0, batch);
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.idle_after = None;
+    let stats = setup.run_with(t, |w| w.with_round(1), config).await;
+    assert_eq!((stats.failed, stats.input, stats.restarts), (1, 4, 0));
+    let rows = setup.cluster.read("out", 0).unwrap();
+    let mut closed = Vec::new();
+    for row in rows {
+        let w = Windowed::<String>::read(row.key.as_deref().unwrap()).unwrap();
+        assert_eq!(row.value.as_deref().unwrap(), &1u64.to_be_bytes());
+        closed.push((w.key().clone(), w.end().as_millis()));
+    }
+    closed.sort();
+    assert_eq!(
+        closed,
+        [
+            ("a".into(), 2000),
+            ("a".into(), 3000),
+            ("z".into(), 2000),
+            ("z".into(), 3000)
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

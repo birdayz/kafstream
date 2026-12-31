@@ -58,9 +58,9 @@ Always await a send to the end, including in a tick. Cancelling one that has sta
 even under `OnError::Skip`: some of the work it had to finish may come from earlier records. This is a crash in
 the model (C-2).
 Checked by `functions.rs::sending_waits_if_too_much_is_on_its_way`, `functions.rs::overlapping_sends_wait_too`,
-`functions.rs::confirmed_pressure_stops_the_next_slice`, `output.rs::even_an_empty_record_takes_room`,
-`exit.rs::a_cancelled_send_fails_the_attempt`, `exit.rs::a_failed_wait_cannot_be_ignored`,
-`Task.lean::cancel_before_checkpoint`.
+`functions.rs::confirmed_pressure_stops_the_next_slice`, `functions.rs::a_cancelled_change_cannot_be_skipped`,
+`output.rs::even_an_empty_record_takes_room`, `exit.rs::a_cancelled_send_fails_the_attempt`,
+`exit.rs::a_failed_wait_cannot_be_ignored`, `Task.lean::cancel_before_checkpoint`.
 
 **F-5** (done) **What one call changes has to fit in memory**, because a checkpoint has all of it or nothing.
 This includes writes, removals, distinct point reads retained by a map handle and output buffered until the

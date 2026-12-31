@@ -136,6 +136,11 @@ impl Kept {
 
 /// A step that may have to wait for state. The others are plain functions, so that they cost nothing.
 pub(crate) trait Step<V>: Send + Sync + 'static {
+    /// Whether this step can finish without waiting for any of the steps after it.
+    fn can_run_at_once(&self) -> bool {
+        true
+    }
+
     fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -143,7 +148,7 @@ pub(crate) trait Step<V>: Send + Sync + 'static {
 pub(crate) fn waiting<V: Send + 'static>(step: impl Step<V>) -> Consumer<V> {
     let step = Arc::new(step);
     Arc::new(move |cx, item| {
-        if cx.complete {
+        if cx.complete && step.can_run_at_once() {
             let before = std::mem::replace(&mut cx.at_once, true);
             let done = step.run(cx, item).now_or_never();
             cx.at_once = before;

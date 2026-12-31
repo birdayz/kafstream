@@ -89,7 +89,8 @@ depends on the store answering, the build succeeding and the runtime still runni
 
 **H-8** (done) **Exceptions need a reason, and a decision.** Whoever wants a thread, a runtime or a thread-local
 writes it down here first and gets approval before adding it. The synchronous `TestDriver` (A-22) already has
-its own runtime for tests that have none. `App` never uses it.
+its own runtime. From inside Tokio, it runs functions on a helper thread as for `map_async`: the caller's thread
+cannot drive the test runtime while it waits synchronously. `App` never uses it.
 No test: it is about how we work.
 
 ## What it costs

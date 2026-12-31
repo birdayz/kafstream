@@ -953,6 +953,12 @@ struct InWindows<K, V, A, O> {
 impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Step<V>
     for InWindows<K, V, A, O>
 {
+    fn can_run_at_once(&self) -> bool {
+        // Finish a change before marking the next window closed. Otherwise a skipped error
+        // can discard the queued close, but not its EARLY marker (W-7).
+        !(self.run.changes.is_used() && self.run.closed.is_used())
+    }
+
     async fn run(&self, cx: &mut Cx<'_>, item: Item<'_, V>) -> Result<()> {
         self.run.add_to_windows(cx, &*self.windows, item).await
     }
@@ -1193,6 +1199,9 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
             // After an error the other windows still get the record, but nobody hears of it.
             if let Some(value) = change.filter(|_| done.is_ok()) {
                 done = self.send_change(cx, &rest, window, value).await;
+                if done.as_ref().is_err_and(|e| e.is::<HeldBack>()) {
+                    return done;
+                }
             }
             self.later.note(cx, &entry);
         }

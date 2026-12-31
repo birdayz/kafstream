@@ -5,9 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
-use std::pin::pin;
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll, Wake};
+use std::task::Poll;
 use std::time::Duration;
 
 use atomic_refcell::AtomicRefCell;
@@ -77,35 +76,24 @@ impl TestTask {
     }
 }
 
-/// Waits for something on this thread, also if it belongs to another runtime.
-fn block_on<T>(work: impl Future<Output = T>) -> T {
-    struct Thread(std::thread::Thread);
-    impl Wake for Thread {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Arc::new(Thread(std::thread::current())).into();
-    let mut work = pin!(work);
-    loop {
-        match work.as_mut().poll(&mut Context::from_waker(&waker)) {
-            Poll::Ready(done) => return done,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
-
-/// The same for functions of the application. The test may be async itself, so what they wait for has a runtime of its own.
-fn wait_for<T>(work: impl Future<Output = T>) -> T {
+/// The synchronous driver can be used inside a Tokio test. Do not park its scheduler while
+/// waiting for a wake that it has to deliver (for example after `yield_now`).
+fn wait_for<T: Send>(work: impl Future<Output = T> + Send) -> T {
     static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a runtime for the functions")
     });
-    let _here = RUNTIME.enter();
-    block_on(work)
+    let run = || RUNTIME.block_on(work);
+    if tokio::runtime::Handle::try_current().is_err() {
+        return run();
+    }
+    std::thread::scope(|s| {
+        s.spawn(run)
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// Checks a sink using a fresh task and an independent reader of its append output.

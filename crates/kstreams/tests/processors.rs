@@ -42,6 +42,38 @@ enum Out {
     Never,
 }
 
+#[tokio::test]
+async fn the_driver_can_wait_for_a_yield() {
+    struct Yield;
+    impl Processor for Yield {
+        type Key = User;
+        type In = u64;
+        type Out = u64;
+        type State = Cart;
+
+        async fn process(
+            &self,
+            _: &mut Cart,
+            r: Record<User, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("lost the wake"),
+                () = tokio::task::yield_now() => cx.send(r.value).await,
+            }
+            Ok(())
+        }
+    }
+    let t = Topology::new("test");
+    let input = Topic::<User, u64>::new("in");
+    let output = Topic::new("out");
+    t.stream(input).process_with(Yield).to(output);
+    let mut app = TestDriver::new(t);
+    app.send(input, "a", 1u64);
+    assert_eq!(app.received(output), [(User::from("a"), 1)]);
+}
+
 /// Settings are fields.
 struct Carts {
     limit: u64,

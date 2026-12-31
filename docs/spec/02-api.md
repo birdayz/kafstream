@@ -532,9 +532,10 @@ Checked by `api.rs::an_error_does_not_undo_other_branches`, `processors.rs::late
 ## Tests
 
 **A-22** (done) `TestDriver` runs a topology in memory, with one partition per topic. A record is completely
-processed when `send` returns. Time begins at a fixed point, and each record comes a millisecond after the last
-one, unless it brings its own time.
-Checked by `api.rs::key_by_moves_records_to_a_new_key`.
+processed when `send` returns, even if a function yields and the test itself runs on a single Tokio thread
+(H-8). Time begins at a fixed point, and each record comes a millisecond after the last one, unless it brings
+its own time.
+Checked by `api.rs::key_by_moves_records_to_a_new_key`, `processors.rs::the_driver_can_wait_for_a_yield`.
 
 **A-23** (done) `received(topic)` returns what is new since the last call. It takes a checkpoint first, so
 tables have written their changes. `state(store, key)` returns the state of a key.
