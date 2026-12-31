@@ -1341,6 +1341,31 @@ fn a_reset_during_assignment_does_not_wait_for_an_unsent_sync() {
     assert_eq!(rig.in_flight("Join"), 1);
 }
 
+#[test]
+fn a_reset_waits_for_the_outstanding_join_or_sync() {
+    for outstanding in ["Join", "Sync"] {
+        let mut rig = Rig::subscribed(config(), RebalanceProtocol::Eager);
+        if outstanding == "Sync" {
+            rig.prepare("Join", follower(1, MEMBER));
+        }
+        rig.poll().unwrap();
+        assert_eq!(rig.in_flight(outstanding), 1);
+        rig.core.unsubscribe(rig.now);
+        rig.core.subscribe(names(&["test1"])).unwrap();
+        rig.poll().unwrap();
+        assert_eq!(rig.sent.iter().filter(|s| **s == "Join").count(), 1);
+        if outstanding == "Sync" {
+            rig.respond("Sync", sync(&[t1p()]));
+        } else {
+            rig.respond("Join", follower(1, MEMBER));
+        }
+        rig.poll_for(LONG).unwrap();
+        assert_eq!(rig.in_flight("Sync"), 0);
+        assert_eq!(rig.in_flight("Join"), 1);
+        assert!(rig.core.subscriptions.assigned().is_empty());
+    }
+}
+
 /// Java: AbstractCoordinatorTest.testHeartbeatSentWhenCompletingRebalance
 /// Java: AbstractCoordinatorTest.testHeartbeatRebalanceInProgressResponseDuringRebalancing
 #[test]

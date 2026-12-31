@@ -434,16 +434,27 @@ impl Conn {
             if resp.error_code == ResponseError::UnsupportedVersion.code() && version > 0 {
                 let mut keys = resp.api_keys.iter();
                 let known = keys.find(|k| k.api_key == ApiVersionsRequest::KEY);
-                version = known.map_or(0, |k| k.max_version);
-                if !(0..=API_VERSIONS).contains(&version) {
-                    // Java cannot build the retry and stays in CHECKING_API_VERSIONS.
-                    // Only the peer closing or the outer setup deadline ends the wait.
+                let maximum = known.map_or(0, |k| k.max_version);
+                if !(0..=API_VERSIONS).contains(&maximum) {
+                    tracing::debug!(
+                        version,
+                        maximum,
+                        code = resp.error_code,
+                        "cannot retry ApiVersions"
+                    );
+                    // Like Java, send nothing more. Our setup deadline still bounds this wait.
                     self.tx.closed().await;
                     return Err(Error::Closed);
                 }
+                version = maximum;
                 continue;
             }
             if resp.error_code != 0 {
+                tracing::debug!(
+                    version,
+                    code = resp.error_code,
+                    "broker refused ApiVersions"
+                );
                 // The broker refused the probe, not the request waiting for this connection.
                 return Err(Error::Closed);
             }

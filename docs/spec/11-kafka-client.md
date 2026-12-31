@@ -55,17 +55,22 @@ Checked by `network.rs::a_connection_does_not_depend_on_who_asked_first`,
 polled it any more, all others waited for it forever. A task could neither start nor stop. The simulation found
 it.
 
-On a new connection, only a successful `ApiVersions` answer lets the client proceed. As in Java 4.1.1,
+On a new connection, only a successful `ApiVersions` answer lets the client proceed. Decode the reply
+at the requested version, then at v0 if decoding failed. If neither works it is a protocol error.
 `UnsupportedVersion` above version zero asks again on that connection at the advertised maximum, or at
-zero if no version is given. If the advertised version cannot be encoded, no retry goes on the wire and
-setup stays pending until disconnection or the setup deadline. Every other refusal, including
-`UnsupportedVersion` at zero, disconnects. The waiting request follows its ordinary retry and timeout
-rules. This does not change explicit Admin requests.
+zero if no version is given. Every other refusal, including `UnsupportedVersion` at zero, disconnects.
+The waiting request follows its ordinary retry and timeout rules. This does not change explicit Admin requests.
+
+If the advertised version cannot be encoded, neither client sends a retry on that connection. Java 4.1.1
+has already stopped its connection setup timer. It can remain in `CHECKING_API_VERSIONS` while the
+call times out. Our setup deadline still bounds the entire attempt so that one broker cannot hold the
+shared connection task forever. This can cause an earlier reconnect than in Java (K-19).
 Proven by `KafkaVersions.lean::refusal_before_ready`, `KafkaVersions.lean::zero_refusal_disconnects` and
 `KafkaVersions.lean::unencodable_retry_stays_pending`.
 Checked by `network.rs::a_broker_that_does_not_say_its_versions`,
 `network.rs::a_broker_that_does_not_know_our_way_to_ask_for_versions`,
-`network.rs::an_impossible_version_does_not_fail_the_waiting_request` and
+`network.rs::an_impossible_version_sends_no_retry`,
+`network.rs::a_version_reply_can_be_in_the_requested_version_or_zero_but_not_empty` and
 `histories.rs::a_version_probe_cannot_fence_a_transactional_group_member`.
 
 *Why:* the broker has not seen the waiting request. In seed 22561 a `ProducerFenced` error from the

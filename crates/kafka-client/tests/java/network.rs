@@ -656,10 +656,13 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_impossible_version_does_not_fail_the_waiting_request() {
+async fn an_impossible_version_sends_no_retry() {
     for (maximum, disconnect) in [(5, false), (-1, false), (5, true), (-1, true)] {
         let net = Net::new();
         net.script(move |r| {
+            if r.conn != 0 {
+                return None;
+            }
             if r.id != 0 {
                 return Some(Do::Close(Bytes::new()));
             }
@@ -670,17 +673,23 @@ async fn an_impossible_version_does_not_fail_the_waiting_request() {
                 Do::Answer(frame)
             })
         });
-        let config = ClientConfig {
-            network: net.clone(),
-            ..ClientConfig::new("b0:9092")
-        };
-        let result = kafka_client::conn::Conn::connect(&config, "b0:9092").await;
         if disconnect {
+            let client = net.client(|_| {});
+            let result = client.update_metadata(&[]).await;
             assert!(matches!(result, Err(Error::Closed)));
+            assert_eq!(net.count(ApiKey::ApiVersions), 1);
+            assert_eq!(net.count(ApiKey::Metadata), 0);
+            client.update_metadata(&[]).await.unwrap();
+            assert_eq!(net.with(|s| s.seen.last().unwrap().conn), 1);
         } else {
+            let config = ClientConfig {
+                network: net.clone(),
+                ..ClientConfig::new("b0:9092")
+            };
+            let result = kafka_client::conn::Conn::connect(&config, "b0:9092").await;
             assert!(matches!(result, Err(Error::Timeout("a connection"))));
+            assert_eq!(net.count(ApiKey::ApiVersions), 1);
         }
-        assert_eq!(net.count(ApiKey::ApiVersions), 1);
     }
 }
 
