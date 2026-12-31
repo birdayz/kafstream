@@ -51,6 +51,12 @@ structure Epochs where
 def mayHeartbeat (e : Epochs) (requested : Int) (ownedSubset : Bool) : Prop :=
   requested = e.current ∨ (requested < e.current ∧ requested = e.previous ∧ ownedSubset = true)
 
+def reconcileEpoch (e : Epochs) (target : Int) : Epochs := ⟨target, e.current⟩
+
+theorem reconciliation_fences_an_old_join (e : Epochs) (positive : 0 < e.current) :
+    ¬ mayHeartbeat (reconcileEpoch e e.current) 0 true := by
+  simp [mayHeartbeat, reconcileEpoch, Int.ne_of_lt positive]
+
 def mayCommit (e : Epochs) (requested : Int) : Prop := requested = e.current
 
 theorem heartbeat_recovery_does_not_allow_stale_commit (e : Epochs)
@@ -59,6 +65,17 @@ theorem heartbeat_recovery_does_not_allow_stale_commit (e : Epochs)
   refine ⟨Or.inr ⟨older, rfl, rfl⟩, ?_⟩
   intro same
   exact Int.lt_irrefl e.current (same ▸ older)
+
+-- A subscribed transaction must not use the anonymous (-1, empty member) route
+-- reserved for applications that assign partitions themselves.
+def groupOffsetRequest (epoch : Int) (member : String) : Option (Int × String) :=
+  if epoch > 0 ∧ member ≠ "" then some (epoch, member) else none
+
+theorem no_anonymous_commit_after_loss (epoch : Int) (member : String)
+    (lost : epoch ≤ 0 ∨ member = "") : groupOffsetRequest epoch member = none := by
+  rcases lost with expired | empty
+  · simp [groupOffsetRequest, Int.not_lt.mpr expired]
+  · simp [groupOffsetRequest, empty]
 
 inductive Protocol where
   | classic

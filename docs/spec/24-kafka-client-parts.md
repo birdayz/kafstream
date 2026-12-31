@@ -122,10 +122,15 @@ loop {
 uses topic IDs and fetch sessions. Older brokers use earlier versions. Checking all fallbacks down to
 Kafka 2.1 is still open.
 Checked by `transactions_v2.rs::transactions_v2_fence_the_previous_epoch`,
-`consumer_groups.rs::consumer_groups_revoke_before_new_ownership` and `conformance.rs::fetch_sessions_keep_requests`.
+`consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
+`consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of
-producers, consumers and admin calls, and faults at any point. For one seed, `--history` prints the original
+producers, consumers and admin calls, and faults at any point. The seed selects V1 or V2 for the whole cluster
+and classic or broker assignment for each subscribed consumer group. Heartbeat faults include the broker-assigned
+protocol. On Kafka 4.1 a subscribed member must get its assignment, read records and commit its positions. A broker
+that lacks the protocol must yield `UnsupportedVersion`, not a silent wait.
+For one seed, `--history` prints the original
 history even on failure. `--keep` skips the search for a smaller plan, not the history. Whatever happens,
 all of these hold:
 
@@ -162,14 +167,19 @@ Proven by `ReplayDrain.lean::completion_requires_an_acknowledged_replay` and `Re
 Checked by `histories.rs::a_group_drains_its_replay_before_closing` and `replays.rs::a_successor_can_finish_the_replay`.
 
 A simulated application that cannot finish a transaction discards the failed work and rejoins before reading again.
+If it loses membership while processing, it must not send the offsets as an anonymous producer: the broker
+would not check ownership. Only a positive epoch and a nonempty member ID authorize a subscribed member to
+send offsets. Proven by `ConsumerGroup.lean::no_anonymous_commit_after_loss`.
+Checked by `histories.rs::a_slow_member_cannot_commit_as_an_anonymous_producer`.
 It explicitly leaves even when it uses static membership: reusing a stable assignment could lose a pending cooperative
-revocation and leave the partition unassigned. For an identified static member, the application confirms the old member's
+revocation and leave the partition unassigned. For an identified classic static member, the application confirms the old member's
 removal before joining again, retrying at the current coordinator. Leave names the old member ID, not just its static
 instance ID, so a delayed retry cannot remove the replacement. The replacement reads from the offsets the group
 actually committed. Proven by `ClassicGroupParity.lean::lateLeaveKeepsReplacement` and
 `ClassicGroupParity.lean::confirmedLeaveExcludesOldMember`. Checked by `histories.rs::a_moved_coordinator_does_not_skip_static_leave`.
 
-A generated application is the only owner of its static member identity. If a delayed join fences it, the application
+A generated application is the only owner of its static member identity. If a delayed join fences it, or a
+broker-assigned group rejects a restart because its previous member has not yet left or expired, the application
 logs the error, drops that consumer without committing and creates another one with the same identity. The Kafka
 client still reports fencing as a terminal error; an application must not use this recovery to replace another live owner.
 Generated applications set `metadata.max.age.ms` to 30,000, so a warm client refreshes metadata periodically
@@ -191,12 +201,15 @@ Checked by `histories.rs::a_denied_empty_static_member_leaves_before_its_next_sh
 `histories.rs::a_dropped_static_member_recovers_on_restart`.
 
 A rebalance can race a transactional offset commit without injected faults. The history records a rejection as a rebalance,
-not an unexpected error, only when the classic coordinator rejected the same live member’s older generation
-that it had previously assigned, and the wire request carried exactly the metadata and offsets the application
-supplied, for existing partitions. All other `ILLEGAL_GENERATION` replies still count as errors in fault-free
+not an unexpected error, only when the coordinator rejected the same live member’s older classic generation
+or consumer member epoch that it had previously assigned, and the wire request carried exactly the metadata and
+offsets the application supplied, for existing partitions. All other `ILLEGAL_GENERATION` and `STALE_MEMBER_EPOCH`
+replies still count as errors in fault-free
 runs. This does not turn the offset call into a success: the application must discard the transaction and
 leave before reading again.
-Checked by `histories.rs::transactional_offset_rejections_during_rebalance_are_recovered`.
+Checked by `histories.rs::transactional_offset_rejections_during_rebalance_are_recovered`,
+`histories.rs::a_heartbeat_can_advance_the_epoch_during_a_transaction` and
+`histories.rs::a_static_restart_recovers_after_an_unreleased_instance`.
 
 Planted bugs show that each of them would be noticed (V-20). The same histories run against real brokers, without
 the faults that only a simulation can make, and must give answers of the same kind. So the simulation cannot be

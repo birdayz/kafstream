@@ -388,8 +388,11 @@ impl Group {
         Ok(())
     }
 
-    pub(super) fn classic_generation(&self) -> Option<i32> {
-        self.consumer.is_none().then_some(self.generation)
+    pub(super) fn member_generation(&self, id: &str, instance: Option<&str>) -> Option<i32> {
+        match &self.consumer {
+            Some(consumer) => consumer.member_epoch(id, instance),
+            None => Some(self.generation),
+        }
     }
 
     pub(super) fn validate_txn_commit(

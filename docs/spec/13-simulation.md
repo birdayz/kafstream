@@ -213,7 +213,13 @@ resolved matches together form the subscription. Pattern and metadata changes ar
   current assignment. Other epochs fence the member. A response reconciles only the calling member:
   the broker withholds revoked partitions from its reply and reserves them until the owner reports that it
   has dropped them, leaves, or expires. Nothing is given to two members at once. The broker sends a full
-  assignment on joining, on a full refresh, or when that assigned set changes.
+  assignment on joining, on a full refresh, or when that assigned set changes. Recomputing a member's
+  assignment saves the epoch before that step even when its number stays the same. In particular, after
+  a member has acknowledged its epoch while waiting for partitions, a delayed copy of its initial join
+  must not receive the assignment in place of its next heartbeat.
+  Proven by `ConsumerGroup.lean::reconciliation_fences_an_old_join`. Checked by
+  `consumer_groups.rs::consumer_groups_revoke_before_new_ownership` and
+  `histories.rs::a_late_join_cannot_consume_the_assignment`.
 - The heartbeat interval is 5 seconds and the session expires after 45 seconds. The rebalance timeout
   supplied by the member bounds how long it may take to acknowledge a revocation. Epoch −1 removes the
   member; epoch −2 parks a static member without releasing its assignment. A replacement can join the

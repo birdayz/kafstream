@@ -14,6 +14,119 @@ fn seeds(count: u64) -> std::ops::Range<u64> {
 }
 
 #[test]
+fn a_seed_selects_protocols_for_the_cluster_and_the_group() {
+    use kafka_protocol::messages::ApiKey;
+    use kafka_sim::faults::What;
+    let mut combinations = std::collections::BTreeSet::new();
+    let mut heartbeat_fault = false;
+    for seed in 0..500 {
+        let plan = Plan::new(seed);
+        let mut members = plan.clients.iter().filter_map(|client| match &client.role {
+            Role::Consumer(c) if c.group.is_some() => Some(c.consumer_protocol),
+            _ => None,
+        });
+        if let Some(protocol) = members.next() {
+            assert!(members.all(|other| other == protocol));
+            combinations.insert((plan.transaction_v2, protocol));
+            heartbeat_fault |= protocol && plan.faults.iter().any(|f| {
+                matches!(&f.what, What::Request(rule) if rule.api == Some(ApiKey::ConsumerGroupHeartbeat as i16))
+            });
+        }
+    }
+    assert_eq!(combinations.len(), 4);
+    assert!(heartbeat_fault);
+}
+
+#[test]
+fn a_broker_assigned_group_replays_a_lost_join_answer() {
+    use kafka_protocol::messages::ApiKey;
+    use kafka_sim::faults::{Fault, Happens, Rule, What, Which};
+    use kafka_sim::history;
+
+    let mut plan = Plan::new(1);
+    plan.chance = false;
+    plan.faults = vec![Fault {
+        // For Nth this is the end of the fault window, not the time of the request.
+        at: 5000,
+        what: What::Request(Rule {
+            client: Some(1),
+            api: Some(ApiKey::ConsumerGroupHeartbeat as i16),
+            which: Which::Nth(1),
+            happens: Happens::BreakAnswer(50),
+        }),
+    }];
+    let outcome = twice(&plan);
+    assert_eq!(outcome.stats.faults, 1);
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(outcome.events.iter().any(|e| e.client == 1
+        && matches!(
+            &e.what, history::What::Assigned { parts, .. } if !parts.is_empty()
+        )));
+}
+
+#[test]
+fn a_slow_member_cannot_commit_as_an_anonymous_producer() {
+    use kafka_sim::history::What;
+    for seed in [841, 965] {
+        let outcome = twice(&Plan::new(seed));
+        assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+        assert!(outcome.events.iter().any(|e| e.client == 3
+            && matches!(
+                &e.what, What::Called(_, name) if name == "leave after transaction failure"
+            )));
+    }
+}
+
+#[test]
+fn a_static_restart_recovers_after_an_unreleased_instance() {
+    use kafka_sim::history::What;
+    let outcome = twice(&Plan::new(1024));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    let mut restarted = false;
+    for e in outcome.events.iter().filter(|e| e.client == 1) {
+        match &e.what {
+            What::Failed(reason) if reason.contains("UnreleasedInstanceId") => restarted = true,
+            What::Assigned { parts, .. } if restarted && !parts.is_empty() => return,
+            _ => {}
+        }
+    }
+    panic!("the restarted member never recovered its assignment");
+}
+
+#[test]
+fn a_heartbeat_can_advance_the_epoch_during_a_transaction() {
+    use kafka_sim::history::{Outcome, What};
+    let plan = Plan::new(910);
+    assert!(!plan.has_faults());
+    let outcome = twice(&plan);
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    let mut rejected = false;
+    for e in outcome.events.iter().filter(|e| e.client == 4) {
+        match &e.what {
+            What::Returned(_, Outcome::Later(error)) if error.contains("StaleMemberEpoch") => {
+                rejected = true
+            }
+            What::Called(_, name) if rejected && name == "leave after transaction failure" => {
+                return;
+            }
+            _ => {}
+        }
+    }
+    panic!("no recovery from a witnessed member epoch rejection");
+}
+
+#[test]
+fn a_late_join_cannot_consume_the_assignment() {
+    use kafka_sim::history::{Tp, What};
+    let outcome = twice(&Plan::new(3165));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    assert!(outcome.events.iter().any(|e| e.client == 3
+        && matches!(
+            &e.what, What::Assigned { parts, .. } if parts.contains(&Tp(0, 1))
+        )));
+}
+
+#[test]
 fn generated_sessions_fit_the_broker_defaults() {
     for seed in 0..500 {
         for client in Plan::new(seed).clients {
@@ -41,10 +154,15 @@ fn everything_holds_whatever_happens() {
     }
 }
 
+/// Preserve the protocol and fault sequences of the original regressions.
+fn classic(seed: u64) -> Plan {
+    Plan::with_protocols(seed, false, false)
+}
+
 /// The broker wrote the first attempt but refused a retry during commit.
 #[test]
 fn a_failed_retry_does_not_free_an_earlier_append() {
-    let outcome = twice(&Plan::new(50488));
+    let outcome = twice(&classic(50488));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
 }
 
@@ -52,7 +170,7 @@ fn a_failed_retry_does_not_free_an_earlier_append() {
 #[test]
 fn transactional_consumers_get_on_after_faults() {
     for seed in [33, 387, 686, 886] {
-        let outcome = twice(&Plan::new(seed));
+        let outcome = twice(&classic(seed));
         assert!(
             outcome.violations.is_empty(),
             "SEED={seed}: {:?}",
@@ -66,7 +184,7 @@ fn transactional_consumers_get_on_after_faults() {
 fn a_slow_manual_consumer_finishes_after_backwards_seeks() {
     use kafka_sim::history::What;
 
-    let outcome = twice(&Plan::new(3014));
+    let outcome = twice(&classic(3014));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
     let completed = outcome
         .events
@@ -79,7 +197,7 @@ fn a_slow_manual_consumer_finishes_after_backwards_seeks() {
 fn a_group_drains_its_replay_before_closing() {
     use kafka_sim::history::{Outcome, What};
 
-    let outcome = twice(&Plan::new(19092));
+    let outcome = twice(&classic(19092));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
     // The first attempt lands in a rebalance. It must not discharge the replay.
     let mut replies = outcome.events.iter().filter_map(|event| {
@@ -109,7 +227,7 @@ fn a_group_drains_its_replay_before_closing() {
 fn a_moved_coordinator_does_not_skip_static_leave() {
     use kafka_sim::history::{Outcome, What};
 
-    let outcome = twice(&Plan::new(39156));
+    let outcome = twice(&classic(39156));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
     assert!(outcome.events.iter().any(|e| matches!(
         &e.what, What::Returned(_, Outcome::Err(error))
@@ -125,7 +243,7 @@ fn a_moved_coordinator_does_not_skip_static_leave() {
 #[test]
 fn a_static_application_recovers_after_a_late_join_fences_it() {
     for seed in [2253, 6221] {
-        let outcome = twice(&Plan::new(seed));
+        let outcome = twice(&classic(seed));
         assert!(
             outcome.violations.is_empty(),
             "SEED={seed}: {:?}",
@@ -137,7 +255,7 @@ fn a_static_application_recovers_after_a_late_join_fences_it() {
 /// The cooperative leader gets its own generation-4 claim back after revoking in generation 5.
 #[test]
 fn a_late_join_cannot_strand_a_revoked_partition() {
-    let outcome = twice(&Plan::new(8266));
+    let outcome = twice(&classic(8266));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
 }
 
@@ -146,7 +264,7 @@ fn a_late_join_cannot_strand_a_revoked_partition() {
 fn a_consumer_refreshes_metadata_after_a_temporary_denial() {
     let mut failures = Vec::new();
     for seed in [4486, 10350, 13947, 19244] {
-        let outcome = twice(&Plan::new(seed));
+        let outcome = twice(&classic(seed));
         if !outcome.violations.is_empty() {
             failures.push((seed, outcome.violations));
         }
@@ -157,7 +275,7 @@ fn a_consumer_refreshes_metadata_after_a_temporary_denial() {
 /// A static leader returns to the first assignment after a transient topic-level Metadata error.
 #[test]
 fn a_transient_metadata_error_cannot_strand_a_static_group_topic() {
-    let outcome = twice(&Plan::new(36083));
+    let outcome = twice(&classic(36083));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
 }
 
@@ -165,7 +283,7 @@ fn a_transient_metadata_error_cannot_strand_a_static_group_topic() {
 fn a_denied_empty_static_member_leaves_before_its_next_shift() {
     use kafka_sim::history::{Outcome, What};
 
-    let outcome = twice(&Plan::new(47760));
+    let outcome = twice(&classic(47760));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
     let (at, call) = outcome
         .events
@@ -190,7 +308,7 @@ fn a_denied_empty_static_member_leaves_before_its_next_shift() {
 fn a_dropped_static_member_recovers_on_restart() {
     use kafka_sim::history::{Outcome, What};
 
-    let outcome = twice(&Plan::new(31999));
+    let outcome = twice(&classic(31999));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
     let mut restarted = None;
     for event in &outcome.events {
@@ -237,7 +355,7 @@ fn transactional_offset_rejections_during_rebalance_are_recovered() {
         (8997, 5),
         (9337, 2),
     ] {
-        let plan = Plan::new(seed);
+        let plan = classic(seed);
         assert!(!plan.has_faults());
         let run = twice(&plan);
         assert!(

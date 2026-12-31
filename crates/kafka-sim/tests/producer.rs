@@ -25,6 +25,8 @@ fn run(seed: u64, bug: Option<ProducerBug>) -> Result<(), String> {
     let result = runtime.block_on(async {
         let sim = Sim::new(seed);
         let cluster = Cluster::start(sim.clone());
+        // Vary the protocol independently of the broker moves in even seeds.
+        cluster.set_transaction_v2(seed & 2 != 0);
         cluster.create_topic("t", PARTITIONS);
         let wire = Wire {
             sim: sim.clone(),

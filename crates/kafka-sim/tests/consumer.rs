@@ -18,6 +18,7 @@ use kafka_client::{
     Client, ClientConfig, Consumer, ConsumerConfig, Error, OffsetAndMetadata, TopicPartition,
 };
 use kafka_sim::host::Health;
+use kafka_sim::kafka::Era;
 use kafka_sim::network::Wire;
 use kafka_sim::{Cluster, Host, Sim};
 use tokio::sync::{Mutex, watch};
@@ -92,6 +93,10 @@ fn run(test: impl AsyncFn(World)) {
 }
 
 fn run_with(seed: u64, test: impl AsyncFn(World)) {
+    run_in(seed, Era::default(), test);
+}
+
+fn run_in(seed: u64, era: Era, test: impl AsyncFn(World)) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -101,7 +106,7 @@ fn run_with(seed: u64, test: impl AsyncFn(World)) {
     let once = async {
         let sim = Sim::new(seed);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = Cluster::start_in(sim.clone(), era);
         cluster.create_topic("t", 2);
         cluster.create_topic("u", 2);
         World { sim, cluster }
@@ -998,20 +1003,48 @@ fn the_level_of_isolation() {
     });
 }
 
-/// The new protocol, as soon as the simulated broker knows it.
+#[test]
+fn the_broker_assigns_both_partitions() {
+    run(async |world| {
+        world.write("t", 0, 0..1);
+        world.write("t", 1, 1..2);
+        let mut consumer = world
+            .consumer(ConsumerConfig {
+                group_protocol: GroupProtocol::Consumer,
+                ..group("g")
+            })
+            .await;
+        consumer.subscribe(["t"]).unwrap();
+        let records = timeout(Duration::from_secs(60), read(&mut consumer, 2))
+            .await
+            .unwrap();
+        assert_eq!(records, [("t".into(), 0, 0, 0), ("t".into(), 1, 0, 1)]);
+        assert_eq!(consumer.assignment(), both("t").into_iter().collect());
+        consumer.commit().await.unwrap();
+        let committed = consumer.committed(&both("t")).await.unwrap();
+        for part in both("t") {
+            assert_eq!(committed[&part].as_ref().unwrap().offset, 1);
+        }
+        consumer.close().await;
+    });
+}
+
 #[test]
 fn an_old_broker_and_the_new_protocol() {
-    run(async |world| {
+    run_in(0, Era::Kafka3_9, async |world| {
         let config = ConsumerConfig {
             group_protocol: GroupProtocol::Consumer,
             ..group("g")
         };
         let mut consumer = world.consumer(config).await;
         consumer.subscribe(["t"]).unwrap();
-        let result = timeout(Duration::from_secs(60), consumer.poll()).await;
-        // Either it works and there is nothing to read, or it says that it does not.
-        let ok = matches!(result, Err(_) | Ok(Err(Error::UnsupportedVersion(_))));
-        assert!(ok, "{result:?}");
+        let result = timeout(Duration::from_secs(60), consumer.poll())
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(Error::UnsupportedVersion(_))),
+            "{result:?}"
+        );
     });
 }
 
@@ -1205,15 +1238,19 @@ fn churn(seed: u64) -> Result<(u64, u64), String> {
             let mut dice = sim.dice();
             (dice.bool(), dice.usize(1..20))
         };
-        let config = ConsumerConfig {
-            partition_assignment_strategy: vec![strategy],
-            session_timeout: Duration::from_secs(10),
-            heartbeat_interval: Duration::from_secs(2),
+        let mut config = ConsumerConfig {
             max_poll_interval: Duration::from_secs(15),
             enable_auto_commit: Some(auto_commit),
             max_poll_records,
             ..group("g")
         };
+        if seed.is_multiple_of(2) {
+            config.partition_assignment_strategy = vec![strategy];
+            config.session_timeout = Duration::from_secs(10);
+            config.heartbeat_interval = Duration::from_secs(2);
+        } else {
+            config.group_protocol = GroupProtocol::Consumer;
+        }
         sim.log(format_args!("{config:?}"));
         let notes = Arc::<Mutex<Notes>>::default();
         let (calm, is_calm) = watch::channel(false);

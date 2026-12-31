@@ -70,10 +70,9 @@ impl Member {
     }
 
     fn advance(&mut self, epoch: i32) {
-        if self.epoch != epoch {
-            self.previous = self.epoch;
-            self.epoch = epoch;
-        }
+        // Kafka remembers the epoch before each reconciliation, even when it stays the same.
+        self.previous = self.epoch;
+        self.epoch = epoch;
     }
 }
 
@@ -119,6 +118,11 @@ fn reply_assignment(parts: &Assignment) -> heartbeat::Assignment {
 }
 
 impl ConsumerGroup {
+    pub(super) fn member_epoch(&self, id: &str, instance: Option<&str>) -> Option<i32> {
+        let member = self.members.get(id)?;
+        (member.instance.as_deref() == instance).then_some(member.epoch)
+    }
+
     pub(super) fn validate_commit(
         &self,
         id: &str,
@@ -335,9 +339,7 @@ impl ConsumerGroup {
         let member = self.members.get_mut(id).expect("known member");
         member.current = assigned;
         if pending {
-            if previous_revocation {
-                member.advance(member.epoch + 1);
-            }
+            member.advance(member.epoch + i32::from(previous_revocation));
             member.revoking = revoked;
             member.revoke_by = Some(now + member.timeout);
         } else {
@@ -625,6 +627,10 @@ impl Cluster {
         client: StrBytes,
         req: ConsumerGroupHeartbeatRequest,
     ) -> ConsumerGroupHeartbeatResponse {
+        let observed = self
+            .watcher
+            .as_ref()
+            .map(|w| (w, req.group_id.clone(), req.instance_id.clone()));
         let respond = || {
             let pattern = validate(&req, version)?;
             let mut state = self.state();
@@ -657,6 +663,17 @@ impl Cluster {
         };
         match respond() {
             Ok(response) => {
+                if let Some((watcher, group, instance)) = observed
+                    && response.member_epoch > 0
+                    && let Some(id) = &response.member_id
+                {
+                    watcher.consumer_assignment(
+                        &group.0,
+                        id,
+                        instance.as_deref(),
+                        response.member_epoch,
+                    );
+                }
                 self.touch();
                 response
             }

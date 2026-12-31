@@ -159,6 +159,9 @@ pub fn refuse(request: &RequestKind, code: i16) -> Option<ResponseKind> {
             .with_member_id(r.member_id.clone())
             .into(),
         RequestKind::SyncGroup(_) => SyncGroupResponse::default().with_error_code(code).into(),
+        RequestKind::ConsumerGroupHeartbeat(_) => ConsumerGroupHeartbeatResponse::default()
+            .with_error_code(code)
+            .into(),
         RequestKind::Heartbeat(_) => HeartbeatResponse::default().with_error_code(code).into(),
         RequestKind::LeaveGroup(_) => LeaveGroupResponse::default().with_error_code(code).into(),
         _ => return None,
@@ -206,6 +209,7 @@ fn codes(answer: &mut ResponseKind) -> Vec<&mut i16> {
         ResponseKind::EndTxn(r) => vec![&mut r.error_code],
         ResponseKind::JoinGroup(r) => vec![&mut r.error_code],
         ResponseKind::SyncGroup(r) => vec![&mut r.error_code],
+        ResponseKind::ConsumerGroupHeartbeat(r) => vec![&mut r.error_code],
         ResponseKind::Heartbeat(r) => vec![&mut r.error_code],
         ResponseKind::LeaveGroup(r) => vec![&mut r.error_code],
         _ => Vec::new(),
@@ -263,6 +267,7 @@ pub fn throttle(answer: &mut ResponseKind, ms: i32) {
         FindCoordinator,
         JoinGroup,
         Heartbeat,
+        ConsumerGroupHeartbeat,
         LeaveGroup,
         SyncGroup,
         ApiVersions,
@@ -350,7 +355,7 @@ pub fn possible(api: ApiKey, kind: Kind) -> &'static [E] {
             &[E::LeaderNotAvailable, E::UnknownTopicOrPartition]
         }
         (_, A::ListOffsets | A::Metadata) => &[E::TopicAuthorizationFailed, E::UnknownServerError],
-        (Kind::Final, A::JoinGroup) => &[
+        (Kind::Final, A::JoinGroup | A::ConsumerGroupHeartbeat) => &[
             E::GroupAuthorizationFailed,
             E::GroupMaxSizeReached,
             E::UnknownServerError,
@@ -385,6 +390,13 @@ pub fn possible(api: ApiKey, kind: Kind) -> &'static [E] {
             E::RebalanceInProgress,
             E::UnknownMemberId,
             E::IllegalGeneration,
+        ],
+        (_, A::ConsumerGroupHeartbeat) => &[
+            E::CoordinatorLoadInProgress,
+            E::CoordinatorNotAvailable,
+            E::NotCoordinator,
+            E::UnknownMemberId,
+            E::FencedMemberEpoch,
         ],
         (_, A::JoinGroup) => &[
             E::CoordinatorLoadInProgress,

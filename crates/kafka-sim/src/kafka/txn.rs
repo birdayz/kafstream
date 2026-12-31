@@ -411,10 +411,10 @@ impl Cluster {
                         generation,
                         version,
                     );
-                    if result == Err(E::IllegalGeneration)
+                    if matches!(result, Err(E::IllegalGeneration | E::StaleMemberEpoch))
                         && generation >= 0
                         && let Some(current) = group
-                            .classic_generation()
+                            .member_generation(&req.member_id, req.group_instance_id.as_deref())
                             .filter(|current| *current > generation)
                         && let Some(watcher) = &self.watcher
                         && req.topics.iter().all(|t| {

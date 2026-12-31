@@ -11,8 +11,8 @@ use futures::FutureExt;
 use kafka_client::assignor::Strategy;
 use kafka_client::client::{Coordinator, Lane, To};
 use kafka_client::consumer::{
-    CloseOptions, ConsumerError, Event, GroupMetadata as Membership, LeaveGroup, OffsetReset,
-    Records,
+    CloseOptions, ConsumerError, Event, GroupMetadata as Membership, GroupProtocol, LeaveGroup,
+    OffsetReset, Records,
 };
 use kafka_client::send::{GroupMetadata, Producer, ProducerConfig, Record, TransactionOffset};
 use kafka_client::{
@@ -39,13 +39,9 @@ fn tps<'a>(all: impl IntoIterator<Item = &'a TopicPartition>) -> Vec<Tp> {
 
 fn config(me: &Me, plan: &Plan) -> ConsumerConfig {
     let ms = |ms: u32| Duration::from_millis(ms.into());
-    let strategies = plan.strategies.iter();
-    ConsumerConfig {
+    let mut config = ConsumerConfig {
         group_id: plan.group.map(group_name),
         group_instance_id: plan.is_static.then(|| format!("instance-{}", me.name)),
-        session_timeout: ms(plan.session_ms),
-        heartbeat_interval: ms(plan.session_ms / 4),
-        partition_assignment_strategy: strategies.map(|s| Strategy::ALL[usize::from(*s)]).collect(),
         max_poll_interval: ms(plan.max_poll_ms),
         max_poll_records: plan.max_poll_records as usize,
         enable_auto_commit: Some(plan.auto_commit_ms.is_some()),
@@ -56,7 +52,19 @@ fn config(me: &Me, plan: &Plan) -> ConsumerConfig {
         fetch_max_wait: ms(plan.fetch.max_wait_ms),
         max_partition_fetch_bytes: plan.fetch.partition_max_bytes,
         ..ConsumerConfig::default()
+    };
+    if plan.consumer_protocol {
+        config.group_protocol = GroupProtocol::Consumer;
+    } else {
+        config.session_timeout = ms(plan.session_ms);
+        config.heartbeat_interval = ms(plan.session_ms / 4);
+        config.partition_assignment_strategy = plan
+            .strategies
+            .iter()
+            .map(|s| Strategy::ALL[usize::from(*s)])
+            .collect();
     }
+    config
 }
 
 pub(super) async fn consumer(me: &Me, plan: &Plan, at: &AtomicUsize) {
@@ -78,7 +86,12 @@ pub(super) async fn consumer(me: &Me, plan: &Plan, at: &AtomicUsize) {
                 is_done = c.run(until) => is_done,
             },
         };
-        let exact = if !is_done && shift.is_some() && plan.is_static && c.topic_denied {
+        let exact = if !is_done
+            && shift.is_some()
+            && !plan.consumer_protocol
+            && plan.is_static
+            && c.topic_denied
+        {
             c.empty_membership()
         } else {
             None
@@ -484,10 +497,15 @@ impl<'a> Reading<'a> {
     fn recover_fenced(&mut self, error: &Error) {
         use kafka_protocol::error::ResponseError;
 
-        if !self.plan.is_static || error.code() != Some(ResponseError::FencedInstanceId) {
+        if !self.plan.is_static
+            || !matches!(
+                error.code(),
+                Some(ResponseError::FencedInstanceId | ResponseError::UnreleasedInstanceId)
+            )
+        {
             return;
         }
-        // Only this application uses its static ID; a late join, not another application, fenced it.
+        // Only this application uses its static ID. The old process may not have expired yet.
         self.released(tps(&self.consumer.assignment()));
         let replacement = Consumer::new(self.client.clone(), config(self.me, self.plan));
         self.consumer = replacement.expect("the settings are fine");
@@ -570,6 +588,13 @@ impl<'a> Reading<'a> {
             waiting.push(producer.send(r).await?);
         }
         let of = self.consumer.group_metadata()?;
+        // A poll timeout can make the member leave while processing these records.
+        // Without its ID and epoch the broker would accept an anonymous commit.
+        if of.generation <= 0 || of.member_id.is_empty() {
+            return Err(Error::Consumer(ConsumerError::CommitFailed(
+                "lost membership while processing",
+            )));
+        }
         let group = GroupMetadata {
             group_id: of.group_id.clone(),
             generation_id: of.generation,
@@ -595,7 +620,13 @@ impl<'a> Reading<'a> {
             (Some(attempt), Err(e)) => attempt.outcome(e),
             _ => outcome(&Some(result.clone())),
         };
+        let rejected = matches!(answer, Outcome::Later(_));
         me.add(What::Returned(call, answer));
+        if rejected {
+            return Err(Error::Consumer(ConsumerError::CommitFailed(
+                "the coordinator advanced the group generation or member epoch",
+            )));
+        }
         result?;
         me.add(What::End {
             txn,
@@ -632,6 +663,7 @@ impl<'a> Reading<'a> {
         let exact = old_consumer
             .group_metadata()
             .ok()
+            .filter(|_| !self.plan.consumer_protocol)
             .filter(|group| group.group_instance_id.is_some() && !group.member_id.is_empty());
         let how = if exact.is_some() {
             LeaveGroup::Never

@@ -186,6 +186,7 @@ async fn simulate(plan: &Plan) -> Outcome {
         Arc::new(consumers::offsets::OffsetAttempts::default()) as Arc<dyn crate::kafka::Watcher>
     });
     let cluster = Cluster::start_watched(sim.clone(), watcher);
+    cluster.set_transaction_v2(plan.transaction_v2);
     for (t, partitions) in plan.topics.iter().enumerate() {
         cluster.create_topic(&topic(t as u8), *partitions);
     }

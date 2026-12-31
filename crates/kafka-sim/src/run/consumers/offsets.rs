@@ -1,6 +1,6 @@
 //! Witness an expected generation rejection at the broker, not just in the client's reply.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use kafka_client::send::GroupMetadata;
@@ -16,7 +16,7 @@ pub(in crate::run) struct OffsetAttempts(Mutex<Observations>);
 
 #[derive(Default)]
 struct Observations {
-    assigned: BTreeSet<Membership>,
+    assigned: BTreeMap<Membership, E>,
     pending: BTreeMap<String, Pending>,
 }
 
@@ -25,7 +25,7 @@ type Membership = (String, String, Option<String>, i32);
 struct Pending {
     group: GroupMetadata,
     offsets: BTreeMap<TopicPartition, i64>,
-    assigned: bool,
+    rejection: Option<E>,
     advanced_to: Option<i32>,
     unverified: bool,
 }
@@ -75,15 +75,18 @@ impl OffsetAttempts {
         offsets: &BTreeMap<TopicPartition, i64>,
     ) -> Attempt<'_> {
         let mut observations = self.0.lock().unwrap();
-        let assigned = observations.assigned.contains(&(
-            group.group_id.clone(),
-            group.member_id.clone(),
-            group.group_instance_id.clone(),
-            group.generation_id,
-        ));
+        let rejection = observations
+            .assigned
+            .get(&(
+                group.group_id.clone(),
+                group.member_id.clone(),
+                group.group_instance_id.clone(),
+                group.generation_id,
+            ))
+            .copied();
         let pending = Pending {
             group: group.clone(),
-            assigned,
+            rejection,
             offsets: offsets.clone(),
             advanced_to: None,
             unverified: false,
@@ -100,12 +103,27 @@ impl Watcher for OffsetAttempts {
     }
 
     fn classic_assignment(&self, req: &SyncGroupRequest) {
-        self.0.lock().unwrap().assigned.insert((
-            req.group_id.0.to_string(),
-            req.member_id.to_string(),
-            req.group_instance_id.as_deref().map(str::to_owned),
-            req.generation_id,
-        ));
+        self.0.lock().unwrap().assigned.insert(
+            (
+                req.group_id.0.to_string(),
+                req.member_id.to_string(),
+                req.group_instance_id.as_deref().map(str::to_owned),
+                req.generation_id,
+            ),
+            E::IllegalGeneration,
+        );
+    }
+
+    fn consumer_assignment(&self, group: &str, member: &str, instance: Option<&str>, epoch: i32) {
+        self.0.lock().unwrap().assigned.insert(
+            (
+                group.into(),
+                member.into(),
+                instance.map(str::to_owned),
+                epoch,
+            ),
+            E::StaleMemberEpoch,
+        );
     }
 
     fn stale_transaction_offsets(&self, req: &TxnOffsetCommitRequest, current: i32) {
@@ -116,7 +134,10 @@ impl Watcher for OffsetAttempts {
             .pending
             .get_mut(req.transactional_id.0.as_str())
         {
-            if pending.assigned && current > pending.group.generation_id && pending.matches(req) {
+            if pending.rejection.is_some()
+                && current > pending.group.generation_id
+                && pending.matches(req)
+            {
                 pending.advanced_to = Some(current);
             } else {
                 pending.unverified = true;
@@ -131,13 +152,15 @@ impl Attempt<'_> {
             error,
             Error::Broker {
                 context: "TxnOffsetCommit",
-                error: E::IllegalGeneration,
+                error: E::IllegalGeneration | E::StaleMemberEpoch,
                 ..
             }
         ) {
             let attempts = self.attempts.0.lock().unwrap();
             let pending = &attempts.pending[&self.id];
-            if let Some(current) = pending.advanced_to.filter(|_| !pending.unverified) {
+            if pending.rejection == error.code()
+                && let Some(current) = pending.advanced_to.filter(|_| !pending.unverified)
+            {
                 let requested = pending.group.generation_id;
                 return Outcome::Later(format!(
                     "{error} (generation {requested}, coordinator now at {current})"
@@ -223,6 +246,19 @@ mod tests {
 
         let pending = attempts.expect(id.into(), &group, &offsets);
         attempts.stale_transaction_offsets(&request, 8);
+        let stale = Error::broker("TxnOffsetCommit", E::StaleMemberEpoch);
+        assert_eq!(pending.outcome(&stale), Outcome::Err(stale.to_string()));
+        let pending = attempts.expect(id.into(), &group, &offsets);
+        attempts.stale_transaction_offsets(&request, 8);
         assert!(matches!(pending.outcome(&error), Outcome::Later(_)));
+
+        let attempts = OffsetAttempts::default();
+        attempts.consumer_assignment("group", "member", Some("instance"), 7);
+        let pending = attempts.expect(id.into(), &group, &offsets);
+        attempts.stale_transaction_offsets(&request, 7);
+        assert_eq!(pending.outcome(&stale), Outcome::Err(stale.to_string()));
+        let pending = attempts.expect(id.into(), &group, &offsets);
+        attempts.stale_transaction_offsets(&request, 8);
+        assert!(matches!(pending.outcome(&stale), Outcome::Later(_)));
     }
 }

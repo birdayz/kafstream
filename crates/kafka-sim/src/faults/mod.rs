@@ -514,7 +514,7 @@ impl Fault {
 }
 
 /// Requests that a client can send, as far as rules are about one kind of them.
-pub const APIS: [ApiKey; 17] = [
+pub const APIS: [ApiKey; 18] = [
     ApiKey::Produce,
     ApiKey::Fetch,
     ApiKey::ListOffsets,
@@ -532,4 +532,5 @@ pub const APIS: [ApiKey; 17] = [
     ApiKey::AddOffsetsToTxn,
     ApiKey::EndTxn,
     ApiKey::TxnOffsetCommit,
+    ApiKey::ConsumerGroupHeartbeat,
 ];

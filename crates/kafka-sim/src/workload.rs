@@ -5,6 +5,7 @@ use std::fmt::{self, Write};
 
 use fastrand::Rng;
 use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::ApiKey;
 use serde::{Deserialize, Serialize};
 
 use crate::faults::answers::possible;
@@ -16,6 +17,9 @@ use crate::kafka::BROKERS;
 pub struct Plan {
     /// For everything that is left to chance: how long things take, and in which order they are done.
     pub seed: u64,
+    /// Whether the cluster advertises transaction.version 2.
+    #[serde(default)]
+    pub transaction_v2: bool,
     /// The number of partitions of each topic.
     pub topics: Vec<i32>,
     /// Whether connections break and replicas are missing now and then, in addition to `faults`.
@@ -83,6 +87,9 @@ pub struct Records {
 pub struct Consumer {
     /// Without one, it has all partitions of its topics.
     pub group: Option<u8>,
+    /// The broker assigns partitions to this group (KIP-848).
+    #[serde(default)]
+    pub consumer_protocol: bool,
     pub topics: Vec<u8>,
     /// Writes a result for each record to this topic, in one transaction with the offsets.
     pub to: Option<u8>,
@@ -187,6 +194,12 @@ impl Fetch {
 
 impl Plan {
     pub fn new(seed: u64) -> Self {
+        // Independent of the workload: it can also be replayed with fixed protocols.
+        let mut protocols = Rng::with_seed(!seed);
+        Self::with_protocols(seed, protocols.bool(), protocols.bool())
+    }
+
+    pub fn with_protocols(seed: u64, transaction_v2: bool, consumer_protocol: bool) -> Self {
         let r = &mut Rng::with_seed(seed);
         let mut topics: Vec<i32> = (0..r.i32(1..=3)).map(|_| r.i32(1..=4)).collect();
         let inputs = topics.len();
@@ -228,6 +241,7 @@ impl Plan {
             for _ in 0..r.u8(1..=4) {
                 let member = Consumer::random(r, length, group.topics.clone(), group.group, to);
                 let member = Consumer {
+                    consumer_protocol,
                     strategies: group.strategies.clone(),
                     committed: group.committed,
                     ..member
@@ -301,11 +315,12 @@ impl Plan {
         }
         let mut faults = match quiet {
             true => Vec::new(),
-            false => random_faults(r, clients.len() as u32, length),
+            false => random_faults(r, clients.len() as u32, length, consumer_protocol),
         };
         faults.sort_by_key(|f| f.at);
         Plan {
             seed,
+            transaction_v2,
             topics,
             chance: !quiet && one_in(r, 2),
             buffer: match r.u8(..4) {
@@ -405,6 +420,7 @@ impl Consumer {
         let session_ms = r.u32(6_000..20_000);
         Consumer {
             group,
+            consumer_protocol: false,
             topics,
             to,
             timeout_ms: r.u32(5_000..60_000),
@@ -489,7 +505,11 @@ fn random_steps(r: &mut Rng, topics: &[i32], length: u32, transactional: bool) -
 }
 
 /// Only some kinds of faults in each run, so that each of them gets its chance to do harm alone.
-fn random_faults(r: &mut Rng, clients: u32, length: u32) -> Vec<Fault> {
+fn random_faults(r: &mut Rng, clients: u32, length: u32, consumer_protocol: bool) -> Vec<Fault> {
+    let apis: Vec<_> = APIS
+        .into_iter()
+        .filter(|api| consumer_protocol || *api != ApiKey::ConsumerGroupHeartbeat)
+        .collect();
     let kinds: Vec<u8> = (0..r.u8(1..=4)).map(|_| r.u8(..14)).collect();
     let mut faults = Vec::new();
     for _ in 0..r.u8(1..=15) {
@@ -497,7 +517,7 @@ fn random_faults(r: &mut Rng, clients: u32, length: u32) -> Vec<Fault> {
         // Mostly short.
         let ms = (r.f64().powi(3) * 20_000.0) as u32;
         let request = |r: &mut Rng, happens: Option<Happens>, kind: Kind| {
-            let api = APIS[r.usize(..APIS.len())];
+            let api = apis[r.usize(..apis.len())];
             let happens = happens.unwrap_or_else(|| {
                 let codes = possible(api, kind);
                 let code = codes[r.usize(..codes.len())].code();
@@ -611,8 +631,9 @@ impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "seed {}, partitions {:?}, buffers of {} bytes{}",
+            "seed {}, transactions V{}, partitions {:?}, buffers of {} bytes{}",
             self.seed,
+            if self.transaction_v2 { 2 } else { 1 },
             self.topics,
             self.buffer,
             if self.chance {

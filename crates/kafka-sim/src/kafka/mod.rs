@@ -67,7 +67,17 @@ pub trait Watcher: Any + Send + Sync {
     /// A classic member successfully synced at this generation.
     fn classic_assignment(&self, _request: &SyncGroupRequest) {}
 
-    /// A classic group rejected the wire request after advancing beyond its member generation.
+    /// A consumer heartbeat returned this epoch to a member.
+    fn consumer_assignment(
+        &self,
+        _group: &str,
+        _member: &str,
+        _instance: Option<&str>,
+        _epoch: i32,
+    ) {
+    }
+
+    /// The coordinator rejected the wire request after advancing beyond the member's generation or epoch.
     fn stale_transaction_offsets(&self, _request: &TxnOffsetCommitRequest, _current: i32) {}
 }
 
