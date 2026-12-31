@@ -49,6 +49,7 @@ fn simulated_kafka() {
                 &env,
             )
             .await;
+            kafka_sim::conformance::api_versions_software_fields(&env).await;
             kafka_sim::conformance::classic_group_parity(&env).await;
             kafka_sim::conformance::coordinator_batch_parity(&env).await;
             kafka_sim::conformance::legacy_static_replacement_and_group_delete(&env, false).await;
@@ -113,6 +114,7 @@ mod real {
                 &env,
             )
             .await;
+            kafka_sim::conformance::api_versions_software_fields(&env).await;
             kafka_sim::conformance::classic_group_parity(&env).await;
             kafka_sim::conformance::coordinator_batch_parity(&env).await;
             kafka_sim::conformance::metadata_auto_creation_is_opt_in(&env).await;

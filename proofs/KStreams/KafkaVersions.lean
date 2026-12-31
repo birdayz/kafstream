@@ -15,6 +15,25 @@ theorem unsupported_never_dispatches (apiVersions : Bool) :
 
 theorem fallback_does_not_close : route false true = .replyV0 := rfl
 
+-- Supported ranges are represented by their minima. Finalized levels are independent of them.
+def features (version : Nat) (validName validRelease : Bool) (minima finalized : List Nat) :
+    Option (List Nat × List Nat) :=
+  if version < 3 then some ([], [])
+  else if validName && validRelease then
+    some (if version = 3 then minima.filter (· != 0) else minima, finalized)
+  else none
+
+theorem invalid_software_no_features (version : Nat) (modern : 3 ≤ version)
+    (name release : Bool) (minima finalized : List Nat) :
+    features version name release minima finalized = none ↔ name = false ∨ release = false := by
+  cases name <;> cases release <;> simp [features, Nat.not_lt_of_le modern]
+
+theorem v3_hides_zero_minimum (minima finalized : List Nat) :
+    ∃ visible, features 3 true true minima finalized = some (visible, finalized) ∧
+      (0 ∉ visible) ∧ (∀ n, n ∈ visible ↔ n ∈ minima ∧ n ≠ 0) ∧
+      features 4 true true minima finalized = some (minima, finalized) := by
+  exact ⟨minima.filter (· != 0), rfl, by simp, by simp, rfl⟩
+
 -- The connection is not yet available to the caller waiting to send its own request.
 inductive Probe where
   | ready

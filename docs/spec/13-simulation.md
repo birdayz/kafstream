@@ -88,8 +88,16 @@ schemas removed from the protocol codec. One table is used both to advertise and
 An unsupported request closes just its connection, without applying it. An unsupported `ApiVersions`
 request instead gets `UNSUPPORTED_VERSION` encoded as v0; since Kafka 2.4 (KIP-511) this includes the
 range for `ApiVersions` itself. The same connection can then retry.
-Proven by `KafkaVersions.lean::unsupported_never_dispatches`.
-Checked by `conformance.rs::api_versions_and_unknown_requests`, `conformance.rs::every_era_has_its_own_range`.
+
+For supported Apache Kafka `ApiVersions` requests before v3 there are no software fields. From v3 on,
+both the client software name and version must start and end with an ASCII letter or digit. Only ASCII
+letters, digits, dots and hyphens are allowed between them. Otherwise return `INVALID_REQUEST` in the
+requested version with no API keys or features. The connection stays open. In a successful v3 response
+omit supported feature ranges starting at zero, not their finalized levels. Version 4 includes those ranges.
+Proven by `KafkaVersions.lean::unsupported_never_dispatches`, `KafkaVersions.lean::invalid_software_no_features`
+and `KafkaVersions.lean::v3_hides_zero_minimum`.
+Checked by `conformance.rs::api_versions_and_unknown_requests`, `conformance.rs::every_era_has_its_own_range`
+and `conformance.rs::api_versions_software_fields`.
 
 **D-7** (done) The test suite for V-13 is in `crates/kafka-sim/src/conformance.rs`. It runs in the simulation
 with every `cargo test`, and with `--features containers` against Redpanda and Apache Kafka, in containers of

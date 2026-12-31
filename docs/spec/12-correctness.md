@@ -78,6 +78,7 @@ proof.
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
 | Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | Excludes renumbered nontransactional retries (K-26, seed 13634) |
+| Broker version reply | D-19 | Invalid software fields in v3 and later give no features; v3 omits support ranges starting at zero but retains finalized levels | `KafkaVersions.lean` |
 | Connection setup | K-14 | A refusal never makes a connection ready; only UnsupportedVersion above v0 retries, and an unencodable retry sends nothing | `KafkaVersions.lean` |
 | Producer write deadlines | K-28 | No write at or after the batch deadline or after sealing; sealing requires all acknowledgements | `Resend.lean` |
 | Producer shutdown | K-26 | Even without an answer, the retry loop wakes at its deadline and stops | done |

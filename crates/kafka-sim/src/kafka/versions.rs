@@ -122,6 +122,21 @@ fn redpanda_range(api: ApiKey) -> Option<(i16, i16)> {
     })
 }
 
+// ApiVersionsRequest.isValid in the Java client. A one-byte name can be both ends.
+fn software_field(field: &str) -> bool {
+    let bytes = field.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn valid_software(request: &ApiVersionsRequest) -> bool {
+    software_field(&request.client_software_name)
+        && software_field(&request.client_software_version)
+}
+
 impl Era {
     fn range(self, key: ApiKey, transaction_v2: bool, redpanda: bool) -> Option<ApiVersion> {
         APIS.iter()
@@ -140,7 +155,26 @@ impl Era {
             .is_some_and(|r| (r.min_version..=r.max_version).contains(&version))
     }
 
-    pub(super) fn versions(self, transaction_v2: bool, redpanda: bool) -> ApiVersionsResponse {
+    pub(super) fn api_versions(
+        self,
+        version: i16,
+        request: &ApiVersionsRequest,
+        transaction_v2: bool,
+        redpanda: bool,
+    ) -> ApiVersionsResponse {
+        if !redpanda && version >= 3 && !valid_software(request) {
+            return ApiVersionsResponse::default()
+                .with_error_code(ResponseError::InvalidRequest.code());
+        }
+        let mut reply = self.versions(transaction_v2, redpanda);
+        if version == 3 {
+            // Before v4 a supported range starting at zero was not readable (KAFKA-17011).
+            reply.supported_features.retain(|f| f.min_version != 0);
+        }
+        reply
+    }
+
+    fn versions(self, transaction_v2: bool, redpanda: bool) -> ApiVersionsResponse {
         let response = ApiVersionsResponse::default().with_api_keys(
             APIS.iter()
                 .filter_map(|r| r.for_era(self, transaction_v2, redpanda))

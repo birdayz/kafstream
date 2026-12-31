@@ -424,6 +424,12 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.unsupported_never_dispatches' does not depend on any axioms -/
 #guard_msgs in #print axioms KafkaVersions.unsupported_never_dispatches
 
+/-- info: 'KStreams.KafkaVersions.invalid_software_no_features' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.invalid_software_no_features
+
+/-- info: 'KStreams.KafkaVersions.v3_hides_zero_minimum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.v3_hides_zero_minimum
+
 /-- info: 'KStreams.KafkaVersions.refusal_before_ready' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.refusal_before_ready
 

@@ -815,9 +815,12 @@ impl Cluster {
         }
         match api {
             ApiKey::ApiVersions => {
-                answer!(ApiVersionsRequest, |_req| self
-                    .era
-                    .versions(transaction_v2, redpanda))
+                answer!(ApiVersionsRequest, |req| self.era.api_versions(
+                    version,
+                    &req,
+                    transaction_v2,
+                    redpanda
+                ))
             }
             ApiKey::SaslHandshake => {
                 let req = SaslHandshakeRequest::decode(&mut frame, version)?;

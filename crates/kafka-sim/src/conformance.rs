@@ -211,6 +211,75 @@ async fn every_era_has_its_own_range() {
     }
 }
 
+/// Java: RequestResponseTest.testApiVersionsRequestBeforeV3Validation
+/// Java: RequestResponseTest.testValidApiVersionsRequest, RequestResponseTest.testInvalidApiVersionsRequest
+pub async fn api_versions_software_fields(env: &Env) {
+    let conn = raw_client(env, "software-fields").await;
+    for version in 0..3 {
+        let reply = conn
+            .start(
+                &ApiVersionsRequest::default(),
+                version,
+                Duration::from_secs(10),
+            )
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        assert_eq!(reply.error_code, 0);
+    }
+    for version in [3, 4] {
+        for (name, release, valid) in [
+            ("java@apache_kafka", "0.0.0-SNAPSHOT", false),
+            ("apache-kafka-java", "0.0.0@java", false),
+            ("-apache-kafka-java", "0.0.0", false),
+            ("apache-kafka-java.", "0.0.0", false),
+            ("", "1", false),
+            ("app", "", false),
+            ("é", "1", false),
+            ("a", "1+2", false),
+            ("a", "1", true),
+            ("a.0", "1..1", true),
+            ("apache-kafka.java", "0.0.0-SNAPSHOT", true),
+            ("apache-kafka-java", "4.1.1", true),
+        ] {
+            let request = ApiVersionsRequest::default()
+                .with_client_software_name(StrBytes::from_static_str(name))
+                .with_client_software_version(StrBytes::from_static_str(release));
+            let reply = conn
+                .start(&request, version, Duration::from_secs(10))
+                .unwrap()
+                .recv()
+                .await
+                .unwrap();
+            if !valid {
+                assert_eq!(
+                    reply.error_code,
+                    ResponseError::InvalidRequest.code(),
+                    "v{version}: {name:?} {release:?}"
+                );
+                assert!(reply.api_keys.is_empty());
+                assert!(reply.supported_features.is_empty());
+                assert!(reply.finalized_features.is_empty());
+                continue;
+            }
+            assert_eq!(reply.error_code, 0);
+            assert_eq!(version_range(&reply, ApiKey::ApiVersions), (0, 4));
+            let group = reply
+                .supported_features
+                .iter()
+                .find(|f| f.name.as_str() == "group.version");
+            assert_eq!(group.map(|f| f.min_version), (version == 4).then_some(0));
+            assert!(
+                reply
+                    .finalized_features
+                    .iter()
+                    .any(|f| f.name.as_str() == "group.version" && f.max_version_level == 1)
+            );
+        }
+    }
+}
+
 async fn raw_client(env: &Env, client_id: &str) -> Conn {
     let config = ClientConfig {
         client_id: client_id.into(),
