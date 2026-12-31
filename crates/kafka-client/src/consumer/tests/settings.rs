@@ -89,18 +89,34 @@ fn auto_commit_needs_a_group() {
 
 /// Java: ConsumerConfigTest.testInvalidGroupInstanceId, KafkaConsumerTest.testEmptyGroupId
 /// Java: KafkaConsumerTest.testGroupIdWithWhitespace
+/// Java: JoinGroupRequestTest.shouldAcceptValidGroupInstanceIds, JoinGroupRequestTest.shouldThrowOnInvalidGroupInstanceIds
 #[test]
 fn names_that_cannot_be() {
     assert!(read(&[("group.id", "")]).is_err());
     assert!(read(&[("group.id", " ")]).is_err());
     let long = "a".repeat(250);
-    for id in ["", ".", "..", "a b", "a/b", &long] {
+    for id in [
+        "", ".", "..", "a b", "a/b", "foo bar", "foo:bar", "foo=bar", &long,
+    ] {
         assert!(
             read(&[("group.id", "g"), ("group.instance.id", id)]).is_err(),
             "{id}"
         );
     }
-    assert!(read(&[("group.id", "g"), ("group.instance.id", "a.b_c-1")]).is_ok());
+    for id in [
+        "a.b_c-1",
+        "valid",
+        "INSTANCE",
+        "gRoUp",
+        "ar6",
+        "VaL1d",
+        "_0-9_.",
+        "...",
+        &long[..249],
+    ] {
+        let config = read(&[("group.id", "g"), ("group.instance.id", id)]).unwrap();
+        assert_eq!(config.group_instance_id.as_deref(), Some(id));
+    }
 }
 
 /// Java: ConsumerConfigTest.testProtocolConfigValidation

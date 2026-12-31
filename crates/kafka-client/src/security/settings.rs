@@ -716,6 +716,21 @@ mod tests {
     use super::*;
     use crate::network::{Network, Tcp};
 
+    /// Java: ConsumerConfigTest.testCaseInsensitiveSecurityProtocol, ConsumerConfigTest.testInvalidSecurityProtocol
+    /// Java: ProducerConfigTest.testCaseInsensitiveSecurityProtocol, ProducerConfigTest.testInvalidSecurityProtocol
+    #[test]
+    fn security_protocol_checks_ignore_case_but_keep_the_original() {
+        let name = "security.protocol";
+        let mut settings = SecuritySettings::default();
+        assert!(settings.set(name, "sasl_ssl").unwrap());
+        assert_eq!(settings.protocol().unwrap(), (true, true));
+        assert_eq!(settings.text(name), Some("sasl_ssl"));
+        assert!(settings.set(name, "abc").unwrap());
+        assert!(
+            matches!(settings.protocol(), Err(Error::Config(message)) if message.contains(name))
+        );
+    }
+
     fn login(all: &[(&str, &str)]) -> Result<Login> {
         let mut settings = SecuritySettings::default();
         settings.set("security.protocol", "SASL_PLAINTEXT")?;

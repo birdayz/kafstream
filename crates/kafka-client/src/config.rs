@@ -341,6 +341,20 @@ mod tests {
         }
     }
 
+    /// Java: AdminClientConfigTest.testDefaultMetadataRecoveryStrategy, AdminClientConfigTest.testInvalidMetadataRecoveryStrategy
+    /// Java: ProducerConfigTest.testDefaultMetadataRecoveryStrategy, ProducerConfigTest.testInvalidMetadataRecoveryStrategy
+    /// Java: ConsumerConfigTest.testDefaultMetadataRecoveryStrategy, ConsumerConfigTest.testInvalidMetadataRecoveryStrategy
+    #[test]
+    fn metadata_recovery_and_its_errors_are_shared_by_all_clients() {
+        assert_eq!(
+            read(&[]).unwrap().metadata_recovery_strategy,
+            Recovery::Rebootstrap
+        );
+        let name = "metadata.recovery.strategy";
+        let error = read(&[(name, "abc")]).unwrap_err();
+        assert!(matches!(error, Error::Config(message) if message.contains(name)));
+    }
+
     #[test]
     fn settings_are_checked() {
         let c = read(&[
