@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::{Cluster, Host, Sim};
 
-const HOP: Duration = Duration::from_micros(500);
+pub(crate) const HOP: Duration = Duration::from_micros(500);
 const BUFFER: usize = 1 << 20;
 
 pub struct Wire {

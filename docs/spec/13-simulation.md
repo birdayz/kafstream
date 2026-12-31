@@ -45,6 +45,10 @@ order. Records are stored as the bytes that the producer has sent.
 Requests to the wrong broker get the error that Kafka gives. What was acknowledged is never lost, as with
 `acks=all`.
 Checked by `conformance.rs::a_moved_leader_is_found_again`.
+A refusal synthesized instead of forwarding a request still crosses the simulated link: one nominal hop
+each way, measured from receipt of the request. A client can retry immediately, but it cannot receive an
+unbounded number of replies in one clock tick. Proven by `ConsumerTimers.lean::refusals_advance_time`.
+Checked by `tests.rs::a_refusal_crosses_the_link`.
 
 **D-14** (done) **What makes a producer send again:** leaders move, brokers restart one after the other, a
 connection breaks in the middle of requests or answers, and replicas are missing, before or after the leader has

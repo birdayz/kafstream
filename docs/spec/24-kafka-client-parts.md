@@ -182,6 +182,11 @@ A generated application is the only owner of its static member identity. If a de
 broker-assigned group rejects a restart because its previous member has not yet left or expired, the application
 logs the error, drops that consumer without committing and creates another one with the same identity. The Kafka
 client still reports fencing as a terminal error; an application must not use this recovery to replace another live owner.
+A temporary group denial, group size limit or unknown server error injected on `ConsumerGroupHeartbeat`
+can likewise end the membership permanently. The application records that terminal error and replaces the
+consumer, whether static or dynamic. It does not resume a pending results transaction or commit its offsets.
+Checked by `histories.rs::a_terminal_heartbeat_denial_requires_a_new_consumer`.
+
 Generated applications set `metadata.max.age.ms` to 30,000, so a warm client refreshes metadata periodically
 while there is still time to recover before the progress bound. An injected topic authorization or unknown
 server error can temporarily hide a topic; the application reports any poll error and relies on normal

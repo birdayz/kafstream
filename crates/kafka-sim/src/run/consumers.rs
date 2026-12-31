@@ -225,7 +225,7 @@ impl<'a> Reading<'a> {
                     {
                         me.failed("retry fetch", &error);
                     }
-                    self.recover_fenced(&e);
+                    self.recover_membership(&e);
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -403,7 +403,7 @@ impl<'a> Reading<'a> {
 
     fn replay_error(&mut self, e: &Error) {
         note(self.me, "replay position", e);
-        self.recover_fenced(e);
+        self.recover_membership(e);
     }
 
     async fn finish_replays(&mut self) {
@@ -447,7 +447,7 @@ impl<'a> Reading<'a> {
                 .lock()
                 .unwrap()
                 .acknowledge(group, committed),
-            Err(e) => self.recover_fenced(&e),
+            Err(e) => self.recover_membership(&e),
         }
     }
 
@@ -490,22 +490,31 @@ impl<'a> Reading<'a> {
         let result = polled(self.consumer.commit(), cancel).await;
         me.add(What::Returned(call, commit_outcome(&result)));
         if let Some(Err(e)) = &result {
-            self.recover_fenced(e);
+            self.recover_membership(e);
         }
     }
 
-    fn recover_fenced(&mut self, error: &Error) {
-        use kafka_protocol::error::ResponseError;
+    fn recover_membership(&mut self, error: &Error) {
+        use ResponseError as E;
 
-        if !self.plan.is_static
-            || !matches!(
+        // Only this application uses its static ID. The old process may not have expired yet.
+        let fenced = self.plan.is_static
+            && matches!(
                 error.code(),
-                Some(ResponseError::FencedInstanceId | ResponseError::UnreleasedInstanceId)
-            )
-        {
+                Some(E::FencedInstanceId | E::UnreleasedInstanceId)
+            );
+        // The injected refusal can pass, but a fatal consumer never heartbeats again.
+        let denied = matches!(
+            error,
+            Error::Broker {
+                context: "ConsumerGroupHeartbeat",
+                error: E::GroupAuthorizationFailed | E::GroupMaxSizeReached | E::UnknownServerError,
+                ..
+            }
+        );
+        if !fenced && !denied {
             return;
         }
-        // Only this application uses its static ID. The old process may not have expired yet.
         self.released(tps(&self.consumer.assignment()));
         let replacement = Consumer::new(self.client.clone(), config(self.me, self.plan));
         self.consumer = replacement.expect("the settings are fine");

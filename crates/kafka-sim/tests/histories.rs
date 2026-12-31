@@ -78,6 +78,26 @@ fn a_slow_member_cannot_commit_as_an_anonymous_producer() {
 }
 
 #[test]
+fn a_terminal_heartbeat_denial_requires_a_new_consumer() {
+    use kafka_sim::history::What;
+    let outcome = twice(&Plan::new(4767));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    let mut denied = false;
+    for event in outcome.events.iter().filter(|e| e.client == 3) {
+        match &event.what {
+            What::Failed(reason)
+                if reason.contains("ConsumerGroupHeartbeat: GroupAuthorizationFailed") =>
+            {
+                denied = true
+            }
+            What::Assigned { parts, .. } if denied && !parts.is_empty() => return,
+            _ => {}
+        }
+    }
+    panic!("the denied consumer never rejoined");
+}
+
+#[test]
 fn a_static_restart_recovers_after_an_unreleased_instance() {
     use kafka_sim::history::What;
     let outcome = twice(&Plan::new(1024));

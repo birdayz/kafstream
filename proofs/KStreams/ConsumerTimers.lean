@@ -58,4 +58,12 @@ theorem lookup_retries_keep_request (request : GroupRequest) (waits : List (Nat 
   | nil => rfl
   | cons t rest ih => exact ih (failedLookup request t.1 t.2)
 
+-- A local refusal replaces both network hops. Earlier replies can only delay it.
+def refusedAt (sent previous hop : Nat) : Nat := max previous (sent + hop + hop)
+
+theorem refusals_advance_time (sent previous hop : Nat) (positive : 0 < hop) :
+    sent < refusedAt sent previous hop := by
+  unfold refusedAt
+  omega
+
 end KStreams.ConsumerTimers

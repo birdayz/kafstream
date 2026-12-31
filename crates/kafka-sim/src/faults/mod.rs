@@ -268,7 +268,7 @@ enum Next {
     /// The broker answers.
     Theirs(Frame, Option<Happens>),
     /// We do.
-    Ours(Bytes),
+    Ours(Bytes, Instant),
     /// Partitions that the broker has not seen.
     Never,
 }
@@ -359,7 +359,10 @@ impl Link {
                     Some(Happens::Refuse(code)) => {
                         if let Some(answer) = answers::refuse(&body, code) {
                             let answer = head.encode_answer(&answer).map_err(wrong)?;
-                            let _ = tx.send(Next::Ours(answer));
+                            // This answer bypasses Wire, but not the round trip. Otherwise
+                            // immediate retries can keep a timed refusal alive forever.
+                            let due = Instant::now() + 2 * crate::network::HOP;
+                            let _ = tx.send(Next::Ours(answer, due));
                             continue;
                         }
                         // It only reads.
@@ -392,7 +395,8 @@ impl Link {
         let back = async {
             while let Some(next) = rx.recv().await {
                 let (head, happens) = match next {
-                    Next::Ours(answer) => {
+                    Next::Ours(answer, due) => {
+                        tokio::time::sleep_until(due).await;
                         write_frame(&mut answers, &answer).await?;
                         continue;
                     }
