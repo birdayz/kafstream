@@ -74,11 +74,18 @@ Checked by `scheduler.rs::a_panic_is_an_error_and_nothing_else_stops`.
 flushes and sinks stop. Workers accept no more tasks after shutdown. The last connection or outstanding reply
 closes both halves of a Kafka stream. A log write stops when nobody is waiting for it any more. Cancellation
 takes effect at the next yield. It cannot take back a request that has already left. Closing a database after a
-drop takes place in the background, even during startup.
+drop takes place in the background, even during startup. After fencing, let a database build already replaying
+its log finish so it can be closed. Cancellation does not request a final memtable flush; only committed changes
+can be replayed.
 Checked by `ends.rs::nothing_is_left_after_a_clean_stop`, `ends.rs::nothing_is_left_when_it_is_dropped`,
 `scheduler.rs::no_work_after_shutdown`, `conn.rs::the_last_reply_closes_both_halves`,
-`state.rs::dropping_the_initial_flush_closes_the_database`, `wal.rs::no_write_after_the_last_checkpoint_leaves`,
+`state.rs::dropping_the_initial_flush_closes_the_database`, `state.rs::dropping_replay_closes_the_database`,
+`state.rs::cancellation_does_not_start_a_flush`, `wal.rs::no_write_after_the_last_checkpoint_leaves`,
 `Scheduler.lean::shutdown_is_final`.
+
+*Limit of H-7:* When replay fails inside SlateDB 0.18.1, the builder can return an error after starting workers
+without giving the caller a database to close. Cancellation during replay waits for the build to return; cleanup
+depends on the store answering, the build succeeding and the runtime still running.
 
 **H-8** (done) **Exceptions need a reason, and a decision.** Whoever wants a thread, a runtime or a thread-local
 writes it down here first and gets approval before adding it. The synchronous `TestDriver` (A-22) already has

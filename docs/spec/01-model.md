@@ -56,8 +56,9 @@ Checked by `order.rs::a_topic_with_another_partitioner_is_refused`.
 
 ## Functions
 
-**M-11** (done) Functions of the user run once for a record (F-1). Only after a crash or an error, they are
+**M-11** (done) Processing callbacks run once for a record (F-1). Only after a crash or an error, they are
 called again for the records since the last checkpoint, and then only the last call has an effect that anybody
 can see. So they may even be random. They must not have effects of their own, except in `for_each` and
-`inspect`.
+`inspect`. A timestamp extractor is not a processing callback. It must be deterministic: ordering the inputs and
+advancing time can ask for the same timestamp more than once.
 Checked by `Task.lean::exactly_once`.

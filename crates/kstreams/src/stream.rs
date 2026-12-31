@@ -272,7 +272,8 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     }
 
     /// Takes event time from the value instead of Kafka. Use once, directly after reading an
-    /// outside topic, before cloning the stream. The timestamp travels with the record.
+    /// outside topic, before cloning the stream. The timestamp travels with the record. The extractor must be deterministic:
+    /// merging can ask for the timestamp more than once.
     #[track_caller]
     pub fn timestamp_by(self, f: impl Fn(&V) -> Timestamp + Send + Sync + 'static) -> Self
     where

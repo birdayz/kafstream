@@ -82,10 +82,9 @@ impl Way {
         if batches.is_empty() {
             return;
         }
-        self.counts.waits_for(Activity::Output);
+        let _wait = self.counts.spent.waiting(Activity::Output);
         let started = Instant::now();
         let result = self.exit.send(batches).await;
-        self.counts.waits_for(Activity::Calls);
         self.waits.add(started);
         if let Err(e) = result {
             self.waits.fail(e).await

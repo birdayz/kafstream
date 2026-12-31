@@ -80,7 +80,7 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 ///
 /// # Functions wait
 ///
-/// State does not have to fit in memory. If an entry is not there, [`Map::get`] and [`Map::range`] wait until it is loaded, and
+/// State does not have to fit in memory. [`Map::get`] and the `next` and `next_back` of a range wait for missing entries, and
 /// [`Context::send`] waits if too much is on its way. Meanwhile the thread does something else, such as functions for other
 /// keys. These are ordinary futures: after each `await`, a function can go on on another thread, so what it holds has to be
 /// `Send`. And it must not block.

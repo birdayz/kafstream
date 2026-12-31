@@ -43,7 +43,8 @@ impl Exit {
 
     /// Take the producer out until the commit succeeds (C-4). On any error, panic or cancellation the
     /// slot stays empty. An unanswered commit could still publish anything sent with the same producer.
-    pub fn checkpoint(&self) -> Result<Committing> {
+    pub fn checkpoint(&self, waits: &crate::state::Waits) -> Result<Committing> {
+        waits.check()?;
         let mut slot = self
             .0
             .clone()
@@ -107,13 +108,14 @@ mod tests {
             async fn process(
                 &self,
                 _: &mut Fields,
-                _: Record<String, u64>,
+                r: Record<String, u64>,
                 cx: &mut Context<'_, String>,
             ) -> Result<()> {
                 for _ in 0..7 {
                     cx.send("x".repeat(480 << 10)).await;
                 }
                 assert!(futures::poll!(Box::pin(cx.send("x".repeat(480 << 10)))).is_pending());
+                anyhow::ensure!(r.value == 1, "user timeout");
                 Ok(())
             }
 
@@ -138,7 +140,7 @@ mod tests {
             .process_with(Cancel)
             .to(Topic::new("out"));
         let subs = t.subs()?;
-        for tick in [false, true] {
+        for (tick, value) in [(false, 1u64), (false, 2), (true, 1)] {
             let mut graph = (subs[0].processor)(0);
             graph.set_schemas(&Arc::new(crate::avro::Schemas::own()));
             let exit = Exit(Arc::default());
@@ -159,7 +161,7 @@ mod tests {
                         offset: 0,
                         timestamp: 0,
                         key: Some(b"k"),
-                        value: Some(&1u64.to_be_bytes()),
+                        value: Some(&value.to_be_bytes()),
                         headers: Default::default(),
                     };
                     graph.prefetch(0, &r)?;
@@ -180,6 +182,32 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_wait_cannot_be_ignored() {
+        let exit = Exit(Arc::default());
+        for checkpoint in [true, false] {
+            let waits = crate::state::Waits::default();
+            let work = async {
+                // The lock is free, but there is no producer. Drop the failed wait and go on in this poll.
+                let error = exit.send(Batches(vec![])).await.unwrap_err();
+                assert!(futures::poll!(Box::pin(waits.fail(error))).is_pending());
+                if checkpoint {
+                    let failure = exit.checkpoint(&waits).err().expect("checkpoint must fail");
+                    assert!(failure.is::<CheckpointFailed>());
+                    return Err(failure);
+                }
+                Ok(())
+            };
+            assert!(
+                waits
+                    .unless_failed(work)
+                    .await
+                    .unwrap_err()
+                    .is::<CheckpointFailed>()
+            );
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs Kafka or Redpanda"]
     async fn a_failed_commit_does_not_let_waiting_senders_through() -> Result<()> {
@@ -194,7 +222,7 @@ mod tests {
             )
         };
         let exit = Exit::new(producer().await?);
-        let committing = exit.checkpoint()?;
+        let committing = exit.checkpoint(&Default::default())?;
         // Even a send with no batches needs the producer, but cannot fail for a broker error of its own.
         let mut waiting = std::pin::pin!(exit.send(Batches(vec![])));
         assert!(futures::poll!(&mut waiting).is_pending());

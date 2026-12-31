@@ -59,6 +59,7 @@ struct Now {
     since: Instant,
     /// What it waits for when it stops running.
     reason: Activity,
+    waiting: [usize; Activity::ALL.len()],
     times: Times,
 }
 
@@ -68,6 +69,7 @@ impl Default for Spent {
             does: None,
             since: Instant::now(),
             reason: Start,
+            waiting: [0; Activity::ALL.len()],
             times: Times::default(),
         }))
     }
@@ -83,7 +85,21 @@ impl Now {
     }
 }
 
+struct Waiting<'a>(&'a Spent, Activity);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().waiting[self.1 as usize] -= 1;
+    }
+}
+
 impl Spent {
+    /// A lane can finish or abandon its wait while other lanes are still waiting.
+    pub fn waiting(&self, reason: Activity) -> impl Drop + '_ {
+        self.0.lock().waiting[reason as usize] += 1;
+        Waiting(self, reason)
+    }
+
     pub fn waits_for(&self, reason: Activity) {
         self.0.lock().reason = reason;
     }
@@ -116,7 +132,15 @@ impl Spent {
     /// `again` says that it could go on right away.
     pub fn stops(&self, again: bool) {
         let mut now = self.0.lock();
-        let next = if again { Cpu } else { now.reason };
+        let next = if again {
+            Cpu
+        } else if now.waiting[Output as usize] != 0 {
+            Output
+        } else if now.waiting[State as usize] != 0 {
+            State
+        } else {
+            now.reason
+        };
         now.goes_on_with(Some(next));
     }
 

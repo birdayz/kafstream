@@ -1,8 +1,8 @@
 # 22 Functions
 
-**A function runs once, from its first line to its last.** If it reads state that is not in memory, it waits
-there and goes on. If it sends more than can leave at the moment, it waits there too. The functions of a
-`Processor` are ordinary `async` Rust:
+**A processing callback runs once, from its first line to its last.** If it reads state that is not in memory,
+it waits there and goes on. If it sends more than can leave at the moment, it waits there too. The functions of
+a `Processor` are ordinary `async` Rust:
 
 ```rust
 async fn on_tick(&self, state: &mut PartitionOf<Reminders>, cx: &mut TickContext<'_, User, String>) -> Result<()> {
@@ -20,9 +20,9 @@ function had read or sent until its end had to fit in memory.
 
 ## Rules
 
-**F-1** (done) **Nothing is run again.** For each record, tick and answer of a call, a function is called once
-per attempt of the task. After a crash or an error the task goes back to its last checkpoint, and then the
-record is processed again, as always (M-11).
+**F-1** (done) **Nothing is run again.** For each record, tick and answer of a call, a processing callback is
+called once (not timestamp extraction, M-11) per attempt of the task. After a crash or an error the task goes
+back to its last checkpoint, and then the record is processed again, as always (M-11).
 Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`.
 
 **F-2** (done) **Reading waits.** `Map::get` gives the entry, or `None` if there is none. There is no error for
@@ -53,7 +53,7 @@ even under `OnError::Skip`: some of the work it had to finish may come from earl
 the model (C-2).
 Checked by `functions.rs::sending_waits_if_too_much_is_on_its_way`, `functions.rs::overlapping_sends_wait_too`,
 `output.rs::even_an_empty_record_takes_room`, `exit.rs::a_cancelled_send_fails_the_attempt`,
-`Task.lean::cancel_before_checkpoint`.
+`exit.rs::a_failed_wait_cannot_be_ignored`, `Task.lean::cancel_before_checkpoint`.
 
 **F-5** (done) **What one call changes has to fit in memory**, because a checkpoint has all of it or nothing.
 This includes writes, removals, distinct point reads retained by a map handle and output buffered until the
@@ -61,8 +61,10 @@ checkpoint (including external sinks). For large scans use a streaming range. Di
 `cx.again()` (T-16).
 No test: it is a limit, and nothing that is built.
 
-**F-6** (done) **While one function waits, those of other keys go on.** Otherwise a task would load one entry
-after the other. The result is the same as if the records were processed one after the other:
+**F-6** (done) **Overlap waits when a slice may need unprefetched state.** With an incomplete cache and a map or
+keys that can change within a record, functions for other keys can go on while one waits. Other slices run
+serially, even if a processor awaits a timer. The result is the same as if the records were processed one after
+the other:
 
 - Functions for the same key never overlap. The key here is the part that decides the partition: two windows of
   the same key can touch the same state after `without_window()`.
@@ -77,8 +79,8 @@ batch. All of them are part of the same partition future (H-2). They are not tas
 at the same moment. The proof covers per-key state. The order of output and access to shared state are checked
 in tests. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
 Checked by `functions.rs::windows_of_the_same_key_do_not_overlap`,
-`lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
-`sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
+`functions.rs::a_full_lane_waits_for_the_earlier_key`, `lanes.rs::they_overlap_and_end_in_their_order`,
+`lanes.rs::a_key_has_one_at_a_time`, `sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 **F-7** (done) **Only what can wait is async.** `map`, `filter`, `aggregate` and all others stay plain

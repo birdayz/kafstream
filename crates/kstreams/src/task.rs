@@ -1486,8 +1486,7 @@ impl Task {
             !self.progressed,
             "cannot commit time alone after processing or a tick effect"
         );
-        self.waits.check()?;
-        let committing = self.exit.checkpoint()?;
+        let committing = self.exit.checkpoint(&self.waits)?;
         let offsets = self.offsets(&committing.0);
         self.last_commit = Instant::now();
         let places = self.named();
@@ -1531,7 +1530,7 @@ impl Task {
 
     /// `last` also brings the actual keys of the database up to date.
     fn start_checkpoint(&mut self, last: bool) -> Result<()> {
-        self.waits.check()?;
+        let (mut producer, slot) = self.exit.checkpoint(&self.waits)?;
         let started = Instant::now();
         if !self.cx.world.has(Bug::ForgetUnsent) {
             self.processor.send_tables(&mut self.output, When::Early);
@@ -1594,7 +1593,6 @@ impl Task {
         stats.processed(0, started.elapsed());
 
         self.last_commit = started;
-        let (mut producer, slot) = self.exit.checkpoint()?;
         let offsets = self.offsets(&producer);
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);

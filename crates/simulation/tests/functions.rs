@@ -182,6 +182,66 @@ struct Nothing {
     n: State<u64>,
 }
 
+#[test]
+fn null_and_empty_headers_stay_different() -> Result<()> {
+    use kafka_client::compression::KafkaCompression;
+    use kafka_client::records::{BatchBuilder, Stamp, batches};
+    use kafka_protocol::records::RecordBatchDecoder;
+    use kstreams::testing::TestDriver;
+
+    struct Forward;
+    impl Processor for Forward {
+        type Key = String;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            _: &mut Nothing,
+            r: Record<String, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            cx.send(r.value).await;
+            Ok(())
+        }
+    }
+    let mut batch = BatchBuilder::default();
+    let mut headers = kstreams::Headers::new();
+    headers.append("empty", []);
+    headers.append("flag", []);
+    batch.push_with(0, None, None, headers.as_ref());
+    let mut raw = batch.finish(KafkaCompression::None, Stamp::NONE)?.to_vec();
+    // Kafka encodes a null value as length -1 (zigzag 1), not length 0.
+    *raw.last_mut().unwrap() = 1;
+    let crc = crc32c::crc32c(&raw[21..]);
+    raw[17..21].copy_from_slice(&crc.to_be_bytes());
+    let mut r = Record::new("k", 1u64);
+    r.headers = batches(raw.into())?[0]
+        .records(&mut Vec::new())?
+        .next()
+        .unwrap()?
+        .headers
+        .into();
+    r.headers.append("unrelated", []);
+    r.headers.remove("unrelated");
+    let t = Topology::new("app");
+    t.stream(IN).process_with(Forward).to(OUT);
+    let mut driver = TestDriver::new(t);
+    driver.send_record(IN, r);
+    let got = driver.received_records(OUT);
+    batch.push_with(0, None, None, got[0].headers.as_ref());
+    let mut data = batch.finish(KafkaCompression::None, Stamp::NONE)?;
+    let decoded = RecordBatchDecoder::decode(&mut data)?;
+    let fields: Vec<_> = decoded.records[0]
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    assert_eq!(fields, [("empty", Some(&b""[..])), ("flag", None)]);
+    Ok(())
+}
+
 /// Two different Kafka keys become one state slot after without_window().
 #[tokio::test(start_paused = true)]
 async fn windows_of_the_same_key_do_not_overlap() {
@@ -281,6 +341,86 @@ async fn sending_waits_if_too_much_is_on_its_way() {
     assert!(arrived > 5_000, "only {arrived} have arrived");
     assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 10_000);
 }
+#[tokio::test(start_paused = true)]
+async fn a_full_lane_waits_for_the_earlier_key() {
+    struct Two {
+        cluster: Arc<Cluster>,
+        full: tokio::sync::Notify,
+    }
+    impl Processor for Two {
+        type Key = String;
+        type In = u64;
+        type Out = String;
+        type State = Links;
+
+        async fn process(
+            &self,
+            state: &mut Links,
+            r: Record<String, u64>,
+            cx: &mut Context<'_, String>,
+        ) -> Result<()> {
+            match r.value {
+                0 => state.next.put(&0, 1),
+                1 => {
+                    tokio::time::timeout(Duration::from_secs(2), self.full.notified()).await?;
+                    assert!(
+                        !self
+                            .cluster
+                            .raw("out", 0)?
+                            .iter()
+                            .any(|r| matches!(r, Raw::Record(..)))
+                    );
+                    cx.send("first".into()).await;
+                }
+                _ => {
+                    let mut send = std::pin::pin!(cx.send("x".repeat(8192)));
+                    assert!(futures::poll!(&mut send).is_pending());
+                    self.full.notify_one();
+                    send.await;
+                }
+            }
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let topology = || {
+        let t = Topology::new("app");
+        t.stream(IN)
+            .process_with(Two {
+                cluster: setup.cluster.clone(),
+                full: Default::default(),
+            })
+            .to(Topic::new("out"));
+        t
+    };
+    setup.input(0..1);
+    setup.run_app(topology(), |w| w).await;
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    for (key, n) in [(b"a", 1u64), (b"b", 2)] {
+        batch.push(setup.sim.now_ms(), Some(key), Some(&n.to_be_bytes()));
+    }
+    setup.cluster.append_batch("in", 0, batch);
+    let stats = setup
+        .run_app(topology(), |w| {
+            w.with_batch_bytes(4096)
+                .with_scan_pause(Duration::from_secs(10))
+        })
+        .await;
+    assert_eq!((stats.input, stats.restarts), (2, 0));
+    let rows = setup.cluster.read("out", 0).unwrap();
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (r.key.as_deref().unwrap(), r.value.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (&b"a"[..], &b"first"[..]),
+            (&b"b"[..], &vec![b'x'; 8192][..])
+        ]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn overlapping_sends_wait_too() {
     struct Fan(Arc<Cluster>);

@@ -372,8 +372,8 @@ of the partition for it (A-36) and a tick (T-14).
 This needs the time of the task (T-1).
 
 **A-37** (done) Reading state is an `await`: `map.get(&key).await`. If the entry is in memory, it goes on at
-once, and otherwise it is loaded. The function runs once, and other keys go on meanwhile. All about it is in
-[22](22-functions.md).
+once, and otherwise it is loaded. The function runs once. Other keys can go on meanwhile in a slice with missing
+state (F-6). All about it is in [22](22-functions.md).
 Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
 `store.rs::is_like_a_map_that_is_always_in_memory`, `range.rs::ranges_are_like_those_of_a_plain_map`,
 `sim.rs::output_is_correct_after_any_faults`, `sim.rs::state_that_is_missing_without_a_word_is_found`.

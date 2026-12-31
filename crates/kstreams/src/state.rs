@@ -27,8 +27,8 @@ use kafka_client::Client;
 use parking_lot::Mutex;
 use slatedb::IterationOrder;
 use slatedb::config::{
-    CompactorOptions, DbReaderOptions, FlushOptions, FlushType, GarbageCollectorDirectoryOptions,
-    GarbageCollectorOptions, ScanOptions, Settings,
+    CloseOptions, CompactorOptions, DbReaderOptions, FlushOptions, FlushType,
+    GarbageCollectorDirectoryOptions, GarbageCollectorOptions, ScanOptions, Settings,
 };
 use slatedb::db_cache::DbCache;
 use slatedb::manifest::VersionedManifest;
@@ -261,6 +261,31 @@ fn last_time(manifest: &VersionedManifest) -> Option<i64> {
     files.chain([manifest.last_l0_clock_tick()]).max()
 }
 
+/// SlateDB starts its workers before returning a Db. Only after Replay::init has claimed the task
+/// can that happen. If cancelled then, finish building just to stop the workers; never start a claim
+/// on behalf of a task that is gone.
+struct Opening {
+    build: Option<futures::future::BoxFuture<'static, Result<Db, slatedb::Error>>>,
+    recovered: Arc<Mutex<Option<Recovered>>>,
+    runtime: Handle,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if self.recovered.lock().is_some()
+            && let Some(build) = self.build.take()
+        {
+            self.runtime.spawn(async move {
+                if let Ok(db) = build.await {
+                    let _ = db
+                        .close_with_options(CloseOptions { flush_type: None })
+                        .await;
+                }
+            });
+        }
+    }
+}
+
 /// Keep the opening runtime: a caller may drop the application from outside it.
 struct Open {
     db: Db,
@@ -277,18 +302,25 @@ impl std::ops::Deref for Open {
 
 impl Open {
     /// Closing must survive cancellation of the task that waits for it.
-    fn start_close(&self) -> Option<tokio::task::JoinHandle<Result<(), slatedb::Error>>> {
+    fn start_close(
+        &self,
+        options: CloseOptions,
+    ) -> Option<tokio::task::JoinHandle<Result<(), slatedb::Error>>> {
         if self.closing.swap(true, Relaxed) {
             return None;
         }
         let db = self.db.clone();
-        Some(self.runtime.spawn(async move { db.close().await }))
+        Some(
+            self.runtime
+                .spawn(async move { db.close_with_options(options).await }),
+        )
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        drop(self.start_close());
+        // A crash must not initiate a flush. Recovery reads the committed changes from the log.
+        drop(self.start_close(CloseOptions { flush_type: None }));
     }
 }
 
@@ -360,7 +392,7 @@ impl TaskDb {
             of: world.clock.clone(),
             ahead: AtomicI64::new(0),
         });
-        let compactor = CompactorBuilder::new(path, store.clone())
+        let compactor = CompactorBuilder::new(path.to_string(), store.clone())
             .with_options(CompactorOptions {
                 poll_interval: files.compact_every,
                 ..Default::default()
@@ -377,7 +409,7 @@ impl TaskDb {
             claim,
             recovered: recovered.clone(),
         };
-        let db = Db::builder(&*path, store)
+        let build = Db::builder(path.to_string(), store)
             .with_system_clock(clock.clone())
             .with_seed(world.seed())
             .with_settings(settings)
@@ -386,10 +418,16 @@ impl TaskDb {
             .with_db_cache(options.block_cache.clone(), options.block_cache_id)
             .with_block_cache_policy(cache)
             .with_wal_writer(Box::new(replay))
-            .build()
-            .await?;
+            .build();
+        let mut opening = Opening {
+            build: Some(Box::pin(build)),
+            recovered: recovered.clone(),
+            runtime: Handle::current(),
+        };
+        let built = opening.build.as_mut().unwrap().await;
+        opening.build = None;
         let db = Arc::new(Open {
-            db,
+            db: built?,
             runtime: Handle::current(),
             closing: AtomicBool::new(false),
         });
@@ -595,7 +633,7 @@ impl TaskDb {
     }
 
     pub async fn close(self) -> Result<()> {
-        if let Some(close) = self.db.start_close() {
+        if let Some(close) = self.db.start_close(CloseOptions::default()) {
             close.await??;
         }
         Ok(())
@@ -695,10 +733,9 @@ impl Loader {
     /// Waits for something from the database in the middle of a function. If that fails, the function does not go on, and the
     /// task starts again: nobody could do anything about it.
     pub(crate) async fn wait<T>(&self, work: impl Future<Output = Result<T>>) -> T {
-        self.counts.waits_for(Activity::State);
+        let _wait = self.counts.spent.waiting(Activity::State);
         let started = Instant::now();
         let result = work.await;
-        self.counts.waits_for(Activity::Calls);
         self.waits.add(started);
         match result {
             Ok(done) => done,
@@ -1112,6 +1149,41 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_pending_read_keeps_its_label() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let counts = Arc::new(TaskStats::new(&[]));
+        let loader = Loader::new(
+            open(&objects).await,
+            FIRST_STORE,
+            2,
+            Arc::default(),
+            counts.clone(),
+        );
+        let spent = &counts.spent;
+        let second = Duration::from_secs(1);
+        let get = |key| {
+            loader.wait(async move {
+                tokio::time::sleep(second * key).await;
+                Ok(key)
+            })
+        };
+        let mut both = pin!(async { tokio::join!(biased; get(1), get(2)) });
+        counts.waits_for(Activity::Calls);
+        for _ in 0..2 {
+            spent.runs();
+            assert!(futures::poll!(&mut both).is_pending());
+            spent.stops(false);
+            tokio::time::advance(second).await;
+        }
+        spent.runs();
+        assert_eq!(both.await, (1, 2));
+        spent.stops(false);
+        tokio::time::advance(second).await;
+        assert_eq!(spent.all()[Activity::State as usize].1, second * 2);
+        assert_eq!(spent.all()[Activity::Calls as usize].1, second);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn overlapping_waits_only_count_once() {
         let waits = Waits::default();
         let start = Instant::now();
@@ -1123,6 +1195,61 @@ pub(crate) mod tests {
         waits.overlap.store(false, Relaxed);
         waits.add(start);
         assert_eq!(waits.time(), second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_does_not_start_a_flush() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&objects).await;
+        let at = Places::default();
+        let changes = changes(&[("a", Some(1))]);
+        stage(&db, &at, 1, &changes).await.unwrap();
+        db.apply(1, &changes).await.unwrap();
+        drop(db);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // No shutdown flush racing the next owner or a reader. The committed log is sufficient.
+        let reader = Reader::open_at(
+            "db",
+            objects.clone(),
+            Wal::outside(objects.clone(), "wal"),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reader.epoch(), 0);
+        reader.close().await.unwrap();
+        let (next, _) = open_at(&objects, &at, 1).await.unwrap();
+        assert_eq!(value(&next, "a").await, Some(1));
+        next.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_replay_closes_the_database() {
+        use crate::meter::{Latency, Metered};
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = open(&objects).await;
+        let at = Places::default();
+        stage(&db, &at, 1, &changes(&[("a", Some(1))]))
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let delay = Latency {
+            read: Duration::from_millis(100),
+            write: Duration::ZERO,
+        };
+        let (store, requests) = Metered::new(objects, delay);
+        let objects: Arc<dyn ObjectStore> = Arc::new(store);
+        tokio::select! {
+            biased;
+            _ = open_at(&objects, &at, 1) => panic!("replay finished without waiting"),
+            result = tokio::time::timeout(Duration::from_secs(30),requests.replaying.notified()) => result.unwrap(),
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(Handle::current().metrics().num_alive_tasks(), 0);
+        let reads = requests.reads.load(Relaxed);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(requests.reads.load(Relaxed), reads);
     }
 
     #[tokio::test(start_paused = true)]

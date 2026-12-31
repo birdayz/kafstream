@@ -25,6 +25,8 @@ pub struct Requests {
     pub bytes_written: AtomicU64,
     #[cfg(test)]
     pub(crate) flushing: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) replaying: tokio::sync::Notify,
 }
 
 impl Requests {
@@ -108,6 +110,10 @@ impl ObjectStore for Metered {
     }
 
     async fn get_opts(&self, at: &Path, options: GetOptions) -> Result<GetResult> {
+        #[cfg(test)]
+        if at.as_ref().starts_with("wal/") {
+            self.requests.replaying.notify_one();
+        }
         self.read().await;
         self.inner.get_opts(at, options).await
     }

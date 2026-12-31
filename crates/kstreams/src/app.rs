@@ -341,7 +341,8 @@ impl App {
     /// Everything runs on the current tokio runtime, next to the rest of the application, such as an HTTP server. It should have
     /// several threads. [`Config::threads`] says how many partitions are processed at the same time.
     ///
-    /// If the future is dropped, everything stops, without a last checkpoint.
+    /// Dropping the future stops processing without a last checkpoint. Database cleanup can continue in the background.
+    /// A replay that fails inside SlateDB can leave its workers running (H-7).
     pub async fn run_until(self, stop: impl Future<Output = ()>) -> Result<()> {
         let (stopping, asked) = watch::channel(false);
         let mut run = Box::pin(self.run_here(asked));

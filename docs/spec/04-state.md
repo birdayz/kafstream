@@ -6,8 +6,8 @@
 `<state>/<application>/state/<sub-topology>/<partition>/`. An instance needs no disk.
 Checked by `crash.rs::at_random`.
 
-**S-2** (done) Functions work on typed values in memory. Before a chunk of records is processed, the state of
-all its keys is loaded, many keys at a time. Functions never wait.
+**S-2** (done) Functions work on typed values in memory. Before a chunk of records is processed, load the keys
+known in advance, many at a time. For keys only known inside a function, wait when reading them (F-2 and F-3).
 Checked by `store.rs::loads_each_key_once_and_tracks_changes`.
 
 **S-3** (done) A task keeps as many entries in memory as there is room for ([19](19-elasticity.md)). Only
