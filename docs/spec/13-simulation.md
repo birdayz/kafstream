@@ -60,12 +60,14 @@ Checked by `producer.rs::every_batch_is_there_once_and_in_order`.
 - `InitProducerId` for an ID with an open transaction aborts that one first, and fences its producer with a new
   epoch. For a coordinator with transaction V2 enabled, this abort remembers the producer epoch that was fenced.
 - A transaction that takes too long is aborted by the coordinator, with the same epoch fencing rule.
+- To match committed offsets to a task's checkpoint, observers get the producer ID and epoch of the writer,
+  not the epoch on the marker. With transaction V2, the marker already has the next epoch.
 - An offset write that has passed transaction verification can still race a marker (K-16). A newly delivered
   request is not preverified: on Kafka 3.9 and 4.1 the coordinator refuses it after the enrolled transaction
   ends. The older simulator eras without verification can still exercise a fresh late write.
 - Partitions check the epoch and the sequence numbers of each batch, and recognize the last 5 of each producer.
 
-Checked by `conformance.rs::simulated_kafka`.
+Checked by `conformance.rs::simulated_kafka`, `sim.rs::output_is_correct_after_any_faults`.
 
 **D-5** (done) **Groups** follow the classic protocol: joining with a member ID, one member that assigns, static
 members that come back without a rebalance, sessions that expire.

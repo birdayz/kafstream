@@ -172,7 +172,8 @@ is compiled from the model accepts every recorded run, or shows the first step t
 This connects the proofs to the code.
 
 **V-19** (building) Topologies, data and settings are random too, within what is supported. So combinations come
-up that nobody has thought of, such as a session window behind a join with a cache of three entries.
+up that nobody has thought of, such as a session window behind a join with a cache of three entries. Runs of whole
+applications use both Kafka transaction protocols, V1 and V2.
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as a commit that forgets where changes are
 (C-17), an object that is deleted although a commit names it (C-9), using the clock too late (T-3), asking for

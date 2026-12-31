@@ -819,6 +819,8 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         sim.calm();
     }
     let cluster = crate::cluster(sim.clone());
+    let v2 = sim.dice().bool();
+    cluster.set_transaction_v2(v2);
     cluster.set_min_session_timeout(Duration::from_secs(2));
     let shape = Shape::random(&mut sim.dice());
     let (partitions, records, seconds, instances, config) = {
@@ -847,7 +849,7 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         Duration::from_millis(dice.u64(0..=most))
     };
     let about = format!(
-        "{shape:?}, {partitions} partitions, {records} records in {seconds:.0} s, {instances} instances, \
+        "{shape:?}, transaction v2: {v2}, {partitions} partitions, {records} records in {seconds:.0} s, {instances} instances, \
          checkpoints every {:?}, {slow:?} per record",
         config.checkpoint_interval
     );

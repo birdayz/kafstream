@@ -692,7 +692,7 @@ impl Cluster {
             Partition((String, i32, uuid::Uuid)),
             Group(String),
         }
-        let (producer_id, epoch, commit, mut targets) = {
+        let (producer_id, epoch, writer, commit, mut targets) = {
             let state = self.state();
             let txn = &state.txns[&id];
             let Phase::Ending(commit) = txn.phase else {
@@ -705,7 +705,11 @@ impl Cluster {
             let targets: Vec<_> = partitions
                 .chain(txn.groups.iter().cloned().map(To::Group))
                 .collect();
-            (txn.producer_id, txn.epoch, commit, targets)
+            // V2 increments the epoch for the markers. The checkpoint was staged by the writer.
+            let writer = txn
+                .completed_v2
+                .map_or((txn.producer_id, txn.epoch), |c| c.prior);
+            (txn.producer_id, txn.epoch, writer, commit, targets)
         };
         self.sim.dice().shuffle(&mut targets);
         let overwrite_newer = self.redpanda.load(Relaxed);
@@ -732,7 +736,7 @@ impl Cluster {
                                 after,
                             })
                             .collect();
-                        let wrong = watcher.commits((producer_id, epoch), &g, &moved);
+                        let wrong = watcher.commits(writer, &g, &moved);
                         wrong.into_iter().for_each(|w| self.sim.fail(w));
                     }
                     group.end_txn(producer_id, epoch, commit, overwrite_newer);
