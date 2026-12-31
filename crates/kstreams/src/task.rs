@@ -716,8 +716,9 @@ impl Task {
     /// Before each slice.
     fn look_at_memory(&mut self) {
         let tick = self.cx.memory.tick() as u16;
+        let applied = self.preload.is_none().then_some(self.applied);
         for s in self.processor.stores() {
-            s.at(tick);
+            s.before_slice(tick, applied);
         }
         // Nothing is known about entries that have just come.
         let entries: usize = self.processor.stores().iter().map(|s| s.len()).sum();

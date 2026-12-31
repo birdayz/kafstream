@@ -1,5 +1,5 @@
 /-!
-# Memory for state (E-3, E-4, E-5 and E-7)
+# Memory for state (E-3, E-4, E-5, E-7 and E-15)
 
 Three questions. Is the state still right if entries are dropped at any time, also when the scan at the start was stopped in
 the middle? Does the control stay below the target, and does it get there? And does everything go on when there is no
@@ -149,6 +149,16 @@ theorem dropping_changes_nothing (db : K → Option V) (s : State K V) (h : Reac
     split
     · next hc => exact (h4 hc k hm).symm
     · exact (h2 k hm).symm
+
+/-- Removing a cached deletion after the database has applied it leaves even `complete` unchanged. -/
+theorem reclaiming_deletions (db : K → Option V) (s : State K V) (h : Reachable db s) (k : K)
+    (idle : ¬ s.loading) (deleted : s.mem k = some none) (applied : s.db k = none) :
+    let t := { s with mem := set s.mem k none }
+    Reachable db t ∧ ∀ j, read t j = read s j := by
+  have step := Step.drop s k idle (by rw [applied, deleted])
+  simp only [applied, and_true] at step
+  have ht := Reachable.next h step
+  exact ⟨ht, fun j => (dropping_changes_nothing db _ ht j).trans (dropping_changes_nothing db s h j).symm⟩
 
 /-! ## The control -/
 

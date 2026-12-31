@@ -43,7 +43,7 @@ proof.
 | At least once | L-1 to L-5 | No loss, replay in order for repeatable results, one owner at a time even with bounded delays | done |
 | Topology | M-4 to M-8 | Nothing is lost or duplicated between tasks; the result does not depend on timing | done |
 | Aggregation | A-18, A-19 | Totals are right, in the state and in the topic, for both ways to send | done |
-| Cache of the state | S-3 | Entries that were dropped come back with the same value | done |
+| Cache of the state | S-3, E-15 | Dropping entries preserves reads. Reclaiming applied deletions also preserves completeness | done |
 | Draining in portions | F-3, T-16 | No live entry is skipped when a drain resumes after a write or an eviction | done |
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |

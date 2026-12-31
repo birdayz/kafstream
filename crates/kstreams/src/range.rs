@@ -704,6 +704,7 @@ mod tests {
                     cache.collect_changes(epoch, FIRST_STORE, &mut new);
                     cache.collect_unapplied(FIRST_STORE, &mut all);
                     db.apply(epoch, &all.freeze()).await?;
+                    cache.before_slice(epoch as u16, Some(epoch));
                     if random.bool() {
                         cache.set_complete(false);
                         let some = random.usize(1..60);

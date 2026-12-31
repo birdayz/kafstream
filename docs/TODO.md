@@ -1,5 +1,16 @@
 # Open work
 
+## Runtime stability
+
+- [x] Support sticky, weighted and custom task assignment ([#5](https://github.com/birdayz/kafstream/pull/5)).
+- [x] Skip the empty prefix when `Map::drain` resumes ([#6](https://github.com/birdayz/kafstream/pull/6)).
+- [x] Reclaim drained entries once the database has applied their deletions ([E-15](spec/19-elasticity.md)).
+- [ ] Run a 6–12 hour soak under sustained load with repeated expiry. Verify output order and
+  exactly-once delivery. With a steady live set, check that cached state and RSS level off.
+  Track throughput, latency, object store request rates and consumer lag over time.
+- [ ] Stop SlateDB workers after failed recovery ([H-7](#storage)).
+- [ ] Continue the [Java 4.4.0 parity queue](#kafka-client-java-440-parity).
+
 ## Kafka client: Java 4.4.0 parity
 
 Work in this order under [K-19 and K-27](spec/11-kafka-client.md). For each gap, capture the
