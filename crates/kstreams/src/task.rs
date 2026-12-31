@@ -376,6 +376,7 @@ async fn run_with(
                 partition: id.partition,
                 positions: positions.collect(),
             },
+            cx.world.has(Bug::LocalRenewal),
         );
     }
     // Otherwise the checkpoint is soon enough.

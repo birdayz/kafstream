@@ -72,7 +72,8 @@ that partition. Then an old value could be the last one for good. So the owners 
 Proven by `Lease.lean::one_at_a_time`, `Lease.lean::in_blocks`, `Lease.lean::bounded_append`,
 `Lease.lean::bounded_wait`, `Lease.lean::no_late_value` and `Lease.lean::can_begin`.
 `Lease.lean::impatient_ones_overlap` shows why the wait is needed.
-Checked by `at_least_once.rs::renewal_repeats_the_last_commit_and_not_the_work_in_progress`.
+Checked by `at_least_once.rs::renewal_repeats_the_last_commit_and_not_the_work_in_progress`,
+`at_least_once.rs::a_replaced_owner_cannot_renew`.
 
 **L-5** (done) **A clean stop costs no wait.** Flush and permanently close the second producer before committing
 `t2` again. Even with nothing new to checkpoint, clear the marker if this owner set it. No copy of an
@@ -80,7 +81,8 @@ acknowledged batch may have another effect (V-A10). Before fencing the database,
 up to 2 seconds to do this if its last commit says it may send. This first look is only a courtesy, never the
 basis for processing. An owner stopped before it can begin does not clear a marker
 (`Lease.lean::stopping_before_the_begin_says_nothing`). A forced move can repeat results like a crash.
-Checked by `at_least_once.rs::a_quiet_stop_does_not_hold_up_the_next_owner`.
+Checked by `at_least_once.rs::a_quiet_stop_does_not_hold_up_the_next_owner`,
+`at_least_once.rs::a_stopping_owner_gets_time_to_finish`.
 
 **L-6** (done) **Some results are still exactly once.** What waits for the checkpoint anyway stays a part of the
 transaction:

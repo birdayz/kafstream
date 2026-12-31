@@ -99,6 +99,8 @@ pub enum Bug {
     CommitBeforeStage,
     /// Input of transactions that were aborted is processed too.
     ReadUncommitted,
+    /// A replaced owner extends its right to send without asking the coordinator.
+    LocalRenewal,
     /// Entries are dropped from memory although the database does not have them yet.
     EvictEarly,
     /// Functions with state of the whole partition do not wait for the records before theirs.

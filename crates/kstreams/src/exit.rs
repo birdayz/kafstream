@@ -21,6 +21,7 @@ struct Ordinary {
     producer: Mutex<Producer>,
     // Never held across an await. Only the holder of the transactional producer updates this.
     lease: parking_lot::Mutex<Lease>,
+    local_renewal: bool,
 }
 
 struct Lease {
@@ -103,10 +104,16 @@ impl Exit {
         }
     }
 
-    pub fn with_ordinary(mut self, producer: Producer, mut last: Snapshot) -> Self {
+    pub fn with_ordinary(
+        mut self,
+        producer: Producer,
+        mut last: Snapshot,
+        local_renewal: bool,
+    ) -> Self {
         last.activate();
         self.ordinary = Some(Arc::new(Ordinary {
             producer: Mutex::new(producer),
+            local_renewal,
             lease: parking_lot::Mutex::new(Lease {
                 until: None,
                 last: Arc::new(last),
@@ -168,7 +175,11 @@ impl Exit {
         }
         let mut producer = slot.take().context(CheckpointFailed)?;
         let last = ordinary.lease.lock().last.clone();
-        let until = last.commit(&mut producer).await?;
+        let until = if ordinary.local_renewal && self.began() {
+            Instant::now() + Duration::from_secs(3)
+        } else {
+            last.commit(&mut producer).await?
+        };
         ordinary.lease.lock().until = Some(until);
         *slot = Some(producer);
         anyhow::ensure!(

@@ -8,12 +8,13 @@ use kafka_client::fetcher::FetchConfig;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Security};
-use kstreams::runtime::World;
+use kstreams::runtime::{Bug, World};
 use kstreams::{App, Config, Guarantee, Session, Topic, Topology, Windowed};
 use simulation::host::Health;
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -27,6 +28,7 @@ struct Setup {
     cluster: Arc<Cluster>,
     state: Arc<InMemory>,
     apply_every: u64,
+    bug: Option<Bug>,
 }
 
 impl Setup {
@@ -46,6 +48,7 @@ impl Setup {
             cluster,
             state: Arc::new(InMemory::new()),
             apply_every: 10,
+            bug: None,
         }
     }
 
@@ -69,11 +72,7 @@ impl Setup {
             ..Config::new(Cluster::address(), "unused")
         };
         let app = App::new(t, config)
-            .world(World::simulated(
-                Arc::new(wire),
-                self.sim.clock(),
-                self.seed,
-            ))
+            .world(World::simulated(Arc::new(wire), self.sim.clock(), self.seed).with_bug(self.bug))
             .object_store(self.state.clone());
         (host, app)
     }
@@ -315,6 +314,111 @@ async fn renewal_repeats_the_last_commit_and_not_the_work_in_progress() {
         assert!(s.progress().1.starts_with("t2:"));
         assert!(s.sim.failures().is_empty());
     }
+}
+
+#[derive(Default)]
+struct Pause {
+    ready: Notify,
+    resume: Notify,
+    stop: Notify,
+}
+
+fn forward(pause: Option<Arc<Pause>>) -> Topology {
+    let t = Topology::new("app");
+    let records = t.stream(IN).map_async(1, pause, async |pause, n| {
+        if n == 2
+            && let Some(pause) = pause
+        {
+            pause.ready.notify_one();
+            pause.resume.notified().await;
+        }
+        Ok(n)
+    });
+    records.clone().to(OUT);
+    records.to(SURE).confirmed();
+    t
+}
+
+/// The old owner sent 1, but is still processing 2 when the successor starts.
+async fn paused(
+    s: &Setup,
+) -> (
+    Arc<Host>,
+    Arc<Pause>,
+    tokio::task::JoinHandle<kstreams::Result<()>>,
+) {
+    let pause = Arc::<Pause>::default();
+    let (host, app) = s.start(forward(Some(pause.clone())), Guarantee::AtLeastOnce);
+    let stop = pause.clone();
+    let first = tokio::spawn(app.run_until(async move { stop.stop.notified().await }));
+    s.send(1);
+    sleep(2 * SECOND).await;
+    assert_eq!(s.values("out"), [1]);
+    s.send(2);
+    timeout(SECOND, pause.ready.notified()).await.unwrap();
+    assert!(s.progress().1.starts_with("t3:0:"));
+    (host, pause, first)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_owner_cannot_renew() {
+    for bug in [None, Some(Bug::LocalRenewal)] {
+        let mut s = Setup::new();
+        s.bug = bug;
+        let (host, pause, first) = paused(&s).await;
+        host.set(Health::Hanging);
+        s.send(3);
+        s.bug = None;
+        let (_, second) = s.start(forward(None), Guarantee::AtLeastOnce);
+        second
+            .run_until(async {
+                sleep(9 * SECOND).await;
+                assert_eq!(s.values("out"), [1, 1, 2, 3]);
+                assert!(!first.is_finished());
+                host.set(Health::Up);
+                pause.stop.notify_one();
+                pause.resume.notify_one();
+                // Its membership or its last checkpoint can fail. The ordinary send comes first.
+                let _ = timeout(5 * SECOND, first).await.unwrap().unwrap();
+                sleep(SECOND).await;
+                let got = s.values("out");
+                match bug {
+                    None => assert_eq!(got, [1, 1, 2, 3]),
+                    Some(_) => assert_eq!(got, [1, 1, 2, 3, 2]),
+                }
+            })
+            .await
+            .unwrap();
+        s.settled().await;
+        assert_eq!(s.values("sure"), [1, 2, 3]);
+        assert!(s.sim.failures().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopping_owner_gets_time_to_finish() {
+    let s = Setup::new();
+    let (_, pause, first) = paused(&s).await;
+    pause.stop.notify_one();
+    let (_, second) = s.start(forward(None), Guarantee::AtLeastOnce);
+    second
+        .run_until(async {
+            sleep(SECOND).await;
+            assert!(!first.is_finished());
+            assert!(s.progress().1.starts_with("t3:0:"));
+            pause.resume.notify_one();
+            timeout(SECOND, first).await.unwrap().unwrap().unwrap();
+            s.settled().await;
+            assert_eq!(s.progress().0, 2);
+            s.send(3);
+            sleep(2 * SECOND).await;
+            assert_eq!(s.values("out"), [1, 2, 3]);
+        })
+        .await
+        .unwrap();
+    s.settled().await;
+    assert_eq!(s.values("sure"), [1, 2, 3]);
+    assert!(s.sim.failures().is_empty());
 }
 
 /// Kill the writer near a checkpoint, including while its decision is on the way. Only the

@@ -179,15 +179,16 @@ applications use both Kafka transaction protocols, V1 and V2.
 (C-17), an object that is deleted although a commit names it (C-9), using the clock too late (T-3), asking for
 the end too early (T-4), a checkpoint that does not wait for calls (A-52), a late record that gets into the
 result of a window that was due before it (W-7), windows that are deleted before their last change was written
-(W-9), steps behind `closed()` with the time of the task (W-15), or a join that forgets records too early
-(J-10). The simulation has to find each of them.
+(W-9), steps behind `closed()` with the time of the task (W-15), a join that forgets records too early
+(J-10), or an old owner renewing its lease locally (L-4). The simulation has to find each of them.
 Checked by `sim.rs::a_commit_before_the_changes_is_found`, `sim.rs::reading_aborted_records_is_found`,
 `sim.rs::dropping_entries_too_early_is_found`, `sim.rs::state_that_is_missing_without_a_word_is_found`,
 `sim.rs::forgetting_where_changes_are_is_found`, `sim.rs::deleting_what_is_named_is_found`,
 `sim.rs::advancing_by_the_own_clock_is_found`, `sim.rs::asking_for_the_end_first_is_found`,
 `sim.rs::a_forgotten_idle_tick_is_found`, `sim.rs::a_checkpoint_with_open_calls_is_found`,
 `sim.rs::a_late_record_in_a_result_is_found`, `sim.rs::deleting_a_window_too_early_is_found`,
-`sim.rs::forgetting_the_time_of_a_gate_is_found`, `sim.rs::forgetting_partners_too_early_is_found`.
+`sim.rs::forgetting_the_time_of_a_gate_is_found`, `sim.rs::forgetting_partners_too_early_is_found`,
+`at_least_once.rs::a_replaced_owner_cannot_renew`.
 
 **V-21** (planned) State that older versions have written is part of the repository. The current version
 continues with it. The same for a mix of versions during an update.
