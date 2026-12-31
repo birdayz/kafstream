@@ -25,6 +25,17 @@ theorem exactly_once (h : Reachable p input n s) (hf : ∀ t c, p.flush t c = []
     s.output = outputFrom p input 0 s.offset := by
   rw [h.inv.output, outputOf_eq p input hf, h.inv.offset]
 
+/-- Processing more records while a commit is in flight must not change its output. Even if the answer is
+lost and the commit arrives late, it can only publish what was in the checkpoint (C-4). -/
+theorem checkpoint_output_is_fixed (r : Running K V O) (c : Checkpoint K V O)
+    (h : r.checkpoint = some c) (more : Nat) :
+    ((List.range more).foldl (fun r _ => r.process p input) r).checkpoint = some c := by
+  induction more with
+  | zero => exact h
+  | succ n ih =>
+    rw [List.range_succ, List.foldl_append]
+    exact ih
+
 /-- **No state gets lost.** Whatever happened, a new owner finds exactly the state that belongs to the
 committed offset. In particular, recovery never fails. -/
 theorem takeover (h : Reachable p input n s) :

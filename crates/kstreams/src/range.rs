@@ -172,12 +172,13 @@ impl<V: Value> Walk<V> {
 
     async fn load_piece(&mut self, order: IterationOrder) -> Piece<V> {
         let Handle { cache, loader } = &self.store;
-        let needed = Needed {
+        let mut needed = Needed {
             range: self.left.clone(),
             limit: self.step,
         };
         if self.loaded < KEEP {
-            self.loaded += self.step;
+            needed.limit = self.step.min(KEEP - self.loaded);
+            self.loaded += needed.limit;
             // Now it is known.
             load_range(&**cache, loader, needed, order).await;
             return Piece::new();
@@ -431,6 +432,46 @@ mod tests {
             partition: 0,
         };
         crate::Stats::default().task(&id, &[])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_range_loads_and_keeps_only_a_piece() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = crate::state::tests::open(&objects).await;
+        let mut changes = Changes::default();
+        for i in 0..100u8 {
+            changes.push(FIRST_STORE, &[i], Some(&u64::from(i)));
+        }
+        db.apply(1, &changes.freeze()).await.unwrap();
+        let waits = Arc::<Waits>::default();
+        let cache = Arc::new(AtomicRefCell::new(Cache::<Shared<u64>>::new()));
+        cache.set_complete(false);
+        let loader = Loader::new(db.clone(), FIRST_STORE, 4, waits.clone(), counts());
+        let store = Handle {
+            cache: cache.clone(),
+            loader: Some(Arc::new(loader)),
+        };
+        let all = KeyRange {
+            from: Bytes::new(),
+            to: None,
+        };
+        let mut entries = Range::<Raw, u64>::new(store, all, 0);
+        waits
+            .unless_failed(async {
+                assert_eq!(*entries.next().await.unwrap().1, 0);
+                assert_eq!(waits.loaded(), FIRST);
+                assert!(cache.len() <= FIRST);
+                for i in 1..100 {
+                    assert_eq!(*entries.next().await.unwrap().1, i);
+                    assert!(cache.len() <= KEEP, "kept {} entries", cache.len());
+                }
+                assert!(entries.next().await.is_none());
+                assert_eq!(waits.loaded(), 100);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        db.close().await.unwrap();
     }
 
     /// Whatever is in memory, in the database, or newer than there.

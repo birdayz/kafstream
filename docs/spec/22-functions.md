@@ -39,7 +39,7 @@ only a small part of what is behind it stays in memory. So it does not matter ho
 stops after the first entry has loaded one piece. `drain` also removes the entries that it gives out. A join
 that needs a whole range at once continues from the end of each piece until it has all of them.
 Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ranges_of_a_map`,
-`store.rs::a_whole_range_can_take_several_loads`.
+`store.rs::a_whole_range_can_take_several_loads`, `range.rs::a_long_range_loads_and_keeps_only_a_piece`.
 
 **F-4** (done) **Sending waits.** At most some megabytes of a task are on their way to the brokers. When there
 is more, `send` of a `Processor` waits until there is room. What a plain function returns for one record, such

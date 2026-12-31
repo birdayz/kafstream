@@ -45,6 +45,8 @@ namespace KStreams
 
 /-- info: 'KStreams.exactly_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms exactly_once
+/-- info: 'KStreams.checkpoint_output_is_fixed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms checkpoint_output_is_fixed
 /-- info: 'KStreams.takeover' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms takeover
 /-- info: 'KStreams.reader' depends on axioms: [propext, Classical.choice, Quot.sound] -/

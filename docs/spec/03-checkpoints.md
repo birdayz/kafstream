@@ -23,8 +23,11 @@ Checked by `crash.rs::at_every_step_of_a_checkpoint`, `crash.rs::at_random`, `Ta
 **C-3** (done) The actual keys of the database never have changes that are not committed.
 Checked by `state.rs::readers_see_committed_state_only`, `Wal.lean::tables_are_committed`.
 
-**C-4** (done) Processing goes on while a checkpoint is written. There is one checkpoint at a time per task.
-Checked by `protocol.rs::exactly_once_in_every_interleaving`.
+**C-4** (done) Processing goes on while a checkpoint is written. There is one checkpoint at a time per task. The
+producer is available again only after a successful commit. On any failure, even a missing answer, nobody sends
+with it again. A late commit must not include results of the next checkpoint (C-2, K-16).
+Checked by `protocol.rs::exactly_once_in_every_interleaving`,
+`exit.rs::a_failed_commit_does_not_let_waiting_senders_through`, `Task.lean::checkpoint_output_is_fixed`.
 
 **C-5** (done) An error or crash loses at most the work since the last checkpoint. State that was committed is
 never rebuilt from the input.

@@ -137,7 +137,7 @@ struct Task {
     output: Output,
     writer: Option<Writer>,
     /// A checkpoint needs it for a while.
-    exit: Arc<Exit>,
+    exit: Exit,
     checkpoint: Option<JoinHandle<CheckpointDone>>,
     /// Number of the last checkpoint that was started.
     epoch: u64,
@@ -1495,12 +1495,13 @@ impl Task {
             !self.progressed,
             "cannot commit time alone after processing or a tick effect"
         );
-        let mut producer = self.exit.take().context("checkpoint already running")?;
+        let (mut producer, mut slot) = self.exit.checkpoint()?;
         let offsets = self.offsets(&producer);
         self.last_commit = Instant::now();
         let places = self.named();
         self.checkpoint = Some(tokio::spawn(async move {
             offsets.commit(&mut producer, &places).await?;
+            *slot = Some(producer);
             Ok((offsets.time, None))
         }));
         Ok(())
@@ -1601,7 +1602,7 @@ impl Task {
         stats.processed(0, started.elapsed());
 
         self.last_commit = started;
-        let mut producer = self.exit.take().context("checkpoint already running")?;
+        let (mut producer, mut slot) = self.exit.checkpoint()?;
         let offsets = self.offsets(&producer);
         let db = self.db.clone();
         let commit_first = self.cx.world.has(Bug::CommitBeforeStage);
@@ -1651,7 +1652,8 @@ impl Task {
             }
             offsets.commit(&mut producer, &places).await?;
             // The next transaction can begin.
-            drop(producer);
+            *slot = Some(producer);
+            drop(slot);
             sending.arrived();
             if !sink_first {
                 dispatch()?;
@@ -1758,7 +1760,7 @@ async fn load_schemas(
 }
 
 /// If something has to be sent again. Never, if there is nothing to wait for.
-async fn step(exit: &Arc<Exit>) -> Result<()> {
+async fn step(exit: &Exit) -> Result<()> {
     match exit.take().filter(|p| p.is_waiting()) {
         Some(mut producer) => Ok(producer.step().await?),
         None => std::future::pending().await,

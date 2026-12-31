@@ -261,7 +261,7 @@ fn an_application_can_be_watched() {
         assert!(!read().contains_key("kstreams.consumer.lag"));
         assert!(traced.get_finished_spans().unwrap().is_empty());
 
-        // A third of those without a trace, and all others. Their state is not in memory yet, so some of them come twice.
+        // A third of those without a trace, and all others. Their state is not in memory yet, so the functions wait for it.
         let caller = SpanId::from(77);
         for i in 0..300 {
             let mut headers = Headers::default();

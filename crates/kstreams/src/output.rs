@@ -72,7 +72,7 @@ struct Newest {
 
 /// How results get out in the middle of a function.
 pub(crate) struct Way {
-    pub exit: Arc<Exit>,
+    pub exit: Exit,
     pub waits: Arc<Waits>,
     pub counts: Arc<TaskStats>,
 }

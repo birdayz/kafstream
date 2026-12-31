@@ -100,8 +100,8 @@ pub struct Config {
     /// the session timeout. No two of them can have the same: when a second one starts, the first ends
     /// with an error.
     pub instance_id: Option<String>,
-    /// An instance that is not heard of for so long is taken for dead, and others get its tasks. Slow code is
-    /// no reason for that, only a process or machine that is gone or stands still.
+    /// An instance that is not heard of for so long is taken for dead, and others get its tasks. This can also
+    /// happen if user code blocks all Tokio threads for that long (R-17).
     pub session_timeout: Duration,
     pub transaction_timeout: Duration,
     pub replication: i16,
@@ -309,7 +309,7 @@ impl App {
         self
     }
 
-    /// Where time, threads and connections come from. For simulations.
+    /// Where time, connections and the machine come from. For simulations.
     #[doc(hidden)]
     pub fn world(mut self, world: World) -> Self {
         self.world = world;
