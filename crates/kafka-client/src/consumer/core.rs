@@ -329,6 +329,11 @@ impl Core {
         backoff.after(attempts, self.rng.r#gen())
     }
 
+    pub(super) fn heartbeat_backoff(&mut self, attempts: u32) -> Duration {
+        let backoff = Backoff::new(self.times.retry_backoff, self.times.retry_backoff_max);
+        backoff.heartbeat_after(attempts, self.rng.r#gen(), self.config.max_poll_interval)
+    }
+
     pub fn group_id(&self) -> Result<GroupId> {
         match &self.config.group_id {
             Some(id) => Ok(GroupId(str_bytes(id))),

@@ -317,6 +317,7 @@ fn names_of(all: &[&str]) -> BTreeSet<String> {
     super::names(all)
 }
 
+/// Java: HeartbeatRequestStateTest.testUpdateHeartbeatIntervalMs
 /// Java: ConsumerHeartbeatRequestManagerTest.testSuccessfulHeartbeatTiming
 /// Java: ConsumerHeartbeatRequestManagerTest.testTimerNotDue, ConsumerHeartbeatRequestManagerTest.testHeartbeatOutsideInterval
 /// Java: ConsumerHeartbeatRequestManagerTest.testHeartbeatNotSentIfAnotherOneInFlight
@@ -335,6 +336,45 @@ fn the_broker_says_how_often() {
     assert_eq!(rig.in_flight("ModernHeartbeat"), 0);
     rig.sleep(BACKOFF);
     assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+}
+
+/// Java: HeartbeatRequestStateTest.testCanSendRequestAndTimeToNextHeartbeatMs
+/// Java: HeartbeatRequestStateTest.testResetTimer
+/// Java: HeartbeatRequestStateTest.testUpdateHeartbeatIntervalMsWithSameInterval
+#[test]
+fn a_slow_reply_does_not_restart_the_interval() {
+    let mut rig = joined(modern(false));
+    // Equal minimum and maximum give an exact backoff even in the Java manager.
+    rig.core.times.retry_backoff_max = BACKOFF;
+    let tick = Duration::from_millis(1);
+    rig.sleep(BEAT);
+    for delay in [3 * BACKOFF, BEAT + 2 * BACKOFF] {
+        let sent = rig.now;
+        rig.sleep(delay);
+        assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+        rig.respond("ModernHeartbeat", beat(1));
+        let due = (sent + BEAT).max(rig.now + BACKOFF);
+        assert_eq!(rig.core.wake_at(rig.now), Some(due));
+        rig.sleep(due - rig.now - tick);
+        assert_eq!(rig.in_flight("ModernHeartbeat"), 0);
+        rig.sleep(tick);
+        assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    }
+}
+
+/// Java: HeartbeatRequestStateTest.testOnFailedAttempt
+#[test]
+fn a_failure_cancels_the_interval_but_not_the_retry_delay() {
+    let mut rig = joined(modern(false));
+    rig.core.times.retry_backoff_max = BACKOFF;
+    rig.sleep(BEAT);
+    rig.respond(
+        "ModernHeartbeat",
+        beat_error(ResponseError::CoordinatorLoadInProgress),
+    );
+    assert_eq!(rig.core.wake_at(rig.now), Some(rig.now + BACKOFF));
+    rig.sleep(BACKOFF);
+    assert_eq!(rig.sent, ["ModernHeartbeat", "ModernHeartbeat"]);
 }
 
 /// Java: ConsumerHeartbeatRequestManagerTest.testNetworkTimeout, ConsumerHeartbeatRequestManagerTest.testDisconnect
@@ -426,6 +466,9 @@ fn some_errors_end_the_membership() {
         ResponseError::FencedInstanceId,
         ResponseError::InvalidRegularExpression,
         ResponseError::UnknownServerError,
+        // A broker response is not a local timeout.
+        ResponseError::RequestTimedOut,
+        ResponseError::NetworkException,
     ];
     let answers = errors.map(|e| Outcome::from(beat_error(e)));
     let old = Error::UnsupportedVersion("ConsumerGroupHeartbeat".into());
@@ -444,13 +487,23 @@ fn some_errors_end_the_membership() {
         assert!(rig.sent.is_empty());
         assert!(rig.assigned().is_empty());
     }
-    // Somebody else would wait for nothing to lose.
+}
+
+/// Java: ConsumerMembershipManagerTest.testFatalFailureWhenStateIsUnjoined
+#[test]
+fn a_fatal_join_has_nothing_to_lose() {
     let mut rig = rig(modern(false));
-    prepare(
-        &mut rig,
+    rig.poll().unwrap();
+    assert_eq!(rig.core.modern.member, Member::Joining);
+    let id = rig.core.modern.id.clone();
+    rig.respond(
+        "ModernHeartbeat",
         beat_error(ResponseError::GroupAuthorizationFailed),
     );
     assert!(rig.poll().is_err());
+    assert_eq!(rig.core.modern.member, Member::Fatal);
+    assert_eq!(rig.core.modern.id, id);
+    assert_eq!(rig.core.modern.epoch, 0);
     assert!(rig.events.is_empty());
 }
 
@@ -463,9 +516,10 @@ fn some_errors_do_not() {
         ResponseError::TopicAuthorizationFailed,
     ] {
         let mut rig = joined(modern(false));
+        rig.core.times.retry_backoff_max = BACKOFF;
         prepare(&mut rig, beat_error(error));
         prepare(&mut rig, beat(1));
-        rig.sleep(BEAT + BACKOFF * 2);
+        rig.sleep(BEAT + BACKOFF);
         assert!(rig.script.is_empty(), "{error:?}");
         assert_eq!(rig.core.modern.member, Member::Stable);
         let lookup = matches!(
@@ -507,31 +561,86 @@ fn rediscovery_waits_after_a_successful_lookup() {
     rig.respond("ModernHeartbeat", beat_error(ResponseError::NotCoordinator));
     assert_eq!(rig.sent, ["FindCoordinator", "ModernHeartbeat"]);
 
-    // Earlier rejections by a wrong coordinator do not increase the heartbeat backoff.
+    // A joining member retries as soon as the coordinator is known, even after a load error.
     rig.sent.clear();
     rig.respond(
         "ModernHeartbeat",
         beat_error(ResponseError::CoordinatorLoadInProgress),
     );
-    rig.sleep(BACKOFF * 3 / 4);
-    assert!(rig.sent.is_empty(), "{:?}", rig.sent);
-    rig.sleep(BACKOFF / 2);
     assert_eq!(rig.sent, ["ModernHeartbeat"]);
 }
 
-/// While we join, an error must not make us ask without a pause.
 #[test]
-fn joining_waits_after_an_error() {
+fn the_consumer_uses_poll_interval_jitter() {
+    let mut rig = joined(modern(false));
+    let mut waits = BTreeSet::new();
+    rig.sleep(BEAT);
+    // The seeded draws cover both ends. Ordinary 20% jitter would never extend this interval.
+    let delay = 3 * BACKOFF;
+    for _ in 0..16 {
+        rig.sleep(delay);
+        rig.respond("ModernHeartbeat", beat(1));
+        let wait = rig.core.wake_at(rig.now).unwrap() - rig.now;
+        waits.insert(wait);
+        rig.sleep(wait);
+        assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    }
+    assert_eq!(waits, set([BEAT - delay, TIMES.retry_backoff_max]));
+}
+
+#[test]
+fn wrong_coordinators_do_not_raise_the_heartbeat_backoff() {
+    // A jitter factor of one puts the first delay in [0, 2 * BACKOFF).
+    let mut rig = joined(ConsumerConfig {
+        max_poll_interval: Duration::from_millis(1),
+        ..modern(false)
+    });
+    rig.core.in_poll = true;
+    rig.sleep(BEAT);
+    for _ in 0..8 {
+        for _ in 0..3 {
+            rig.respond("ModernHeartbeat", beat_error(ResponseError::NotCoordinator));
+            rig.sleep(2 * BACKOFF);
+            assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+        }
+        assert_eq!(rig.core.modern.member, Member::Stable);
+        rig.respond(
+            "ModernHeartbeat",
+            beat_error(ResponseError::CoordinatorLoadInProgress),
+        );
+        if rig.in_flight("ModernHeartbeat") == 0 {
+            let wait = rig.core.wake_at(rig.now).unwrap() - rig.now;
+            assert!(wait < 2 * BACKOFF, "{wait:?}");
+            rig.sleep(wait);
+        }
+        assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    }
+}
+
+#[test]
+fn joining_does_not_wait_for_backoff() {
     let mut rig = rig(modern(false));
+    rig.core.times.retry_backoff_max = BACKOFF;
     prepare(
         &mut rig,
         beat_error(ResponseError::CoordinatorLoadInProgress),
     );
+    // An epoch without an assignment still leaves the member joining.
     prepare(&mut rig, beat(1));
+    check(
+        &mut rig,
+        |beat| assert_eq!(beat.member_epoch, 1),
+        target(1, &[]),
+    );
     rig.poll().unwrap();
-    assert_eq!(rig.script.len(), 1);
-    rig.sleep(BACKOFF * 2);
     assert!(rig.script.is_empty());
+    assert_eq!(rig.core.modern.member, Member::Stable);
+    // The acknowledgment also bypasses the success backoff, but it is the only one in flight.
+    assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    assert_eq!(
+        rig.sent.iter().filter(|s| **s == "ModernHeartbeat").count(),
+        4
+    );
 }
 
 /// Java: ConsumerMembershipManagerTest.testMemberJoiningTransitionsToStableWhenReceivingEmptyAssignment
@@ -663,6 +772,41 @@ fn the_target_changes_on_the_way() {
         Event::Assigned(vec![tp("test2", 1)]),
     ];
     assert_eq!(rig.events, expected);
+    assert_eq!(rig.core.modern.member, Member::Stable);
+}
+
+/// Java: ConsumerMembershipManagerTest.testDelayedReconciliationResultAppliedWhenTargetChangedWithMetadataUpdate
+#[test]
+fn a_name_arriving_during_revocation_is_used_after_the_ack() {
+    let mut rig = joined(modern(true));
+    rig.seek(&tp("test1", 0), 5);
+    next(&mut rig, target(2, &[(3, &[1, 2])]));
+    assert_eq!(rig.in_flight("Commit"), 1);
+    rig.respond("Resolve", BTreeMap::from([(id(3), "test3".to_string())]));
+    rig.poll().unwrap();
+    assert!(rig.events.is_empty());
+    assert_eq!(rig.assigned(), set([tp("test1", 0), tp("test1", 1)]));
+    check(
+        &mut rig,
+        |beat| assert_eq!(owned(beat), Some(vec![])),
+        beat(2),
+    );
+    check(
+        &mut rig,
+        |beat| assert_eq!(owned(beat), Some(vec![(id(3), vec![1, 2])])),
+        beat(2),
+    );
+    rig.respond("Commit", commit_response(&tp("test1", 0), None));
+    rig.poll().unwrap();
+    assert!(rig.script.is_empty());
+    assert_eq!(
+        rig.events,
+        [
+            Event::Revoked(vec![tp("test1", 0), tp("test1", 1)]),
+            Event::Assigned(vec![]),
+            Event::Assigned(vec![tp("test3", 1), tp("test3", 2)]),
+        ]
+    );
     assert_eq!(rig.core.modern.member, Member::Stable);
 }
 
@@ -998,10 +1142,18 @@ fn joining_begins_with_the_first_question_for_records() {
     rig.core.subscriptions.unsubscribe();
     assert_eq!(rig.core.modern.member, Member::Unsubscribed);
     subscribe(&mut rig, &["test1"]);
-    prepare(&mut rig, beat(-1));
+    // No assignment came with epoch 1, so a second join is still outstanding. Its grant is stale.
+    check(
+        &mut rig,
+        |beat| assert_eq!(beat.member_epoch, 1),
+        target(2, &[(1, &[0])]),
+    );
+    check(&mut rig, |beat| assert_eq!(beat.member_epoch, -1), beat(-1));
     check(&mut rig, |beat| assert_eq!(beat.member_epoch, 0), beat(1));
     rig.poll().unwrap();
     assert!(rig.script.is_empty());
+    assert!(rig.assigned().is_empty());
+    assert_eq!(rig.core.modern.epoch, 1);
 }
 
 /// Java: CommitRequestManagerTest.testLastEpochSentOnCommit

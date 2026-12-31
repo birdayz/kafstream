@@ -104,7 +104,27 @@ rejected by the wrong coordinator does not add to the heartbeat retry backoff at
 Proven by `ConsumerTimers.lean::overdue_after_reply` and `ConsumerTimers.lean::no_early_rediscovery`.
 Checked by `modern.rs::overdue_auto_commit_waits_only_for_the_reply` and
 `modern.rs::interval_commit_failure_does_not_move_the_interval`, and
-`modern.rs::rediscovery_waits_after_a_successful_lookup`.
+`modern.rs::rediscovery_waits_after_a_successful_lookup` and `modern.rs::wrong_coordinators_do_not_raise_the_heartbeat_backoff`.
+
+For KIP-848 an ordinary heartbeat waits for both the interval and the reply backoff. Measure the interval
+from sending, not from receiving, unless the broker changes it. Then start the new interval on receipt.
+Success resets the backoff to attempt zero. Failure cancels the interval and backs off from the reply;
+rediscovery after a wrong or unavailable coordinator and rejoining after fencing reset the heartbeat backoff.
+Joining (even with an epoch but no assignment yet) and acknowledging bypass both timers, but never send a
+second heartbeat while one is outstanding. Leaving is separate.
+
+Java 4.1.1 `AbstractHeartbeatRequestManager` passes `max.poll.interval.ms` as the **jitter factor** to
+`HeartbeatRequestState`, not the usual 0.2. For these heartbeats only, multiply the exponential delay by a
+seeded draw between one minus and one plus that factor, truncate to milliseconds and cap at the maximum.
+Negative waits are already due. If the maximum is no greater than the initial delay the maximum is constant.
+With defaults the wait is almost always zero or the maximum, even on success.
+`COORDINATOR_LOAD_IN_PROGRESS` retries and `TOPIC_AUTHORIZATION_FAILED` is reported without ending membership.
+An unexpected heartbeat **response** error, even `REQUEST_TIMED_OUT`, ends membership. A lost reply can retry.
+Proven by `ConsumerTimers.lean::heartbeat_after_reply`, `ConsumerTimers.lean::heartbeat_after_failure` and
+`ConsumerTimers.lean::urgent_waits_only_for_flight`. Checked by `modern.rs::the_broker_says_how_often`,
+`modern.rs::a_slow_reply_does_not_restart_the_interval`, `modern.rs::joining_does_not_wait_for_backoff`,
+`modern.rs::some_errors_end_the_membership`, `modern.rs::the_consumer_uses_poll_interval_jitter` and
+`backoff.rs::heartbeat_jitter_uses_the_poll_interval`.
 
 With broker assignment, as in Java 4.1.1, the consumer can acknowledge a partial assignment and resolve
 more of the same target before that heartbeat returns. After a disconnect it repeats its full state once,

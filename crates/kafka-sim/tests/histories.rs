@@ -116,23 +116,55 @@ fn a_static_restart_recovers_after_an_unreleased_instance() {
 #[test]
 fn a_heartbeat_can_advance_the_epoch_during_a_transaction() {
     use kafka_sim::history::{Outcome, What};
-    let plan = Plan::new(910);
-    assert!(!plan.has_faults());
-    let outcome = twice(&plan);
-    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    // Exercise both orders without fixing which schedule gets the rejection.
+    let mut committed = false;
     let mut rejected = false;
-    for e in outcome.events.iter().filter(|e| e.client == 4) {
-        match &e.what {
-            What::Returned(_, Outcome::Later(error)) if error.contains("StaleMemberEpoch") => {
-                rejected = true
+    for (seed, client) in [(910, 4), (3009, 3)] {
+        let plan = Plan::new(seed);
+        assert!(!plan.has_faults());
+        let outcome = twice(&plan);
+        assert!(
+            outcome.violations.is_empty(),
+            "{seed}: {:?}",
+            outcome.violations
+        );
+        let mut events = outcome
+            .events
+            .iter()
+            .filter(|e| e.client == client)
+            .map(|e| &e.what);
+        let mut finished = false;
+        while let Some(event) = events.next() {
+            match event {
+                What::Ended {
+                    commit: true,
+                    outcome: Outcome::Ok,
+                    ..
+                } => {
+                    committed = true;
+                    finished = true;
+                }
+                What::Returned(_, Outcome::Later(error))
+                    if error.contains("TxnOffsetCommit: StaleMemberEpoch") =>
+                {
+                    assert!(
+                        matches!(events.next(), Some(What::Released { .. })),
+                        "{seed}"
+                    );
+                    let Some(What::Called(leave, name)) = events.next() else {
+                        panic!("{seed}: no leave after a witnessed member epoch rejection")
+                    };
+                    assert_eq!(name, "leave after transaction failure");
+                    assert_eq!(events.next(), Some(&What::Returned(*leave, Outcome::Ok)));
+                    rejected = true;
+                    finished = true;
+                }
+                _ => {}
             }
-            What::Called(_, name) if rejected && name == "leave after transaction failure" => {
-                return;
-            }
-            _ => {}
         }
+        assert!(finished, "{seed}: no transaction outcome");
     }
-    panic!("no recovery from a witnessed member epoch rejection");
+    assert!(committed && rejected);
 }
 
 #[test]
@@ -156,7 +188,8 @@ fn a_delayed_grant_is_recovered_by_the_application() {
     use kafka_sim::history::{Tp, What};
     let outcome = twice(&Plan::new(7659));
     assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
-    for (client, part) in [(1, Tp(0, 2)), (3, Tp(0, 1))] {
+    // Both owners must detect and recover their missing grants.
+    for (client, part) in [(4, Tp(0, 2)), (3, Tp(0, 1))] {
         let mut events = outcome.events.iter().filter(|e| e.client == client);
         assert!(events.any(
             |e| matches!(&e.what, What::Failed(reason) if reason.contains("missing assignment"))

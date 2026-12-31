@@ -28,6 +28,8 @@ pub struct ClientConfig {
     /// How long a call may take with all its attempts.
     pub default_api_timeout: Duration,
     /// Before the second attempt. It doubles each time up to `retry_backoff_max`, and is 20% more or less by chance.
+    /// KIP-848 heartbeats instead use `max.poll.interval.ms` as the jitter factor, even on success,
+    /// as in Java 4.1.1. Joining and acknowledging bypass the wait.
     pub retry_backoff: Duration,
     pub retry_backoff_max: Duration,
     /// The same for connections to a broker.

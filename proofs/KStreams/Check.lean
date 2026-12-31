@@ -530,6 +530,12 @@ namespace KStreams
 #guard_msgs in #print axioms ConsumerTimers.leader_waits_until_sync
 /-- info: 'KStreams.ConsumerTimers.reset_only_waits_for_a_reply' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ConsumerTimers.reset_only_waits_for_a_reply
+/-- info: 'KStreams.ConsumerTimers.heartbeat_after_reply' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerTimers.heartbeat_after_reply
+/-- info: 'KStreams.ConsumerTimers.heartbeat_after_failure' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerTimers.heartbeat_after_failure
+/-- info: 'KStreams.ConsumerTimers.urgent_waits_only_for_flight' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerTimers.urgent_waits_only_for_flight
 /-- info: 'KStreams.ConsumerTimers.overdue_after_reply' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ConsumerTimers.overdue_after_reply
 /-- info: 'KStreams.ConsumerTimers.no_early_rediscovery' depends on axioms: [propext] -/

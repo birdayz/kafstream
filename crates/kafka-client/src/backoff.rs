@@ -19,6 +19,17 @@ impl Backoff {
 
     /// After so many failures before this one. `chance` is from 0 to 1.
     pub fn after(&self, failures: u32, chance: f64) -> Duration {
+        self.jittered(failures, 0.8 + 0.4 * chance)
+    }
+
+    /// Java 4.1.1 passes max.poll.interval.ms as the jitter in AbstractHeartbeatRequestManager.
+    /// A negative backoff is already due.
+    pub(crate) fn heartbeat_after(&self, failures: u32, chance: f64, poll: Duration) -> Duration {
+        let jitter = poll.as_millis().min(i32::MAX as u128) as f64;
+        self.jittered(failures, (1.0 - jitter + 2.0 * jitter * chance).max(0.0))
+    }
+
+    fn jittered(&self, failures: u32, jittered: f64) -> Duration {
         if self.first >= self.most {
             return self.first;
         }
@@ -26,7 +37,7 @@ impl Backoff {
         let first = self.first.as_secs_f64();
         let growth = self.most.as_secs_f64() / first.max(0.001);
         let factor = 2f64.powi(failures.min(64) as i32).min(growth);
-        let millis = first * factor * (0.8 + 0.4 * chance) * 1e3;
+        let millis = first * factor * jittered * 1e3;
         // Whole milliseconds, without the error of the numbers above.
         Duration::from_millis((millis + 1e-6) as u64).min(self.most)
     }
@@ -66,6 +77,20 @@ mod tests {
         let b = Backoff::new(100 * MS, 400 * MS);
         let waits = [0, 1, 2, 3, 1000].map(|n| b.after(n, 0.5));
         assert_eq!(waits, [100 * MS, 200 * MS, 400 * MS, 400 * MS, 400 * MS]);
+    }
+
+    #[test]
+    fn heartbeat_jitter_uses_the_poll_interval() {
+        let b = Backoff::new(100 * MS, 1000 * MS);
+        let poll = 300_000 * MS;
+        assert_eq!(b.heartbeat_after(0, 0.49, poll), Duration::ZERO);
+        assert_eq!(b.heartbeat_after(0, 0.50, poll), 100 * MS);
+        assert_eq!(b.heartbeat_after(1, 0.50, poll), 200 * MS);
+        assert_eq!(b.heartbeat_after(0, 0.51, poll), 1000 * MS);
+        // A small interval also distinguishes milliseconds from seconds.
+        assert_eq!(b.heartbeat_after(0, 0.75, 4 * MS), 300 * MS);
+        let fixed = Backoff::new(100 * MS, 100 * MS);
+        assert_eq!(fixed.heartbeat_after(0, 0.01, poll), 100 * MS);
     }
 
     #[test]

@@ -108,9 +108,8 @@ pub(super) struct Modern {
     resolve_at: Option<Instant>,
     /// The broker says how often.
     interval: Duration,
-    pub next_heartbeat: Instant,
-    /// After an error.
-    not_before: Option<Instant>,
+    /// Earliest ordinary send, taking the reply backoff into account.
+    next_heartbeat: Instant,
     in_flight: Option<u64>,
     attempts: u32,
     pub poll_until: Instant,
@@ -133,7 +132,6 @@ impl Modern {
             resolve_at: None,
             interval: Duration::ZERO,
             next_heartbeat: now,
-            not_before: None,
             in_flight: None,
             attempts: 0,
             poll_until: now + config.max_poll_interval,
@@ -163,7 +161,6 @@ impl Modern {
         self.target = None;
         self.names.clear();
         self.said = Said::default();
-        self.not_before = None;
     }
 
     pub fn assignment_epoch(&self) -> Option<i32> {
@@ -202,8 +199,9 @@ impl Modern {
     pub fn wake_at(&self, in_poll: bool) -> impl Iterator<Item = Instant> + use<> {
         let mut at: Vec<Instant> = self.resolve_at.into_iter().collect();
         if !self.is_silent() {
-            at.push(self.next_heartbeat);
-            at.extend(self.not_before);
+            if self.in_flight.is_none() {
+                at.push(self.next_heartbeat);
+            }
             if !in_poll {
                 at.push(self.poll_until);
             }
@@ -255,18 +253,10 @@ impl Core {
             return;
         }
         let modern = &self.modern;
-        let urgent = match modern.member {
-            Member::Acknowledging => true,
-            Member::Joining => modern.epoch == JOIN,
-            _ => false,
-        };
-        if modern.in_flight.is_some()
-            || modern.not_before.is_some_and(|at| now < at)
-            || (!urgent && now < modern.next_heartbeat)
-        {
+        let urgent = matches!(modern.member, Member::Joining | Member::Acknowledging);
+        if modern.in_flight.is_some() || (!urgent && now < modern.next_heartbeat) {
             return;
         }
-        self.modern.not_before = None;
         self.modern.next_heartbeat = now + self.modern.interval;
         let request = self.modern_heartbeat();
         if self.modern.member == Member::Acknowledging {
@@ -353,9 +343,14 @@ impl Core {
         match checked {
             Ok(resp) => {
                 self.modern.attempts = 0;
-                let millis = resp.heartbeat_interval_ms.max(0) as u64;
-                self.modern.interval = Duration::from_millis(millis);
-                self.modern.next_heartbeat = now + self.modern.interval;
+                // HeartbeatRequestState restarts the timer on send, not on every success.
+                let interval = Duration::from_millis(resp.heartbeat_interval_ms.max(0) as u64);
+                if interval != self.modern.interval {
+                    self.modern.interval = interval;
+                    self.modern.next_heartbeat = now + interval;
+                }
+                let retry_at = now + self.heartbeat_backoff(0);
+                self.modern.next_heartbeat = self.modern.next_heartbeat.max(retry_at);
                 self.on_member_epoch(resp);
             }
             Err(error) => self.modern_heartbeat_failed(error, now),
@@ -397,24 +392,25 @@ impl Core {
     fn modern_heartbeat_failed(&mut self, error: Error, now: Instant) {
         // The broker may have forgotten what we have said.
         self.modern.said = Said::default();
-        let backoff = self.backoff(self.modern.attempts);
+        self.modern.next_heartbeat = now + self.heartbeat_backoff(self.modern.attempts);
         self.modern.attempts += 1;
-        self.modern.not_before = Some(now + backoff);
-        self.modern.next_heartbeat = now;
-        self.lost_coordinator(&error);
         match error.code() {
             Some(ResponseError::NotCoordinator | ResponseError::CoordinatorNotAvailable) => {
+                self.forget_coordinator();
                 // The next one may be right; count heartbeat attempts from there.
-                self.modern.not_before = None;
+                self.modern.next_heartbeat = now;
                 self.modern.attempts = 0;
             }
             Some(ResponseError::FencedMemberEpoch | ResponseError::UnknownMemberId) => {
                 tracing::info!("thrown out of the group: {error}");
-                self.modern.not_before = None;
+                self.modern.next_heartbeat = now;
+                self.modern.attempts = 0;
                 self.lose_everything(Member::Fenced);
             }
+            Some(ResponseError::CoordinatorLoadInProgress) => {}
             Some(ResponseError::TopicAuthorizationFailed) => self.failures.push_back(error),
-            _ if error.is_retriable() => {}
+            // Unlike a transport failure, an unexpected response error is fatal even if retriable.
+            None if error.is_retriable() => self.lost_coordinator(&error),
             _ => {
                 self.fatal = Some(error);
                 self.lose_everything(Member::Fatal);

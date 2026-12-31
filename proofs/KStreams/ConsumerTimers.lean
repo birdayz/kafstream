@@ -78,6 +78,38 @@ theorem reset_only_waits_for_a_reply (step : JoinStep) :
     resetJoin step ≠ .idle ↔ step = .joining ∨ step = .syncing := by
   cases step <;> decide
 
+-- K-24. Non-leave KIP-848 heartbeats with a known coordinator. The wait is the sampled,
+-- nonnegative backoff. A send starts the interval; only a changed interval restarts it.
+structure Beat where
+  interval : Nat
+  due : Nat
+  pending : Bool
+
+def sentBeat (s : Beat) (now : Nat) : Beat := ⟨s.interval, now + s.interval, true⟩
+
+def answeredBeat (s : Beat) (now interval wait : Nat) : Beat :=
+  let due := if interval = s.interval then s.due else now + interval
+  ⟨interval, max due (now + wait), false⟩
+
+def failedBeat (s : Beat) (now wait : Nat) : Beat := ⟨s.interval, now + wait, false⟩
+
+def mayBeat (s : Beat) (now : Nat) (urgent : Bool) : Bool :=
+  !s.pending && (urgent || decide (s.due ≤ now))
+
+theorem heartbeat_after_reply (s : Beat) (sent reply interval wait now : Nat) :
+    mayBeat (answeredBeat (sentBeat s sent) reply interval wait) now false = true ↔
+      (if interval = s.interval then sent else reply) + interval ≤ now ∧ reply + wait ≤ now := by
+  by_cases h : interval = s.interval <;> simp [mayBeat, answeredBeat, sentBeat, h] <;> omega
+
+theorem heartbeat_after_failure (s : Beat) (sent reply wait now : Nat) :
+    mayBeat (failedBeat (sentBeat s sent) reply wait) now false = true ↔ reply + wait ≤ now := by
+  simp [mayBeat, failedBeat]
+  exact decide_eq_true_iff
+
+theorem urgent_waits_only_for_flight (s : Beat) (now : Nat) :
+    mayBeat s now true = true ↔ s.pending = false := by
+  simp [mayBeat]
+
 -- A local refusal replaces both network hops. Earlier replies can only delay it.
 def refusedAt (sent previous hop : Nat) : Nat := max previous (sent + hop + hop)
 
