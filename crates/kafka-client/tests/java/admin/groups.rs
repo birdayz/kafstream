@@ -913,6 +913,80 @@ async fn offset_fetch_request_versions() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn shared_offset_retry_ends_at_the_callers_deadline() {
+    use ResponseError::*;
+    use kafka_client::consumer::GroupProtocol;
+
+    for error in [
+        None,
+        Some(GroupAuthorizationFailed),
+        Some(RequestTimedOut),
+        Some(CoordinatorLoadInProgress),
+    ] {
+        let mock = Mock::new();
+        mock.state().topics.insert("t".into(), vec![0]);
+        let timeout = Duration::from_millis(1200);
+        let client = mock.client_with(|config| {
+            config.request_timeout = Duration::from_millis(500);
+            config.default_api_timeout = timeout;
+        });
+        let mut consumer = Consumer::new(
+            client,
+            ConsumerConfig {
+                group_protocol: GroupProtocol::Consumer,
+                enable_auto_commit: Some(false),
+                ..ConsumerConfig::group("g")
+            },
+        )
+        .unwrap();
+        consumer.assign([("t", 0)]).unwrap();
+        // Stop waiting for the position during discovery, before the broker answers OffsetFetch.
+        let (tx, mut started) = tokio::sync::oneshot::channel();
+        let mut signal = Some(tx);
+        mock.versions::<FindCoordinatorRequest>(0, 3);
+        mock.on::<FindCoordinatorRequest>(move |_, _| {
+            signal.take().unwrap().send(()).unwrap();
+            FindCoordinatorResponse::default()
+                .with_node_id(BrokerId(0))
+                .with_host(str_bytes("broker0"))
+                .with_port(9092)
+        });
+        if let Some(error) = error {
+            mock.on::<OffsetFetchRequest>(move |_, _| batched(&[("g", code(error), &[])]));
+        }
+        if error != Some(GroupAuthorizationFailed) {
+            mock.on::<OffsetFetchRequest>(|_, _| batched(&[("g", 0, &[(0, 41, 0)])]));
+        }
+        tokio::select! {
+            biased;
+            result = &mut started => result.unwrap(),
+            result = consumer.position("t", 0) => panic!("position already completed: {result:?}"),
+        }
+        let start = tokio::time::Instant::now();
+        let result = consumer.committed(&[tp("t", 0)]).await;
+        match error {
+            None => {
+                assert_eq!(result.unwrap()[&tp("t", 0)], Some(41.into()));
+                assert_eq!(consumer.position("t", 0).await.unwrap(), 41);
+                assert_eq!(mock.seen::<OffsetFetchRequest>().len(), 1);
+            }
+            Some(GroupAuthorizationFailed) => {
+                assert_eq!(result.unwrap_err().code(), error);
+                assert_eq!(mock.seen::<OffsetFetchRequest>().len(), 1);
+            }
+            Some(_) => {
+                assert!(matches!(result, Err(Error::Timeout(_))), "{result:?}");
+                assert_eq!(start.elapsed(), timeout);
+                assert_eq!(consumer.position("t", 0).await.unwrap(), 41);
+                assert_eq!(start.elapsed(), timeout);
+                assert_eq!(mock.seen::<OffsetFetchRequest>().len(), 2);
+            }
+        }
+        mock.done();
+    }
+}
+
 /// Java: CommitRequestManagerTest.testOffsetFetchRequestTimeoutRequests
 /// Java: CommitRequestManagerTest.testOffsetCommitSyncTimeoutNotReturnedOnPollAndFails
 #[tokio::test(start_paused = true)]

@@ -156,16 +156,19 @@ pub(super) struct Commit {
     pub in_flight: bool,
 }
 
+type OffsetWaiter = oneshot::Sender<Result<BTreeMap<TopicPartition, Option<OffsetAndMetadata>>>>;
+
 pub(super) enum Asker {
     /// Positions for new partitions.
     Positions,
-    Application(oneshot::Sender<Result<BTreeMap<TopicPartition, Option<OffsetAndMetadata>>>>),
+    Application(OffsetWaiter),
 }
 
 pub(super) struct OffsetQuestion {
     /// With the numbers of [`Subscriptions::jumps`] of now.
     pub partitions: BTreeMap<TopicPartition, u64>,
     pub by: Asker,
+    duplicates: Vec<OffsetWaiter>,
     pub attempts: u32,
     pub not_before: Instant,
     pub in_flight: bool,
@@ -435,7 +438,24 @@ impl Core {
         id
     }
 
-    pub fn committed(&mut self, partitions: BTreeSet<TopicPartition>, by: Asker, now: Instant) {
+    /// Returns true if this caller follows just one attempt of another lookup.
+    pub fn committed(
+        &mut self,
+        partitions: BTreeSet<TopicPartition>,
+        by: Asker,
+        now: Instant,
+    ) -> bool {
+        if self.is_modern()
+            && let Some(question) = self.questions.values_mut().find(|q| {
+                !matches!(&q.by, Asker::Application(owner) if owner.is_closed())
+                    && q.partitions.keys().eq(partitions.iter())
+            })
+            && let Asker::Application(waiting) = by
+        {
+            question.duplicates.retain(|d| !d.is_closed());
+            question.duplicates.push(waiting);
+            return true;
+        }
         let id = self.id();
         let partitions = partitions.into_iter().map(|tp| {
             let jumps = self.subscriptions.jumps(&tp);
@@ -444,12 +464,14 @@ impl Core {
         let question = OffsetQuestion {
             partitions: partitions.collect(),
             by,
+            duplicates: Vec::new(),
             attempts: 0,
             not_before: now,
             in_flight: false,
         };
         self.questions.insert(id, question);
         self.send_questions(now);
+        false
     }
 
     // What happens.
@@ -1145,6 +1167,16 @@ impl Core {
         let Some(mut question) = self.questions.remove(&id) else {
             return;
         };
+        let retry = result.as_ref().is_err_and(|e| {
+            let stale = e.code() == Some(ResponseError::StaleMemberEpoch);
+            e.is_retriable() || (stale && self.modern.epoch > 0)
+        });
+        // Java chains the duplicate future to this attempt only. It never follows a retry.
+        for waiting in question.duplicates.drain(..) {
+            if !retry {
+                drop(waiting.send(result.clone()));
+            }
+        }
         // Somebody else may have had a partition since we have asked, and have gone on.
         if matches!(question.by, Asker::Positions) {
             question
@@ -1154,11 +1186,7 @@ impl Core {
                 return;
             }
         }
-        let again = |e: &Error| {
-            let stale = e.code() == Some(ResponseError::StaleMemberEpoch);
-            e.is_retriable() || (stale && self.modern.epoch > 0)
-        };
-        if result.as_ref().is_err_and(again) {
+        if retry {
             let backoff = self.backoff(question.attempts);
             question.attempts += 1;
             question.not_before = now + backoff;

@@ -71,6 +71,21 @@ Proven by `OffsetLookup.lean::timeout_depends_on_request` and `OffsetLookup.lean
 Checked by `commits.rs::positions_are_asked_for_again`, `modern.rs::questions_for_offsets_and_their_errors`,
 `modern.rs::one_failed_commit_even_with_many_partition_errors` and `commits.rs::unexpected_commit_errors_are_final`.
 
+Under KIP-848 a `committed` lookup for exactly the partitions of a pending or in-flight lookup
+shares that attempt. This includes a position lookup still running after the caller stopped waiting.
+An abandoned application request need not be kept alive for a future caller. A terminal reply reaches
+both callers. Only a position lookup can install offsets, and only for partitions that have not moved
+since it started. Dropping the duplicate must not cancel the original.
+
+Java 4.1.1 chains the duplicate to **one attempt**, not to the result of later retries. In a Java
+consumer interrupted while waiting for `position`, a concurrent `committed` lookup saw the same
+success or group denial. With `REQUEST_TIMED_OUT` or `COORDINATOR_LOAD_IN_PROGRESS` followed by
+success, the position advanced but `committed` expired at its own API timeout. Preserve that observable
+outcome, not a second retry stream or an unbounded wait. This does not change classic lookups.
+Proven by `OffsetLookup.lean::shared_only_for_same_set` and `OffsetLookup.lean::retry_keeps_one_owner`.
+Checked by `modern.rs::shared_offset_attempts`, `modern.rs::sharing_does_not_move_a_position`
+and `groups.rs::shared_offset_retry_ends_at_the_callers_deadline`.
+
 Offset and partition lookups report broker authentication failures instead of retrying them. An offset
 lookup spanning several leaders returns a terminal error as soon as it sees one, without waiting for
 other leaders. Proven by `OffsetLookup.lean::terminal_does_not_wait`.

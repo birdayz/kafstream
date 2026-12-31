@@ -417,6 +417,10 @@ namespace KStreams
 #guard_msgs in #print axioms OffsetLookup.timeout_depends_on_request
 /-- info: 'KStreams.OffsetLookup.one_attempt_per_reply' depends on axioms: [propext] -/
 #guard_msgs in #print axioms OffsetLookup.one_attempt_per_reply
+/-- info: 'KStreams.OffsetLookup.shared_only_for_same_set' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.shared_only_for_same_set
+/-- info: 'KStreams.OffsetLookup.retry_keeps_one_owner' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.retry_keeps_one_owner
 /-- info: 'KStreams.OffsetLookup.v1_preserves_group_error' depends on axioms: [propext] -/
 #guard_msgs in #print axioms OffsetLookup.v1_preserves_group_error
 

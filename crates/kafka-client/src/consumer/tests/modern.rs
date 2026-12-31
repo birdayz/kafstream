@@ -1579,6 +1579,78 @@ fn auto_commits_of_a_member() {
     assert_eq!(rig.in_flight("Commit"), 2);
 }
 
+/// Java: CommitRequestManagerTest.testOffsetFetchRequestEnsureDuplicatedRequestSucceed
+#[test]
+fn shared_offset_attempts() {
+    for inflight in [false, true] {
+        for denied in [false, true] {
+            let mut rig = Rig::new(modern(false), RebalanceProtocol::Eager);
+            let (tx, mut first) = oneshot::channel();
+            rig.core
+                .committed(set([t1p()]), Asker::Application(tx), rig.now);
+            if inflight {
+                rig.sleep(Duration::ZERO);
+                assert_eq!(rig.in_flight("FetchOffsets"), 1);
+            }
+            let (tx, mut second) = oneshot::channel();
+            rig.core
+                .committed(set([t1p()]), Asker::Application(tx), rig.now);
+            rig.sleep(Duration::ZERO);
+            assert_eq!(rig.in_flight("FetchOffsets"), 1);
+            let error = ResponseError::GroupAuthorizationFailed;
+            if denied {
+                rig.respond("FetchOffsets", offsets_error(error));
+            } else {
+                rig.respond("FetchOffsets", offsets_response(&t1p(), None, 41.into()));
+            }
+            for answer in [&mut first, &mut second] {
+                let result = answer.try_recv().unwrap();
+                if denied {
+                    assert_eq!(result.unwrap_err().code(), Some(error));
+                } else {
+                    assert_eq!(result.unwrap()[&t1p()], Some(41.into()));
+                }
+            }
+            assert_eq!(rig.in_flight("FetchOffsets"), 0);
+            // No cache after completion.
+            let (tx, _rx) = oneshot::channel();
+            rig.core
+                .committed(set([t1p()]), Asker::Application(tx), rig.now);
+            rig.serve();
+            assert_eq!(rig.in_flight("FetchOffsets"), 1);
+        }
+    }
+}
+
+#[test]
+fn sharing_does_not_move_a_position() {
+    for cancel in [false, true] {
+        let mut rig = Rig::new(modern(false), RebalanceProtocol::Eager);
+        rig.assign(&[t1p()]);
+        rig.poll().unwrap();
+        let (tx, mut answer) = oneshot::channel();
+        rig.core
+            .committed(set([t1p()]), Asker::Application(tx), rig.now);
+        let (tx, _other) = oneshot::channel();
+        rig.core
+            .committed(set([t1p(), t2p()]), Asker::Application(tx), rig.now);
+        rig.serve();
+        assert_eq!(rig.in_flight("FetchOffsets"), 2);
+        if cancel {
+            answer.close();
+        } else {
+            rig.seek(&t1p(), 73);
+        }
+        rig.respond("FetchOffsets", offsets_response(&t1p(), None, 41.into()));
+        if cancel {
+            assert_eq!(rig.position(&t1p()), Some(41));
+        } else {
+            assert_eq!(answer.try_recv().unwrap().unwrap()[&t1p()], Some(41.into()));
+            assert_eq!(rig.position(&t1p()), Some(73));
+        }
+    }
+}
+
 /// Java: CommitRequestManagerTest.testSuccessfulOffsetFetch
 /// Java: CommitRequestManagerTest.testOffsetFetchMarksCoordinatorUnknownOnRetriableCoordinatorErrors
 /// Java: CommitRequestManagerTest.testOffsetFetchMarksCoordinatorUnknownOnCoordinatorDisconnectedAndRetries

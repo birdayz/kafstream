@@ -570,19 +570,29 @@ impl Consumer {
         partitions: &[TopicPartition],
     ) -> Result<BTreeMap<TopicPartition, Option<OffsetAndMetadata>>> {
         let (tx, rx) = oneshot::channel();
-        self.change(|core, now| {
+        let shared = self.change(|core, now| {
             core.group_id()?;
-            if !partitions.is_empty() {
-                let partitions = partitions.iter().cloned().collect();
-                core.committed(partitions, Asker::Application(tx), now);
+            if partitions.is_empty() {
+                return Ok::<_, Error>(false);
             }
-            Ok::<_, Error>(())
+            let partitions = partitions.iter().cloned().collect();
+            Ok(core.committed(partitions, Asker::Application(tx), now))
         })?;
         if partitions.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let answer = async { rx.await.unwrap_or(Err(Error::Closed)) };
-        self.in_time("committed offsets", answer).await
+        if shared {
+            // CommitRequestManager chains a duplicate to one attempt. On retry the chain ends
+            // without a result; only the application's original API deadline can complete it.
+            tokio::select! {
+                biased;
+                Ok(result) = rx => result,
+                () = tokio::time::sleep(self.api_timeout) => Err(Error::Timeout("committed offsets")),
+            }
+        } else {
+            let answer = async { rx.await.unwrap_or(Err(Error::Closed)) };
+            self.in_time("committed offsets", answer).await
+        }
     }
 
     async fn in_time<T>(

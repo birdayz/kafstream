@@ -114,4 +114,31 @@ theorem one_attempt_per_reply (n : Nat) (before after : List (Option RetryCause)
     attemptsAfter n (before ++ some e :: after) = n + 1 := by
   simp [attemptsAfter]
 
+-- K-24. Partition sets in canonical order. A duplicate subscribes to an attempt, not its retry.
+inductive FetchOutcome where
+  | terminal (answer : Option Nat)
+  | retry
+
+inductive Delivery where
+  | answer (value : Option Nat)
+  | retry
+  | deadline
+  | separate
+
+def deliver (keys other : List Nat) (outcome : FetchOutcome) : Delivery × Delivery :=
+  let first := match outcome with
+    | .terminal value => Delivery.answer value
+    | .retry => Delivery.retry
+  (first, if keys = other then match outcome with
+    | .terminal value => Delivery.answer value
+    | .retry => Delivery.deadline
+  else Delivery.separate)
+
+theorem shared_only_for_same_set (keys other : List Nat) (value : Option Nat) :
+    (deliver keys other (.terminal value)).2 = .answer value ↔ keys = other := by
+  by_cases h : keys = other <;> simp [deliver, h]
+
+theorem retry_keeps_one_owner (keys : List Nat) :
+    deliver keys keys .retry = (.retry, .deadline) := by simp [deliver]
+
 end KStreams.OffsetLookup
