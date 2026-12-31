@@ -285,9 +285,15 @@ reason to waive a history check. These seeds still fail. Replay one with
   acknowledge 94, refuse 96 with `PolicyViolation` before append. Kafka rejects 98 as out of sequence.
   Java retries 92 and 98 under the next epoch. Readback was `[92, 94, 92, 98]`, compared to
   `[92, 94, 96, 98]` when 96 was allowed through.
-- **Stable groups with missing partitions (16648, 27821).** Restart a classic static leader before its
-  session expires. It can stop after cooperative revocation but before the follow-up join, or with an
-  empty assignment while topic metadata is unavailable. Even after metadata recovers, Kafka can return
-  `skipAssignment=true` in the same generation. In both Java reproductions the broker reported a stable
-  group with partitions still unassigned. Without the interrupted cooperative join the next generation
-  assigned all partitions.
+- **Duplicates after lost replies (62677, 75036).** Lose the replies to a flight of appends, then refuse
+  a retry with `TopicAuthorizationFailed`. Java bumps the epoch and renumbers the other pending retries,
+  even ones already appended. Two reduced flights for 62677 duplicated 543 and then 520, 533 and 545.
+  For 75036, delay the last request until after the epoch bump. The old request fails with
+  `InvalidProducerEpoch`, but the new copies of 241, 243, 245 and 247 are appended again. With no
+  refusal, all three Java controls read each record once.
+- **Stable groups with missing partitions (16648, 27821, 72339, 77727).** Restart a classic static
+  leader before its session expires. It can stop after cooperative revocation but before the follow-up
+  join, or with an empty assignment while topic metadata is unavailable (27821). Even after metadata
+  recovers, Kafka can return `skipAssignment=true` in the same generation. In all four Java cases the
+  broker reported a stable group with partitions still unassigned. Without the interrupted cooperative
+  join the next generation assigned all partitions.

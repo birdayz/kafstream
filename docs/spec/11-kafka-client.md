@@ -153,8 +153,9 @@ its last checkpoint. So it does right away after any other error, such as anothe
 - An abort or a commit waits until everything is acknowledged. A copy that arrives later cannot append
   the same batch again, but it can affect verification of the next batch (K-16).
 
-The proof does not cover renumbering an outstanding nontransactional retry after a later refusal. That
-can duplicate a record even with idempotence enabled (K-26, seeds 13634, 16841, 29650 and 57854).
+The proof does not cover renumbering outstanding nontransactional retries after a refusal in the same
+flight. Even with idempotence enabled this can duplicate a record after an ambiguous append or lost replies
+(K-26, seeds 13634, 16841, 29650, 57854, 62677 and 75036).
 
 Proven by `Resend.lean::refused_retry_does_not_reuse_numbers`, `Resend.lean::in_order`, `Resend.lean::complete`, `Resend.lean::late_copies_do_nothing` and
 `Resend.lean::way_forward` and `Resend.lean::a_new_producer_cannot_start_with_a_gap`.
@@ -305,10 +306,10 @@ The brokers must keep the records until all three clients have read them, includ
 protocol says what a message looks like, but not what to do when. For that, the Java client is what brokers and
 other clients are tested with.
 
-**K-27** (done) **The assignors give a group the same partitions as those of the Java client**, whether a Java
+**K-27** (building) **The assignors give a group the same partitions as those of the Java client**, whether a Java
 member or one of ours leads it: `range`, `roundrobin`, `sticky` and `cooperative-sticky`, with racks. Where Java
 depends on the order of a hash map, we take the same order, and a leader remembers the highest generation that it
-has seen, as Java's does. A group only gets what its leader says, so we can differ where Java is wrong:
+has seen, as Java's does. These observable differences are parity gaps under K-19:
 
 - **A member without topics** (a pattern that matches nothing) gets nothing from the sticky assignors. Java can
   give it partitions, and it then joins again and again.
