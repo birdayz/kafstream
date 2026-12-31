@@ -41,17 +41,10 @@ pub trait Network: Send + Sync + 'static {
     }
 
     /// Nobody may be able to guess it, except in a simulation. It is used for logins.
-    #[expect(clippy::disallowed_methods, reason = "this is where it comes from")]
-    fn random(&self) -> [u8; 24] {
-        rand::random()
-    }
+    fn random(&self) -> [u8; 24];
 
     /// The clock on the wall, in milliseconds since 1970. It can jump.
-    #[expect(clippy::disallowed_methods, reason = "this is where it comes from")]
-    fn now_ms(&self) -> i64 {
-        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        since.map_or(0, |t| t.as_millis() as i64)
-    }
+    fn now_ms(&self) -> i64;
 
     /// TLS has random numbers and a clock of its own. This replaces them in a simulation.
     fn tls(&self) -> Option<TlsWorld> {
@@ -70,6 +63,17 @@ pub struct TlsWorld {
 pub struct Tcp;
 
 impl Network for Tcp {
+    #[expect(clippy::disallowed_methods, reason = "this is where it comes from")]
+    fn random(&self) -> [u8; 24] {
+        rand::random()
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "this is where it comes from")]
+    fn now_ms(&self) -> i64 {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |t| t.as_millis() as i64)
+    }
+
     fn connect<'a>(
         &'a self,
         addr: &'a str,

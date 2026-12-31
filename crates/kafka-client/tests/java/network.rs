@@ -155,6 +155,10 @@ impl Net {
 }
 
 impl Network for Net {
+    fn now_ms(&self) -> i64 {
+        self.start.elapsed().as_millis() as i64
+    }
+
     fn connect<'a>(
         &'a self,
         addr: &'a str,

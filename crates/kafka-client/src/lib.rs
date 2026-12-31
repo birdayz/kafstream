@@ -1,6 +1,6 @@
 //! Kafka client for kstreams-rs, built on the `kafka-protocol` message definitions.
 //!
-//! Not supported: message formats before v2.
+//! Reads message formats v0, v1 and v2. Writes v2.
 
 // The order of a hash map is different in each run, so nothing may depend on it (V-10).
 #![warn(clippy::iter_over_hash_type)]

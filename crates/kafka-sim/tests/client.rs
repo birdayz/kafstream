@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use kafka_client::client::{Client, Lane};
 use kafka_client::compression::KafkaCompression;
 use kafka_client::fetcher::{FetchConfig, Fetcher, IsolationLevel};
-use kafka_client::network::{Network, ReadHalf, Socket, WriteHalf};
+use kafka_client::network::{Network, ReadHalf, Socket, TlsWorld, WriteHalf};
 use kafka_client::producer::Producer;
 use kafka_client::records::{BatchBuilder, Stamp};
 use kafka_client::{ClientConfig, Error, Login, Result, Security, Tls};
@@ -314,6 +314,18 @@ fn the_same_seed_does_the_same() {
 struct Counted(Wire, AtomicUsize);
 
 impl Network for Counted {
+    fn random(&self) -> [u8; 24] {
+        self.0.random()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.0.now_ms()
+    }
+
+    fn tls(&self) -> Option<TlsWorld> {
+        self.0.tls()
+    }
+
     fn connect<'a>(
         &'a self,
         addr: &'a str,

@@ -171,7 +171,7 @@ An Iceberg row has the key, the fields of the value, and `_timestamp`. Within on
 partition), `_checkpoint` and `_row` together identify it. Without `--upsert` the table keeps the history,
 including deletions marked with `_tombstone`. Do not use these five names or Iceberg's metadata names for fields.
 
-Tests: `cargo test`. With Docker, `cargo test -p simulation --features containers` checks what we expect from Kafka
+Tests: `cargo test`. With Docker, `cargo test -p kafka-sim --features containers` checks what we expect from Kafka
 against Redpanda and Apache Kafka. With the stack running, `cargo test --release -- --ignored --test-threads 1` also runs
 those that kill instances, for about seven minutes. The proofs: `cd proofs && lake build`.
 

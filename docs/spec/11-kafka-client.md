@@ -237,8 +237,9 @@ Checked by `conformance.rs::simulated_kafka`, `conformance.rs::apache_kafka`.
 Redpanda does not do that.
 
 **K-18** (done) **A run of the client can be repeated from its seed**, down to each byte on the network and its
-time. Connections and random numbers come from a `Network`, and time and the choices of `select!` from tokio, so
-a simulation replaces all of them. The client starts no threads and no runtime. A feature is only done when the
+time. A `Network` must supply connections, random numbers and the wall clock. Only `Tcp` takes the latter
+two from the operating system. Simulated networks and wrappers must use their own world. Timers and the
+choices of `select!` come from Tokio. The client starts no threads and no runtime. A feature is only done when the
 simulated Kafka has it as well, with its faults.
 Checked by `client.rs::the_same_seed_does_the_same`, `client.rs::what_is_committed_is_read_once_and_in_order` and
 `ssl.rs::the_same_seed_does_the_same_with_tls`.

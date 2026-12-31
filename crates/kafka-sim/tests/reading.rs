@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use kafka_client::fetcher::{FetchConfig, Fetched, Fetcher, Position};
-use kafka_client::network::{Network, ReadHalf, Socket, WriteHalf};
+use kafka_client::network::{Network, ReadHalf, Socket, TlsWorld, WriteHalf};
 use kafka_client::{Client, ClientConfig, Error, Result};
 use kafka_sim::kafka::BROKERS;
 use kafka_sim::network::Wire;
@@ -249,6 +249,18 @@ struct Counted {
 }
 
 impl Network for Counted {
+    fn random(&self) -> [u8; 24] {
+        self.wire.random()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.wire.now_ms()
+    }
+
+    fn tls(&self) -> Option<TlsWorld> {
+        self.wire.tls()
+    }
+
     fn connect<'a>(
         &'a self,
         address: &'a str,

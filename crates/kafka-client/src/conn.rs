@@ -992,6 +992,14 @@ mod tests {
 
     struct Split(Mutex<Option<DuplexStream>>);
     impl crate::network::Network for Split {
+        fn random(&self) -> [u8; 24] {
+            [0; 24]
+        }
+
+        fn now_ms(&self) -> i64 {
+            0
+        }
+
         fn connect<'a>(
             &'a self,
             _: &'a str,

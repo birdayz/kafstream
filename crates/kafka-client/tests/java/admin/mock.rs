@@ -249,6 +249,14 @@ impl Mock {
 struct Wire(Mock);
 
 impl Network for Wire {
+    fn random(&self) -> [u8; 24] {
+        [7; 24]
+    }
+
+    fn now_ms(&self) -> i64 {
+        0
+    }
+
     fn connect<'a>(
         &'a self,
         addr: &'a str,

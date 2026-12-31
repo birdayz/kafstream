@@ -114,8 +114,12 @@ loop {
 }
 ```
 
-**K-25** (planned) **The newest protocol that both sides know.** Transactions of Kafka 4 (KIP-890), groups that the
-broker assigns (KIP-848), topic IDs, fetch sessions. An older broker gets the older one, back to Kafka 2.1, as with Java.
+**K-25** (building) **The newest protocol that both sides know.** The client uses Kafka 4 transactions
+(KIP-890) when the broker has enabled them, supports broker-assigned groups (KIP-848) on request and
+uses topic IDs and fetch sessions. Older brokers use earlier versions. Checking all fallbacks down to
+Kafka 2.1 is still open.
+Checked by `transactions_v2.rs::transactions_v2_fence_the_previous_epoch`,
+`consumer_groups.rs::consumer_groups_revoke_before_new_ownership` and `conformance.rs::fetch_sessions_keep_requests`.
 
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of
 producers, consumers and admin calls, and faults at any point. For one seed, `--history` prints the original
