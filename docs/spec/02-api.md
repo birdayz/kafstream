@@ -94,7 +94,7 @@ An operator changes only what the table says. Everything else of the record stay
 | `key_by(name)` | `Fn(&V) -> K2` | the same value | **new** | same |
 | `records` | | `Record<K, V>` as the value | same | same |
 | `values` | | the value of each `Record` | same | those of the `Record` |
-| `process(store)` | `Fn(&mut State<S>, Record<K, V>, &mut Context<W>) -> Result<()>` | any number | same | same |
+| `process(store)` | `Fn(&mut State<S>, Record<K, V>, &mut SyncContext<W>) -> Result<()>` | any number | same | same |
 | `to(topic)` | | ends the stream | | |
 | `to(topic.with_key(f))` | `Fn(&V) -> K2` | the same | **new**, in the topic | |
 | `for_each` | `Fn(V)` | ends the stream | | |
@@ -249,8 +249,10 @@ name says what it costs, and is easy to search for.
 ## Waiting for other services
 
 **A-52** (done) **Sync functions compute, async functions wait.** `map`, `filter`, `aggregate`, `process` with a
-closure and all others take normal functions. Only a `Processor` is async, because it reads state and sends as
-much as it likes (A-37), and `map_async`, for other services:
+closure and all others take normal functions. A `process` closure gets a `SyncContext` and sends without
+waiting. A `Processor` gets a `Context` and awaits reads and sends (A-37). Every value that flows through a
+stream has to be `Send`, because the task can move between threads (F-9). For calls to other services there is
+`map_async`:
 
 ```rust
 orders
@@ -373,7 +375,7 @@ This needs the time of the task (T-1).
 once, and otherwise it is loaded. The function runs once, and other keys go on meanwhile. All about it is in
 [22](22-functions.md).
 Checked by `functions.rs::functions_run_once_also_if_their_state_is_not_in_memory`,
-`store.rs::is_like_a_map_that_is_always_in_memory`, `graph.rs::a_chunk_without_records_leaves_nothing_behind`,
+`store.rs::is_like_a_map_that_is_always_in_memory`, `range.rs::ranges_are_like_those_of_a_plain_map`,
 `sim.rs::output_is_correct_after_any_faults`, `sim.rs::state_that_is_missing_without_a_word_is_found`.
 
 *Why:* a function that names its keys in advance cannot use what the state says about them. Before, there was no

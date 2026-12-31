@@ -91,7 +91,7 @@ pub struct Config {
     /// runs. Without a container, whatever others leave free on the machine. Some of it always stays free, and state that
     /// does not fit is loaded when it is needed. So more memory makes it faster, and nothing else.
     pub memory: Option<u64>,
-    /// Reads from the database that one task has in flight.
+    /// Reads from the database that one task has in flight. Also limits how many records it can work on at once (F-6).
     pub parallel_loads: usize,
     /// Requests to object storage that all tasks together have in flight. There can be twice as many
     /// connections, and many systems allow a process only 1024 open files.

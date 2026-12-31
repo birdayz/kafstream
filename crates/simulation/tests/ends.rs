@@ -32,14 +32,7 @@ async fn left(stops: bool) -> usize {
     };
     let before = alive();
     let t = Topology::new("app");
-    let runtime = tokio::runtime::Handle::current().id();
-    t.stream(IN)
-        .map(move |v| {
-            assert_eq!(tokio::runtime::Handle::current().id(), runtime);
-            v
-        })
-        .count("counts")
-        .to(OUT);
+    t.stream(IN).count("counts").to(OUT);
     let config = Config::new(Cluster::address(), "unused");
     let app = App::new(t, config)
         .world(World::simulated(Arc::new(wire), sim.clock(), 1))

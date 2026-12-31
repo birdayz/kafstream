@@ -346,7 +346,12 @@ mod tests {
     type Model = BTreeMap<Vec<u8>, u64>;
 
     /// The rest of some range, as in the model, from both ends in any order.
-    async fn read(store: &Handle<Shared<u64>>, model: &mut Model, random: &mut fastrand::Rng) {
+    async fn read(
+        store: &Handle<Shared<u64>>,
+        model: &mut Model,
+        random: &mut fastrand::Rng,
+        seed: u64,
+    ) {
         let mut bound = || vec![random.u8(..60)];
         let (from, to) = (bound(), bound());
         let to = random.bool().then_some(to);
@@ -363,7 +368,10 @@ mod tests {
         // Sometimes the loop ends early.
         let most = random.usize(..want.len() + 5);
         let mut check = |got: Option<(Vec<u8>, u64)>, want: Option<(Vec<u8>, u64)>| {
-            assert_eq!(got, want);
+            assert_eq!(
+                got, want,
+                "seed {seed}, range {from:?}..{to:?}, drains {drains}"
+            );
             if drains && let Some((key, _)) = &want {
                 model.remove(key);
             }
@@ -454,7 +462,7 @@ mod tests {
                         };
                     }
                     for _ in 0..random.usize(..8) {
-                        read(&handle, &mut model, &mut random).await;
+                        read(&handle, &mut model, &mut random, seed).await;
                     }
                     let (mut new, mut all) = (Changes::default(), Changes::default());
                     cache.collect_changes(epoch, FIRST_STORE, &mut new);

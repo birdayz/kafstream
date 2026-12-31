@@ -54,15 +54,19 @@ No test: it is a limit, and nothing that is built.
 **F-6** (done) **While one function waits, those of other keys go on.** Otherwise a task would load one entry
 after the other. The result is the same as if the records were processed one after the other:
 
-- Functions for the same key never overlap.
+- Functions for the same key never overlap. The key here is the part that decides the partition: two windows of
+  the same key can touch the same state after `without_window()`.
 - What a function sends is held back until all records before it are done.
 - State of the whole partition (`#[store(per_partition)]`) belongs to no key. A processor that has some waits
   until all records before it are done.
 - Ticks and checkpoints wait until no function is in the middle.
 
-All of them are part of the same partition future (H-2). They are not tasks of their own, and never run at the
-same moment. Proven by `Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
-Checked by `lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
+At most `Config::parallel_loads` records (at least one) can be in progress at once. All of them are part of the
+same partition future (H-2). They are not tasks of their own, and never run at the same moment. The proof covers
+per-key state. The order of output and access to shared state are checked in tests. Proven by
+`Overlap.lean::overlap_correct`, `Overlap.lean::never_stuck`.
+Checked by `functions.rs::windows_of_the_same_key_do_not_overlap`,
+`lanes.rs::they_overlap_and_end_in_their_order`, `lanes.rs::a_key_has_one_at_a_time`,
 `sim.rs::out_of_turn_is_found`, `sim.rs::same_key_overlap_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 

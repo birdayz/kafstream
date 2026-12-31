@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use bytes::BytesMut;
 use kstreams::runtime::{Machine, Room, World};
 use kstreams::{
-    App, Config, Context, Map, Processor, Record, Result, State, StatsSnapshot, Stores, Topic,
-    Topology,
+    App, Config, Context, Key, Map, Processor, Record, Result, State, StatsSnapshot, Stores,
+    Timestamp, Topic, Topology, Windowed,
 };
 use simulation::kafka::Raw;
 use simulation::network::Wire;
@@ -51,13 +52,17 @@ impl Setup {
     where
         P: Processor<Key = String, In = u64, Out = u64>,
     {
+        let t = Topology::new("app");
+        t.stream(IN).process_with(processor).to(OUT);
+        self.run_app(t, change).await
+    }
+
+    async fn run_app(&self, t: Topology, change: impl FnOnce(World) -> World) -> StatsSnapshot {
         let wire = Wire {
             sim: self.sim.clone(),
             host: Arc::new(Host::new("host".into())),
             cluster: self.cluster.clone(),
         };
-        let t = Topology::new("app");
-        t.stream(IN).process_with(processor).to(OUT);
         let world = World::simulated(Arc::new(wire), self.sim.clock(), 1);
         let app = App::new(t, Config::new(Cluster::address(), "unused"))
             .world(change(world))
@@ -175,6 +180,69 @@ struct Much {
 #[derive(Stores)]
 struct Nothing {
     n: State<u64>,
+}
+
+/// Two different Kafka keys become one state slot after without_window().
+#[tokio::test(start_paused = true)]
+async fn windows_of_the_same_key_do_not_overlap() {
+    struct Count;
+    impl Processor for Count {
+        type Key = String;
+        type In = u64;
+        type Out = u64;
+        type State = Nothing;
+
+        async fn process(
+            &self,
+            state: &mut Nothing,
+            _: Record<String, u64>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            let n = state.n.get_or_insert_default();
+            *n += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cx.send(*n).await;
+            Ok(())
+        }
+    }
+
+    let setup = Setup::new();
+    let input = |i| {
+        let mut key = BytesMut::new();
+        let time = Timestamp::from_millis;
+        Windowed::<String>::new("k", time(i), time(i + 1)).write(&mut key);
+        setup.cluster.append(
+            "in",
+            0,
+            setup.sim.now_ms(),
+            Some(&key),
+            Some(&1u64.to_be_bytes()),
+        );
+    };
+    let topology = || {
+        let t = Topology::new("app");
+        t.stream(Topic::<Windowed<String>, u64>::new("in"))
+            .without_window()
+            .process_with(Count)
+            .to(OUT);
+        t
+    };
+    input(0);
+    setup.run_app(topology(), |w| w).await;
+    // During the scan the task can run functions for different keys at the same time.
+    (1..10).for_each(input);
+    let stats = setup
+        .run_app(topology(), |w| w.with_scan_pause(Duration::from_secs(10)))
+        .await;
+    assert_eq!((stats.input, stats.restarts), (9, 0));
+    let got: Vec<_> = setup
+        .cluster
+        .read("out", 0)
+        .unwrap()
+        .into_iter()
+        .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+        .collect();
+    assert_eq!(got, (1..=10).collect::<Vec<_>>());
 }
 
 impl Processor for Much {

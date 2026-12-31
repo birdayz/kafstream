@@ -1724,12 +1724,12 @@ impl Graph {
     }
 
     /// Whether the record can start, if there are `most` at the same time.
-    pub fn has_room(&self, record: &RawRecord<'_>, most: usize) -> bool {
-        let key = record.key.filter(|_| self.core.bug != Some(Bug::SameKey));
+    pub fn has_room(&self, key: Option<&[u8]>, most: usize) -> bool {
+        let key = key.filter(|_| self.core.bug != Some(Bug::SameKey));
         self.lanes.has_room(key, most)
     }
 
-    pub fn start(&mut self, source: usize, r: &RawRecord<'_>, output: &Output) {
+    pub fn start(&mut self, source: usize, r: &RawRecord<'_>, key: Option<&[u8]>, output: &Output) {
         let from = &self.core.parts.sources[source];
         let cause = (self.tracing).start(self.at, source, from, self.core.partition, r);
         let mut apart = self.spare.pop().unwrap_or_default();
@@ -1737,7 +1737,7 @@ impl Graph {
         apart.output.hold(output.slice);
         let (at, limits) = (self.at, self.calls.limits);
         let (core, origin) = (self.core.clone(), Origin::new(source, r, true));
-        self.lanes.start(r.key, |lane| async move {
+        self.lanes.start(key, |lane| async move {
             let Apart { own, output } = &mut *apart;
             output.cause = cause.clone();
             let mut with = With {

@@ -399,11 +399,7 @@ mod tests {
         let work = async {
             let first = std::thread::current().id();
             pass_turn().await;
-            (
-                first,
-                std::thread::current().id(),
-                tokio::runtime::Handle::current().id(),
-            )
+            (first, std::thread::current().id())
         };
         let result = scheduler.spawn(work, Arc::default(), Arc::default());
         let poll = |worker| {
@@ -421,9 +417,8 @@ mod tests {
                 poll(1);
             });
         });
-        let (first, second, runtime) = result.await.unwrap();
+        let (first, second) = result.await.unwrap();
         assert_ne!(first, second);
-        assert_eq!(runtime, here.id());
     }
 
     /// Equal turns of 1/512 s. Backlog gives weights 2:2:16:1, including the cap of 16.

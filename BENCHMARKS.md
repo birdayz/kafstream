@@ -75,7 +75,7 @@ writes all 60M results. With 256 partitions, startup alone took about two second
 | Every | 4 | 3.42 → 3.43 | 975 → 1029 | 93 → 98 | 83 → 88 | 94/188 → 96/217 |
 | 256 partitions | 8 | 6.34 → 5.68 | 754 → 798 | 75 → 73 | 59 → 57 | 508/967 → 451/623 |
 
-These runs were on `4c4ee4c`. `orders` uses `aggregate`, not the `Processor` path changed below. With four CPUs
+These runs used the async version before replacing the shared counter below. `orders` uses `aggregate`, not the `Processor` path changed below. With four CPUs
 the balanced runs ranged from 4.77–5.18 to 5.23–6.33 M/s. CPU time for the 60M inputs hardly changed:
 32.3 → 32.6 s, including 2.1 → 2.3 s in the kernel. On eight CPUs there was still a backlog, but neither
 version kept eight cores busy. More partitions alone did not fix that.
@@ -100,7 +100,7 @@ throughput ranges overlap (3.36–3.65 vs 3.49–3.71 M/s), but CPU time rose fr
 including 6.9 → 8.0 s in the kernel.
 On four cores those runs varied too much to draw a conclusion about CPU cost (1601–1890 vs 1883–2011 ns).
 
-The first comparison found a shared counter in `Processor`. On eight CPUs the count-only job on `4c4ee4c`
+The first comparison found a shared counter in `Processor`. On eight CPUs the first async count-only job
 kept 98% of the cores busy but needed 1765 ns/record and managed only 4.28 M/s. `perf annotate` showed the
 atomic increment and decrement of the same `Arc` on every core, and stalls reading the data next to it.
 The table above is after replacing those references with the step number. In separate profiles, user cycles
@@ -114,8 +114,8 @@ across both series processed the expected input count (6 billion in all) with ze
 
 ### Borrowing across `await`
 
-2026-12-31. **Both sides are async**, `9abc650` → `7c9b938`. A map now keeps the value it lent even if a
-second handle removes the entry. Five alternating pairs per row on four CPUs, 24M records, 100k customers,
+2026-12-31. **Both sides are async**, before and after keeping borrowed map values alive and
+fitting keys of up to 22 bytes inline. A map now keeps the value it lent even if a second handle removes the entry. Five alternating pairs per row on four CPUs, 24M records, 100k customers,
 32 partitions, Redpanda and S3 on separate cores as above. Medians, no task restarts. `busy` times the app
 and we measured CPU (user plus kernel) and peak RSS for the entire process. `orders` reports its own numbers
 in `dev/bench.sh`.

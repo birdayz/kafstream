@@ -4,7 +4,8 @@ Functions of several records at the same time (F-6).
 While a function waits, those for other keys go on. Functions for the same key never overlap: the next one begins when
 the one before it is done. The result is the same as if all records were processed one after the other.
 
-`S` is all that belongs to a key: its state, and what its records have sent. What a record has sent is held back until
+`K` is the partitioning key. In particular all windows of that key are in the same lane, even when a step removes
+the window. `S` is all that belongs to a key: its state, and what its records have sent. What a record has sent is held back until
 those before it are done, so it is part of this too, and not of anything that others could see.
 -/
 

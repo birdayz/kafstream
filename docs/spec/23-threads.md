@@ -23,8 +23,8 @@ decides about the order, and leaves everything else to Tokio.
 **H-1** (done) **One runtime.** Connections, checkpoints, compactions, sinks and the functions of the user all
 run on the Tokio runtime that `run` is called on. The caller can start other threads, for example by turning on
 OpenTelemetry exporters. They do not run partitions.
-Checked by `ends.rs::nothing_is_left_after_a_clean_stop` (the runtime of the function),
-`scheduler.rs::another_worker_can_finish_the_task`.
+Checked by `threads.rs::the_application_uses_the_callers_runtime` with a real broker. The simulation always ran
+functions on the caller's runtime.
 
 **H-2** (done) **A partition is one future.** It never runs on two threads at the same time, so there are no
 locks in the way of the functions. A partition that waits takes no thread, so there can be many more partitions

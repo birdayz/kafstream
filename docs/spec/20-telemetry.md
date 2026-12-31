@@ -133,7 +133,7 @@ one of these, so they add up to the time that it is here (`kstreams.activity`):
 | `busy` | runs, in functions of the application or for them | less work for each record, more partitions |
 | `cpu` | could run, but others have the CPUs | more CPUs or instances |
 | `state` | loads entries that are not in memory | more memory |
-| `calls` | waits for calls of `map_async` | more of them at once |
+| `calls` | waits for `map_async` or for a future of the `Processor` | more calls at once, or check what the processor awaits |
 | `output` | Kafka or another system has not taken what it sends | |
 | `memory` | does not read, because the memory is almost full (E-6) | more memory or instances |
 | `input` | there are records, but they are not here yet | |

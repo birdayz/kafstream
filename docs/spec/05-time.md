@@ -131,9 +131,9 @@ Checked by `windows.rs::a_time_that_cannot_be_right_is_an_error_of_the_record`,
 good. The largest number of all has kept a task busy forever, also after a restart.
 
 **T-8** (done) Advance time **before** processing each record. `cx.time()` sees that time, also after waiting
-for state. Looking ahead and prefetching cannot advance it. For a single-source slice, compute the minimum of
-the other sources once. The default path then adds a few comparisons per record, no clock call or allocation.
-Check instructions and CPU per record before and after (P-1, budget 5%).
+for state. Prefetching cannot advance it. For a single-source slice, compute the minimum of the other sources
+once. The default path then adds a few comparisons per record, no clock call or allocation. Check instructions
+and CPU per record before and after (P-1, budget 5%).
 
 `TestDriver` uses the same rules with its own clock (A-22). Allow setting its starting time and `idle_after`.
 Each send advances the clock by a millisecond; an explicit record timestamp does not set the clock.

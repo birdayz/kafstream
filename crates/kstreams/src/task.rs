@@ -1045,6 +1045,11 @@ impl Task {
         self.slice_done(0, count, started, waited, more).await
     }
 
+    /// All windows of a key share a lane: `without_window` can give them the same state (F-6).
+    fn partition_key<'a>(&self, source: usize, key: &'a [u8]) -> &'a [u8] {
+        &key[..key.len().saturating_sub(self.source_tails[source])]
+    }
+
     /// Whether the first keys of each source are where this application expects them (M-10).
     fn check_partition(&mut self, source: usize, r: &RawRecord<'_>) -> Result<()> {
         if self.unchecked[source] == 0 {
@@ -1053,8 +1058,8 @@ impl Task {
         self.unchecked[source] -= 1;
         let Some(key) = r.key else { return Ok(()) };
         let topic = &self.sources[source].topic;
-        let of = key.len().saturating_sub(self.source_tails[source]);
-        let p = partition_for(&key[..of], self.cx.partitions[topic] as usize) as i32;
+        let key = self.partition_key(source, key);
+        let p = partition_for(key, self.cx.partitions[topic] as usize) as i32;
         anyhow::ensure!(
             p == self.id.partition,
             "{topic} has a key in partition {} that belongs to partition {p}, so its records cannot meet those of other \
@@ -1355,10 +1360,11 @@ impl Task {
                 while self.next_done(true).await? {}
                 self.ticks(before, false).await?;
             }
-            while !self.processor.has_room(&r, most) {
+            let key = r.key.map(|k| self.partition_key(source, k));
+            while !self.processor.has_room(key, most) {
                 self.next_done(true).await?;
             }
-            self.processor.start(source, &r, &self.output);
+            self.processor.start(source, &r, key, &self.output);
             // It runs until it has to wait.
             while self.next_done(false).await? {}
             self.observe_record(source, &r);

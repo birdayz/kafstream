@@ -9,7 +9,8 @@ is in `crates/simulation`.
 time jumps to the next timer. All randomness comes from one generator per run. The real machine decides only how
 many runs can go on at once. Inside a run, an instance has four workers (H-3) and 2 GiB of memory unless the
 simulation sets something else. The default machine reports four CPUs and no CPU time used or throttled (X-4):
-simulated time stands still while code runs.
+simulated time stands still while code runs. So turns cost no time and ready tasks run in queue order. The
+weights of H-4 are tested separately with fixed turn durations.
 Checked by `world.rs::a_simulation_never_asks_the_real_machine`, `sim.rs::the_same_seed_does_the_same` and
 `telemetry.rs::an_application_can_be_watched`.
 
