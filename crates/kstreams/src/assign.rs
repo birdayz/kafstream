@@ -20,7 +20,9 @@ pub trait TaskAssignor: std::fmt::Debug + Send + Sync {
 
     /// Called on the group leader. Return the same members, with every task assigned exactly once.
     /// Previous ownership is a hint: a task may be missing, obsolete or claimed by several members.
-    /// Must be deterministic, fast and free of side effects. Errors go to every member and stop the group.
+    /// Must be deterministic, fast and free of side effects. On failure the leader sends each member
+    /// an error instead of a plan. Members that receive it stop. A rebalance can replace the decision
+    /// before delivery, so returning an error does not guarantee that the whole group stops.
     fn assign(&self, tasks: &[TaskId], members: &Assignment) -> Result<Assignment>;
 }
 

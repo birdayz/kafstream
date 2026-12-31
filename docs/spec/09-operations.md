@@ -30,8 +30,8 @@ one member. Check this for every strategy, including that the members are exactl
 the ones with no tasks. On failure send everyone an error instead of a partial plan. The error sent to each
 member is at most 1 KiB of JSON. The leader logs the full cause if it does not fit. On receiving an assignment
 error, stop the application and finish leaving the group as on a normal stop. Static members keep their
-assignment until the session expires. This concerns one decision; R-16 and R-18 still govern the change
-from one decision to the next.
+assignment until the session expires. A rebalance can replace the decision before a member receives it.
+That member can then process a new assignment. An error is not a group-wide shutdown (R-16, R-18).
 
 Members must agree on strategy **and settings**, even on a static restart (R-4). Each offers exactly one
 Kafka group protocol name. Sticky keeps `kstreams-1` and the existing JSON arrays of tasks in both directions,
@@ -56,7 +56,7 @@ Checked by `crash.rs::at_random`.
 
 **R-4** (done) An instance that dies is noticed after `session_timeout` (45 s). One that comes back with the
 same `instance_id` and matching assignor settings gets its tasks back without waiting for the timeout.
-No test: the crash tests use it, but do not measure the time.
+Checked by `assignment.rs::static_restart_cannot_change_the_assignor` (restart before the session timeout).
 
 **R-12** (done) If a second process joins with the same `instance_id` and matching assignor settings, the first
 one ends with an error. If the strategy or settings differ, the group rejects the newcomer instead (R-21).
