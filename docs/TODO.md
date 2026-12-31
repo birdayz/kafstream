@@ -1,6 +1,6 @@
 # Open work
 
-## Kafka client: Java 4.1.1 parity
+## Kafka client: Java 4.4.0 parity
 
 Work in this order under [K-19 and K-27](spec/11-kafka-client.md). For each gap, capture the
 Java result and a failing Rust case first. Check both the application result and the wire requests.
@@ -12,16 +12,18 @@ belongs to the client, the simulated broker or the generated application.
 - [ ] **Commit ordering (KIP-848).** Hold the last async commit, complete a nonempty sync request
   first and check that the caller still waits within its original deadline. Fail the async commit:
   its callback gets the error, not the sync caller. Port `AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncButDoesNotFail`
-  and strengthen the two existing completion tests. Also check the Java 4.1.1 control: an explicit
+  and strengthen the two existing completion tests. Also check the Java 4.4.0 control: an explicit
   empty async commit followed by empty sync can complete while an older reply is withheld.
 - [ ] **Assignment during metadata resolution (seed 276189).** The client received partition 2,
   but the drain check saw an empty assignment just before its topic ID resolved. Reproduce the
-  same-epoch partial acknowledgement with the Java membership manager. Distinguish a grant being
+  same-epoch partial acknowledgement with the Java membership manager. In a separate two-member
+  wire probe, the grant kept epoch 2 on 4.1.1 but advanced from 2 to 3 on 4.4.0. Compare broker
+  assignment intervals before attributing the difference to the client. Distinguish a grant being
   resolved from a lost reply using public observations. Keep the lost-grant case (7659), the
   no-fault failure and the original workload as controls. See [D-31](spec/13-simulation.md).
 - [ ] **Wire version audit.** Compare Java's stable API ranges, broker `ApiVersions`, Rust codec
   ranges and the version selected by each client call. Start with `ListOffsets`, `TxnOffsetCommit`
-  and `InitProducerId` (v6 is unstable in 4.1.1). Check old and new brokers, flexible headers,
+  and `InitProducerId` (v6 is unstable in 4.4.0). Check old and new brokers, flexible headers,
   tagged fields and null versus empty collections. Compare frames with Java in both directions,
   including the custom Produce body. Report unsupported and intentionally capped versions separately.
 - [ ] **Replay the million-seed sweep.** Keep the frozen revision and the current client results
@@ -31,6 +33,8 @@ belongs to the client, the simulated broker or the generated application.
 
 ### Following batches
 
+- [ ] **Upgrade regressions.** Recheck 4.1.1 evidence for shared OffsetFetch, heartbeat backoff,
+  leave ordering and producer retries on 4.4.0. Keep old broker fixtures as compatibility tests.
 - [ ] **Consumer lifecycle (KIP-1092, KIP-848).** Compare close with a pending async commit at
   deadline, coordinator loss while leaving and commits in rebalance callbacks. Document any public
   API gap: Java can report a close timeout; Rust `close_with` currently returns no result.
@@ -38,17 +42,18 @@ belongs to the client, the simulated broker or the generated application.
   fixture. Compare claims, assignments and follow-up joins across generations with mixed leaders.
 - [ ] **Share groups (KIP-932).** Inventory the client surface separately from Admin and broker
   support. Start with join, heartbeat and leave, then fetch, acknowledgement, expiry and redelivery.
-  Test each on 4.1.1 with the required broker features enabled.
+  Test each on 4.4.0 with the required broker features enabled.
 - [ ] **Remaining Java tests.** Group open tests by observable behavior, starting with offset
   validation, request/response serialization and telemetry (KIP-714). Recheck skips for behavior
   hidden behind Java-specific test machinery. A port needs assertions, a skip needs a reason.
 
 Run `python3 dev/java-tests.py --check` against the checkout from `dev/java-client.sh` and
-`python3 dev/java-tests.py --open` for the live queue. Baseline at `0b50f83`: 1,932 ported,
-1,794 skipped and 879 open out of 4,605. These count test names, not behavioral coverage.
+`python3 dev/java-tests.py --open` for the live queue. At the 4.4.0 upgrade: 1,729 names match
+ports, 1,752 are skipped and 1,721 are open out of 5,202. All 863 newly seen names start open.
+Trace the 203 missing port names to moved, renamed or deleted tests, starting with the Admin
+test split. Compare assertions before updating a citation. Counts are not behavioral coverage.
 
 ## Storage
-
 
 - H-7: Make sure SlateDB shuts down the workers of a failed build. In 0.18.1 a replay error
   after the workers have started can leave them polling the manifest, with no database handle

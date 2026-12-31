@@ -1,5 +1,5 @@
 # The other side of tests/interop.rs: the Java client of Apache Kafka, and its command line tools.
-FROM apache/kafka:4.1.1 AS kafka
+FROM apache/kafka:4.4.0 AS kafka
 
 FROM eclipse-temurin:21-jdk
 COPY --from=kafka /opt/kafka/libs /libs

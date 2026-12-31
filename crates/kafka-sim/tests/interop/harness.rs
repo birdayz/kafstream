@@ -43,7 +43,7 @@ impl Broker {
         // It has one broker, and the defaults are for three.
         let broker = Kafka::default()
             .with_jvm_image()
-            .with_tag("4.1.1")
+            .with_tag("4.4.0")
             .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
             .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
             .with_env_var("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")

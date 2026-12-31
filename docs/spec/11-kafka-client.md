@@ -287,19 +287,23 @@ replicas have it. 200 producers with batches of 1 KB wrote 2,400 batches per sec
 over 8, 59,300 over 32, and 55,300 over 64. Several transactional producers cannot share a request instead,
 because it names one transaction.
 
-**K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.1.1 for now, towards the brokers and
+**K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.4.0, towards the brokers and
 towards the application: the same defaults, the same reaction to each error, the same result of an assignment.
-For observable client behaviour, Java 4.1.1 is the oracle. Check disputed behaviour against that release,
+Target the latest stable upstream release, currently Java 4.4.0. Pin the source and interop client to
+that release for reproducibility. Check disputed behaviour against that release,
 including bugs. Distinguish client actions from broker replies and application choices. Record any difference
 as a parity gap, even if a correctness rule requires it (K-8). Matching Java never waives a correctness
-rule or turns a failed history check into a pass (K-26).
+rule or turns a failed history check into a pass (K-26). Results labeled 4.1.1 describe that release;
+they do not establish 4.4.0 parity. Recheck them against the new oracle before changing client behaviour.
 
 How it does that is our own business: it is `async`, on tokio, without threads of its own. Every test of the
 Java client is ported or skipped for a written reason, and `dev/java-tests.py` counts those that are open. Its
-source is in `.reference/kafka` after `dev/java-client.sh`. The script checks the exact release and does not
+source is in `.reference/kafka-4.4.0` after `dev/java-client.sh`. The script checks the exact release and does not
 replace local changes. `dev/java-tests.py --check` compares the inventory to that checkout without rewriting it.
+Count matching test names, not verified equivalence. Keep removed names as provenance for older ports,
+not coverage. A new test is open even if it matches an old wildcard skip; review it explicitly.
 
-The [interop tests](../../dev/interop/README.md) run all three clients against Kafka 4.1.1 and Redpanda v26.3.2.
+The [interop tests](../../dev/interop/README.md) run all three clients against Kafka 4.4.0 and Redpanda v26.3.2.
 The brokers must keep the records until all three clients have read them, including records with old timestamps.
 
 *Why:* it is a client for everybody, next to Java and librdkafka in the same groups and on the same topics. The
