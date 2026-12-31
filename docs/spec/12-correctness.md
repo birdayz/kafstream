@@ -78,6 +78,7 @@ proof.
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
 | Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | done |
+| Connection setup | K-14 | A refused version probe cannot make a connection ready or fail a pending request with its broker error | `KafkaVersions.lean` |
 | Producer write deadlines | K-28 | No write at or after the batch deadline or after sealing; sealing requires all acknowledgements | `Resend.lean` |
 | Producer shutdown | K-26 | Even without an answer, the retry loop wakes at its deadline and stops | done |
 | Late requests | K-16 | What a coordinator accepts belongs to the transaction that is open | done |

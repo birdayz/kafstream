@@ -277,6 +277,31 @@ fn a_group_drains_its_replay_before_closing() {
 }
 
 #[test]
+fn a_version_probe_cannot_fence_a_transactional_group_member() {
+    use kafka_sim::history::{Outcome, What};
+
+    let outcome = twice(&Plan::new(22561));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    let mut released = false;
+    let mut committed = false;
+    for e in outcome.events.iter().filter(|e| e.client == 2) {
+        match &e.what {
+            What::Failed(reason) | What::Returned(_, Outcome::Err(reason)) => {
+                assert!(!reason.contains("ProducerFenced"), "{reason}");
+            }
+            What::Released { .. } => released = true,
+            What::Ended {
+                outcome: Outcome::Ok,
+                commit: true,
+                ..
+            } if released => committed = true,
+            _ => {}
+        }
+    }
+    assert!(committed);
+}
+
+#[test]
 fn a_moved_coordinator_does_not_skip_static_leave() {
     use kafka_sim::history::{Outcome, What};
 

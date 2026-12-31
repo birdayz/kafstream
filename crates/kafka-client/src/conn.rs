@@ -24,7 +24,6 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::config::ClientConfig;
-use crate::error::check;
 use crate::network::{ReadHalf, WriteHalf};
 use crate::security::Secured;
 use crate::{Error, Result};
@@ -426,18 +425,22 @@ impl Conn {
             let mut frame = reply.rx.await.map_err(|_| Error::Closed)??;
             // This one always has the oldest header, because the client does not know the version yet.
             frame.advance(4);
-            let code = frame.clone().try_get_i16().map_err(Error::protocol)?;
-            let too_new = code == ResponseError::UnsupportedVersion.code() && version > 0;
-            // A broker that does not know our version answers with the oldest one (KIP-511).
-            let of = if too_new { 0 } else { version };
-            let resp = ApiVersionsResponse::decode(&mut frame, of).map_err(Error::protocol)?;
-            if too_new {
+            // As in Java, try the requested version first, then the oldest (KIP-511).
+            let resp = match ApiVersionsResponse::decode(&mut frame.clone(), version) {
+                Err(_) if version > 0 => ApiVersionsResponse::decode(&mut frame, 0),
+                result => result,
+            }
+            .map_err(Error::protocol)?;
+            if resp.error_code == ResponseError::UnsupportedVersion.code() && version > 0 {
                 let mut keys = resp.api_keys.iter();
                 let known = keys.find(|k| k.api_key == ApiVersionsRequest::KEY);
-                version = known.map_or(0, |k| k.max_version).clamp(0, version - 1);
+                version = known.map_or(0, |k| k.max_version);
                 continue;
             }
-            check("ApiVersions", resp.error_code)?;
+            if resp.error_code != 0 {
+                // The broker refused the probe, not the request waiting for this connection.
+                return Err(Error::Closed);
+            }
             if version >= 2 {
                 let millis = resp.throttle_time_ms.max(0) as u64;
                 let mut state = self.shared.state.lock();

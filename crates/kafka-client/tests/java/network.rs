@@ -580,27 +580,51 @@ async fn a_connection_that_we_close() {
 /// Java: NetworkClientTest.testInvalidApiVersionsRequest
 #[tokio::test(start_paused = true)]
 async fn a_broker_that_does_not_say_its_versions() {
-    let net = Net::new();
-    net.script(|r| {
-        let code = ResponseError::InvalidRequest.code();
-        let answer = ApiVersionsResponse::default().with_error_code(code);
-        (r.api == ApiKey::ApiVersions).then(|| r.answer(&answer))
-    });
-    let client = net.client(|_| {});
-    let e = client.update_metadata(&[]).await.unwrap_err();
-    assert_eq!(e.code(), Some(ResponseError::InvalidRequest));
-    settle().await;
-    assert_eq!(net.open(), 0);
+    for error in [
+        ResponseError::InvalidRequest,
+        ResponseError::ProducerFenced,
+        ResponseError::UnsupportedVersion,
+    ] {
+        let net = Net::new();
+        net.script(move |r| {
+            let answer = ApiVersionsResponse::default().with_error_code(error.code());
+            (r.api == ApiKey::ApiVersions && r.conn == 0).then(|| {
+                if error == ResponseError::UnsupportedVersion {
+                    r.answer_in(0, &answer)
+                } else {
+                    r.answer(&answer)
+                }
+            })
+        });
+        let client = net.client(|_| {});
+        let e = client.update_metadata(&[]).await.unwrap_err();
+        assert!(matches!(e, Error::Closed), "{e}");
+        settle().await;
+        assert_eq!(net.open(), 0);
+        assert_eq!(net.count(ApiKey::Metadata), 0);
+        if error == ResponseError::UnsupportedVersion {
+            assert_eq!(net.count(ApiKey::ApiVersions), 2);
+            assert_eq!(net.with(|s| s.seen[1].version), 0);
+        }
+        client.update_metadata(&[]).await.unwrap();
+        assert_eq!(net.with(|s| s.seen.last().unwrap().conn), 1);
+    }
 }
 
 /// Java: NetworkClientTest.testUnsupportedApiVersionsRequestWithVersionProvidedByTheBroker
 /// Java: NetworkClientTest.testUnsupportedApiVersionsRequestWithoutVersionProvidedByTheBroker
 #[tokio::test(start_paused = true)]
 async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
-    for (named, second) in [(Some(2), 2), (Some(4), 3), (None, 0)] {
+    for (named, reply, second) in [
+        (Some(2), 0, 2),
+        (Some(4), 0, 4),
+        (None, 0, 0),
+        (Some(1), 4, 1),
+    ] {
         let net = Net::new();
+        let mut first = true;
         net.script(move |r| {
-            if r.api != ApiKey::ApiVersions || r.version <= second {
+            if r.api != ApiKey::ApiVersions || !std::mem::take(&mut first) {
                 return None;
             }
             let known = named.map(|max| {
@@ -608,11 +632,11 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
                     .with_api_key(ApiKey::ApiVersions as i16)
                     .with_max_version(max)
             });
-            // Always in the oldest version (KIP-511).
+            // An unsupported version normally gets a version-zero answer (KIP-511).
             let answer = ApiVersionsResponse::default()
                 .with_error_code(ResponseError::UnsupportedVersion.code())
                 .with_api_keys(known.into_iter().collect());
-            Some(r.answer_in(0, &answer))
+            Some(r.answer_in(reply, &answer))
         });
         let client = net.client(|_| {});
         client.update_metadata(&[]).await.unwrap();

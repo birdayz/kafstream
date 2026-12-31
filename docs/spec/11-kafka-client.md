@@ -51,6 +51,16 @@ Checked by `network.rs::a_connection_does_not_depend_on_who_asked_first`,
 `network.rs::abandoned_connections_do_not_start`, `network.rs::dropping_the_last_subscription_stops_discovery`,
 `conn.rs::the_last_reply_closes_both_halves` and `conn.rs::an_abandoned_reply_does_not_wait_for_the_peer`.
 
+On a new connection, only a successful `ApiVersions` answer lets the client proceed. As in Java 4.1.1,
+`UnsupportedVersion` above version zero asks again on that connection at the advertised maximum, or at
+zero if no version is given. Every other refusal, including `UnsupportedVersion` at zero, disconnects.
+An error here is not an answer to a waiting request: it cannot, for example, fence a producer. The
+request follows its ordinary retry and timeout rules. This does not change explicit Admin requests.
+Proven by `KafkaVersions.lean::refusal_before_ready` and `KafkaVersions.lean::zero_refusal_disconnects`.
+Checked by `network.rs::a_broker_that_does_not_say_its_versions`,
+`network.rs::a_broker_that_does_not_know_our_way_to_ask_for_versions` and
+`histories.rs::a_version_probe_cannot_fence_a_transactional_group_member`.
+
 *Why it is a rule:* only one can connect to a broker at a time. When it was the first one who asked, and nobody
 polled it any more, all others waited for it forever. A task could neither start nor stop. The simulation found
 it.

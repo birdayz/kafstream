@@ -15,6 +15,26 @@ theorem unsupported_never_dispatches (apiVersions : Bool) :
 
 theorem fallback_does_not_close : route false true = .replyV0 := rfl
 
+-- The connection is not yet available to the caller waiting to send its own request.
+inductive Probe where
+  | ready
+  | retry (version : Nat)
+  | disconnected
+  deriving DecidableEq
+
+def negotiate (version : Nat) (error : Option Nat) (maximum : Option Nat) : Probe :=
+  match error with
+  | none => .ready
+  | some code => if version > 0 ∧ code = 35 then .retry (maximum.getD 0) else .disconnected
+
+theorem refusal_before_ready (version code : Nat) (maximum : Option Nat) :
+    negotiate version (some code) maximum ≠ .ready ∧
+    (negotiate version (some code) maximum = .retry (maximum.getD 0) ↔ version > 0 ∧ code = 35) := by
+  by_cases retry : version > 0 ∧ code = 35 <;> simp [negotiate, retry]
+
+theorem zero_refusal_disconnects (code : Nat) (maximum : Option Nat) :
+    negotiate 0 (some code) maximum = .disconnected := by simp [negotiate]
+
 -- A response starts a mute window. Only requests at or past its end can reach version dispatch.
 def next (now mutedUntil : Nat) (advertised apiVersions : Bool) : Option Action :=
   if now < mutedUntil then none else some (route advertised apiVersions)
