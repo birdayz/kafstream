@@ -280,6 +280,10 @@ reason to waive a history check. These seeds still fail. Replay one with
   the pending retry from zero. With these responses injected in front of a real broker, a Java consumer
   read `[442, 444, 442, 450]`, `[56, 62, 68, 56]` and `[2782, 2784, 2786, 2782]` in the reduced cases.
   Without the later refusals the retries kept their original offsets.
+- **Duplicate after a sequence gap (57854).** Append 92 but report `NotEnoughReplicasAfterAppend`,
+  acknowledge 94, refuse 96 with `PolicyViolation` before append. Kafka rejects 98 as out of sequence.
+  Java retries 92 and 98 under the next epoch. Readback was `[92, 94, 92, 98]`, compared to
+  `[92, 94, 96, 98]` when 96 was allowed through.
 - **Stable groups with missing partitions (16648, 27821).** Restart a classic static leader before its
   session expires. It can stop after cooperative revocation but before the follow-up join, or with an
   empty assignment while topic metadata is unavailable. Even after metadata recovers, Kafka can return
