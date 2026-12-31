@@ -581,18 +581,16 @@ impl Consumer {
         if partitions.is_empty() {
             return Ok(BTreeMap::new());
         }
-        if shared {
-            // CommitRequestManager chains a duplicate to one attempt. On retry the chain ends
-            // without a result; only the application's original API deadline can complete it.
-            tokio::select! {
-                biased;
-                Ok(result) = rx => result,
-                () = tokio::time::sleep(self.api_timeout) => Err(Error::Timeout("committed offsets")),
+        let answer = async {
+            match rx.await {
+                Ok(result) => result,
+                // Java chains the duplicate to one attempt. On retry it receives no further
+                // result; the original API deadline below ends the call.
+                Err(_) if shared => std::future::pending().await,
+                Err(_) => Err(Error::Closed),
             }
-        } else {
-            let answer = async { rx.await.unwrap_or(Err(Error::Closed)) };
-            self.in_time("committed offsets", answer).await
-        }
+        };
+        self.in_time("committed offsets", answer).await
     }
 
     async fn in_time<T>(

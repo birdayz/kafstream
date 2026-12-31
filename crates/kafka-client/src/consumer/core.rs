@@ -168,7 +168,8 @@ pub(super) struct OffsetQuestion {
     /// With the numbers of [`Subscriptions::jumps`] of now.
     pub partitions: BTreeMap<TopicPartition, u64>,
     pub by: Asker,
-    duplicates: Vec<OffsetWaiter>,
+    // A single application call can overlap a position lookup.
+    duplicate: Option<OffsetWaiter>,
     pub attempts: u32,
     pub not_before: Instant,
     pub in_flight: bool,
@@ -447,13 +448,11 @@ impl Core {
     ) -> bool {
         if self.is_modern()
             && let Some(question) = self.questions.values_mut().find(|q| {
-                !matches!(&q.by, Asker::Application(owner) if owner.is_closed())
-                    && q.partitions.keys().eq(partitions.iter())
+                matches!(q.by, Asker::Positions) && q.partitions.keys().eq(partitions.iter())
             })
             && let Asker::Application(waiting) = by
         {
-            question.duplicates.retain(|d| !d.is_closed());
-            question.duplicates.push(waiting);
+            question.duplicate = Some(waiting);
             return true;
         }
         let id = self.id();
@@ -464,7 +463,7 @@ impl Core {
         let question = OffsetQuestion {
             partitions: partitions.collect(),
             by,
-            duplicates: Vec::new(),
+            duplicate: None,
             attempts: 0,
             not_before: now,
             in_flight: false,
@@ -1172,10 +1171,10 @@ impl Core {
             e.is_retriable() || (stale && self.modern.epoch > 0)
         });
         // Java chains the duplicate future to this attempt only. It never follows a retry.
-        for waiting in question.duplicates.drain(..) {
-            if !retry {
-                drop(waiting.send(result.clone()));
-            }
+        if let Some(waiting) = question.duplicate.take()
+            && !retry
+        {
+            drop(waiting.send(result.clone()));
         }
         // Somebody else may have had a partition since we have asked, and have gone on.
         if matches!(question.by, Asker::Positions) {

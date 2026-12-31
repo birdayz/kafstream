@@ -71,9 +71,9 @@ Proven by `OffsetLookup.lean::timeout_depends_on_request` and `OffsetLookup.lean
 Checked by `commits.rs::positions_are_asked_for_again`, `modern.rs::questions_for_offsets_and_their_errors`,
 `modern.rs::one_failed_commit_even_with_many_partition_errors` and `commits.rs::unexpected_commit_errors_are_final`.
 
-Under KIP-848 a `committed` lookup for exactly the partitions of a pending or in-flight lookup
-shares that attempt. This includes a position lookup still running after the caller stopped waiting.
-An abandoned application request need not be kept alive for a future caller. A terminal reply reaches
+Under KIP-848 a `committed` lookup for exactly the partitions of a pending or in-flight position
+lookup shares that attempt, even after the caller stopped waiting for the position. Only one application
+call can be active. A new call does not attach to an abandoned application request. A terminal reply reaches
 both callers. Only a position lookup can install offsets, and only for partitions that have not moved
 since it started. Dropping the duplicate must not cancel the original.
 
@@ -331,7 +331,7 @@ in causal order. It reports untested API/version pairs and names any allowed dif
 version, and why that difference does not invalidate the client check.
 
 **Known counterexamples on Kafka 4.1.1.** Java is the reference for client behaviour (K-19), not a
-reason to waive a history check. These seeds still fail. Replay one with
+reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. Replay one at that revision with
 `cargo run --profile sim -p kafka-sim -- --seed 16841 --twice --keep --history`.
 
 - **Duplicates (13634, 16841, 29650).** For a nontransactional idempotent producer, let the broker
@@ -369,8 +369,8 @@ reason to waive a history check. These seeds still fail. Replay one with
   append, then reject the first record's retry with `InvalidTxnState` or `RecordListTooLarge`,
   respectively. The other records restart at sequence zero under a new epoch. Readback was
   `[413, 415, 415]` and `[472, 474, 476, 474, 476]`. Without the refusal each record appeared once.
-  These are schedules from the original sweep; 160717 no longer hits that flight after the heartbeat
-  timing change.
+  These are schedules from the original sweep; 160717 no longer hits that flight with the heartbeat
+  timing of `0e42367`.
 - **Application replay loop (168722).** A single static KIP-848 consumer processes some polls for
   longer than its 6694 ms poll interval. The generated application has no periodic or per-batch
   commits and never goes idle long enough to commit. After a replay commit at 51 it keeps losing

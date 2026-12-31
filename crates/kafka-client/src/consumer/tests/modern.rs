@@ -1585,9 +1585,8 @@ fn shared_offset_attempts() {
     for inflight in [false, true] {
         for denied in [false, true] {
             let mut rig = Rig::new(modern(false), RebalanceProtocol::Eager);
-            let (tx, mut first) = oneshot::channel();
-            rig.core
-                .committed(set([t1p()]), Asker::Application(tx), rig.now);
+            rig.assign(&[t1p()]);
+            rig.core.committed(set([t1p()]), Asker::Positions, rig.now);
             if inflight {
                 rig.sleep(Duration::ZERO);
                 assert_eq!(rig.in_flight("FetchOffsets"), 1);
@@ -1603,13 +1602,13 @@ fn shared_offset_attempts() {
             } else {
                 rig.respond("FetchOffsets", offsets_response(&t1p(), None, 41.into()));
             }
-            for answer in [&mut first, &mut second] {
-                let result = answer.try_recv().unwrap();
-                if denied {
-                    assert_eq!(result.unwrap_err().code(), Some(error));
-                } else {
-                    assert_eq!(result.unwrap()[&t1p()], Some(41.into()));
-                }
+            let result = second.try_recv().unwrap();
+            if denied {
+                assert_eq!(result.unwrap_err().code(), Some(error));
+                assert_eq!(rig.core.failures.pop_front().unwrap().code(), Some(error));
+            } else {
+                assert_eq!(result.unwrap()[&t1p()], Some(41.into()));
+                assert_eq!(rig.position(&t1p()), Some(41));
             }
             assert_eq!(rig.in_flight("FetchOffsets"), 0);
             // No cache after completion.
@@ -1620,6 +1619,36 @@ fn shared_offset_attempts() {
             assert_eq!(rig.in_flight("FetchOffsets"), 1);
         }
     }
+}
+
+#[test]
+fn a_classic_position_lookup_does_not_take_a_committed_call_with_it() {
+    let mut rig = Rig::new(config(), RebalanceProtocol::Eager);
+    rig.assign(&[t1p()]);
+    rig.core.committed(set([t1p()]), Asker::Positions, rig.now);
+    let (tx, mut answer) = oneshot::channel();
+    rig.core
+        .committed(set([t1p()]), Asker::Application(tx), rig.now);
+    rig.sleep(Duration::ZERO);
+    assert_eq!(rig.in_flight("FetchOffsets"), 2);
+    rig.respond("FetchOffsets", offsets_response(&t1p(), None, 41.into()));
+    assert_eq!(rig.position(&t1p()), Some(41));
+    assert!(answer.try_recv().is_err());
+    rig.respond("FetchOffsets", offsets_response(&t1p(), None, 42.into()));
+    assert_eq!(answer.try_recv().unwrap().unwrap()[&t1p()], Some(42.into()));
+}
+
+#[test]
+fn an_abandoned_application_lookup_cannot_take_a_new_call_with_it() {
+    let mut rig = Rig::new(modern(false), RebalanceProtocol::Eager);
+    let (tx, first) = oneshot::channel();
+    rig.core
+        .committed(set([t1p()]), Asker::Application(tx), rig.now);
+    drop(first);
+    rig.prepare("FetchOffsets", offsets_response(&t1p(), None, 41.into()));
+    let offsets = rig.committed(&[t1p()], LONG).unwrap().unwrap();
+    assert_eq!(offsets[&t1p()], Some(41.into()));
+    assert_eq!(rig.sent, ["FindCoordinator", "FetchOffsets"]);
 }
 
 #[test]
