@@ -350,3 +350,16 @@ reason to waive a history check. These seeds still fail. Replay one with
   one of two and two of three partitions. The uninterrupted controls assigned every partition in the
   next generation. In simulation, 120554 still owes reads after a backward seek even though committed
   offsets are caught up.
+- **Refusing the first retry (155688, 160717).** In reduced Java flights, lose the replies after
+  append, then reject the first record's retry with `InvalidTxnState` or `RecordListTooLarge`,
+  respectively. The other records restart at sequence zero under a new epoch. Readback was
+  `[413, 415, 415]` and `[472, 474, 476, 474, 476]`. Without the refusal each record appeared once.
+  These are schedules from the original sweep; 160717 no longer hits that flight after the heartbeat
+  timing change.
+- **Application replay loop (168722).** A single static KIP-848 consumer processes some polls for
+  longer than its 6694 ms poll interval. The generated application has no periodic or per-batch
+  commits and never goes idle long enough to commit. After a replay commit at 51 it keeps losing
+  the partition and starting there again. In a reduced Java case with eight records per poll, wait
+  for the broker to accept the temporary leave (epoch −2) between polls. The next two assignments
+  both restarted at 51. A control committing each poll resumed at 59 and 67. This is different from
+  a broker leaving a partition unassigned.

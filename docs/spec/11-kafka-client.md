@@ -155,7 +155,7 @@ its last checkpoint. So it does right away after any other error, such as anothe
 
 The proof does not cover renumbering outstanding nontransactional retries after a refusal in the same
 flight. Even with idempotence enabled this can duplicate a record after an ambiguous append or lost replies
-(K-26, seeds 13634, 16841, 29650, 57854, 62677 and 75036).
+(K-26, seeds 13634, 16841, 29650, 57854, 62677, 75036, 155688 and 160717).
 
 Proven by `Resend.lean::refused_retry_does_not_reuse_numbers`, `Resend.lean::in_order`, `Resend.lean::complete`, `Resend.lean::late_copies_do_nothing` and
 `Resend.lean::way_forward` and `Resend.lean::a_new_producer_cannot_start_with_a_gap`.
