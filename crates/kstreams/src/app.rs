@@ -107,8 +107,8 @@ pub struct Config {
     pub transaction_timeout: Duration,
     pub replication: i16,
     pub fetch: FetchConfig,
-    /// How long the functions of `map_async` are tried again before it is an error of the record. It should be
-    /// less than `transaction_timeout`.
+    /// How long to retry `map_async`. On timeout, [`OnError`](crate::OnError) applies to input records.
+    /// For ticks and held-back results such as `closed()`, the task fails instead. Keep this below `transaction_timeout`.
     pub call_timeout: Duration,
     /// Whoever writes a record decides whether somebody follows it, and says so in its headers. This starts a trace for about
     /// one in so many records that have none, or for no others if it is 0. It costs some microseconds for each of them.

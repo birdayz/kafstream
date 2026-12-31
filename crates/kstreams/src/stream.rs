@@ -420,8 +420,8 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         })
     }
 
-    /// Like [`map`](Self::map), for functions that can fail. [`Topology::on_error`] decides what happens
-    /// then.
+    /// Like [`map`](Self::map), for functions that can fail. [`Topology::on_error`] applies to input records.
+    /// Errors processing a tick or a held-back result such as `closed()` fail the task (see [`OnError`](crate::OnError)).
     ///
     /// ```
     /// # use kstreams::{Topic, Topology};

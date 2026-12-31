@@ -451,8 +451,9 @@ trait Aggregate<In> {
 
 `aggregate_with(store, aggregation)` uses it. State and result are different types, so an average keeps sum and
 count, and sends a number. `Out` can be anything, and has to be a `Value` only if it goes to a topic. All types
-are the user's, with whatever bytes their `Value` writes. An error is one of the record (A-20). If it is the
-first record of a key, the key gets no state. Otherwise the state stays as `add` left it.
+are the user's, with whatever bytes their `Value` writes. Errors follow A-20, including its exceptions for ticks
+and held-back results. When an error of the first record of a key is skipped, the key gets no state. Otherwise
+skipping leaves the state as `add` left it.
 Checked by `aggregates.rs::the_result_can_be_something_else_than_the_state`.
 
 *Why closures stay:* they are enough most of the time, and work for logic that cannot be merged. `merge` is what
@@ -472,8 +473,8 @@ Checked by `aggregates.rs::a_wrong_merge_is_shown_with_the_shortest_example`,
 only sometimes. Averaging two averages is the usual mistake.
 
 **A-30** (done) `count()`, `sum(f)`, `avg(f)`, `min(f)`, `max(f)` and `largest(n, f)` are ready-made. They use
-the same trait and nothing else, so the types of users can do all that these can. A sum that overflows is an
-error of the record (A-20).
+the same trait and nothing else, so the types of users can do all that these can. A sum that overflows fails
+like any other `add` (A-20).
 Checked by `aggregates.rs::the_ready_made_ones_can_be_split_and_have_no_order`,
 `aggregates.rs::a_sum_that_is_too_large_is_an_error_of_the_record`.
 
@@ -525,7 +526,13 @@ topology says:
 | `Skip` | A warning with topic, partition and offset, then the next record |
 | `DeadLetters(topic)` | The original record goes to that topic, with the headers `kstreams.error`, `kstreams.topic`, `kstreams.partition` and `kstreams.offset`, in the same transaction |
 
-Checked by `api.rs::bad_records_can_be_skipped_or_put_aside`, `api.rs::bad_records_stop_the_task_by_default`.
+This policy only applies to errors of an input record. A tick (T-14) or a held-back result such as a closed
+window (W-7) can be due when a record arrives, but skipping that record cannot fix the error. A failure
+processing such a result restarts the task, including a failed `map_async` call or an error after its answer
+(A-52). A cancelled send also fails the attempt (F-4).
+Checked by `api.rs::bad_records_can_be_skipped_or_put_aside`, `api.rs::bad_records_stop_the_task_by_default`,
+`ticks.rs::a_tick_error_is_not_a_bad_record`, `functions.rs::a_skipped_change_does_not_skip_a_close` and
+`functions.rs::a_cancelled_change_cannot_be_skipped`.
 
 **A-21** (done) With `Skip` and `DeadLetters`, what other branches of the topology did with the record stays. An
 error in one use of a cloned stream also skips the uses after it.

@@ -40,6 +40,12 @@ pub struct Topology {
 
 /// What to do with a record that cannot be processed: it does not have the format of its topic, or a
 /// function returned an error.
+///
+/// This policy applies only to errors of an input record. A tick or a held-back result such as a closed
+/// window may be due when a record arrives, but it does not belong to that record. An error processing
+/// it restarts the task even under `Skip` or `DeadLetters`. This includes a `map_async` timeout and an
+/// error after the answer. A persistent failure can therefore hold up the partition. Cancelling a send
+/// that has started also fails the task attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum OnError {
     /// The task goes back to its last checkpoint and tries again, until it works. So nothing gets lost, but
@@ -270,6 +276,7 @@ impl Topology {
     }
 
     /// What to do with records that cannot be processed. The default is [`OnError::Retry`].
+    /// See [`OnError`] for errors that always fail the task, such as a failure after `closed()`.
     pub fn on_error(&self, on_error: OnError) -> &Self {
         self.build.borrow_mut().on_error = on_error;
         self
