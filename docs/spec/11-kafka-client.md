@@ -289,7 +289,7 @@ because it names one transaction.
 
 **K-19** (building) **It behaves like the Java client of Apache Kafka**, 4.4.0, towards the brokers and
 towards the application: the same defaults, the same reaction to each error, the same result of an assignment.
-Target the latest stable upstream release, currently Java 4.4.0. Pin the source and interop client to
+Target the latest stable upstream release, currently Java 4.4.0. Pin the source, mixed-group tests and interop client to
 that release for reproducibility. Check disputed behaviour against that release,
 including bugs. Distinguish client actions from broker replies and application choices. Record any difference
 as a parity gap, even if a correctness rule requires it (K-8). Matching Java never waives a correctness

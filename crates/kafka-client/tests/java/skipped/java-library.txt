@@ -96,10 +96,7 @@ PartitionStatesTest.* | a Java collection; the order of partitions in fetches is
 ImplicitLinkedHashCollectionTest.* | a Java collection
 ImplicitLinkedHashMultiCollectionTest.* | a Java collection
 FixedOrderMapTest.* | a Java collection
-CollectionUtilsTest.* | helpers for Java collections
 CircularIteratorTest.* | a Java iterator
-FlattenedIteratorTest.* | a Java iterator
-MappedIteratorTest.* | a Java iterator
 AbstractIteratorTest.* | a Java iterator
 TopicIdPartitionSetTest.testIsEmpty | a Java collection
 TopicIdPartitionSetTest.testRetrieveTopicIds | a Java collection
@@ -130,7 +127,6 @@ ByteUtilsTest.testReadUnsignedIntLEFromArray | Rust has these (from_be_bytes, fr
 ByteUtilsTest.testReadUnsignedIntLEFromInputStream | Rust has these (from_be_bytes, from_le_bytes)
 ByteUtilsTest.testWriteUnsignedIntLEToArray | Rust has these (from_be_bytes, from_le_bytes)
 ByteUtilsTest.testWriteUnsignedIntLEToOutputStream | Rust has these (from_be_bytes, from_le_bytes)
-BytesTest.* | the Bytes class of Java
 AppInfoParserTest.* | registers the Java version info in JMX
 ConfigUtilsTest.testConfigMapToRedactedStringForEmptyMap | helpers for Java config maps
 ConfigUtilsTest.testGetBoolean | helpers for Java config maps
@@ -208,7 +204,6 @@ ConsumerNetworkThreadTest.testRunOnceInvokesReaper | the background thread of th
 ConsumerNetworkThreadTest.testRunOnceRecordApplicationEventQueueSizeAndApplicationEventQueueTime | the background thread of the Java consumer
 ConsumerNetworkThreadTest.testRunOnceRecordTimeBetweenNetworkThreadPoll | the background thread of the Java consumer
 ConsumerNetworkThreadTest.testStartupAndTearDown | the background thread of the Java consumer
-RequestManagersTest.* | how the Java objects are wired together
 FetchBufferTest.testBasicPeekAndPoll | the queue between the two Java threads
 FetchBufferTest.testBufferedPartitions | the queue between the two Java threads
 FetchBufferTest.testWakeup | the queue between the two Java threads

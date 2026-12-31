@@ -45,7 +45,6 @@ AsyncKafkaConsumerTest.*GeneratesEvent | the events between the two Java threads
 AsyncKafkaConsumerTest.testEnsurePollEventSentOnConsumerPoll | the events between the two Java threads
 AsyncKafkaConsumerTest.testUnsubscribeGeneratesUnsubscribeEvent | the events between the two Java threads
 AsyncKafkaConsumerTest.testVerifyApplicationEventOnShutdown | the events between the two Java threads
-AsyncKafkaConsumerTest.testUpdatePatternSubscriptionEventGeneratedOnlyIfPatternUsed | the events between the two Java threads
 AsyncKafkaConsumerTest.testBeginningOffsetsTimeoutOnEventProcessingTimeout | the events between the two Java threads
 AsyncKafkaConsumerTest.testBeginningOffsetsThrowsKafkaExceptionForUnderlyingExecutionFailure | the events between the two Java threads
 AsyncKafkaConsumerTest.testMultipleBackgroundErrors | the events between the two Java threads

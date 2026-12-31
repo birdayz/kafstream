@@ -6,8 +6,6 @@ KafkaAdminClientTest.testCallFailWithUnsupportedVersionExceptionDoesNotHaveConcu
 KafkaAdminClientTest.testGetOrCreateListValue | internal Java helpers and equals
 KafkaAdminClientTest.testCalcTimeoutMsRemainingAsInt | internal Java helpers and equals
 KafkaAdminClientTest.testPrettyPrintException | internal Java helpers and equals
-KafkaAdminClientTest.testEqualsOfClientQuotaFilterComponent | internal Java helpers and equals
-ConfigTest.* | equals, hashCode and lookup of a Java collection class
 MemberDescriptionTest.* | equals and hashCode of Java
 NewTopicTest.testEqualsAndHashCode | equals, toString and immutable collections of Java
 NewTopicTest.testToString | equals, toString and immutable collections of Java
@@ -31,12 +29,7 @@ CoordinatorStrategyTest.testHandleOldResponseRequiresOneKey | argument checks of
 AllBrokersStrategyTest.testBuildRequestWithInvalidLookupKeys | argument checks of the Java class that the types here do not allow
 AllBrokersStrategyTest.testHandleResponseWithInvalidLookupKeys | argument checks of the Java class that the types here do not allow
 # Deprecated in 4.1: listing consumer groups is list_groups_with(ListGroupsOptions::consumer_groups())
-KafkaAdminClientTest.testListConsumerGroupsDeprecated* | a deprecated method of Java that there is not
 # Talking to controllers directly (KIP-919) is not supported
-KafkaAdminClientTest.testCreateAclsToController | bootstrap.controllers is not supported
-KafkaAdminClientTest.testDeleteAclsToController | bootstrap.controllers is not supported
-KafkaAdminClientTest.testIncrementalAlterConfigsToController | bootstrap.controllers is not supported
 KafkaAdminClientTest.testParse*DescribeClusterResponse* | bootstrap.controllers is not supported
 # There is no `retries` setting for calls: Java's default is without limit, and the time of a call is the limit
-KafkaAdminClientTest.test*NumRetries | there is no `retries` setting, only the time of a call
 KafkaAdminClientTest.testUnregisterBrokerTimeoutMaxRetry | there is no `retries` setting, only the time of a call

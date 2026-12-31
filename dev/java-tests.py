@@ -29,7 +29,8 @@ if sys.argv[1:2] == ["--update"] and len(sys.argv) != 3:
 
 if len(sys.argv) > 1 and sys.argv[1] in ("--check", "--update"):
     checking = sys.argv[1] == "--check"
-    checkout = root / ".reference/kafka-4.4.0" if checking else Path(sys.argv[2])
+    version = (root / "dev/java-version").read_text().strip()
+    checkout = root / f".reference/kafka-{version}" if checking else Path(sys.argv[2])
     base = checkout / "clients/src/test/java/org/apache/kafka"
     if not base.is_dir():
         sys.exit(f"No Java tests in {checkout}. Run dev/java-client.sh first.")
@@ -47,7 +48,7 @@ if len(sys.argv) > 1 and sys.argv[1] in ("--check", "--update"):
         sys.exit(f"No Java tests found in {base}")
     if checking:
         if inventory != listed.read_text():
-            sys.exit("Java test list differs. Check the release, then run dev/java-tests.py --update .reference/kafka-4.4.0")
+            sys.exit(f"Java test list differs. Check the release, then run dev/java-tests.py --update {checkout}")
     else:
         listed.write_text(inventory)
 
@@ -74,7 +75,7 @@ for place, line in lines:
     pattern, _, reason = (part.strip() for part in line.partition("|"))
     # Historical category skips must not silently dispose of new upstream tests.
     wildcard = any(c in pattern for c in "*?[")
-    candidates = original if wildcard else original | known
+    candidates = original & known if wildcard else known
     found = sorted(name for name in candidates if fnmatchcase(name, pattern))
     if not reason:
         problems.append(f"{place}: no reason")
@@ -82,7 +83,7 @@ for place, line in lines:
         problems.append(f"{place}: nothing is called {pattern}")
     if both := [name for name in found if name in ported and not wildcard]:
         problems.append(f"{place}: {both[0]} is ported")
-    reasons.update((name, reason) for name in found if name in known)
+    reasons.update((name, reason) for name in found)
 
 open_ = [n for n in names if n not in ported and n not in reasons]
 if sys.argv[1:2] == ["--open"]:

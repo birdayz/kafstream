@@ -27,7 +27,7 @@ struct Broker {
 
 impl Broker {
     async fn start() -> Self {
-        let image = Kafka::default().with_jvm_image().with_tag("4.1.1");
+        let image = Kafka::default().with_jvm_image().with_tag("4.4.0");
         // A new group does not have to wait for others.
         let image = image.with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0");
         let container = image.start().await.unwrap();
