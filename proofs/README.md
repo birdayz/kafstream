@@ -87,6 +87,14 @@ partitions, tasks and topics:
 It takes from the other proofs that a single task is exactly-once. It assumes that the writing tasks stay the same
 meanwhile (N-3), and V-A2.
 
+For one assignment decision (`Assignment.lean`):
+
+| Theorem | Meaning |
+|---|---|
+| `exact_coverage` | An accepted plan assigns each task exactly once to a group member |
+| `reuse` | A static restart can reuse a cached plan only with a matching strategy and settings |
+| `weighted_step` | Placing the next task on a least-loaded member keeps the load spread within the largest task weight |
+
 For who works on a task while the group changes its mind (`Ownership.lean`):
 
 | Theorem | Meaning |
@@ -277,5 +285,5 @@ And all together for `filter`, `rekey`, `aggregate`, `to` with any number of par
 - That a task with several sources knows what is available. This is up to Kafka and to our client.
 - Several aggregations in a row, where the second one uses results of the first. For those, each task
   processes exactly once, but `drained_content` does not say what the final result is.
-- The Iceberg sink, although it uses the same protocol, the assignment of tasks, and the Kafka client
-  except for how it sends batches again.
+- The Iceberg sink, although it uses the same protocol, and the Kafka client except for how it sends
+  batches again.

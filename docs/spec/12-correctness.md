@@ -109,6 +109,7 @@ proof.
 | V-A10 | Kafka | A partition takes only the next batch of a producer, recognizes its last 5, and keeps what it has acknowledged when the leader moves. Checked by `conformance.rs::batches_that_come_again_are_recognized`, and with leaders that move by `dev/rolling.sh`. |
 | V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction. Checked by `conformance.rs::pending_offsets_are_not_visible`. |
 | V-A11 | At least once | Bounds on elapsed time and on late appends, including buffers and pauses (L-4). Deployment assumption, not a guarantee of either broker. |
+| V-A12 | Kafka | The coordinator rejects an incompatible group protocol before replacing a static member, even the only member. Checked by `parity_groups.rs::legacy_static_replacement_and_group_delete`. |
 
 ## Deterministic simulation
 
@@ -133,7 +134,7 @@ simulated connections, and SlateDB. Only what is on the other side of a connecti
 Checked by `sim.rs::output_is_correct_after_any_faults`.
 
 **V-13** (done) The simulated Kafka passes the same test suite as Redpanda and Apache Kafka. So it behaves like
-them where it matters, and V-A1 to V-A3 are tested on the real ones. The same goes for object storage (V-A5),
+them where it matters, and V-A1 to V-A3 and V-A12 are tested on the real ones. The same goes for object storage (V-A5),
 and for the catalog (V-28).
 Checked by `conformance.rs::simulated_kafka`, `conformance.rs::redpanda`, `conformance.rs::apache_kafka`.
 
@@ -181,8 +182,8 @@ This connects the proofs to the code.
 
 **V-19** (building) Topologies, data and settings are random too, within what is supported. So combinations come
 up that nobody has thought of, such as a session window behind a join with a cache of three entries. Runs of whole
-applications use both built-in task assignors (R-1, R-20), both Kafka transaction protocols, V1 and V2, and
-both delivery guarantees. With at least
+applications use sticky, weighted and custom task assignors (R-1, R-20, R-21), both Kafka transaction protocols,
+V1 and V2, and both delivery guarantees. With at least
 once, a count after the generated transformations goes to an ordinary stream and table, with a producer ID but
 no transaction markers (L-1). The stream can repeat but must not skip a change. Both final values must match
 the reference (L-2, L-3). Dead letters and results with other keys can repeat too. Check the other branches,

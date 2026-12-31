@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use kstreams::runtime::{Bug, Files, Machine, World, partition_for};
-use kstreams::{App, Assignor, Codec, Compression, Config, Guarantee, SchemaRegistry};
+use kstreams::{
+    App, Assignment, Assignor, Codec, Compression, Config, Guarantee, SchemaRegistry, TaskAssignor,
+    TaskId,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -817,6 +820,25 @@ fn check_unreadable(cluster: &Cluster, shape: &Shape) -> Result<()> {
     Ok(())
 }
 
+/// Application-defined round robin, starting at an offset in member ID order.
+#[derive(Debug)]
+struct RoundRobin(usize);
+
+impl TaskAssignor for RoundRobin {
+    fn id(&self) -> String {
+        format!("round-robin-v1-{}", self.0)
+    }
+
+    fn assign(&self, tasks: &[TaskId], members: &Assignment) -> Result<Assignment> {
+        let mut plan: Assignment = members.keys().map(|id| (id.clone(), Vec::new())).collect();
+        let mut owners: Vec<_> = plan.values_mut().collect();
+        for (i, task) in tasks.iter().enumerate() {
+            owners[(self.0 + i) % members.len()].push(task.clone());
+        }
+        Ok(plan)
+    }
+}
+
 async fn simulate(seed: u64, options: &Options) -> Result<Report> {
     let sim = Sim::new(seed);
     if options.without_faults {
@@ -834,11 +856,13 @@ async fn simulate(seed: u64, options: &Options) -> Result<Report> {
         let mut dice = sim.dice();
         let mut config = Config::new(Cluster::address(), "unused");
         config.guarantee = shape.guarantee;
-        if shape.joins.is_none() && dice.bool() {
-            config.assignor = Assignor::Weighted {
+        config.assignor = match dice.u8(0..3) {
+            0 if shape.joins.is_none() => Assignor::Weighted {
                 weights: [(INPUTS[0].into(), dice.u32(2..10))].into(),
-            };
-        }
+            },
+            1 => Assignor::Custom(Arc::new(RoundRobin(dice.usize(0..3)))),
+            _ => Assignor::Sticky,
+        };
         config.checkpoint_interval = Duration::from_millis(dice.u64(20..1500));
         config.idle_after = Some(Duration::from_secs(2));
         config.apply_every = dice.u64(1..6);

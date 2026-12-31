@@ -333,6 +333,24 @@ mod tests {
     }
 
     #[test]
+    fn weighted_ties_prefer_previous_owners_then_member_id() {
+        let all = tasks(&[("a", 1), ("b", 2)]);
+        let strategy = Assignor::Weighted {
+            weights: [("a".into(), 1)].into(),
+        };
+        let members = Assignment::from([
+            ("first".into(), all[1..].to_vec()),
+            ("last".into(), vec![all[0].clone()]),
+        ]);
+        let plan = strategy.assign(&all, &members).unwrap();
+        assert_eq!(plan["first"].len(), 1);
+        assert!(plan["last"].contains(&all[0]));
+        let empty = Assignment::from([("first".into(), vec![]), ("last".into(), vec![])]);
+        let plan = strategy.assign(&all[..1], &empty).unwrap();
+        assert_eq!(plan["first"], all[..1]);
+    }
+
+    #[test]
     fn settings_are_checked_and_identify_the_protocol() {
         let parse = |s| Assignor::parse(Some("weighted"), s);
         for bad in [
@@ -370,11 +388,11 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct Fixed(Assignment);
+    struct Fixed(Assignment, String);
 
     impl TaskAssignor for Fixed {
         fn id(&self) -> String {
-            serde_json::to_string(&self.0).unwrap()
+            self.1.clone()
         }
 
         fn assign(&self, _: &[TaskId], _: &Assignment) -> Result<Assignment> {
@@ -386,7 +404,15 @@ mod tests {
     fn a_custom_assignor_must_cover_the_group_and_tasks_exactly() {
         let all = tasks(&[("a", 2)]);
         let valid = Assignment::from([("x".into(), all.clone()), ("y".into(), vec![])]);
-        let run = |plan| Assignor::Custom(Arc::new(Fixed(plan))).assign(&all, &valid);
+        let fixed = |plan| Assignor::Custom(Arc::new(Fixed(plan, "fixed".into())));
+        let run = |plan| fixed(plan).assign(&all, &valid);
+        let no_members = Assignor::Sticky
+            .assign(&all, &Assignment::new())
+            .unwrap_err();
+        assert!(no_members.to_string().contains("no group members"));
+        let duplicate = [all[0].clone(), all[1].clone(), all[0].clone()];
+        let err = fixed(valid.clone()).assign(&duplicate, &valid).unwrap_err();
+        assert!(err.to_string().contains("duplicate task in topology"));
         assert_eq!(run(valid.clone()).unwrap(), valid);
         for bad in [
             Assignment::from([("x".into(), all.clone())]),
@@ -396,6 +422,34 @@ mod tests {
             Assignment::from([("x".into(), all.clone()), ("y".into(), tasks(&[("b", 1)]))]),
         ] {
             assert!(run(bad).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_assignors_fail_before_connecting() {
+        use crate::{App, Config, Topic, Topology};
+
+        let custom = |id| Assignor::Custom(Arc::new(Fixed(Assignment::new(), id)));
+        let unknown = Assignor::Weighted {
+            weights: [("other".into(), 1)].into(),
+        };
+        let prefix = "kstreams-custom-1:";
+        let id = "a".repeat(i16::MAX as usize - prefix.len() - 2) + "é";
+        assert_eq!(custom(id.clone()).protocol(&[]).unwrap().len(), 32767);
+        for (assignor, expected) in [
+            (unknown, "unknown sub-topology"),
+            (custom(" ".into()), "needs an ID"),
+            (custom(id + "b"), "exceeds 32767 bytes"),
+        ] {
+            let t = Topology::new("app");
+            t.stream(Topic::<String, u64>::new("in")).count("counts");
+            let mut config = Config::new("", "");
+            config.assignor = assignor;
+            let err = App::new(t, config)
+                .run_until(std::future::pending())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
         }
     }
 

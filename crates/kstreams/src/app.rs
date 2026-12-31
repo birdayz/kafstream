@@ -114,9 +114,9 @@ pub struct Config {
     /// Requests to object storage that all tasks together have in flight. There can be twice as many
     /// connections, and many systems allow a process only 1024 open files.
     pub storage_requests: usize,
-    /// Identifies this instance across restarts, so that it gets its tasks back without waiting for
-    /// the session timeout. No two of them can have the same: when a second one starts, the first ends
-    /// with an error.
+    /// Identifies this instance across restarts. A replacement with the same ID and matching assignor
+    /// settings gets the tasks back without waiting for the session timeout and fences the old instance.
+    /// With different settings, the group rejects the replacement instead.
     pub instance_id: Option<String>,
     /// How the group divides tasks. Defaults to [`Assignor::Sticky`].
     pub assignor: Assignor,
@@ -559,13 +559,17 @@ impl App {
 
         let mut times = std::pin::pin!(shared.times.run(&shared, &info));
         let mut clean = std::pin::pin!(shared.clean_wal());
+        let mut group_done = false;
         let result = loop {
             tokio::select! {
                 biased;
                 () = task::stopped(&mut stop) => break Ok(()),
                 () = &mut clean => unreachable!("goes on until the application stops"),
                 () = &mut times => unreachable!("polls until the application stops"),
-                r = &mut group => break r?.and_then(|()| bail!("left the group")),
+                r = &mut group => {
+                    group_done = true;
+                    break r?.and_then(|()| bail!("left the group"));
+                }
                 Some(assignment) = assignments.recv() => {
                     let tasks = match assignment {
                         Ok(tasks) => tasks,
@@ -578,7 +582,8 @@ impl App {
         };
         running.stop_all().await;
         let _ = leave.send(true);
-        if result.is_ok() {
+        // Even after a failed assignment, let a dynamic member send LeaveGroup.
+        if !group_done {
             let _ = group.await;
         }
         result
@@ -772,8 +777,14 @@ impl GroupAssignor for GroupAssignment {
                 .collect(),
             Err(error) => {
                 // The group callback cannot fail. Give every member an error, never a partial plan.
-                let error =
-                    Bytes::from(serde_json::to_vec(&format!("{error:#}")).expect("serializable"));
+                // SyncGroup carries one copy per member. Bound the encoded size, including JSON escapes.
+                let message = serde_json::to_vec(&format!("{error:#}")).expect("serializable");
+                let error = if message.len() <= 1024 {
+                    Bytes::from(message)
+                } else {
+                    tracing::error!("task assignment failed: {error:#}");
+                    Bytes::from_static(br#""see the group leader's log for details""#)
+                };
                 members
                     .iter()
                     .map(|(id, _)| (id.clone(), error.clone()))
@@ -827,6 +838,12 @@ fn sticky_speaks_the_original_protocol_and_bad_plans_fail_every_member() {
     group.assigned(Some(old));
     assert_eq!(answers.try_recv().unwrap().unwrap(), vec![task]);
 
+    group.assigned(None);
+    assert!(answers.try_recv().unwrap().unwrap().is_empty());
+    group.assigned(Some(Bytes::from_static(b"[")));
+    let error = answers.try_recv().unwrap().unwrap_err();
+    assert!(error.to_string().contains("invalid task assignment"));
+
     #[derive(Debug)]
     struct Broken;
 
@@ -836,21 +853,20 @@ fn sticky_speaks_the_original_protocol_and_bad_plans_fail_every_member() {
         }
 
         fn assign(&self, _: &[TaskId], _: &crate::Assignment) -> Result<crate::Assignment> {
-            Ok(BTreeMap::new())
+            // Under 1 KiB as text, but too large once JSON escapes the newlines.
+            bail!("{}", "\n".repeat(800));
         }
     }
 
     group.strategy = Assignor::Custom(Arc::new(Broken));
     let replies = group.assign(&members);
     assert_eq!(replies.len(), members.len());
-    for (_, reply) in replies {
+    for ((id, reply), (expected, _)) in replies.into_iter().zip(members) {
+        assert_eq!(id, expected);
+        assert!(reply.len() <= 1024);
         group.assigned(Some(reply));
         let error = answers.try_recv().unwrap().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("assignor changed the group members")
-        );
+        assert!(error.to_string().contains("task assignment failed"));
     }
 }
 

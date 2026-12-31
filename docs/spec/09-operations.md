@@ -21,13 +21,17 @@ offline `Assignor::assign` call, unknown names.
 Proven by `Assignment.lean::weighted_step` (the load spread never exceeds the largest task).
 Checked by `assign.rs::weighing_tasks_keeps_heavy_ones_apart`,
 `assign.rs::equal_weight_sub_topologies_are_spread_individually`,
-`assign.rs::settings_are_checked_and_identify_the_protocol`.
+`assign.rs::settings_are_checked_and_identify_the_protocol`, `assignor.rs::assignor_from_env`,
+`assignment.rs::weighted_and_custom_strategies_control_placement`.
 
 **R-21** (done) `Assignor::Custom` takes a `TaskAssignor` with its own settings. The leader calls it
 with the tasks and the members' previous holdings. It must be deterministic and give every task to exactly
 one member. Check this for every strategy, including that the members are exactly those in the group, even
-the ones with no tasks. On failure send everyone an error instead of a partial plan. This concerns one
-decision; R-16 and R-18 still govern the change from one decision to the next.
+the ones with no tasks. On failure send everyone an error instead of a partial plan. The error sent to each
+member is at most 1 KiB of JSON. The leader logs the full cause if it does not fit. On receiving an assignment
+error, stop the application and finish leaving the group as on a normal stop. Static members keep their
+assignment until the session expires. This concerns one decision; R-16 and R-18 still govern the change
+from one decision to the next.
 
 Members must agree on strategy **and settings**, even on a static restart (R-4). Each offers exactly one
 Kafka group protocol name. Sticky keeps `kstreams-1` and the existing JSON arrays of tasks in both directions,
@@ -41,7 +45,8 @@ Checking the metadata on the leader alone would miss this case.
 Proven by `Assignment.lean::exact_coverage`, `Assignment.lean::reuse`.
 Checked by `assign.rs::a_custom_assignor_must_cover_the_group_and_tasks_exactly`,
 `app.rs::sticky_speaks_the_original_protocol_and_bad_plans_fail_every_member`,
-`sim.rs::static_restart_cannot_change_the_assignor`.
+`assignment.rs::static_restart_cannot_change_the_assignor`, `assignment.rs::bad_plans_and_errors_stop_both_applications`,
+`assignment.rs::a_failed_dynamic_member_leaves_before_returning`.
 
 **R-2** (done) Tasks that do not move keep running during a rebalance.
 No test: the crash tests go through many rebalances, but do not look at this.
@@ -50,10 +55,11 @@ No test: the crash tests go through many rebalances, but do not look at this.
 Checked by `crash.rs::at_random`.
 
 **R-4** (done) An instance that dies is noticed after `session_timeout` (45 s). One that comes back with the
-same `instance_id` gets its tasks right away.
+same `instance_id` and matching assignor settings gets its tasks back without waiting for the timeout.
 No test: the crash tests use it, but do not measure the time.
 
-**R-12** (done) If a second process starts with the same `instance_id`, the first one ends with an error.
+**R-12** (done) If a second process joins with the same `instance_id` and matching assignor settings, the first
+one ends with an error. If the strategy or settings differ, the group rejects the newcomer instead (R-21).
 Checked by `conformance.rs::static_members_come_back_without_a_rebalance`, and by the simulation: an instance
 hangs, is replaced, and wakes up again.
 
@@ -79,7 +85,7 @@ Checked by `sim.rs::output_is_correct_after_any_faults`.
 **R-17** (done) Slow code does not lead to a rebalance: heartbeats go out between two slices, and on every
 thread that is free. Only if functions block all threads for longer than `session_timeout`, others get the tasks
 (H-1). It is 45 s by default, as in Kafka. A machine that is overloaded for some seconds then keeps its tasks.
-One that is started again with its `instance_id` gets them back at once anyway (R-4).
+A restart with the same `instance_id` and matching assignor settings can reuse the assignment (R-4).
 No test: the simulation has one thread. With a real broker, functions that blocked both of two threads for 20 s
 did no harm to the only instance.
 
