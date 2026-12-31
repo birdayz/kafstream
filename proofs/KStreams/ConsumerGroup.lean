@@ -57,6 +57,23 @@ theorem reconciliation_fences_an_old_join (e : Epochs) (positive : 0 < e.current
     ¬ mayHeartbeat (reconcileEpoch e e.current) 0 true := by
   simp [mayHeartbeat, reconcileEpoch, Int.ne_of_lt positive]
 
+-- Advancing the commit epoch does not retag an outstanding callback.
+structure Grant where
+  origin : Int
+  committing : Int
+
+def heartbeat (g : Grant) (epoch : Int) : Grant := { g with committing := epoch }
+
+theorem heartbeat_keeps_origin (g : Grant) (next : Int) :
+    (heartbeat g next).origin = g.origin := rfl
+
+def missingGrant (stable sameMember sameEpoch : Bool) (localParts brokerParts : List Nat) : Prop :=
+  stable ∧ sameMember ∧ sameEpoch ∧ ∃ p ∈ brokerParts, p ∉ localParts
+
+theorem agreement_prevents_replacement (stable sameMember sameEpoch : Bool) (parts : List Nat) :
+    ¬ missingGrant stable sameMember sameEpoch parts parts := by
+  simp [missingGrant]
+
 def mayCommit (e : Epochs) (requested : Int) : Prop := requested = e.current
 
 theorem heartbeat_recovery_does_not_allow_stale_commit (e : Epochs)

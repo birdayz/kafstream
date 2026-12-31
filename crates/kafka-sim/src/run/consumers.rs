@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use futures::FutureExt;
+use kafka_client::admin::{Admin, GroupState};
 use kafka_client::assignor::Strategy;
 use kafka_client::client::{Coordinator, Lane, To};
 use kafka_client::consumer::{
@@ -238,6 +239,15 @@ impl<'a> Reading<'a> {
 
     /// Nothing has come for a while, so offsets get to the end, also behind what readers do not see.
     async fn idle(&mut self, times: u32) -> bool {
+        if self.plan.consumer_protocol
+            && self.me.w.replays.lock().unwrap().is_draining()
+            && self.missing_assignment().await
+        {
+            self.me
+                .add(What::Failed("missing assignment in a stable group".into()));
+            self.replace_consumer();
+            return true;
+        }
         if self.plan.group.is_none() || self.plan.auto_commit_ms.is_some() {
             return true;
         }
@@ -250,6 +260,33 @@ impl<'a> Reading<'a> {
             _ => {}
         }
         true
+    }
+
+    // A disconnected heartbeat can pick up a grant after the retry. Kafka does
+    // not repeat it on later incremental replies. Check through the same public
+    // API available to a real application, not the simulated coordinator state.
+    async fn missing_assignment(&self) -> bool {
+        let Ok(member) = self.consumer.group_metadata() else {
+            return false;
+        };
+        if member.generation <= 0 {
+            return false;
+        }
+        let admin = Admin::new(self.client.clone());
+        let Ok(groups) = admin.describe_consumer_groups([&member.group_id]).await else {
+            return false;
+        };
+        let Some(Ok(group)) = groups.get(&member.group_id) else {
+            return false;
+        };
+        group.state == GroupState::Stable
+            && self.consumer.group_metadata().ok().as_ref() == Some(&member)
+            && group.members.iter().any(|m| {
+                m.member_id == member.member_id
+                    && m.instance_id == member.group_instance_id
+                    && m.member_epoch == Some(member.generation)
+                    && !m.assignment.is_subset(&self.consumer.assignment())
+            })
     }
 
     async fn event(&mut self, event: Event) -> bool {
@@ -284,7 +321,11 @@ impl<'a> Reading<'a> {
                 let Some(group) = self.group() else {
                     return true;
                 };
-                let generation = self.consumer.group_metadata().map_or(-1, |g| g.generation);
+                let generation = if self.plan.consumer_protocol {
+                    self.consumer.assignment_epoch().expect("broker assignment")
+                } else {
+                    self.consumer.group_metadata().map_or(-1, |g| g.generation)
+                };
                 me.add(What::Assigned {
                     group,
                     generation: generation as u64,
@@ -512,9 +553,12 @@ impl<'a> Reading<'a> {
                 ..
             }
         );
-        if !fenced && !denied {
-            return;
+        if fenced || denied {
+            self.replace_consumer();
         }
+    }
+
+    fn replace_consumer(&mut self) {
         self.released(tps(&self.consumer.assignment()));
         let replacement = Consumer::new(self.client.clone(), config(self.me, self.plan));
         self.consumer = replacement.expect("the settings are fine");

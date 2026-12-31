@@ -83,6 +83,18 @@ Checked by `modern.rs::overdue_auto_commit_waits_only_for_the_reply` and
 `modern.rs::interval_commit_failure_does_not_move_the_interval`, and
 `modern.rs::rediscovery_waits_after_a_successful_lookup`.
 
+With broker assignment, as in Java 4.1.1, the consumer can acknowledge a partial assignment and resolve
+more of the same target before that heartbeat returns. After a disconnect it repeats its full state once,
+then returns to incremental heartbeats. A reply with no assignment does not change the target.
+The member epoch for commits can advance while an assignment callback is queued. `assignment_epoch()`
+identifies the heartbeat that supplied the callback's target, not the current epoch for commits. The history
+checks ownership at the grant epoch, not at delivery. An earlier grant cannot turn into a second grant in a
+later epoch because a metadata lookup or the application took time.
+Proven by `ConsumerGroup.lean::heartbeat_keeps_origin`. Checked by
+`modern.rs::a_partial_assignment_can_resolve_before_the_reply`,
+`modern.rs::a_disconnected_heartbeat_gets_one_full_retry` and
+`histories.rs::a_partial_assignment_keeps_its_grant_epoch`.
+
 `max.poll.records` limits one poll, not a fetch request. It counts records across all partitions, even when the
 limit falls inside a compressed batch. After a seek, earlier records in that batch do not count. A poll can
 return fewer than the limit. The consumer keeps the rest in order. A pause keeps it; a seek or loss of the
@@ -165,6 +177,15 @@ so a replacement can finish it after a revoke or a crash. A replay commit refuse
 leaves the obligation in place until a retry succeeds. Only then can group shutdown finish.
 Proven by `ReplayDrain.lean::completion_requires_an_acknowledged_replay` and `ReplayDrain.lean::retry_keeps_debt`.
 Checked by `histories.rs::a_group_drains_its_replay_before_closing` and `replays.rs::a_successor_can_finish_the_replay`.
+
+A disconnected heartbeat can arrive after its retry and receive an assignment that the member never sees
+(D-31). Like Java, the client can then stay idle even though the broker considers it stable. During drain,
+an idle simulated application checks the stable group with the public Admin client. It replaces its consumer
+only if the same member and epoch are still current and the broker assigned it partitions it is missing.
+It records the mismatch, discards uncommitted work and subscribes again. It never assumes ownership from a
+description. An empty local assignment alone is not evidence of a lost grant.
+Proven by `ConsumerGroup.lean::agreement_prevents_replacement`.
+Checked by `histories.rs::a_delayed_grant_is_recovered_by_the_application`.
 
 A simulated application that cannot finish a transaction discards the failed work and rejoins before reading again.
 If it loses membership while processing, it must not send the offsets as an anonymous producer: the broker

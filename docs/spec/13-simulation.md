@@ -220,7 +220,8 @@ resolved matches together form the subscription. Pattern and metadata changes ar
   assignment on joining, on a full refresh, or when that assigned set changes. Recomputing a member's
   assignment saves the epoch before that step even when its number stays the same. In particular, after
   a member has acknowledged its epoch while waiting for partitions, a delayed copy of its initial join
-  must not receive the assignment in place of its next heartbeat.
+  must not receive the assignment in place of its next heartbeat. In contrast a delayed heartbeat at the
+  current epoch can take it. A subsequent incremental heartbeat sees no change; a full request recovers it.
   Proven by `ConsumerGroup.lean::reconciliation_fences_an_old_join`. Checked by
   `consumer_groups.rs::consumer_groups_revoke_before_new_ownership` and
   `histories.rs::a_late_join_cannot_consume_the_assignment`.

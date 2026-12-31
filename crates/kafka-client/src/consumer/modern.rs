@@ -53,6 +53,8 @@ type Partitions = BTreeMap<Uuid, BTreeSet<i32>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Numbered {
     number: u64,
+    /// Member epoch in the response that supplied this target.
+    epoch: i32,
     pub partitions: Partitions,
 }
 
@@ -162,6 +164,13 @@ impl Modern {
         self.names.clear();
         self.said = Said::default();
         self.not_before = None;
+    }
+
+    pub fn assignment_epoch(&self) -> Option<i32> {
+        match &self.step {
+            Step::Assigning(plan) => Some(plan.goal.epoch),
+            _ => self.current.as_ref().map(|a| a.epoch),
+        }
     }
 
     /// To commit as a member of the group.
@@ -372,7 +381,11 @@ impl Core {
         // The same again does not have to be acknowledged again.
         if modern.target.as_ref().map(|t| &t.partitions) != Some(&partitions) {
             let number = modern.target.as_ref().map_or(0, |t| t.number + 1);
-            modern.target = Some(Numbered { number, partitions });
+            modern.target = Some(Numbered {
+                number,
+                epoch: resp.member_epoch,
+                partitions,
+            });
         }
         if !modern.is_reconciled() {
             modern.member = Member::Reconciling;
@@ -550,6 +563,7 @@ impl Core {
         self.modern.names.extend(known);
         let mut goal = Numbered {
             number: target.number,
+            epoch: target.epoch,
             partitions: Partitions::new(),
         };
         let mut assigned = BTreeSet::new();

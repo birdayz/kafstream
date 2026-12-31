@@ -359,6 +359,53 @@ fn a_lost_heartbeat_is_said_again() {
     assert_eq!(rig.core.modern.member, Member::Stable);
 }
 
+#[test]
+fn a_partial_assignment_can_resolve_before_the_reply() {
+    let mut rig = rig(modern(false));
+    prepare(&mut rig, target(1, &[(1, &[0]), (3, &[0])]));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("ModernHeartbeat"), 1);
+    assert_eq!(rig.assigned(), set([tp("test1", 0)]));
+    let names = BTreeMap::from([(id(3), "test3".to_string())]);
+    rig.respond("Resolve", names);
+    rig.poll().unwrap();
+    assert_eq!(rig.assigned(), set([tp("test1", 0), tp("test3", 0)]));
+    rig.respond("ModernHeartbeat", target(2, &[(1, &[0])]));
+    rig.poll().unwrap();
+    assert_eq!(rig.assigned(), set([tp("test1", 0)]));
+    assert_eq!(rig.core.group_metadata().unwrap().generation, 2);
+}
+
+#[test]
+fn a_disconnected_heartbeat_gets_one_full_retry() {
+    let mut rig = rig(modern(false));
+    prepare(&mut rig, target(3, &[]));
+    prepare(&mut rig, disconnected());
+    rig.poll().unwrap();
+    check(
+        &mut rig,
+        |beat| {
+            assert_eq!(beat.rebalance_timeout_ms, REBALANCE.as_millis() as i32);
+            assert!(beat.subscribed_topic_names.is_some());
+            assert_eq!(owned(beat), Some(vec![]));
+        },
+        target(3, &[]),
+    );
+    rig.sleep(2 * BACKOFF);
+    // The failed request reaches the broker after the retry. Its answer is lost.
+    let delta = |beat: &ConsumerGroupHeartbeatRequest| {
+        assert_eq!(beat.rebalance_timeout_ms, -1);
+        assert_eq!(beat.subscribed_topic_names, None);
+        assert_eq!(owned(beat), None);
+    };
+    check(&mut rig, delta, beat(8));
+    check(&mut rig, delta, beat(8));
+    rig.sleep(2 * BEAT);
+    assert!(rig.script.is_empty());
+    assert!(rig.assigned().is_empty());
+    assert_eq!(rig.core.modern.member, Member::Stable);
+}
+
 /// Java: ConsumerHeartbeatRequestManagerTest.testHeartbeatResponseOnErrorHandling
 /// Java: ConsumerHeartbeatRequestManagerTest.testFailureOnFatalException
 /// Java: ConsumerHeartbeatRequestManagerTest.testUnsupportedVersionFromBroker

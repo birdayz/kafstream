@@ -136,6 +136,39 @@ fn a_heartbeat_can_advance_the_epoch_during_a_transaction() {
 }
 
 #[test]
+fn a_partial_assignment_keeps_its_grant_epoch() {
+    use kafka_sim::history::{Tp, What};
+    for (seed, part, epoch) in [(5112, Tp(0, 1), 5), (7943, Tp(1, 0), 1)] {
+        let outcome = twice(&Plan::new(seed));
+        assert!(
+            outcome.violations.is_empty(),
+            "{seed}: {:?}",
+            outcome.violations
+        );
+        assert!(outcome.events.iter().any(|e| e.client == 4
+            && matches!(&e.what, What::Assigned { generation, parts, .. }
+                if *generation == epoch && parts.contains(&part))));
+    }
+}
+
+#[test]
+fn a_delayed_grant_is_recovered_by_the_application() {
+    use kafka_sim::history::{Tp, What};
+    let outcome = twice(&Plan::new(7659));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    for (client, part) in [(1, Tp(0, 2)), (3, Tp(0, 1))] {
+        let mut events = outcome.events.iter().filter(|e| e.client == client);
+        assert!(events.any(
+            |e| matches!(&e.what, What::Failed(reason) if reason.contains("missing assignment"))
+        ));
+        assert!(
+            events
+                .any(|e| matches!(&e.what, What::Assigned { parts, .. } if parts.contains(&part)))
+        );
+    }
+}
+
+#[test]
 fn a_late_join_cannot_consume_the_assignment() {
     use kafka_sim::history::{Tp, What};
     let outcome = twice(&Plan::new(3165));

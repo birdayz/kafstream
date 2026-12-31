@@ -146,6 +146,14 @@ pub async fn consumer_groups_revoke_before_new_ownership(env: &Env) {
     let finished = beat(request("b", waiting.member_epoch)).await;
     assert_eq!(finished.error_code, 0, "{finished:?}");
     assert_eq!(assignment(&finished), [2, 3]);
+    // If that request was delayed after a disconnect, nobody got its answer.
+    // A delta does not repeat it, but a full heartbeat recovers the assignment.
+    let delta = beat(request("b", finished.member_epoch)).await;
+    assert_eq!(delta.error_code, 0, "{delta:?}");
+    assert!(delta.assignment.is_none());
+    let full = beat(join("b").with_member_epoch(finished.member_epoch)).await;
+    assert_eq!(full.error_code, 0, "{full:?}");
+    assert_eq!(assignment(&full), [2, 3]);
     assert_eq!(
         beat(request("a", revoke.member_epoch)).await.error_code,
         E::FencedMemberEpoch.code()

@@ -358,6 +358,13 @@ impl Consumer {
         self.shared.core.lock().subscriptions.assigned()
     }
 
+    /// Member epoch of the broker assignment being delivered or last accepted with
+    /// [`GroupProtocol::Consumer`]. Topic names may resolve after the next heartbeat.
+    /// For commits use [`Self::group_metadata`], which tracks the latest epoch instead.
+    pub fn assignment_epoch(&self) -> Option<i32> {
+        self.shared.core.lock().modern.assignment_epoch()
+    }
+
     /// The topics that this consumer has subscribed to, or that its pattern matches.
     pub fn subscription(&self) -> BTreeSet<String> {
         self.shared.core.lock().subscriptions.subscription()

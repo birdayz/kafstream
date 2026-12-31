@@ -476,6 +476,10 @@ namespace KStreams
 #guard_msgs in #print axioms ConsumerGroup.no_anonymous_commit_after_loss
 /-- info: 'KStreams.ConsumerGroup.reconciliation_fences_an_old_join' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ConsumerGroup.reconciliation_fences_an_old_join
+/-- info: 'KStreams.ConsumerGroup.heartbeat_keeps_origin' does not depend on any axioms -/
+#guard_msgs in #print axioms ConsumerGroup.heartbeat_keeps_origin
+/-- info: 'KStreams.ConsumerGroup.agreement_prevents_replacement' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.agreement_prevents_replacement
 /-- info: 'KStreams.ConsumerGroup.switching_protocol_keeps_offsets' does not depend on any axioms -/
 #guard_msgs in #print axioms ConsumerGroup.switching_protocol_keeps_offsets
 /-- info: 'KStreams.ConsumerGroup.repair_keeps_assignment' does not depend on any axioms -/
