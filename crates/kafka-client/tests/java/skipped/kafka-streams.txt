@@ -1,0 +1,2 @@
+# Tests of the Java client that we do not need: a pattern | why
+Streams*Test.* | the group protocol of Kafka Streams, see docs/kip-1071.md

@@ -1,0 +1,237 @@
+namespace KStreams.KafkaVersions
+
+inductive Action where
+  | dispatch
+  | close
+  | replyV0
+  deriving DecidableEq
+
+def route (advertised apiVersions : Bool) : Action :=
+  if advertised then .dispatch else if apiVersions then .replyV0 else .close
+
+theorem unsupported_never_dispatches (apiVersions : Bool) :
+    route false apiVersions ≠ .dispatch := by
+  cases apiVersions <;> decide
+
+theorem fallback_does_not_close : route false true = .replyV0 := rfl
+
+-- A response starts a mute window. Only requests at or past its end can reach version dispatch.
+def next (now mutedUntil : Nat) (advertised apiVersions : Bool) : Option Action :=
+  if now < mutedUntil then none else some (route advertised apiVersions)
+
+theorem muted_never_dispatches (now mutedUntil : Nat) (beforeEnd : now < mutedUntil)
+    (advertised apiVersions : Bool) :
+    next now mutedUntil advertised apiVersions = none := by
+  simp [next, beforeEnd]
+
+inductive Login where
+  | handshake
+  | token
+  | ready (expires : Option Nat)
+  | closed
+
+def startLogin : Login → Login
+  | .handshake => .token
+  | state => state
+
+def submitToken (valid : Bool) (expires : Option Nat) : Login → Login
+  | .token => if valid then .ready expires else .closed
+  | state => state
+
+def application (now : Nat) : Login → Bool
+  | .ready none => true
+  | .ready (some endAt) => decide (now < endAt)
+  | _ => false
+
+theorem no_application_before_login (now : Nat) (expires : Option Nat) :
+    application now (startLogin .handshake) = false ∧
+    application now (submitToken false expires (startLogin .handshake)) = false :=
+  ⟨rfl, rfl⟩
+
+theorem login_expires (now expires : Nat) (expired : ¬ now < expires) :
+    application now (submitToken true (some expires) (startLogin .handshake)) = false :=
+  decide_eq_false expired
+
+-- A refused attempt can be a replacement for a connection which is still good.
+def loginError (current : Login) (now retryAt : Nat) (refusal : Option String) : Option String :=
+  if application now current then none else if now < retryAt then refusal else none
+
+theorem refusal_only_during_backoff (current : Login) (now retryAt : Nat) (error : String) :
+    loginError current now retryAt (some error) = some error ↔
+      application now current = false ∧ now < retryAt := by
+  cases h : application now current <;> by_cases t : now < retryAt <;> simp [loginError, h, t]
+
+structure LeaderLog where
+  epoch : Nat
+  batches : List Nat
+
+def elect (log : LeaderLog) (truncateTo : Option Nat) : LeaderLog :=
+  ⟨log.epoch + 1, truncateTo.elim log.batches (fun atBatch => log.batches.take atBatch)⟩
+
+theorem clean_election_keeps_log (log : LeaderLog) :
+    (elect log none).batches = log.batches := rfl
+
+theorem election_advances_epoch (log : LeaderLog) (atBatch : Option Nat) :
+    log.epoch < (elect log atBatch).epoch := Nat.lt_succ_self _
+
+def topicById (current requested : Nat) : Option Nat :=
+  if current = requested then some current else none
+
+theorem recreated_topic_rejects_old_id (current old : Nat) (fresh : current ≠ old) :
+    topicById current old = none := by
+  simp [topicById, fresh]
+
+structure FetchSession where
+  nextEpoch : Nat
+  partitions : List Nat
+
+def incremental (s : FetchSession) (epoch : Nat) (parts : List Nat) : FetchSession :=
+  if epoch = s.nextEpoch then ⟨epoch + 1, parts⟩ else s
+
+theorem stale_fetch_does_not_change_session (s : FetchSession) (epoch : Nat) (parts : List Nat)
+    (wrong : epoch ≠ s.nextEpoch) : incremental s epoch parts = s := by
+  simp [incremental, wrong]
+
+structure LogRange where
+  startOffset : Nat
+  endOffset : Nat
+
+def deleteRecords (r : LogRange) (offset : Nat) : LogRange :=
+  ⟨max r.startOffset (min offset r.endOffset), r.endOffset⟩
+
+theorem deleting_keeps_the_log_end (r : LogRange) (offset : Nat) :
+    (deleteRecords r offset).endOffset = r.endOffset := rfl
+
+structure OffsetWrite where
+  order : Nat
+  offset : Int
+
+def marker (stored pending : OffsetWrite) : OffsetWrite :=
+  if stored.order < pending.order then pending else stored
+
+theorem late_marker_preserves_newer_offset (stored pending : OffsetWrite)
+    (older : ¬ stored.order < pending.order) : marker stored pending = stored := by
+  simp [marker, older]
+
+theorem growing_partitions_keeps_the_prefix (old new : List Nat) :
+    (old ++ new).take old.length = old := by
+  simp
+
+structure ProducerIdentity where
+  id : Nat
+  epoch : Nat
+  deriving DecidableEq
+
+def nextIdentity (old : ProducerIdentity) (rollover : Bool) : ProducerIdentity :=
+  if rollover then ⟨old.id + 1, 0⟩ else ⟨old.id, old.epoch + 1⟩
+
+theorem v2_changes_the_identity (old : ProducerIdentity) (rollover : Bool) :
+    nextIdentity old rollover ≠ old := by
+  intro same
+  cases rollover
+  · have epoch := congrArg ProducerIdentity.epoch same
+    exact (Nat.ne_of_gt (Nat.lt_succ_self _)) epoch
+  · have id := congrArg ProducerIdentity.id same
+    exact (Nat.ne_of_gt (Nat.lt_succ_self _)) id
+
+def retryEnd (prior current request : ProducerIdentity) : Option ProducerIdentity :=
+  if request = prior then some current else none
+
+theorem v2_retry_uses_the_same_identity (prior current : ProducerIdentity) :
+    retryEnd prior current prior = some current := by
+  simp [retryEnd]
+
+inductive EndReply where
+  | fenced | invalid | concurrent | replay (current : ProducerIdentity)
+
+def previousEnd (current : ProducerIdentity) (decision : Option Bool) (marking commit : Bool) : EndReply :=
+  match decision with
+  | none => .fenced
+  | some decided =>
+    if decided != commit then .invalid else if marking then .concurrent else .replay current
+
+theorem previous_epoch_cannot_reverse_a_decision (current : ProducerIdentity) (marking commit : Bool) :
+    previousEnd current (some commit) marking (!commit) = .invalid := by
+  cases commit <;> rfl
+
+theorem previous_epoch_waits_for_markers (current : ProducerIdentity) (commit : Bool) :
+    previousEnd current (some commit) true commit = .concurrent ∧
+    previousEnd current (some commit) false commit = .replay current ∧
+    previousEnd current none false commit = .fenced := by
+  cases commit <;> exact ⟨rfl, rfl, rfl⟩
+
+def timestampLookup (entries : List (Nat × Nat)) (start time : Nat) : Option (Nat × Nat) :=
+  entries.find? (fun row => decide (start ≤ row.1 ∧ time ≤ row.2))
+
+theorem timestamp_lookup_respects_the_log_start (entries : List (Nat × Nat)) (start time : Nat)
+    (row : Nat × Nat) (found : timestampLookup entries start time = some row) :
+    start ≤ row.1 ∧ time ≤ row.2 :=
+  of_decide_eq_true (List.find?_some (p := fun r : Nat × Nat => decide (start ≤ r.1 ∧ time ≤ r.2)) found)
+
+inductive ProduceOutcome where
+  | silent
+  | close
+  | reply
+  deriving DecidableEq
+
+def produceOutcome (unacknowledged failed : Bool) : ProduceOutcome :=
+  if unacknowledged then (if failed then .close else .silent) else .reply
+
+theorem unacknowledged_produce_never_replies (failed : Bool) :
+    produceOutcome true failed ≠ .reply := by
+  cases failed <;> decide
+
+theorem failed_unacknowledged_produce_closes : produceOutcome true true = .close := rfl
+
+-- A delayed write still reaches the broker after the client disconnects.
+-- The relay decides whether to wait before it knows the result.
+def waitForReply (unacknowledged : Bool) : Bool := !unacknowledged
+
+theorem late_write_waits_only_for_a_reply (unacknowledged failed : Bool) :
+    waitForReply unacknowledged = true ↔ produceOutcome unacknowledged failed = .reply := by
+  cases unacknowledged <;> cases failed <;> decide
+
+def createCatalog (catalog : List Nat) (id : Nat) (valid validateOnly : Bool) : List Nat :=
+  if valid && !validateOnly then id :: catalog else catalog
+
+theorem validate_only_does_not_create (catalog : List Nat) (id : Nat) (valid : Bool) :
+    createCatalog catalog id valid true = catalog := by
+  cases valid <;> rfl
+
+structure ProducerEntry where
+  epoch : Nat
+  next : Nat
+  deriving DecidableEq
+
+def appendProducer (current : Option ProducerEntry) (epoch seq : Nat) (v2 : Bool) : Option ProducerEntry :=
+  let admit := match current with
+    | none => !v2 || seq == 0
+    | some entry => if epoch == entry.epoch then seq == entry.next else epoch > entry.epoch && seq == 0
+  if admit then some ⟨epoch, seq + 1⟩ else current
+
+theorem rejected_append_keeps_producer_epoch (entry : ProducerEntry) (epoch seq : Nat) (v2 : Bool)
+    (newer : entry.epoch < epoch) (notFirst : seq ≠ 0) :
+    appendProducer (some entry) epoch seq v2 = some entry := by
+  have different : epoch ≠ entry.epoch := Nat.ne_of_gt newer
+  simp [appendProducer, different, notFirst]
+
+def initializedProducer (epoch : Int) (next : Nat) : Option ProducerEntry :=
+  if epoch == -1 then none else some ⟨epoch.toNat, next⟩
+
+theorem sentinel_does_not_establish_a_sequence (next epoch seq : Nat) :
+    appendProducer (initializedProducer (-1) next) epoch seq false = some ⟨epoch, seq + 1⟩ := rfl
+
+inductive ProduceRefusal where
+  | verification
+  | acknowledgments
+  | append
+  deriving DecidableEq
+
+def appendDecision (needsVerification verified validAcks : Bool) : ProduceRefusal :=
+  if needsVerification && !verified then .verification
+  else if !validAcks then .acknowledgments else .append
+
+theorem verification_precedes_ack_validation (validAcks : Bool) :
+    appendDecision true false validAcks = .verification := rfl
+
+end KStreams.KafkaVersions

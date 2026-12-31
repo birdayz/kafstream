@@ -1,0 +1,70 @@
+# Tests of code that only brokers run
+FileRecordsTest.testAppendProtectsFromOverflow | the log files of a broker
+FileRecordsTest.testConversion | the log files of a broker
+FileRecordsTest.testFileSize | the log files of a broker
+FileRecordsTest.testOpenOversizeFile | the log files of a broker
+FileRecordsTest.testOutOfRangeSlice | the log files of a broker
+FileRecordsTest.testPreallocateClearShutdown | the log files of a broker
+FileRecordsTest.testPreallocateFalse | the log files of a broker
+FileRecordsTest.testPreallocateTrue | the log files of a broker
+FileRecordsTest.testSliceSizeLimitWithConcurrentWrite | the log files of a broker
+FileRecordsTest.testTruncate | the log files of a broker
+FileRecordsTest.testTruncateIfSizeIsDifferentToTargetSize | the log files of a broker
+FileRecordsTest.testTruncateNotCalledIfSizeIsBiggerThanTargetSize | the log files of a broker
+FileRecordsTest.testTruncateNotCalledIfSizeIsSameAsTargetSize | the log files of a broker
+FileLogInputStreamTest.testNextBatchSelectionWithMaxedParams | reads the log files of a broker
+FileLogInputStreamTest.testNextBatchSelectionWithZeroedParams | reads the log files of a broker
+DefaultRecordBatchTest.testSetNoTimestampTypeNotAllowed | a broker changes a batch in place
+DefaultRecordBatchTest.testBufferReuseInSkipKeyValueIterator | iterators with which a broker checks batches without the values
+DefaultRecordBatchTest.testZstdJniForSkipKeyValueIterator | iterators with which a broker checks batches without the values
+AbstractLegacyRecordBatchTest.testSetCreateTimeNotAllowedV0 | a broker changes an old batch in place
+AbstractLegacyRecordBatchTest.testSetLogAppendTimeNotAllowedV0 | a broker changes an old batch in place
+AbstractLegacyRecordBatchTest.testSetNoTimestampTypeNotAllowed | a broker changes an old batch in place
+AbstractLegacyRecordBatchTest.testSetPartitionLeaderEpochNotAllowedV0 | a broker changes an old batch in place
+AbstractLegacyRecordBatchTest.testSetPartitionLeaderEpochNotAllowedV1 | a broker changes an old batch in place
+MemoryRecordsBuilderTest.testWriteEndTxnMarkerNonControlBatch | batches that only a broker writes: log append time, compaction, markers
+MemoryRecordsBuilderTest.testWriteEndTxnMarkerNonTransactionalBatch | batches that only a broker writes: log append time, compaction, markers
+MemoryRecordsBuilderTest.testWriteLeaderChangeControlBatch | batches that only a broker writes: log append time, compaction, markers
+MemoryRecordsBuilderTest.testWriteLeaderChangeControlBatchWithoutLeaderEpoch | batches that only a broker writes: log append time, compaction, markers
+MemoryRecordsTest.testBuildLeaderChangeMessage | compaction and control records of a broker
+MemoryRecordsTest.testEmptyBatchDeletion | compaction and control records of a broker
+MemoryRecordsTest.testFilterToBatchDiscard | compaction and control records of a broker
+MemoryRecordsTest.testFilterToWithUndersizedBuffer | compaction and control records of a broker
+ControlRecordUtilsTest.* | control records of the Raft log of brokers
+ReplicaSelectorTest.* | a broker chooses the replica to read from
+AlterConfigPolicyTest.* | a policy plugin of a broker
+FeaturesTest.* | the supported features that a broker announces
+SupportedVersionRangeTest.* | the supported features that a broker announces
+TopicTest.testTopicHasCollision | a broker refuses topic names that collide in its metrics
+TopicTest.testTopicHasCollisionChars | a broker refuses topic names that collide in its metrics
+TopicTest.testUnifyCollisionChars | a broker refuses topic names that collide in its metrics
+ResourcePatternFilterTest.shouldMatchLiteralIfExactMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchLiteralIfNameMatchesAndFilterIsOnPatternTypeAny | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchLiteralIfNameMatchesAndFilterIsOnPatternTypeMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchLiteralWildcardIfExactMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchLiteralWildcardIfFilterHasPatternTypeOfMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchPrefixedIfExactMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchPrefixedIfNamePrefixedAnyFilterTypeIsMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchWherePatternTypeIsAny | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchWherePatternTypeIsMatch | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchWhereResourceNameIsAny | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldMatchWhereResourceTypeIsAny | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchIfBothPrefixedAndFilterIsPrefixOfResource | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchIfBothPrefixedAndResourceIsPrefixOfFilter | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchIfDifferentName | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchIfDifferentNameCase | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchIfDifferentPatternType | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchIfDifferentResourceType | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchLiteralIfNamePrefixed | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchLiteralWildcardAgainstOtherName | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchLiteralWildcardIfFilterHasPatternTypeOfAny | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchLiteralWildcardTheWayAround | how the authorizer of a broker matches ACLs
+ResourcePatternFilterTest.shouldNotMatchPrefixedIfNamePrefixedAnyFilterTypeIsAny | how the authorizer of a broker matches ACLs
+AclBindingTest.testMatching | how the authorizer of a broker matches ACLs
+AclBindingTest.testMatchesAtMostOne | how the authorizer of a broker matches ACLs
+ServerConnectionIdTest.* | IDs that a broker gives its connections
+AlterPartitionRequestTest.* | a request between brokers and controller
+BrokerRegistrationRequestTest.* | a request between brokers and controller
+EnvelopeRequestTest.* | requests that brokers forward to the controller
+EnvelopeResponseTest.* | requests that brokers forward to the controller
+AlterReplicaLogDirsResponseTest.* | helpers of the Java response wrapper class

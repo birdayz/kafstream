@@ -1,0 +1,62 @@
+# Tests of the Java consumer that check something that is another thing here
+AbstractCoordinatorTest.testWakeupFromEnsureCoordinatorReady | wakeup() is dropping a future here (K-24)
+AbstractCoordinatorTest.testPollHeartbeatAwakesHeartbeatThread | the Java heartbeat thread; a timer of the task is always exact
+AbstractCoordinatorTest.testUncaughtExceptionInHeartbeatThread | the Java heartbeat thread
+AbstractCoordinatorTest.testLookupCoordinator | futures of requests that are shared inside of the Java class
+AbstractCoordinatorTest.testHandle*LeaveGroupResponse* | nobody hears the result of a LeaveGroup, not in Java either
+AbstractCoordinatorTest.testHandleLeaveGroupResponseWithException | nobody hears the result of a LeaveGroup, not in Java either
+ConsumerCoordinatorTest.testHeartbeatThreadClose | the Java heartbeat thread
+ConsumerCoordinatorTest.testCoordinatorUnknownInUnsentCallbacksAfterCoordinatorDead | a queue inside of the Java network client
+ConsumerCoordinatorTest.testThreadSafeAssignedPartitionsMetric | locks between Java threads
+ConsumerCoordinatorTest.testOn*Exception* | exceptions of callbacks: the application gets events, and nothing can fail in between (K-24)
+ConsumerCoordinatorTest.testRevokeExceptionThrownFirstNonBlockingSubCallbacks | exceptions of callbacks: the application gets events, and nothing can fail in between (K-24)
+ConsumerCoordinatorTest.testThrowOnUnsupportedStableFlag | an internal setting of Java for Kafka Streams
+ConsumerCoordinatorTest.testNoThrowWhenStableFlagIsSupported | an internal setting of Java for Kafka Streams
+ConsumerCoordinatorTest.testUnsubscribeWithValidGeneration | calls a private function in a state that cannot happen
+ConsumerConfigTest.ensureDefaultThrowOnUnsupportedStableFlagToFalse | an internal setting of Java for Kafka Streams
+ConsumerMembershipManagerTest.testListenerCallbacksThrowsError* | exceptions of callbacks: the application gets events, and nothing can fail in between (K-24)
+ConsumerMembershipManagerTest.testAddedPartitionsNotEnabledAfterFailedOnPartitionsAssignedCallback | exceptions of callbacks: the application gets events, and nothing can fail in between (K-24)
+ConsumerMembershipManagerTest.testOnPartitionsLostError | exceptions of callbacks: the application gets events, and nothing can fail in between (K-24)
+ConsumerMembershipManagerTest.testListenersGetNotified* | listeners between parts of the Java consumer
+ConsumerMembershipManagerTest.test*PrepareLeaving* | a state while the callback runs that ends a membership; the application has the partitions back when unsubscribe() returns
+ConsumerMembershipManagerTest.testUpdateStateFailsOnResponsesWithErrors | a call with a wrong argument inside of the Java consumer
+ConsumerMembershipManagerTest.testMembershipManagerInitSupportsEmptyGroupInstanceId | a constructor
+ConsumerHeartbeatRequestManagerTest.testisExpiredByUsedForLogging | a number for a log line
+ConsumerHeartbeatRequestManagerTest.testHeartbeatRequestFailureNotifiedToGroupManagerAfterErrorPropagated | the order of calls between two Java objects
+CommitRequestManagerTest.testAutocommitInterceptors* | interceptors
+CommitRequestManagerTest.testPollEnsureCorrectInflightRequestBufferSize | a buffer inside of the Java class
+CommitRequestManagerTest.testPollEnsureEmptyPendingRequestAfterPoll | a buffer inside of the Java class
+KafkaConsumerTest.configurableObjectsShouldSeeGeneratedClientId | objects that Java creates from class names in the configuration
+KafkaConsumerTest.testInterceptorConstructor* | interceptors
+KafkaConsumerTest.testMetric*Reporter* | JMX and metric reporters of Java
+KafkaConsumerTest.test*JmxReporter* | JMX and metric reporters of Java
+KafkaConsumerTest.testShould*MetricReporter* | JMX and metric reporters of Java
+KafkaConsumerTest.testCloseInterrupt | interrupts of Java threads
+KafkaConsumerTest.testWakeupWithFetchDataAvailable | wakeup() is dropping a future here (K-24)
+KafkaConsumerTest.testFetchStableOffsetThrow* | an internal setting of Java for Kafka Streams
+KafkaConsumerTest.testSubscribeToRe2jPatternNotSupportedForClassicConsumer | there is one function for patterns, and it works with both protocols
+KafkaConsumerTest.testSecondPollWithDeserializationErrorThrowsRecordDeserializationException | records are bytes here, so nothing is deserialized
+KafkaConsumerTest.shouldIgnoreGroupInstanceIdForEmptyGroupId | an instance ID without a group has no meaning, and nobody sends it
+AsyncKafkaConsumerTest.*Streams* | the group protocol of Kafka Streams, see docs/kip-1071.md
+AsyncKafkaConsumerTest.test*Interceptor* | interceptors
+AsyncKafkaConsumerTest.*Wakeup* | wakeup() is dropping a future here (K-24)
+AsyncKafkaConsumerTest.testCloseLeavesGroupDespite* | interrupts and exceptions of callbacks
+AsyncKafkaConsumerTest.*GeneratesEvent | the events between the two Java threads
+AsyncKafkaConsumerTest.testEnsurePollEventSentOnConsumerPoll | the events between the two Java threads
+AsyncKafkaConsumerTest.testUnsubscribeGeneratesUnsubscribeEvent | the events between the two Java threads
+AsyncKafkaConsumerTest.testVerifyApplicationEventOnShutdown | the events between the two Java threads
+AsyncKafkaConsumerTest.testUpdatePatternSubscriptionEventGeneratedOnlyIfPatternUsed | the events between the two Java threads
+AsyncKafkaConsumerTest.testBeginningOffsetsTimeoutOnEventProcessingTimeout | the events between the two Java threads
+AsyncKafkaConsumerTest.testBeginningOffsetsThrowsKafkaExceptionForUnderlyingExecutionFailure | the events between the two Java threads
+AsyncKafkaConsumerTest.testMultipleBackgroundErrors | the events between the two Java threads
+AsyncKafkaConsumerTest.testBackgroundError | the events between the two Java threads
+AsyncKafkaConsumerTest.testEnsureCallbackExecutedByApplicationThread | callbacks of commits are futures here
+AsyncKafkaConsumerTest.testEnsure*ExecutedCommitAsyncCallbacks | callbacks of commits are futures here
+AsyncKafkaConsumerTest.testCommitAsync*Callback* | callbacks of commits are futures here
+AsyncKafkaConsumerTest.testCommit*ShouldCopyOffsets | maps that somebody else changes meanwhile, which Rust does not allow
+AsyncKafkaConsumerTest.testFailOnClosedConsumer | a closed consumer cannot be used in Rust: close() takes it
+AsyncKafkaConsumerTest.test*WithZeroTimeout | a timeout is around the future here
+OffsetCommitCallbackInvokerTest.* | callbacks of commits are futures here
+ConsumerInterceptorsTest.* | interceptors
+ConsumerNetworkThreadTest.* | the Java network thread
+TopicPartitionComparatorTest.* | tuples have an order in Rust

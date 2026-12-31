@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kafka_client::client::{EARLIEST, LATEST};
 use kafka_client::compression::KafkaCompression;
-use kafka_client::fetcher::{FetchConfig, Fetcher};
+use kafka_client::fetcher::{FetchConfig, Fetcher, IsolationLevel};
 use kafka_client::producer::Producer;
 use kafka_client::records::{BatchBuilder, Headers};
 use kafka_client::{Client, Security};
@@ -803,7 +803,10 @@ async fn read_all(
     let fetcher = Fetcher::new(
         client.clone(),
         FetchConfig {
-            read_committed,
+            isolation_level: match read_committed {
+                true => IsolationLevel::ReadCommitted,
+                false => IsolationLevel::ReadUncommitted,
+            },
             ..Default::default()
         },
     );
@@ -1160,8 +1163,10 @@ fn checkpoints(table: &::iceberg::table::Table, app: &str) -> Result<HashMap<i32
 async fn latency(brokers: &str, topic: &str, seconds: u64, early: bool) -> Result<()> {
     let client = Client::connect_with(brokers, "orders-latency", Security::from_env()?).await?;
     let config = FetchConfig {
-        max_wait: Duration::from_millis(20),
-        read_committed: !early,
+        isolation_level: match early {
+            true => IsolationLevel::ReadUncommitted,
+            false => IsolationLevel::ReadCommitted,
+        },
         ..Default::default()
     };
     let fetcher = Fetcher::new(client.clone(), config);

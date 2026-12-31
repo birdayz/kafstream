@@ -10,7 +10,7 @@ use kstreams::{
     SinkWriter, Topic, Topology, Written,
 };
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 use tokio::sync::Notify;
 
@@ -75,7 +75,7 @@ fn app(gate: &Gate) -> App {
 fn app_with(keys: u64, build: impl FnOnce(&Topology)) -> App {
     let sim = Sim::new(1);
     sim.calm();
-    let cluster = Cluster::start(sim.clone());
+    let cluster = simulation::cluster(sim.clone());
     cluster.create_topic(INPUT.name(), 1);
     for value in 0..RECORDS {
         let key = format!("key{}", value % keys);
@@ -228,7 +228,7 @@ async fn write_checkpoints(count: u64, delay: fn(usize, usize) -> Duration) -> V
     }));
     let sim = Sim::new(1);
     sim.calm();
-    let cluster = Cluster::start(sim.clone());
+    let cluster = simulation::cluster(sim.clone());
     cluster.create_topic(INPUT.name(), 1);
     let world = World::simulated(
         Arc::new(Wire {

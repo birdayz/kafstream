@@ -16,7 +16,7 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -176,7 +176,7 @@ fn an_application_can_be_watched() {
     runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 2);
         let send = |key: &str, value: u64, headers: Headers| {
             let p = partition_for(key.as_bytes(), 2) as i32;

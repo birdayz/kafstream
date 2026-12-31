@@ -1,0 +1,70 @@
+# Messages of the protocol: the crate kafka-protocol has them
+ApiMessageTypeTest.* | generated message types, from kafka-protocol
+MessageTest.* | generated messages, from kafka-protocol
+NullableStructMessageTest.* | generated test messages of Java
+RecordsSerdeTest.* | generated test messages of Java
+SimpleArraysMessageTest.* | generated test messages of Java
+SimpleExampleMessageTest.* | generated test messages of Java
+MessageUtilTest.* | helpers of the generated Java messages
+ProtocolSerializationTest.testDefault | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testNullableDefault | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testNulls | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testReadBytesBeyondItsSize | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testReadIgnoringExtraDataAtTheEnd | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testReadWhenOptionalDataMissingAtTheEndIsNotTolerated | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testReadWhenOptionalDataMissingAtTheEndIsTolerated | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testReadWithMissingNonOptionalExtraDataAtTheEnd | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testStructEquals | the schema classes of Java; kafka-protocol reads and writes messages
+ProtocolSerializationTest.testToString | the schema classes of Java; kafka-protocol reads and writes messages
+StructTest.* | the schema classes of Java
+ProtoUtilsTest.* | the schema classes of Java
+ProtocolTest.* | writes the protocol documentation of Java
+ApiKeysTest.* | the generated list of API keys, from kafka-protocol
+ErrorsTest.* | maps error codes to Java exception classes; kafka-protocol has the codes
+ApiKeyVersionsProviderTest.* | a helper of the Java tests
+RequestHeaderTest.verifySizeMethodsReturnSameValue | Java cache and mocked size-method call count
+RequestContextTest.* | how a broker reads requests
+AddPartitionsToTxnRequestTest.testBatchedRequests | builds the broker-to-broker batched form
+AddPartitionsToTxnRequestTest.testNormalizeRequest | broker normalizes the legacy client request into its internal batched form
+AddPartitionsToTxnResponseTest.testBatchedErrors | checks the broker-to-broker batched response
+ApiErrorTest.* | turns a Java exception into an error of a broker
+ConsumerGroupDescribeRequestTest.* | helpers of the Java request wrapper class
+ConsumerGroupDescribeResponseTest.* | helpers of the Java response wrapper class
+DeleteGroupsRequestTest.* | helpers of the Java request wrapper class
+DescribeGroupsRequestTest.* | helpers of the Java request wrapper class
+FetchRequestTest.testFetchData | how a broker reads a fetch request
+FetchRequestTest.testFetchDataNoCacheData | how a broker reads a fetch request
+FetchRequestTest.testFetchRequestNoCacheData | how a broker reads a fetch request
+FetchRequestTest.testPartitionDataEquals | how a broker reads a fetch request
+FetchRequestTest.testFetchRequestSimpleBuilderReplicaIdNotSupported | fetches of followers, which only brokers send
+FetchRequestTest.testFetchRequestSimpleBuilderReplicaStateDowngrade | fetches of followers, which only brokers send
+LeaveGroupResponseTest.testEqualityWithMemberResponses | constructors and equals of the Java response wrapper class
+LeaveGroupResponseTest.testEqualityWithSerialization | constructors and equals of the Java response wrapper class
+ListOffsetsRequestTest.testDuplicatePartitions | helpers of the Java request wrapper class
+ListOffsetsRequestTest.testGetErrorResponse | helpers of the Java request wrapper class
+MetadataRequestTest.testEmptyMeansAllTopicsV0 | version 0, which clients of Kafka 4 no longer speak (brokers 2.1 or later)
+OffsetCommitRequestTest.testGetErrorResponse | the request wrapper class of Java
+OffsetCommitResponseTest.testConstructorWithErrorResponse | broker-side response construction from its internal partition-error map
+OffsetFetchRequestTest.testGetErrorResponse | helpers of the Java request wrapper class
+OffsetFetchResponseTest.testBuilderWithMultipleGroups | broker-side construction of the versioned response
+OffsetFetchResponseTest.testBuilderWithSingleGroup | broker-side construction of the legacy flat or grouped response
+OffsetFetchResponseTest.testSingleGroupWithError | broker-side construction of a group error from a request
+OffsetsForLeaderEpochRequestTest.testForFollower | requests of followers, which only brokers send
+ProduceRequestTest.shouldBeFlaggedAsIdempotentWhenIdempotentRecords | checks of the Java request wrapper class on records that the Java API could be given
+ProduceRequestTest.shouldBeFlaggedAsTransactionalWhenTransactionalRecords | checks of the Java request wrapper class on records that the Java API could be given
+ProduceRequestTest.shouldNotBeFlaggedAsIdempotentWhenRecordsNotIdempotent | checks of the Java request wrapper class on records that the Java API could be given
+ProduceRequestTest.shouldNotBeFlaggedAsTransactionalWhenNoRecords | checks of the Java request wrapper class on records that the Java API could be given
+ProduceRequestTest.testMixedIdempotentData | checks of the Java request wrapper class on records that the Java API could be given
+ProduceRequestTest.testMixedTransactionalData | checks of the Java request wrapper class on records that the Java API could be given
+RequestResponseTest.produceRequestGetErrorResponseTest | serialization of the Java request and response classes, from kafka-protocol
+RequestResponseTest.produceRequestToStringTest | serialization of the Java request and response classes, from kafka-protocol
+RequestResponseTest.testDeletableTopicResultErrorMessageIsNullByDefault | serialization of the Java request and response classes, from kafka-protocol
+RequestResponseTest.testErrorCountsIncludesNone | serialization of the Java request and response classes, from kafka-protocol
+RequestResponseTest.testProduceRequestPartitionSize | serialization of the Java request and response classes, from kafka-protocol
+UpdateFeaturesRequestTest.testGetErrorResponse | helpers of the Java request wrapper class
+UpdateFeaturesResponseTest.testErrorCounts | the internal count of error-code occurrences
+TxnOffsetCommitRequestTest.testGetErrorResponse | the request wrapper class of Java
+GetTelemetrySubscriptionsRequestTest.* | helpers of the Java request wrapper class
+GetTelemetrySubscriptionsResponseTest.* | helpers of the Java response wrapper class
+PushTelemetryRequestTest.testGetErrorResponse | helpers of the Java request wrapper class
+PushTelemetryResponseTest.* | helpers of the Java response wrapper class

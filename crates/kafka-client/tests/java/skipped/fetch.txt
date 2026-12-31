@@ -1,0 +1,16 @@
+FetchRequestManagerTest.testFetchRequestWithBufferedPartitions | our fetcher can keep fetching other partitions of the same broker when one of them has queued chunks
+FetchRequestManagerTest.testFetchRequestWithBufferedPartitionMissingLeader | queued chunks on one partition never gate fetching from another partition
+FetchRequestManagerTest.testFetchRequestWithBufferedPartitionMissingPosition | queued chunks on one partition never gate fetching from another partition
+FetchRequestManagerTest.testPollWith* | how the threads of Java ask each other for requests
+FetchRequestManagerTest.testFetchCompletedBeforeHandlerAdded | a race between the threads of Java
+FetcherTest.testFetchCompletedBeforeHandlerAdded | a race between the threads of Java
+FetcherTest.testFetcherConcurrency | races between the threads of Java
+FetcherTest.testFetcherDontCacheAnyData | the message class of Java does not remember what it has parsed
+FetchRequestManagerTest.testCloseShouldBeIdempotent | there is no close function that could be called twice
+FetcherTest.testCloseShouldBeIdempotent | there is no close function that could be called twice
+FetchRequestManagerTest.testFetchedRecordsRaisesOnSerializationErrors | keys and values are bytes, and there are no deserializers
+FetcherTest.testFetchedRecordsRaisesOnSerializationErrors | keys and values are bytes, and there are no deserializers
+CompletedFetchTest.testCorruptedMessage | keys and values are bytes, and there are no deserializers
+FetchBufferTest.* | a queue between the threads of Java
+FetchSessionHandlerTest.testDoubleBuild | there is no builder that could be used twice
+FetchSessionHandlerTest.testFindMissing | a helper for sets

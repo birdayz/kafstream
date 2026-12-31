@@ -83,6 +83,7 @@ pub mod aggregate;
 mod app;
 mod assign;
 mod avro;
+mod block_cache;
 mod calls;
 mod compression;
 mod dedupe;

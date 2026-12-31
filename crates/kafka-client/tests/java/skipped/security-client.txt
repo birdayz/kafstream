@@ -1,0 +1,58 @@
+# TLS and logins of the client: what other tests of ours have, what brokers do, and what we decided against
+BasicOAuthBearerTokenTest.* | getters of a Java class
+CachedFileTest.* | a token in a file is read each time when a new one is needed, without a cache
+ClaimValidationUtilsTest.testValidateClaimNameOverride* | the user and the scopes in a token are only for the broker, so we do not read them
+ClaimValidationUtilsTest.testValidateScopes | the user and the scopes in a token are only for the broker, so we do not read them
+ClaimValidationUtilsTest.testValidateScopesDisallowsDuplicates | the user and the scopes in a token are only for the broker, so we do not read them
+ClaimValidationUtilsTest.testValidateScopesDisallowsEmptyNullAndWhitespace | the user and the scopes in a token are only for the broker, so we do not read them
+ClaimValidationUtilsTest.testValidateSubject* | the user and the scopes in a token are only for the broker, so we do not read them
+ConfigurationUtilsTest.testUrlNull | a value that is null does not exist here
+HttpJwtRetrieverTest.testCopy* | copies from one Java stream to another
+JwtValidatorTest.testMissingSignature | only the broker checks signatures, and tokens for development have none
+OAuthBearerSaslServerTest.authorizationId* | the server side of SASL, in a broker
+OAuthBearerSaslServerTest.illegalToken | the server side of SASL, in a broker
+OAuthBearerSaslServerTest.noAuthorizationIdSpecified | the server side of SASL, in a broker
+OAuthBearerSaslServerTest.savesCustomExtensionAsNegotiatedProperty | the server side of SASL, in a broker
+OAuthBearerSaslServerTest.throwsAuthenticationExceptionOnInvalidExtensions | the server side of SASL, in a broker
+OAuthBearerSaslServerTest.unrecognizedExtensionsAreNotSaved | the server side of SASL, in a broker
+OAuthBearerUnsecuredJwsTest.validCompactSerialization | reads tokens as a broker for development does
+PlainSaslServerTest.* | the server side of SASL, in a broker
+SaslAuthenticatorFailureDelayTest.* | a broker waits before it answers to a wrong login
+SaslAuthenticatorTest.oldSaslPlainPlaintextServerWithoutSaslAuthenticateHeader* | a broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslPlainSslServerWithoutSaslAuthenticateHeader* | a broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslScramPlaintextServerWithoutSaslAuthenticateHeader* | a broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslScramSslServerWithoutSaslAuthenticateHeader* | a broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.testApiVersionsRequestWithServerUnsupportedVersion | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testDisallowedKafkaRequestsBeforeAuthentication | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testInvalidApiVersionsRequest* | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testInvalidSaslPacket | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testPacketSizeTooBig | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testSaslAuthenticationMaxReceiveSize | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testSaslHandshakeRequestWithUnsupportedVersion | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testUnauthenticatedApiVersionsRequestOver* | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testValidApiVersionsRequest | single requests to the server side of SASL, in a broker
+SaslAuthenticatorTest.testClientExceptionDoesNotContainSensitiveData | which errors a broker passes on to clients
+SaslAuthenticatorTest.testServerDynamicJaasConfiguration | configuration of the server side of a broker
+SaslAuthenticatorTest.testSslClientAuth* | which listeners of a broker want a certificate
+SaslAuthenticatorTest.testUserCredentialsUnavailableForScramMechanism | for a client this is the same as an unknown user
+SaslAuthenticatorTest.testAuthenticateCallbackHandlerMechanisms | classes that Java loads by name, and the mechanism DIGEST-MD5 of Java
+SaslAuthenticatorTest.testClientAuthenticateCallbackHandler | classes that Java loads by name, and the mechanism DIGEST-MD5 of Java
+SaslAuthenticatorTest.testClientLoginCallbackOverride | classes that Java loads by name, and the mechanism DIGEST-MD5 of Java
+SaslAuthenticatorTest.testClientLoginOverride | classes that Java loads by name, and the mechanism DIGEST-MD5 of Java
+SaslAuthenticatorTest.testMechanismPluggability | classes that Java loads by name, and the mechanism DIGEST-MD5 of Java
+SaslAuthenticatorTest.testCannotReauthenticate* | another login on the same connection; we open a new connection instead (K-7)
+SaslAuthenticatorTest.testConvertListOffsetResponseToSaslHandshakeResponse | another login on the same connection; we open a new connection instead (K-7)
+SaslAuthenticatorTest.testCorrelationId | another login on the same connection; we open a new connection instead (K-7)
+SaslAuthenticatorTest.testRepeatedValidSaslPlainOverSsl | another login on the same connection; we open a new connection instead (K-7)
+SaslAuthenticatorTest.testTokenReauthenticationOverSaslScram | another login on the same connection; we open a new connection instead (K-7)
+SaslServerAuthenticatorTest.testSessionExpires* | a broker decides when a login ends
+ScramMessagesTest.validClientFinalMessage | how a broker reads the last message of a client
+SslFactoryTest.testSslFactoryConfigWithManyKeyStoreEntries | the key stores of Java; we have only PEM
+SslFactoryTest.testSslFactoryWithoutPasswordConfiguration | the key stores of Java; we have only PEM
+SslTransportLayerTest.testInvalidKeystorePassword | the key stores of Java; we have only PEM
+SslTransportLayerTest.testInvalidTruststorePassword | the key stores of Java; we have only PEM
+SslTransportLayerTest.testNullTruststorePassword | the key stores of Java; we have only PEM
+SslTransportLayerTest.testDsaKeyPair | DSA keys, which TLS 1.3 does not have any more, and rustls never had
+SslTransportLayerTest.testClientEndpointNotValidated | a broker does not check the name of a client
+SslTransportLayerTest.testListenerConfigOverride | configuration of the server side of a broker
+SslTransportLayerTest.testPemFilesWithoutServerKeyPassword | configuration of the server side of a broker

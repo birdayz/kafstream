@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use crate::block_cache::FoyerCache;
 use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
 use futures::FutureExt;
-use kafka_client::fetcher::{FetchConfig, Fetcher};
+use kafka_client::fetcher::{FetchConfig, Fetcher, IsolationLevel};
 use kafka_client::group::{self, Assignor, GroupConfig};
 use kafka_client::{Client, Security};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::db_cache::{CachedEntry, DbCache};
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::limit::LimitStore;
@@ -136,7 +136,11 @@ impl Config {
             session_timeout: Duration::from_secs(45),
             transaction_timeout: Duration::from_secs(60),
             replication: 1,
-            fetch: FetchConfig::default(),
+            fetch: FetchConfig {
+                fetch_max_bytes: 32 << 20,
+                isolation_level: IsolationLevel::ReadCommitted,
+                ..FetchConfig::default()
+            },
             call_timeout: Duration::from_secs(30),
             trace_one_in: 0,
             threads: 0,
@@ -432,8 +436,11 @@ impl App {
         let scheduler = Scheduler::new(threads);
         let mut fetch = config.fetch.clone();
         let sources = tasks.len();
-        (fetch.partition_max_bytes, fetch.max_bytes) = fetch_limits(&fetch, sources, target);
-        fetch.read_committed &= !world.has(Bug::ReadUncommitted);
+        (fetch.max_partition_fetch_bytes, fetch.fetch_max_bytes) =
+            fetch_limits(&fetch, sources, target);
+        if world.has(Bug::ReadUncommitted) {
+            fetch.isolation_level = IsolationLevel::ReadUncommitted;
+        }
         let tasks_running = Arc::new(AtomicU32::new(0));
         let wal = Wal::start(
             store.clone(),
@@ -532,8 +539,8 @@ fn fetch_limits(config: &FetchConfig, tasks: usize, target: u64) -> (i32, i32) {
     let piece = piece.clamp(1 << 16, 1 << 30) as i32;
     let all = (target / 32).clamp(1 << 20, 1 << 30) as i32;
     (
-        config.partition_max_bytes.min(piece),
-        config.max_bytes.min(all),
+        config.max_partition_fetch_bytes.min(piece),
+        config.fetch_max_bytes.min(all),
     )
 }
 

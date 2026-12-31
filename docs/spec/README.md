@@ -28,6 +28,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [23 Threads](23-threads.md) | One tokio runtime, and who decides what runs next | done |
 | [20 Telemetry](20-telemetry.md) | Logs, metrics and traces, with OpenTelemetry | done |
 | [11 Kafka client](11-kafka-client.md) | Our own client | partly |
+| [24 Parts of the Kafka client](24-kafka-client-parts.md) | How it is built, and how it is tested | partly |
 
 ## Priorities
 

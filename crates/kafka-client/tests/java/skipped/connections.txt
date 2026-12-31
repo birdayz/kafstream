@@ -1,0 +1,10 @@
+# Tests of connections and metadata that are about how the Java client is built
+NetworkClientTest.testClientDisconnectAfterInternalApiVersionRequest | requests that belong to the setup of a connection are never seen from outside
+NetworkClientTest.testSimpleRequestResponseWithNoBrokerDiscovery | a switch for tests: we always ask a broker for its versions
+NetworkClientTest.testConnectionDelayConnected | how long the event loop of Java may sleep
+NetworkClientTest.testConnectionDelayConnectedWithNoExponentialBackoff | how long the event loop of Java may sleep
+ClusterConnectionStatesTest.testRemoveNode | a Java map of nodes; ours forgets those that have left the cluster, with their addresses
+MetadataTest.testConcurrentUpdateAndFetchForSnapshotAndCluster | a snapshot is one value that never changes, which the types guarantee
+ProducerMetadataTest.testMetadataAwaitAfterClose | nobody can call a client that is dropped, which the types guarantee
+ClientUtilsTest.testOnlyBadHostname | a host without an address is an error of the first call and not of the constructor, because looking it up has to wait
+ClientUtilsTest.testParseAndValidateAddressesWithReverseLookup | client.dns.lookup=resolve_canonical_bootstrap_servers_only exists for Kerberos, which we do not have

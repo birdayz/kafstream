@@ -41,6 +41,7 @@ use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use tokio::runtime::Handle;
 
 use crate::activity::Activity;
+use crate::block_cache::reader_cache;
 use crate::layout::{Layout, SubInfo};
 use crate::registry::{OpenStores, Registry};
 use crate::replay::{Claim, Committed, Outside, Recovered, Replay};
@@ -981,6 +982,7 @@ impl Reader {
         let db = DbReader::builder(path, store)
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(options)
+            .with_db_cache(reader_cache(), 0)
             .with_wal_reader(Arc::new(outside))
             // In a simulation, this is always the same (V-23).
             .with_seed(fastrand::u64(..))
@@ -1040,8 +1042,8 @@ impl Scan {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::block_cache::FoyerCache;
     use anyhow::ensure;
-    use slatedb::db_cache::foyer::FoyerCache;
     use slatedb::object_store::memory::InMemory;
 
     use super::*;

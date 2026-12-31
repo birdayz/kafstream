@@ -15,7 +15,7 @@ use kafka_protocol::protocol::{Request, StrBytes};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
-use crate::client::{Client, Coordinator, Lane, request_timeout, str_bytes};
+use crate::client::{Client, Coordinator, Lane, To, request_timeout, str_bytes};
 use crate::error::check;
 use crate::{Error, Result};
 
@@ -142,11 +142,12 @@ async fn send<R: Request>(
     req: &R,
     max_version: i16,
     timeout: Duration,
-) -> Result<R::Response> {
-    let broker = client
-        .coordinator(Coordinator::Group, &config.group)
-        .await?;
-    let conn = client.conn(broker, Lane::Group).await?;
+) -> Result<R::Response>
+where
+    R::Response: 'static,
+{
+    let to = To::Coordinator(Coordinator::Group, &config.group);
+    let conn = client.conn_to(to, Lane::Group).await?;
     request_timeout(&conn, req, max_version, timeout).await
 }
 

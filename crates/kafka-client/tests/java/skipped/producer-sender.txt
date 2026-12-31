@@ -1,0 +1,2 @@
+# Tests of the sender of the Java producer that do not fit here
+SenderTest.testAppendInExpiryCallback | callbacks of records; ours are futures, and nothing of the sender runs in them

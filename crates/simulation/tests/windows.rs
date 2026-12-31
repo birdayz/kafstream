@@ -6,7 +6,7 @@ use std::time::Duration;
 use kstreams::runtime::{World, partition_for};
 use kstreams::{App, Config, Key, StatsSnapshot, Topic, Topology, Tumbling, Windowed};
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -22,7 +22,7 @@ fn in_world<F: Future<Output = ()>>(f: impl FnOnce(Arc<Sim>, Arc<Cluster>) -> F)
     runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", PARTITIONS);
         f(sim, cluster).await;
     });

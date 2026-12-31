@@ -1,0 +1,6 @@
+# The assignors (K-19): a pattern | why
+ConsumerPartitionAssignorTest.shouldInstantiate* | assignors are values, not classes that are loaded by name
+ConsumerPartitionAssignorTest.shouldThrowKafkaExceptionOnAssignorNotFound | assignors are not loaded by name
+ConsumerPartitionAssignorTest.shouldThrowKafkaExceptionOnNonAssignor | the type system sees to it
+ConsumerPartitionAssignorTest.shouldThrowKafkaExceptionOnListWithNonAssignorClassType | the type system sees to it
+ConsumerPartitionAssignorTest.shouldBeConfigurable | whoever makes an assignor configures it

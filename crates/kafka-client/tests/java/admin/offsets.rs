@@ -1,0 +1,275 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use kafka_client::admin::{ListOffsetsOptions, ListedOffset, OffsetSpec};
+use kafka_client::fetcher::IsolationLevel;
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::list_offsets_response::{
+    ListOffsetsPartitionResponse, ListOffsetsTopicResponse,
+};
+use kafka_protocol::messages::{ListOffsetsRequest, ListOffsetsResponse};
+
+use super::mock::Mock;
+use super::{code, outcomes, topic, tp};
+
+fn offsets(partitions: &[(i32, i64, i16)]) -> ListOffsetsResponse {
+    let partitions = partitions.iter().map(|&(p, offset, error)| {
+        ListOffsetsPartitionResponse::default()
+            .with_partition_index(p)
+            .with_offset(offset)
+            .with_timestamp(1000 + offset)
+            .with_leader_epoch(5)
+            .with_error_code(error)
+    });
+    let topic = ListOffsetsTopicResponse::default()
+        .with_name(topic("a"))
+        .with_partitions(partitions.collect());
+    ListOffsetsResponse::default().with_topics(vec![topic])
+}
+
+/// The partition and timestamp of everything that is asked for.
+fn asked(request: &ListOffsetsRequest) -> Vec<(i32, i64)> {
+    let partitions = request.topics.iter().flat_map(|t| &t.partitions);
+    partitions
+        .map(|p| (p.partition_index, p.timestamp))
+        .collect()
+}
+
+fn with_leaders(leaders: &[i32]) -> Mock {
+    let mock = Mock::new();
+    mock.state()
+        .topics
+        .insert("a".to_string(), leaders.to_vec());
+    mock
+}
+
+fn latest(partitions: &[i32]) -> Vec<((String, i32), OffsetSpec)> {
+    partitions
+        .iter()
+        .map(|&p| (tp("a", p), OffsetSpec::Latest))
+        .collect()
+}
+
+/// Java: KafkaAdminClientTest.testListOffsets, ListOffsetsHandlerTest.testBuildRequestSimple,
+/// Java: ListOffsetsHandlerTest.testHandleSuccessfulResponse
+#[tokio::test(start_paused = true)]
+async fn each_leader_is_asked_for_its_partitions() {
+    let mock = with_leaders(&[1, 2, 1]);
+    for _ in 0..2 {
+        mock.on::<ListOffsetsRequest>(|broker, request| {
+            assert_eq!(request.isolation_level, 0);
+            assert_eq!(request.replica_id.0, -1);
+            match broker {
+                1 => {
+                    assert_eq!(asked(&request), [(0, -1), (2, 500)]);
+                    offsets(&[(0, 10, 0), (2, 20, 0)])
+                }
+                _ => {
+                    assert_eq!(asked(&request), [(1, -2)]);
+                    offsets(&[(1, 0, 0)])
+                }
+            }
+        });
+    }
+    let partitions = [
+        (tp("a", 0), OffsetSpec::Latest),
+        (tp("a", 1), OffsetSpec::Earliest),
+        (tp("a", 2), OffsetSpec::Timestamp(500)),
+    ];
+    let results = mock.admin().list_offsets(partitions).await.unwrap();
+    let expected = ListedOffset {
+        offset: 10,
+        timestamp: 1010,
+        leader_epoch: Some(5),
+    };
+    assert_eq!(*results[&tp("a", 0)].as_ref().unwrap(), expected);
+    assert_eq!(results[&tp("a", 2)].as_ref().unwrap().offset, 20);
+    mock.done();
+}
+
+/// Java: ListOffsetsHandlerTest.testBuildRequestMultipleTopicsWithReadCommitted,
+/// Java: ListOffsetsHandlerTest.testBuildRequestAllowedVersions,
+/// Java: ListOffsetsHandlerTest.testBuildRequestWithDefaultApiTimeoutMs,
+/// Java: ListOffsetsHandlerTest.testBuildRequestWithTimeoutMs
+#[tokio::test(start_paused = true)]
+async fn the_request_carries_isolation_and_time() {
+    let mock = with_leaders(&[1]);
+    mock.on::<ListOffsetsRequest>(|_, request| {
+        assert_eq!(request.isolation_level, 1);
+        // As in Java, the time of the whole call, not of one request.
+        assert_eq!(request.timeout_ms, 60_000);
+        offsets(&[(0, 1, 0)])
+    });
+    mock.on::<ListOffsetsRequest>(|_, request| {
+        assert_eq!(request.timeout_ms, 3_000);
+        offsets(&[(0, 1, 0)])
+    });
+    let admin = mock.admin();
+    let options = ListOffsetsOptions {
+        isolation_level: IsolationLevel::ReadCommitted,
+    };
+    let results = admin.list_offsets_with(latest(&[0]), options).await;
+    assert!(results.unwrap()[&tp("a", 0)].is_ok());
+    let admin = admin.with_timeout(Duration::from_secs(3));
+    let results = admin.list_offsets(latest(&[0])).await.unwrap();
+    assert!(results[&tp("a", 0)].is_ok());
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsRetriableErrors,
+/// Java: KafkaAdminClientTest.testListOffsetsWithLeaderChange,
+/// Java: ListOffsetsHandlerTest.testHandleRetriablePartitionTimeoutResponse,
+/// Java: ListOffsetsHandlerTest.testHandleLookupRetriablePartitionInvalidMetadataResponse
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_is_slow_is_asked_again_and_one_that_has_moved_is_looked_up() {
+    let mock = with_leaders(&[1, 1]);
+    let state = mock.clone();
+    mock.on::<ListOffsetsRequest>(move |_, _| {
+        state.state().topics.insert("a".to_string(), vec![2, 1]);
+        let moved = code(ResponseError::NotLeaderOrFollower);
+        let slow = code(ResponseError::RequestTimedOut);
+        offsets(&[(0, -1, moved), (1, -1, slow)])
+    });
+    for _ in 0..2 {
+        mock.on::<ListOffsetsRequest>(|broker, request| {
+            let partition = asked(&request)[0].0;
+            assert_eq!(broker, if partition == 0 { 2 } else { 1 });
+            offsets(&[(partition, 7, 0)])
+        });
+    }
+    let results = mock.admin().list_offsets(latest(&[0, 1])).await.unwrap();
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsNonRetriableErrors,
+/// Java: KafkaAdminClientTest.testListOffsetsPartialResponse,
+/// Java: ListOffsetsHandlerTest.testHandleUnexpectedPartitionErrorResponse,
+/// Java: ListOffsetsHandlerTest.testHandleResponseSanityCheck
+#[tokio::test(start_paused = true)]
+async fn a_partition_can_fail_or_be_left_out() {
+    let mock = with_leaders(&[1, 1, 1]);
+    let denied = ResponseError::TopicAuthorizationFailed;
+    mock.on::<ListOffsetsRequest>(move |_, _| offsets(&[(0, 1, 0), (1, -1, code(denied))]));
+    let results = mock.admin().list_offsets(latest(&[0, 1, 2])).await;
+    let results = outcomes(&results.unwrap());
+    let expected = BTreeMap::from([
+        (tp("a", 0), None),
+        (tp("a", 1), Some(denied)),
+        (tp("a", 2), Some(ResponseError::UnknownServerError)),
+    ]);
+    assert_eq!(results, expected);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsMetadataRetriableErrors,
+/// Java: KafkaAdminClientTest.testListOffsetsMetadataNonRetriableErrors
+#[tokio::test(start_paused = true)]
+async fn a_topic_that_is_not_there_fails_without_waiting() {
+    let mock = Mock::new();
+    let start = tokio::time::Instant::now();
+    let results = mock.admin().list_offsets(latest(&[0])).await.unwrap();
+    let unknown = Some(ResponseError::UnknownTopicOrPartition);
+    assert_eq!(outcomes(&results)[&tp("a", 0)], unknown);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsHandlesFulfillmentTimeouts
+#[tokio::test(start_paused = true)]
+async fn a_request_without_an_answer_is_sent_to_the_leader_of_now() {
+    let mock = with_leaders(&[1]);
+    let state = mock.clone();
+    mock.act::<ListOffsetsRequest>(move |_, _, _| {
+        state.state().topics.insert("a".to_string(), vec![2]);
+        super::mock::Action::Silent
+    });
+    mock.on::<ListOffsetsRequest>(|broker, _| {
+        assert_eq!(broker, 2);
+        offsets(&[(0, 3, 0)])
+    });
+    let results = mock.admin().list_offsets(latest(&[0])).await.unwrap();
+    assert_eq!(results[&tp("a", 0)].as_ref().unwrap().offset, 3);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsMaxTimestampUnsupportedSingleOffsetSpec,
+/// Java: KafkaAdminClientTest.testListOffsetsMaxTimestampUnsupportedMultipleOffsetSpec,
+/// Java: KafkaAdminClientTest.testListOffsetsNonMaxTimestampDowngradedImmediately,
+/// Java: KafkaAdminClientTest.testListOffsetsUnsupportedNonMaxTimestamp,
+/// Java: ListOffsetsHandlerTest.testHandleResponseUnsupportedVersion
+#[tokio::test(start_paused = true)]
+async fn what_an_old_broker_cannot_say_fails_alone() {
+    let mock = with_leaders(&[1, 1]);
+    mock.versions::<ListOffsetsRequest>(1, 6);
+    mock.on::<ListOffsetsRequest>(|_, request| {
+        assert_eq!(asked(&request), [(1, -1)]);
+        offsets(&[(1, 9, 0)])
+    });
+    let admin = mock.admin();
+    let partitions = [
+        (tp("a", 0), OffsetSpec::MaxTimestamp),
+        (tp("a", 1), OffsetSpec::Latest),
+    ];
+    let results = admin.list_offsets(partitions).await.unwrap();
+    let unsupported = |r: &Result<ListedOffset, kafka_client::Error>| {
+        matches!(r, Err(kafka_client::Error::UnsupportedVersion(_)))
+    };
+    assert!(unsupported(&results[&tp("a", 0)]), "{results:?}");
+    assert_eq!(results[&tp("a", 1)].as_ref().unwrap().offset, 9);
+
+    // Without one that asks for the highest timestamp, all fail.
+    mock.versions::<ListOffsetsRequest>(0, 0);
+    let results = mock.admin().list_offsets(latest(&[0, 1])).await.unwrap();
+    assert!(results.values().all(unsupported), "{results:?}");
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsEarliestLocalSpecMinVersion,
+/// Java: KafkaAdminClientTest.testListOffsetsLatestTierSpecSpecMinVersion
+#[tokio::test(start_paused = true)]
+async fn tiered_storage_needs_a_broker_that_knows_it() {
+    for (spec, oldest, wire) in [
+        (OffsetSpec::EarliestLocal, 8, -4),
+        (OffsetSpec::LatestTiered, 9, -5),
+    ] {
+        let mock = with_leaders(&[1]);
+        mock.versions::<ListOffsetsRequest>(1, oldest - 1);
+        let results = mock.admin().list_offsets([(tp("a", 0), spec)]).await;
+        assert!(matches!(
+            results.unwrap()[&tp("a", 0)],
+            Err(kafka_client::Error::UnsupportedVersion(_))
+        ));
+        mock.versions::<ListOffsetsRequest>(1, oldest);
+        mock.act::<ListOffsetsRequest>(move |_, version, request| {
+            assert_eq!(version, oldest);
+            assert_eq!(asked(&request), [(0, wire)]);
+            super::mock::Action::Reply(offsets(&[(0, 1, 0)]))
+        });
+        let results = mock.admin().list_offsets([(tp("a", 0), spec)]).await;
+        assert!(results.unwrap()[&tp("a", 0)].is_ok());
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTest.testListOffsetsWithMultiplePartitionsLeaderChange
+#[tokio::test(start_paused = true)]
+async fn leaders_that_have_moved_are_looked_up_together() {
+    let mock = with_leaders(&[1, 1]);
+    let state = mock.clone();
+    mock.on::<ListOffsetsRequest>(move |_, _| {
+        state.state().topics.insert("a".to_string(), vec![2, 2]);
+        let moved = code(ResponseError::NotLeaderOrFollower);
+        offsets(&[(0, -1, moved), (1, -1, moved)])
+    });
+    mock.on::<ListOffsetsRequest>(|broker, request| {
+        assert_eq!(broker, 2);
+        assert_eq!(asked(&request), [(0, -1), (1, -1)]);
+        offsets(&[(0, 5, 0), (1, 6, 0)])
+    });
+    let results = mock.admin().list_offsets(latest(&[0, 1])).await.unwrap();
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}

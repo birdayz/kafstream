@@ -1,0 +1,1136 @@
+//! Transactions, configs, access, users and the cluster.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use bytes::Bytes;
+use kafka_client::Error;
+use kafka_client::admin::{
+    AbortTransactionSpec, Acl, AclFilter, AclOperation, AclPermission, Admin, AlterConfigOp,
+    ConfigKind, ConfigResource, ConfigSource, FeatureUpdate, ListTransactionsOptions, PatternType,
+    QuotaAlteration, QuotaFilter, QuotaMatch, Replica, ResourceType, ScramAlteration,
+    ScramMechanism, TransactionState, UpgradeType,
+};
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::alter_client_quotas_response as quota_result;
+use kafka_protocol::messages::alter_replica_log_dirs_response::{
+    AlterReplicaLogDirPartitionResult, AlterReplicaLogDirTopicResult,
+};
+use kafka_protocol::messages::alter_user_scram_credentials_response::AlterUserScramCredentialsResult;
+use kafka_protocol::messages::api_versions_response::{FinalizedFeatureKey, SupportedFeatureKey};
+use kafka_protocol::messages::create_acls_response::AclCreationResult;
+use kafka_protocol::messages::delete_acls_response::{
+    DeleteAclsFilterResult, DeleteAclsMatchingAcl,
+};
+use kafka_protocol::messages::describe_acls_response::{AclDescription, DescribeAclsResource};
+use kafka_protocol::messages::describe_client_quotas_response as quotas;
+use kafka_protocol::messages::describe_cluster_response::DescribeClusterBroker;
+use kafka_protocol::messages::describe_configs_response::{
+    DescribeConfigsResourceResult, DescribeConfigsResult,
+};
+use kafka_protocol::messages::describe_log_dirs_response::{
+    DescribeLogDirsPartition, DescribeLogDirsResult, DescribeLogDirsTopic,
+};
+use kafka_protocol::messages::describe_producers_response::{
+    PartitionResponse, ProducerState, TopicResponse,
+};
+use kafka_protocol::messages::describe_quorum_response::{PartitionData, ReplicaState, TopicData};
+use kafka_protocol::messages::describe_transactions_response::{
+    TopicData as TxnTopic, TransactionState as Txn,
+};
+use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse;
+use kafka_protocol::messages::list_transactions_response::TransactionState as Listed;
+use kafka_protocol::messages::update_features_response::UpdatableFeatureResult;
+use kafka_protocol::messages::write_txn_markers_response::{
+    WritableTxnMarkerPartitionResult, WritableTxnMarkerResult, WritableTxnMarkerTopicResult,
+};
+use kafka_protocol::messages::{
+    AlterClientQuotasRequest, AlterClientQuotasResponse, AlterReplicaLogDirsRequest,
+    AlterReplicaLogDirsResponse, AlterUserScramCredentialsRequest,
+    AlterUserScramCredentialsResponse, ApiVersionsRequest, BrokerId, CreateAclsRequest,
+    CreateAclsResponse, DeleteAclsRequest, DeleteAclsResponse, DescribeAclsRequest,
+    DescribeAclsResponse, DescribeClientQuotasRequest, DescribeClientQuotasResponse,
+    DescribeClusterRequest, DescribeClusterResponse, DescribeConfigsRequest,
+    DescribeConfigsResponse, DescribeLogDirsRequest, DescribeLogDirsResponse,
+    DescribeProducersRequest, DescribeProducersResponse, DescribeQuorumRequest,
+    DescribeQuorumResponse, DescribeTransactionsRequest, DescribeTransactionsResponse,
+    IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, InitProducerIdRequest,
+    InitProducerIdResponse, ListTransactionsRequest, ListTransactionsResponse, ProducerId,
+    TransactionalId, UnregisterBrokerRequest, UnregisterBrokerResponse, UpdateFeaturesRequest,
+    UpdateFeaturesResponse, WriteTxnMarkersRequest, WriteTxnMarkersResponse,
+};
+
+use super::groups::{After, after};
+use super::mock::Mock;
+use super::{code, outcomes, str_bytes, topic, tp};
+
+const NOT_CONTROLLER: ResponseError = ResponseError::NotController;
+
+fn markers(producer: i64, partition: i32, error: i16) -> WriteTxnMarkersResponse {
+    let partition = WritableTxnMarkerPartitionResult::default()
+        .with_partition_index(partition)
+        .with_error_code(error);
+    let topic = WritableTxnMarkerTopicResult::default()
+        .with_name(topic("a"))
+        .with_partitions(vec![partition]);
+    let marker = WritableTxnMarkerResult::default()
+        .with_producer_id(ProducerId(producer))
+        .with_topics(vec![topic]);
+    WriteTxnMarkersResponse::default().with_markers(vec![marker])
+}
+
+fn hanging() -> AbortTransactionSpec {
+    AbortTransactionSpec {
+        partition: tp("a", 0),
+        producer_id: 5,
+        producer_epoch: 2,
+        coordinator_epoch: 9,
+    }
+}
+
+/// Java: KafkaAdminClientTest.testAbortTransaction, AbortTransactionHandlerTest.testValidBuildRequestCall,
+/// Java: AbortTransactionHandlerTest.testSuccessfulResponse, AbortTransactionHandlerTest.testFatalErrors,
+/// Java: AbortTransactionHandlerTest.testRetriableErrors, AbortTransactionHandlerTest.testInvalidResponse
+#[tokio::test(start_paused = true)]
+async fn a_hanging_transaction_is_aborted_by_the_leader() {
+    use ResponseError::*;
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1]);
+    mock.on::<WriteTxnMarkersRequest>(|broker, request| {
+        assert_eq!(broker, 1);
+        let marker = &request.markers[0];
+        assert!(!marker.transaction_result);
+        assert_eq!((marker.producer_id.0, marker.producer_epoch), (5, 2));
+        assert_eq!(marker.coordinator_epoch, 9);
+        assert_eq!(marker.topics[0].partition_indexes, [0]);
+        markers(5, 0, 0)
+    });
+    mock.admin().abort_transaction(hanging()).await.unwrap();
+
+    for error in [
+        ClusterAuthorizationFailed,
+        InvalidProducerEpoch,
+        TransactionCoordinatorFenced,
+        RequestTimedOut,
+    ] {
+        mock.on::<WriteTxnMarkersRequest>(move |_, _| markers(5, 0, code(error)));
+        let got = mock.admin().abort_transaction(hanging()).await;
+        assert_eq!(got.unwrap_err().code(), Some(error));
+    }
+    for error in [
+        NotLeaderOrFollower,
+        ReplicaNotAvailable,
+        BrokerNotAvailable,
+        UnknownTopicOrPartition,
+    ] {
+        mock.on::<WriteTxnMarkersRequest>(move |_, _| markers(5, 0, code(error)));
+        mock.on::<WriteTxnMarkersRequest>(|_, _| markers(5, 0, 0));
+        mock.admin().abort_transaction(hanging()).await.unwrap();
+    }
+    for wrong in [
+        markers(6, 0, 0),
+        markers(5, 1, 0),
+        WriteTxnMarkersResponse::default(),
+    ] {
+        mock.on::<WriteTxnMarkersRequest>(move |_, _| wrong.clone());
+        let got = mock.admin().abort_transaction(hanging()).await;
+        assert_eq!(got.unwrap_err().code(), Some(UnknownServerError));
+    }
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testAbortTransactionFindLeaderAfterDisconnect
+#[tokio::test(start_paused = true)]
+async fn aborting_finds_the_leader_after_a_lost_connection() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1]);
+    let state = mock.clone();
+    mock.act::<WriteTxnMarkersRequest>(move |_, _, _| {
+        state.state().topics.insert("a".to_string(), vec![2]);
+        super::mock::Action::Disconnect
+    });
+    mock.on::<WriteTxnMarkersRequest>(|broker, _| {
+        assert_eq!(broker, 2);
+        markers(5, 0, 0)
+    });
+    mock.admin().abort_transaction(hanging()).await.unwrap();
+    mock.done();
+}
+
+fn producers(error: i16) -> DescribeProducersResponse {
+    let producer = ProducerState::default()
+        .with_producer_id(ProducerId(5))
+        .with_producer_epoch(2)
+        .with_last_sequence(10)
+        .with_coordinator_epoch(-1)
+        .with_current_txn_start_offset(7);
+    let partition = PartitionResponse::default()
+        .with_partition_index(0)
+        .with_error_code(error)
+        .with_active_producers(vec![producer]);
+    let topic = TopicResponse::default()
+        .with_name(topic("a"))
+        .with_partitions(vec![partition]);
+    DescribeProducersResponse::default().with_topics(vec![topic])
+}
+
+/// Java: KafkaAdminClientTest.testDescribeProducers, KafkaAdminClientTest.testDescribeProducersTimeout,
+/// Java: KafkaAdminClientTest.testDescribeProducersRetryAfterDisconnect,
+/// Java: DescribeProducersHandlerTest.testBuildRequest, DescribeProducersHandlerTest.testCompletedResult,
+/// Java: DescribeProducersHandlerTest.testBrokerIdNotSetInOptions, DescribeProducersHandlerTest.testBrokerIdSetInOptions
+#[tokio::test(start_paused = true)]
+async fn producers_are_described_by_the_leader_or_a_named_replica() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1]);
+    mock.disconnect::<DescribeProducersRequest>();
+    mock.on::<DescribeProducersRequest>(|broker, request| {
+        assert_eq!(broker, 1);
+        assert_eq!(request.topics[0].partition_indexes, [0]);
+        producers(0)
+    });
+    let admin = mock.admin();
+    let results = admin.describe_producers([tp("a", 0)]).await.unwrap();
+    let state = &results[&tp("a", 0)].as_ref().unwrap()[0];
+    assert_eq!(state.producer_id, 5);
+    assert_eq!(state.coordinator_epoch, None);
+    assert_eq!(state.current_transaction_start_offset, Some(7));
+    mock.on::<DescribeProducersRequest>(|broker, _| {
+        assert_eq!(broker, 2);
+        producers(0)
+    });
+    let results = admin.describe_producers_with([tp("a", 0)], Some(2)).await;
+    assert!(results.unwrap()[&tp("a", 0)].is_ok());
+
+    mock.silent::<DescribeProducersRequest>();
+    let admin = admin.with_timeout(Duration::from_secs(2));
+    let results = admin.describe_producers([tp("a", 0)]).await.unwrap();
+    assert!(results[&tp("a", 0)].as_ref().unwrap_err().is_timeout());
+}
+
+/// Java: DescribeProducersHandlerTest.testUnmappedAfterNotLeaderError,
+/// Java: DescribeProducersHandlerTest.testFatalNotLeaderErrorIfStaticMapped,
+/// Java: DescribeProducersHandlerTest.testInvalidTopic, DescribeProducersHandlerTest.testAuthorizationFailure,
+/// Java: DescribeProducersHandlerTest.testUnexpectedError, DescribeProducersHandlerTest.testRetriableErrors
+#[tokio::test(start_paused = true)]
+async fn errors_of_describing_producers() {
+    use ResponseError::*;
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1]);
+    let run = async |broker: Option<i32>| {
+        let admin = mock.admin();
+        let results = admin.describe_producers_with([tp("a", 0)], broker).await;
+        outcomes(&results.unwrap())[&tp("a", 0)]
+    };
+    for error in [
+        InvalidTopicException,
+        TopicAuthorizationFailed,
+        UnknownServerError,
+    ] {
+        mock.on::<DescribeProducersRequest>(move |_, _| producers(code(error)));
+        assert_eq!(run(None).await, Some(error));
+    }
+    for error in [NotLeaderOrFollower, UnknownTopicOrPartition] {
+        mock.on::<DescribeProducersRequest>(move |_, _| producers(code(error)));
+        mock.on::<DescribeProducersRequest>(|_, _| producers(0));
+        assert_eq!(run(None).await, None);
+    }
+    mock.on::<DescribeProducersRequest>(|_, _| producers(code(NotLeaderOrFollower)));
+    assert_eq!(run(Some(1)).await, Some(NotLeaderOrFollower));
+    mock.done();
+}
+
+fn transaction(error: i16) -> DescribeTransactionsResponse {
+    let partitions = TxnTopic::default()
+        .with_topic(topic("a"))
+        .with_partitions(vec![1, 0]);
+    let state = Txn::default()
+        .with_transactional_id(TransactionalId(str_bytes("t")))
+        .with_error_code(error)
+        .with_transaction_state(str_bytes("Ongoing"))
+        .with_producer_id(ProducerId(5))
+        .with_producer_epoch(3)
+        .with_transaction_timeout_ms(1000)
+        .with_transaction_start_time_ms(-1)
+        .with_topics(vec![partitions]);
+    DescribeTransactionsResponse::default().with_transaction_states(vec![state])
+}
+
+async fn describe_transaction(admin: Admin) -> Option<ResponseError> {
+    outcomes(&admin.describe_transactions(["t"]).await.unwrap())["t"]
+}
+
+/// Java: KafkaAdminClientTest.testDescribeTransactions,
+/// Java: KafkaAdminClientTest.testRetryDescribeTransactionsAfterNotCoordinatorError,
+/// Java: DescribeTransactionsHandlerTest.testBuildRequest,
+/// Java: DescribeTransactionsHandlerTest.testHandleSuccessfulResponse,
+/// Java: DescribeTransactionsHandlerTest.testHandleErrorResponse
+#[tokio::test(start_paused = true)]
+async fn transactions_are_described_by_their_coordinators() {
+    let mock = Mock::new();
+    mock.state().coordinators.insert("t".to_string(), 2);
+    mock.on::<DescribeTransactionsRequest>(|broker, request| {
+        assert_eq!(broker, 2);
+        assert_eq!(request.transactional_ids, [TransactionalId(str_bytes("t"))]);
+        transaction(0)
+    });
+    let results = mock.admin().describe_transactions(["t"]).await.unwrap();
+    let described = results["t"].as_ref().unwrap();
+    assert_eq!(described.coordinator, 2);
+    assert_eq!(described.state, TransactionState::Ongoing);
+    assert_eq!(described.start_time_ms, None);
+    assert_eq!(
+        described.partitions,
+        BTreeSet::from([tp("a", 0), tp("a", 1)])
+    );
+    use ResponseError::*;
+    for (error, expected) in [
+        (NotCoordinator, After::LookedUpAgain),
+        (CoordinatorNotAvailable, After::LookedUpAgain),
+        (CoordinatorLoadInProgress, After::Again),
+        (TransactionalIdNotFound, After::Fails),
+        (TransactionalIdAuthorizationFailed, After::Fails),
+        (UnknownServerError, After::Fails),
+    ] {
+        let got =
+            after::<DescribeTransactionsRequest>(error, transaction, describe_transaction).await;
+        assert_eq!(got, expected, "{error:?}");
+    }
+    mock.done();
+}
+
+fn new_epoch(error: i16) -> InitProducerIdResponse {
+    InitProducerIdResponse::default()
+        .with_error_code(error)
+        .with_producer_id(ProducerId(5))
+        .with_producer_epoch(4)
+}
+
+/// Java: KafkaAdminClientTest.testFenceProducers, KafkaAdminClientTest.testForceTerminateTransaction,
+/// Java: KafkaAdminClientTest.testForceTerminateTransactionWithError,
+/// Java: KafkaAdminClientTest.testForceTerminateTransactionWithCustomTimeout,
+/// Java: FenceProducersHandlerTest.testBuildRequest, FenceProducersHandlerTest.testBuildRequestOptionsTimeout,
+/// Java: FenceProducersHandlerTest.testHandleSuccessfulResponse, FenceProducersHandlerTest.testHandleErrorResponse
+#[tokio::test(start_paused = true)]
+async fn producers_are_fenced_with_a_new_epoch() {
+    let mock = Mock::new();
+    for timeout in [30_000, 5_000] {
+        mock.on::<InitProducerIdRequest>(move |_, request| {
+            assert_eq!(request.transaction_timeout_ms, timeout);
+            assert_eq!((request.producer_id.0, request.producer_epoch), (-1, -1));
+            new_epoch(0)
+        });
+    }
+    let admin = mock.admin();
+    let results = admin.fence_producers(["t"]).await.unwrap();
+    let id = results["t"].as_ref().unwrap();
+    assert_eq!((id.producer_id, id.epoch), (5, 4));
+    let admin = admin.with_timeout(Duration::from_secs(5));
+    admin.force_terminate_transaction("t").await.unwrap();
+
+    let fenced = ResponseError::ProducerFenced;
+    mock.on::<InitProducerIdRequest>(move |_, _| new_epoch(code(fenced)));
+    let error = admin.force_terminate_transaction("t").await.unwrap_err();
+    assert_eq!(error.code(), Some(fenced));
+
+    use ResponseError::*;
+    for (error, expected) in [
+        (NotCoordinator, After::LookedUpAgain),
+        (CoordinatorNotAvailable, After::LookedUpAgain),
+        (CoordinatorLoadInProgress, After::Again),
+        (ConcurrentTransactions, After::Again),
+        (ClusterAuthorizationFailed, After::Fails),
+        (TransactionalIdAuthorizationFailed, After::Fails),
+        (UnknownServerError, After::Fails),
+    ] {
+        let run = async |a: Admin| outcomes(&a.fence_producers(["t"]).await.unwrap())["t"];
+        let got = after::<InitProducerIdRequest>(error, new_epoch, run).await;
+        assert_eq!(got, expected, "{error:?}");
+    }
+    mock.done();
+}
+
+fn listing(id: &str) -> ListTransactionsResponse {
+    let state = Listed::default()
+        .with_transactional_id(TransactionalId(str_bytes(id)))
+        .with_producer_id(ProducerId(5))
+        .with_transaction_state(str_bytes("PrepareCommit"));
+    ListTransactionsResponse::default().with_transaction_states(vec![state])
+}
+
+/// Java: KafkaAdminClientTest.testListTransactions, ListTransactionsHandlerTest.testBuildRequestWithoutFilters,
+/// Java: ListTransactionsHandlerTest.testBuildRequestWithFilteredProducerId,
+/// Java: ListTransactionsHandlerTest.testBuildRequestWithEmptyFilteredTransactionalIdPattern,
+/// Java: ListTransactionsHandlerTest.testBuildRequestWithNullFilteredTransactionalIdPattern,
+/// Java: ListTransactionsHandlerTest.testBuildRequestWithFilteredState,
+/// Java: ListTransactionsHandlerTest.testBuildRequestWithDurationFilter,
+/// Java: ListTransactionsHandlerTest.testBuildRequestWithFilteredTransactionalIdPattern,
+/// Java: ListTransactionsHandlerTest.testHandleSuccessfulResponse,
+/// Java: ListTransactionsHandlerTest.testHandleResponseWithFatalErrors,
+/// Java: ListTransactionsHandlerTest.testCoordinatorLoadingErrorIsRetriable
+#[tokio::test(start_paused = true)]
+async fn each_broker_lists_its_transactions() {
+    let mock = Mock::new();
+    mock.state().brokers = BTreeSet::from([0]);
+    mock.on::<ListTransactionsRequest>(|_, request| {
+        assert_eq!(request.duration_filter, -1);
+        assert_eq!(request.transactional_id_pattern, None);
+        let loading = code(ResponseError::CoordinatorLoadInProgress);
+        ListTransactionsResponse::default().with_error_code(loading)
+    });
+    mock.on::<ListTransactionsRequest>(|_, _| listing("t"));
+    let admin = mock.admin();
+    let results = admin.list_transactions().await.unwrap();
+    let listed = &results[&0].as_ref().unwrap()[0];
+    assert_eq!(listed.transactional_id, "t");
+    assert_eq!(listed.state, TransactionState::PrepareCommit);
+
+    mock.on::<ListTransactionsRequest>(|_, request| {
+        assert_eq!(request.state_filters, [str_bytes("Ongoing")]);
+        assert_eq!(request.producer_id_filters, [ProducerId(5)]);
+        assert_eq!(request.duration_filter, 2000);
+        assert_eq!(request.transactional_id_pattern, Some(str_bytes("t.*")));
+        listing("t")
+    });
+    let options = ListTransactionsOptions {
+        states: BTreeSet::from([TransactionState::Ongoing]),
+        producer_ids: BTreeSet::from([5]),
+        duration: Some(Duration::from_secs(2)),
+        transactional_id_pattern: Some("t.*".to_string()),
+    };
+    let results = admin.list_transactions_with(options.clone()).await.unwrap();
+    assert!(results[&0].is_ok());
+
+    // An empty pattern is none.
+    mock.on::<ListTransactionsRequest>(|_, request| {
+        assert_eq!(request.transactional_id_pattern, None);
+        listing("t")
+    });
+    let empty = ListTransactionsOptions {
+        transactional_id_pattern: Some(String::new()),
+        ..Default::default()
+    };
+    let results = admin.list_transactions_with(empty).await.unwrap();
+    assert!(results[&0].is_ok());
+
+    mock.versions::<ListTransactionsRequest>(0, 1);
+    let results = mock.admin().list_transactions_with(options).await.unwrap();
+    assert!(matches!(results[&0], Err(Error::UnsupportedVersion(_))));
+
+    mock.versions::<ListTransactionsRequest>(0, 2);
+    let shutting = ResponseError::CoordinatorNotAvailable;
+    mock.on::<ListTransactionsRequest>(move |_, _| {
+        ListTransactionsResponse::default().with_error_code(code(shutting))
+    });
+    let results = mock.admin().list_transactions().await.unwrap();
+    assert_eq!(outcomes(&results)[&0], Some(shutting));
+    mock.done();
+}
+
+fn configs(kind: i8, name: &str, error: i16) -> DescribeConfigsResult {
+    let entry = DescribeConfigsResourceResult::default()
+        .with_name(str_bytes("retention.ms"))
+        .with_value(Some(str_bytes("1")))
+        .with_config_source(1)
+        .with_config_type(5);
+    DescribeConfigsResult::default()
+        .with_resource_type(kind)
+        .with_resource_name(str_bytes(name))
+        .with_error_code(error)
+        .with_configs(vec![entry])
+}
+
+fn described(results: Vec<DescribeConfigsResult>) -> DescribeConfigsResponse {
+    DescribeConfigsResponse::default().with_results(results)
+}
+
+/// Java: KafkaAdminClientTest.testDescribeBrokerConfigs, KafkaAdminClientTest.testDescribeBrokerAndLogConfigs,
+/// Java: KafkaAdminClientTest.testDescribeConfigsPartialResponse, KafkaAdminClientTest.testDescribeConfigsUnrequested,
+/// Java: KafkaAdminClientTest.testDescribeConsumerGroupConfigs, KafkaAdminClientTest.testDescribeClientMetricsConfigs
+#[tokio::test(start_paused = true)]
+async fn configs_of_a_broker_come_from_that_broker() {
+    let mock = Mock::new();
+    for _ in 0..3 {
+        mock.on::<DescribeConfigsRequest>(|broker, request| {
+            let results = request.resources.iter().map(|r| {
+                if r.resource_type == 4 || r.resource_type == 8 {
+                    assert_eq!(r.resource_name.as_str(), broker.to_string());
+                }
+                configs(r.resource_type, &r.resource_name, 0)
+            });
+            // What nobody has asked for is ignored.
+            let mut results: Vec<_> = results.collect();
+            results.push(configs(2, "other", 0));
+            described(results)
+        });
+    }
+    let resources = [
+        ConfigResource::broker(1),
+        ConfigResource::broker_logger(1),
+        ConfigResource::broker(2),
+        ConfigResource::topic("a"),
+        ConfigResource::group("g"),
+        ConfigResource::client_metrics("m"),
+    ];
+    let admin = mock.admin();
+    let results = admin.describe_configs(resources.clone()).await.unwrap();
+    assert_eq!(results.len(), 6);
+    let entry = &results[&resources[3]].as_ref().unwrap()[0];
+    assert_eq!(entry.value.as_deref(), Some("1"));
+    assert_eq!(entry.source, ConfigSource::Topic);
+
+    let denied = ResponseError::TopicAuthorizationFailed;
+    mock.on::<DescribeConfigsRequest>(move |_, _| described(vec![configs(2, "a", code(denied))]));
+    let topics = [ConfigResource::topic("a"), ConfigResource::topic("b")];
+    let results = outcomes(&admin.describe_configs(topics.clone()).await.unwrap());
+    assert_eq!(results[&topics[0]], Some(denied));
+    assert_eq!(results[&topics[1]], Some(ResponseError::UnknownServerError));
+    let no_broker = ConfigResource {
+        kind: ConfigKind::Broker,
+        name: "x".to_string(),
+    };
+    let results = admin.describe_configs([no_broker.clone()]).await.unwrap();
+    let invalid = Some(ResponseError::InvalidRequest);
+    assert_eq!(outcomes(&results)[&no_broker], invalid);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testIncrementalAlterConfigs
+#[tokio::test(start_paused = true)]
+async fn configs_are_altered_one_value_at_a_time() {
+    let mock = Mock::new();
+    let altered = |error: i16| {
+        let resource = AlterConfigsResourceResponse::default()
+            .with_resource_type(2)
+            .with_resource_name(str_bytes("a"))
+            .with_error_code(error);
+        IncrementalAlterConfigsResponse::default().with_responses(vec![resource])
+    };
+    mock.on::<IncrementalAlterConfigsRequest>(move |_, _| altered(code(NOT_CONTROLLER)));
+    mock.on::<IncrementalAlterConfigsRequest>(move |_, request| {
+        assert!(request.validate_only);
+        let configs = &request.resources[0].configs;
+        let ops: Vec<_> = configs.iter().map(|c| c.config_operation).collect();
+        assert_eq!(ops, [0, 1]);
+        assert_eq!(configs[1].value, None);
+        altered(0)
+    });
+    let changes = vec![
+        AlterConfigOp::set("retention.ms", "1"),
+        AlterConfigOp::delete("cleanup.policy"),
+    ];
+    let options = kafka_client::admin::AlterConfigsOptions {
+        validate_only: true,
+    };
+    let resource = ConfigResource::topic("a");
+    let results = mock
+        .admin()
+        .incremental_alter_configs_with([(resource.clone(), changes)], options)
+        .await;
+    assert!(results.unwrap()[&resource].is_ok());
+    mock.done();
+}
+
+fn acl(resource: &str) -> Acl {
+    Acl {
+        resource_type: ResourceType::Topic,
+        resource_name: resource.to_string(),
+        pattern_type: PatternType::Literal,
+        principal: "User:ann".to_string(),
+        host: "*".to_string(),
+        operation: AclOperation::Read,
+        permission: AclPermission::Allow,
+    }
+}
+
+/// Java: KafkaAdminClientTest.testDescribeAcls
+#[tokio::test(start_paused = true)]
+async fn acls_are_described() {
+    let mock = Mock::new();
+    mock.on::<DescribeAclsRequest>(|_, request| {
+        assert_eq!(request.resource_type_filter, 2);
+        assert_eq!(request.operation, 1);
+        let one = AclDescription::default()
+            .with_principal(str_bytes("User:ann"))
+            .with_host(str_bytes("*"))
+            .with_operation(3)
+            .with_permission_type(3);
+        let resource = DescribeAclsResource::default()
+            .with_resource_type(2)
+            .with_resource_name(str_bytes("a"))
+            .with_pattern_type(3)
+            .with_acls(vec![one]);
+        DescribeAclsResponse::default().with_resources(vec![resource])
+    });
+    let filter = AclFilter {
+        resource_type: ResourceType::Topic,
+        ..Default::default()
+    };
+    let admin = mock.admin();
+    let acls = admin.describe_acls(filter.clone()).await.unwrap();
+    assert_eq!(acls, [acl("a")]);
+    let denied = ResponseError::SecurityDisabled;
+    mock.on::<DescribeAclsRequest>(move |_, _| {
+        DescribeAclsResponse::default().with_error_code(code(denied))
+    });
+    let error = admin.describe_acls(filter.clone()).await.unwrap_err();
+    assert_eq!(error.code(), Some(denied));
+    let unknown = AclFilter {
+        operation: AclOperation::Unknown,
+        ..filter
+    };
+    let error = admin.describe_acls(unknown).await.unwrap_err();
+    assert_eq!(error.code(), Some(ResponseError::InvalidRequest));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testCreateAcls
+#[tokio::test(start_paused = true)]
+async fn each_acl_that_is_created_has_a_result() {
+    let mock = Mock::new();
+    let denied = ResponseError::SecurityDisabled;
+    mock.on::<CreateAclsRequest>(move |_, request| {
+        assert_eq!(request.creations.len(), 3);
+        let result = |error| AclCreationResult::default().with_error_code(error);
+        CreateAclsResponse::default().with_results(vec![result(0), result(code(denied))])
+    });
+    let any = Acl {
+        operation: AclOperation::Any,
+        ..acl("d")
+    };
+    let acls = [acl("a"), acl("b"), acl("c"), any.clone()];
+    let results = mock.admin().create_acls(acls).await.unwrap();
+    let results = outcomes(&results);
+    assert_eq!(results[&acl("a")], None);
+    assert_eq!(results[&acl("b")], Some(denied));
+    assert_eq!(results[&acl("c")], Some(ResponseError::UnknownServerError));
+    assert_eq!(results[&any], Some(ResponseError::InvalidRequest));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDeleteAcls
+#[tokio::test(start_paused = true)]
+async fn deleting_acls_says_which_there_were() {
+    let mock = Mock::new();
+    let denied = ResponseError::SecurityDisabled;
+    mock.on::<DeleteAclsRequest>(move |_, request| {
+        assert_eq!(request.filters.len(), 2);
+        let matching = |name: &str, error: i16| {
+            DeleteAclsMatchingAcl::default()
+                .with_resource_type(2)
+                .with_resource_name(str_bytes(name))
+                .with_pattern_type(3)
+                .with_principal(str_bytes("User:ann"))
+                .with_host(str_bytes("*"))
+                .with_operation(3)
+                .with_permission_type(3)
+                .with_error_code(error)
+        };
+        let first = DeleteAclsFilterResult::default()
+            .with_matching_acls(vec![matching("a", 0), matching("b", code(denied))]);
+        let second = DeleteAclsFilterResult::default().with_error_code(code(denied));
+        DeleteAclsResponse::default().with_filter_results(vec![first, second])
+    });
+    let filter = |name: &str| AclFilter {
+        resource_name: Some(name.to_string()),
+        ..Default::default()
+    };
+    let filters = [filter("x"), filter("y")];
+    let results = mock.admin().delete_acls(filters.clone()).await.unwrap();
+    let deleted = results[&filters[0]].as_ref().unwrap();
+    assert_eq!(*deleted[0].as_ref().unwrap(), acl("a"));
+    assert_eq!(deleted[1].as_ref().unwrap_err().code(), Some(denied));
+    assert_eq!(outcomes(&results)[&filters[1]], Some(denied));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDescribeClientQuotas
+#[tokio::test(start_paused = true)]
+async fn quotas_are_described() {
+    let mock = Mock::new();
+    mock.on::<DescribeClientQuotasRequest>(|_, request| {
+        let components = &request.components;
+        let kinds: Vec<_> = components.iter().map(|c| c.match_type).collect();
+        assert_eq!(kinds, [0, 1, 2]);
+        assert!(request.strict);
+        let entity = quotas::EntityData::default()
+            .with_entity_type(str_bytes("user"))
+            .with_entity_name(None);
+        let value = quotas::ValueData::default()
+            .with_key(str_bytes("producer_byte_rate"))
+            .with_value(100.0);
+        let entry = quotas::EntryData::default()
+            .with_entity(vec![entity])
+            .with_values(vec![value]);
+        DescribeClientQuotasResponse::default().with_entries(Some(vec![entry]))
+    });
+    let filter = QuotaFilter {
+        components: vec![
+            ("user".to_string(), QuotaMatch::Name("ann".to_string())),
+            ("client-id".to_string(), QuotaMatch::Default),
+            ("ip".to_string(), QuotaMatch::Any),
+        ],
+        strict: true,
+    };
+    let entities = mock.admin().describe_client_quotas(filter).await.unwrap();
+    let default_user = BTreeMap::from([("user".to_string(), None)]);
+    assert_eq!(entities[&default_user]["producer_byte_rate"], 100.0);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testAlterClientQuotas
+#[tokio::test(start_paused = true)]
+async fn quotas_are_altered_by_entity() {
+    let mock = Mock::new();
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    let entity = |name: &str| BTreeMap::from([("user".to_string(), Some(name.to_string()))]);
+    mock.on::<AlterClientQuotasRequest>(move |_, request| {
+        assert_eq!(request.entries.len(), 3);
+        assert!(request.entries[0].ops[1].remove);
+        let result = |name: &str, error: i16| {
+            let entity = quota_result::EntityData::default()
+                .with_entity_type(str_bytes("user"))
+                .with_entity_name(Some(str_bytes(name)));
+            quota_result::EntryData::default()
+                .with_entity(vec![entity])
+                .with_error_code(error)
+        };
+        AlterClientQuotasResponse::default()
+            .with_entries(vec![result("b", code(denied)), result("a", 0)])
+    });
+    let alterations = ["a", "b", "c"].map(|name| QuotaAlteration {
+        entity: entity(name),
+        changes: vec![("x".to_string(), Some(1.0)), ("y".to_string(), None)],
+    });
+    let results = mock.admin().alter_client_quotas(alterations).await.unwrap();
+    let results = outcomes(&results);
+    assert_eq!(results[&entity("a")], None);
+    assert_eq!(results[&entity("b")], Some(denied));
+    assert_eq!(
+        results[&entity("c")],
+        Some(ResponseError::UnknownServerError)
+    );
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testAlterUserScramCredentials,
+/// Java: KafkaAdminClientTest.testAlterUserScramCredentialsUnknownMechanism
+#[tokio::test(start_paused = true)]
+async fn passwords_are_sent_salted_and_wrong_ones_not_at_all() {
+    let mock = Mock::new();
+    let result = |user: &str, error: i16| {
+        AlterUserScramCredentialsResult::default()
+            .with_user(str_bytes(user))
+            .with_error_code(error)
+    };
+    mock.on::<AlterUserScramCredentialsRequest>(move |_, _| {
+        AlterUserScramCredentialsResponse::default()
+            .with_results(vec![result("a", code(NOT_CONTROLLER))])
+    });
+    let salts = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = salts.clone();
+    for _ in 0..1 {
+        let seen = seen.clone();
+        mock.on::<AlterUserScramCredentialsRequest>(move |_, request| {
+            let users: Vec<_> = request
+                .upsertions
+                .iter()
+                .map(|u| u.name.to_string())
+                .collect();
+            assert_eq!(users, ["a"]);
+            assert_eq!(request.deletions[0].name.as_str(), "b");
+            assert_eq!(request.upsertions[0].salted_password.len(), 64);
+            seen.lock().push(request.upsertions[0].salt.clone());
+            AlterUserScramCredentialsResponse::default()
+                .with_results(vec![result("a", 0), result("b", 0)])
+        });
+    }
+    let alterations = [
+        ScramAlteration::upsert("a", ScramMechanism::Sha512, 4096, "secret"),
+        ScramAlteration::delete("b", ScramMechanism::Sha256),
+        ScramAlteration::upsert("c", ScramMechanism::Unknown, 4096, "secret"),
+        ScramAlteration::upsert("d", ScramMechanism::Sha256, 4096, ""),
+        ScramAlteration::delete("", ScramMechanism::Sha256),
+        ScramAlteration::delete("e", ScramMechanism::Unknown),
+    ];
+    let admin = mock.admin();
+    let results = admin
+        .alter_user_scram_credentials(alterations)
+        .await
+        .unwrap();
+    let results = outcomes(&results);
+    assert_eq!([results["a"], results["b"]], [None, None]);
+    let mechanism = Some(ResponseError::UnsupportedSaslMechanism);
+    let credential = Some(ResponseError::UnacceptableCredential);
+    assert_eq!([results["c"], results["e"]], [mechanism, mechanism]);
+    assert_eq!([results["d"], results[""]], [credential, credential]);
+    assert!(salts.lock()[0].len() >= 16);
+    mock.done();
+}
+
+fn cluster() -> DescribeClusterResponse {
+    let brokers = (0..3).map(|id| {
+        DescribeClusterBroker::default()
+            .with_broker_id(BrokerId(id))
+            .with_host(str_bytes("host"))
+            .with_port(9092)
+            .with_rack(Some(str_bytes("r")))
+    });
+    DescribeClusterResponse::default()
+        .with_cluster_id(str_bytes("c"))
+        .with_controller_id(BrokerId(2))
+        .with_brokers(brokers.collect())
+        .with_cluster_authorized_operations(i32::MIN)
+}
+
+/// Java: KafkaAdminClientTest.testDescribeCluster, KafkaAdminClientTest.testDescribeClusterHandleError,
+/// Java: KafkaAdminClientTest.testDescribeClusterFailBack,
+/// Java: KafkaAdminClientTest.testDescribeClusterHandleUnsupportedVersionForIncludingFencedBrokers
+#[tokio::test(start_paused = true)]
+async fn the_cluster_is_described_also_by_old_brokers() {
+    let mock = Mock::new();
+    mock.on::<DescribeClusterRequest>(|_, _| cluster());
+    let admin = mock.admin();
+    let described = admin.describe_cluster().await.unwrap();
+    assert_eq!(described.cluster_id, "c");
+    assert_eq!(described.controller.unwrap().id, 2);
+    assert_eq!(described.nodes[1].rack.as_deref(), Some("r"));
+    assert_eq!(described.authorized_operations, None);
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    mock.on::<DescribeClusterRequest>(move |_, _| {
+        DescribeClusterResponse::default().with_error_code(code(denied))
+    });
+    let error = admin.describe_cluster().await.unwrap_err();
+    assert_eq!(error.code(), Some(denied));
+    mock.without::<DescribeClusterRequest>();
+    let old = mock.admin();
+    let described = old.describe_cluster().await.unwrap();
+    assert_eq!(described.cluster_id, "mock");
+    assert_eq!(described.nodes.len(), 3);
+    let options = kafka_client::admin::DescribeClusterOptions {
+        include_fenced_brokers: true,
+        ..Default::default()
+    };
+    let error = old.describe_cluster_with(options).await.unwrap_err();
+    assert!(matches!(error, Error::UnsupportedVersion(_)), "{error}");
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDescribeFeaturesSuccess, KafkaAdminClientTest.testDescribeFeaturesFailure
+#[tokio::test(start_paused = true)]
+async fn features_are_what_a_broker_says_when_asked_for_its_versions() {
+    let mock = Mock::new();
+    // The first one of a connection is for the versions.
+    let admin = mock.admin();
+    admin.list_topics().await.unwrap();
+    let response = |error: i16| {
+        let finalized = FinalizedFeatureKey::default()
+            .with_name(str_bytes("f"))
+            .with_min_version_level(1)
+            .with_max_version_level(2);
+        let supported = SupportedFeatureKey::default()
+            .with_name(str_bytes("f"))
+            .with_min_version(0)
+            .with_max_version(3);
+        kafka_protocol::messages::ApiVersionsResponse::default()
+            .with_error_code(error)
+            .with_finalized_features(vec![finalized])
+            .with_finalized_features_epoch(7)
+            .with_supported_features(vec![supported])
+    };
+    mock.on::<ApiVersionsRequest>(move |_, _| response(0));
+    let features = admin.describe_features().await.unwrap();
+    assert_eq!(features.finalized["f"], (1, 2));
+    assert_eq!(features.supported["f"], (0, 3));
+    assert_eq!(features.finalized_epoch, Some(7));
+    let invalid = ResponseError::InvalidRequest;
+    mock.on::<ApiVersionsRequest>(move |_, _| response(code(invalid)));
+    let error = admin.describe_features().await.unwrap_err();
+    assert_eq!(error.code(), Some(invalid));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testUpdateFeaturesDuringSuccess,
+/// Java: KafkaAdminClientTest.testUpdateFeaturesTopLevelError,
+/// Java: KafkaAdminClientTest.testUpdateFeaturesHandleNotControllerException,
+/// Java: KafkaAdminClientTest.testUpdateFeaturesShouldFailRequestForEmptyUpdates,
+/// Java: KafkaAdminClientTest.testUpdateFeaturesShouldFailRequestForInvalidFeatureName,
+/// Java: KafkaAdminClientTest.testUpdateFeaturesShouldFailRequestInClientWhenDowngradeFlagIsNotSetDuringDeletion
+#[tokio::test(start_paused = true)]
+async fn features_are_updated() {
+    let mock = Mock::new();
+    let response = |error: i16| UpdateFeaturesResponse::default().with_error_code(error);
+    mock.on::<UpdateFeaturesRequest>(move |_, _| response(code(NOT_CONTROLLER)));
+    mock.on::<UpdateFeaturesRequest>(move |_, request| {
+        assert_eq!(request.feature_updates.len(), 2);
+        assert_eq!(request.feature_updates[0].upgrade_type, 2);
+        response(0)
+    });
+    let update = |level, upgrade_type| FeatureUpdate {
+        max_version_level: level,
+        upgrade_type,
+    };
+    let updates = [
+        ("a", update(0, UpgradeType::SafeDowngrade)),
+        ("b", update(2, UpgradeType::Upgrade)),
+    ];
+    let admin = mock.admin();
+    let results = admin.update_features(updates).await.unwrap();
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    mock.on::<UpdateFeaturesRequest>(move |_, _| response(code(denied)));
+    let results = admin.update_features(updates).await.unwrap();
+    assert!(outcomes(&results).values().all(|e| *e == Some(denied)));
+    let failed = ResponseError::FeatureUpdateFailed;
+    mock.on::<UpdateFeaturesRequest>(move |_, _| {
+        let result = |name: &str, error: i16| {
+            UpdatableFeatureResult::default()
+                .with_feature(str_bytes(name))
+                .with_error_code(error)
+        };
+        response(0).with_results(vec![result("a", 0), result("b", code(failed))])
+    });
+    mock.versions::<UpdateFeaturesRequest>(0, 1);
+    let results = mock.admin().update_features(updates).await.unwrap();
+    assert_eq!(outcomes(&results)["b"], Some(failed));
+    let none: [(&str, FeatureUpdate); 0] = [];
+    assert!(admin.update_features(none).await.is_err());
+    for wrong in [
+        ("", update(1, UpgradeType::Upgrade)),
+        ("a", update(0, UpgradeType::Upgrade)),
+        ("a", update(-1, UpgradeType::SafeDowngrade)),
+    ] {
+        assert!(admin.update_features([wrong]).await.is_err());
+    }
+    mock.done();
+}
+
+/// Partition, offset lag and whether it is being moved there.
+type OnDisk = (i32, i64, bool);
+
+fn log_dirs(dirs: &[(&str, i16, &[OnDisk])]) -> DescribeLogDirsResponse {
+    let results = dirs.iter().map(|&(path, error, replicas)| {
+        let partitions = replicas.iter().map(|&(p, lag, future)| {
+            DescribeLogDirsPartition::default()
+                .with_partition_index(p)
+                .with_partition_size(10)
+                .with_offset_lag(lag)
+                .with_is_future_key(future)
+        });
+        let topic = DescribeLogDirsTopic::default()
+            .with_name(topic("a"))
+            .with_partitions(partitions.collect());
+        DescribeLogDirsResult::default()
+            .with_log_dir(str_bytes(path))
+            .with_error_code(error)
+            .with_topics(vec![topic])
+            .with_total_bytes(100)
+            .with_usable_bytes(-1)
+    });
+    DescribeLogDirsResponse::default().with_results(results.collect())
+}
+
+/// Java: KafkaAdminClientTest.testDescribeLogDirs, KafkaAdminClientTest.testDescribeLogDirsWithVolumeBytes,
+/// Java: KafkaAdminClientTest.testDescribeLogDirsOfflineDir, KafkaAdminClientTest.testDescribeLogDirsPartialFailure
+#[tokio::test(start_paused = true)]
+async fn each_broker_describes_its_directories() {
+    let mock = Mock::new();
+    let offline = ResponseError::KafkaStorageError;
+    for _ in 0..2 {
+        mock.on::<DescribeLogDirsRequest>(move |broker, request| {
+            assert_eq!(request.topics, None);
+            match broker {
+                0 => log_dirs(&[("/a", 0, &[(0, 3, false)]), ("/b", code(offline), &[])]),
+                _ => DescribeLogDirsResponse::default(),
+            }
+        });
+    }
+    let results = mock.admin().describe_log_dirs([0, 1]).await.unwrap();
+    let dirs = results[&0].as_ref().unwrap();
+    assert_eq!(dirs["/a"].replicas[&tp("a", 0)].offset_lag, 3);
+    assert_eq!(dirs["/a"].total_bytes, Some(100));
+    assert_eq!(dirs["/a"].usable_bytes, None);
+    let error = dirs["/b"].error.as_ref().unwrap();
+    assert_eq!(error.code(), Some(offline));
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    assert_eq!(outcomes(&results)[&1], Some(denied));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDescribeReplicaLogDirs,
+/// Java: KafkaAdminClientTest.testDescribeReplicaLogDirsWithNonExistReplica,
+/// Java: KafkaAdminClientTest.testDescribeReplicaLogDirsUnexpected
+#[tokio::test(start_paused = true)]
+async fn a_replica_says_where_it_is_and_where_it_goes() {
+    let mock = Mock::new();
+    let replica = |partition| Replica {
+        topic: "a".to_string(),
+        partition,
+        broker: 1,
+    };
+    mock.on::<DescribeLogDirsRequest>(|broker, request| {
+        assert_eq!(broker, 1);
+        assert_eq!(request.topics.unwrap()[0].partitions, [0, 1]);
+        log_dirs(&[("/a", 0, &[(0, 3, false)]), ("/b", 0, &[(0, 5, true)])])
+    });
+    let admin = mock.admin();
+    let replicas = [replica(0), replica(1)];
+    let results = admin.describe_replica_log_dirs(replicas.clone()).await;
+    let results = results.unwrap();
+    let first = results[&replica(0)].as_ref().unwrap();
+    assert_eq!(first.current.as_deref(), Some("/a"));
+    assert_eq!(
+        (first.future.as_deref(), first.future_offset_lag),
+        (Some("/b"), 5)
+    );
+    let second = results[&replica(1)].as_ref().unwrap();
+    assert_eq!(
+        (second.current.as_deref(), second.current_offset_lag),
+        (None, -1)
+    );
+    let strange = ResponseError::UnknownServerError;
+    mock.on::<DescribeLogDirsRequest>(move |_, _| log_dirs(&[("/a", code(strange), &[])]));
+    let results = admin.describe_replica_log_dirs(replicas).await.unwrap();
+    assert!(outcomes(&results).values().all(|e| *e == Some(strange)));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testAlterReplicaLogDirsSuccess,
+/// Java: KafkaAdminClientTest.testAlterReplicaLogDirsLogDirNotFound,
+/// Java: KafkaAdminClientTest.testAlterReplicaLogDirsUnrequested,
+/// Java: KafkaAdminClientTest.testAlterReplicaLogDirsPartialResponse,
+/// Java: KafkaAdminClientTest.testAlterReplicaLogDirsPartialFailure
+#[tokio::test(start_paused = true)]
+async fn replicas_are_moved_by_their_brokers() {
+    let mock = Mock::new();
+    let missing = ResponseError::LogDirNotFound;
+    let replica = |partition, broker| Replica {
+        topic: "a".to_string(),
+        partition,
+        broker,
+    };
+    for _ in 0..2 {
+        mock.act::<AlterReplicaLogDirsRequest>(move |broker, _, _| {
+            if broker == 2 {
+                return super::mock::Action::Silent;
+            }
+            let partition = |p: i32, error| {
+                AlterReplicaLogDirPartitionResult::default()
+                    .with_partition_index(p)
+                    .with_error_code(error)
+            };
+            let results = AlterReplicaLogDirTopicResult::default()
+                .with_topic_name(topic("a"))
+                .with_partitions(vec![
+                    partition(0, 0),
+                    partition(1, code(missing)),
+                    partition(9, 0),
+                ]);
+            super::mock::Action::Reply(
+                AlterReplicaLogDirsResponse::default().with_results(vec![results]),
+            )
+        });
+    }
+    let moves = [(0, 1), (1, 1), (2, 1), (0, 2)].map(|(p, b)| (replica(p, b), "/d".to_string()));
+    let admin = mock.admin().with_timeout(Duration::from_secs(5));
+    let results = admin.alter_replica_log_dirs(moves).await.unwrap();
+    assert!(results[&replica(0, 1)].is_ok());
+    assert!(results[&replica(0, 2)].as_ref().unwrap_err().is_timeout());
+    let code_of = |r: Replica| results[&r].as_ref().unwrap_err().code();
+    assert_eq!(code_of(replica(1, 1)), Some(missing));
+    assert_eq!(
+        code_of(replica(2, 1)),
+        Some(ResponseError::UnknownServerError)
+    );
+}
+
+fn quorum(error: i16, partition_error: i16) -> DescribeQuorumResponse {
+    let replica = ReplicaState::default()
+        .with_replica_id(BrokerId(1))
+        .with_log_end_offset(10)
+        .with_last_fetch_timestamp(-1)
+        .with_last_caught_up_timestamp(5);
+    let partition = PartitionData::default()
+        .with_error_code(partition_error)
+        .with_leader_id(BrokerId(1))
+        .with_leader_epoch(3)
+        .with_high_watermark(10)
+        .with_current_voters(vec![replica]);
+    let data = TopicData::default()
+        .with_topic_name(topic("__cluster_metadata"))
+        .with_partitions(vec![partition]);
+    DescribeQuorumResponse::default()
+        .with_error_code(error)
+        .with_topics(vec![data])
+}
+
+/// Java: KafkaAdminClientTest.testDescribeMetadataQuorumSuccess,
+/// Java: KafkaAdminClientTest.testDescribeMetadataQuorumRetriableError,
+/// Java: KafkaAdminClientTest.testDescribeMetadataQuorumFailure
+#[tokio::test(start_paused = true)]
+async fn the_quorum_of_the_controllers_is_described() {
+    let mock = Mock::new();
+    let moved = code(ResponseError::NotLeaderOrFollower);
+    mock.on::<DescribeQuorumRequest>(move |_, _| quorum(0, moved));
+    mock.on::<DescribeQuorumRequest>(|_, _| quorum(0, 0));
+    let admin = mock.admin();
+    let info = admin.describe_metadata_quorum().await.unwrap();
+    assert_eq!(
+        (info.leader_id, info.leader_epoch, info.high_watermark),
+        (1, 3, 10)
+    );
+    assert_eq!(info.voters[0].last_fetch_timestamp, None);
+    assert_eq!(info.voters[0].last_caught_up_timestamp, Some(5));
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    mock.on::<DescribeQuorumRequest>(move |_, _| quorum(code(denied), 0));
+    let error = admin.describe_metadata_quorum().await.unwrap_err();
+    assert_eq!(error.code(), Some(denied));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testUnregisterBrokerSuccess, KafkaAdminClientTest.testUnregisterBrokerFailure,
+/// Java: KafkaAdminClientTest.testUnregisterBrokerTimeoutAndSuccessRetry,
+/// Java: KafkaAdminClientTest.testUnregisterBrokerTimeoutAndFailureRetry,
+/// Java: KafkaAdminClientTest.testUnregisterBrokerTimeoutMaxWait
+#[tokio::test(start_paused = true)]
+async fn a_broker_is_unregistered() {
+    let mock = Mock::new();
+    let response =
+        |error: ResponseError| UnregisterBrokerResponse::default().with_error_code(error.code());
+    let timeout = ResponseError::RequestTimedOut;
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    let ok = UnregisterBrokerResponse::default;
+    mock.on::<UnregisterBrokerRequest>(move |_, request| {
+        assert_eq!(request.broker_id.0, 5);
+        response(timeout)
+    });
+    mock.on::<UnregisterBrokerRequest>(move |_, _| ok());
+    let admin = mock.admin();
+    admin.unregister_broker(5).await.unwrap();
+    mock.on::<UnregisterBrokerRequest>(move |_, _| response(timeout));
+    mock.on::<UnregisterBrokerRequest>(move |_, _| response(denied));
+    let error = admin.unregister_broker(5).await.unwrap_err();
+    assert_eq!(error.code(), Some(denied));
+    for _ in 0..100 {
+        mock.on::<UnregisterBrokerRequest>(move |_, _| response(timeout));
+    }
+    let admin = admin.with_timeout(Duration::from_secs(5));
+    let error = admin.unregister_broker(5).await.unwrap_err();
+    assert!(error.is_timeout(), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_password_does_not_show_in_logs() {
+    let secret = ScramAlteration::upsert("a", ScramMechanism::Sha256, 4096, "hunter2");
+    assert!(!format!("{secret:?}").contains("hunter"));
+    let token = kafka_client::admin::DelegationToken {
+        token_id: "t".to_string(),
+        hmac: Bytes::from_static(b"hunter2"),
+        owner: kafka_client::admin::Principal::user("a"),
+        requester: kafka_client::admin::Principal::user("a"),
+        renewers: Vec::new(),
+        issued_ms: 0,
+        expires_ms: 0,
+        max_timestamp_ms: 0,
+    };
+    assert!(!format!("{token:?}").contains("hunter"));
+}

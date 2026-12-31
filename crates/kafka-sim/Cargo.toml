@@ -1,0 +1,39 @@
+[package]
+name = "kafka-sim"
+description = "A Kafka cluster in simulated time, with faults, to test Kafka clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests against real brokers, which need Docker.
+containers = ["kafka-client/oidc", "dep:redpanda", "dep:testcontainers-modules"]
+
+[dependencies]
+redpanda = { package = "testcontainers-redpanda", path = "../testcontainers-redpanda", features = ["redpanda"], optional = true }
+testcontainers-modules = { version = "0.16", features = ["kafka", "http_wait"], optional = true }
+anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false }
+base64 = "0.22"
+bytes = "1"
+crc32c = "0.6"
+clap = { version = "4", features = ["derive"] }
+fastrand = "2"
+futures = "0.3"
+hmac = "0.12"
+kafka-client = { path = "../kafka-client" }
+kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client", "messages_enums"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+regex = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sha2 = "0.10"
+subtle = "2"
+time = "0.3"
+tokio = { version = "1", features = ["full", "test-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = "1"

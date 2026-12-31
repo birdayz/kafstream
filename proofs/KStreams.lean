@@ -4,6 +4,10 @@ import KStreams.Protocol
 import KStreams.Invariant
 import KStreams.Task
 import KStreams.Network
+import KStreams.ProducerLanes
+import KStreams.OffsetLookup
+import KStreams.ConnectionClose
+import KStreams.ReplayDrain
 import KStreams.Aggregate
 import KStreams.Changelog
 import KStreams.Example
@@ -17,6 +21,7 @@ import KStreams.Merge
 import KStreams.Later
 import KStreams.Dedupe
 import KStreams.Groups
+import KStreams.ConsumerTimers
 import KStreams.Early
 import KStreams.LooseSink
 import KStreams.Keys
@@ -32,6 +37,8 @@ import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
 import KStreams.Resend
+import KStreams.ProducerShutdown
+import KStreams.ProducerOrder
 import KStreams.Memory
 import KStreams.Wal
 import KStreams.Lease

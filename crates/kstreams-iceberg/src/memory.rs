@@ -12,6 +12,26 @@ use iceberg::{Runtime, TableCreation, TableIdent, TableRequirement, TableUpdate}
 
 use crate::catalog::Catalog;
 
+#[cfg(feature = "simulation")]
+fn keep_simulated_time(
+    metadata: TableMetadata,
+    previous: Option<&TableMetadata>,
+) -> Result<TableMetadata> {
+    // Iceberg's builder samples the wall clock for metadata-only changes and has no setter.
+    let at = previous.map_or(0, TableMetadata::last_updated_ms);
+    let mut json = serde_json::to_value(&metadata)?;
+    json["last-updated-ms"] = at.into();
+    if let Some(log) = json["snapshot-log"].as_array_mut() {
+        let before = previous.map_or(&[][..], TableMetadata::history);
+        for (entry, snapshot) in log.iter_mut().zip(metadata.history()) {
+            if !before.contains(snapshot) {
+                entry["timestamp-ms"] = at.into();
+            }
+        }
+    }
+    Ok(serde_json::from_value(json)?)
+}
+
 /// Tables in memory, with all of their files.
 pub struct MemoryCatalog {
     files: FileIO,
@@ -48,12 +68,7 @@ impl Catalog for MemoryCatalog {
             let builder = builder.assign_uuid(crate::unique());
             let metadata = builder.build()?.metadata;
             #[cfg(feature = "simulation")]
-            let metadata = {
-                // The builder has no setter for the creation time.
-                let mut metadata = serde_json::to_value(metadata)?;
-                metadata["last-updated-ms"] = 0.into();
-                serde_json::from_value(metadata)?
-            };
+            let metadata = keep_simulated_time(metadata, None)?;
             tables.insert(table.clone(), metadata);
         }
         Ok(())
@@ -85,7 +100,81 @@ impl Catalog for MemoryCatalog {
         for u in updates {
             builder = u.apply(builder)?;
         }
-        *metadata = builder.build()?.metadata;
+        let result = builder.build()?;
+        #[cfg(feature = "simulation")]
+        let result = if result
+            .changes
+            .iter()
+            .any(|change| matches!(change, TableUpdate::AddSnapshot { .. }))
+        {
+            result.metadata
+        } else {
+            keep_simulated_time(result.metadata, Some(metadata))?
+        };
+        #[cfg(not(feature = "simulation"))]
+        let result = result.metadata;
+        *metadata = result;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "simulation"))]
+mod tests {
+    use super::*;
+    use iceberg::spec::{NestedField, Operation, PrimitiveType, Snapshot, Summary, Type};
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_only_updates_keep_the_previous_timestamp() -> Result<()> {
+        let catalog = MemoryCatalog::default();
+        let table = TableIdent::from_strs(["iceberg", "clock"])?;
+        let first = NestedField::optional(1, "first", Type::Primitive(PrimitiveType::Long));
+        let second = NestedField::optional(2, "second", Type::Primitive(PrimitiveType::Long));
+        catalog
+            .create(
+                &table,
+                Schema::builder()
+                    .with_fields([first.clone().into()])
+                    .build()?,
+                FormatVersion::V2,
+            )
+            .await?;
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_timestamp_ms(17)
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list("memory://clock/17.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        catalog
+            .commit(&table, vec![], vec![TableUpdate::AddSnapshot { snapshot }])
+            .await?;
+        assert_eq!(catalog.load(&table).await?.metadata().last_updated_ms(), 17);
+        let schema = Schema::builder()
+            .with_fields([first.into(), second.into()])
+            .build()?;
+        catalog
+            .commit(
+                &table,
+                vec![],
+                vec![
+                    TableUpdate::AddSchema { schema },
+                    TableUpdate::SetCurrentSchema { schema_id: -1 },
+                ],
+            )
+            .await?;
+        let table = catalog.load(&table).await?;
+        assert_eq!(table.metadata().last_updated_ms(), 17);
+        assert!(
+            table
+                .metadata()
+                .current_schema()
+                .field_by_name("second")
+                .is_some()
+        );
         Ok(())
     }
 }

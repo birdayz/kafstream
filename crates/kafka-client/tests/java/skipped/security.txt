@@ -1,0 +1,53 @@
+# TLS and logins: tests of the server side, of token validators of brokers, and of principals
+SaslServerAuthenticatorTest.testInvalidRequestHeader | the server side of SASL, in a broker
+SaslServerAuthenticatorTest.testLatestApiVersionsRequest | the server side of SASL, in a broker
+SaslServerAuthenticatorTest.testOldestApiVersionsRequest | the server side of SASL, in a broker
+SaslServerAuthenticatorTest.testOversizeRequest | the server side of SASL, in a broker
+SaslServerAuthenticatorTest.testUnexpectedRequestTypeWithValidRequestHeader | the server side of SASL, in a broker
+OAuthBearerSaslServerTest.negotiatedProperty | broker-only negotiated credential lifetime bookkeeping
+ScramCredentialUtilsTest.* | how a broker stores SCRAM credentials
+OAuthBearerValidatorCallbackHandlerTest.* | token validator of a broker
+OAuthBearerValidatorCallbackTest.* | token validator of a broker
+OAuthBearerUnsecuredValidatorCallbackHandlerTest.* | token validator of a broker
+OAuthBearerValidationUtilsTest.* | claim checks of the unsecured token validator of a broker
+OAuthBearerScopeUtilsTest.* | reads the scopes that the validator of a broker requires
+OAuthBearerExtensionsValidatorCallbackTest.* | a broker checks the SASL extensions of a client
+BrokerJwtValidatorTest.* | JWT validator of a broker
+DefaultJwtValidatorTest.* | chooses the JWT validator class
+ClaimValidationUtilsTest.testValidateScopesResultIsImmutable | Java collection mutability and defensive copying
+ClaimValidationUtilsTest.testValidateScopesResultThrowsExceptionOnMutation | Java collection mutability and defensive copying
+VerificationKeyResolverFactoryTest.* | keys with which a broker verifies tokens
+RefreshingHttpsJwksTest.* | a broker fetches the keys to verify tokens
+DefaultKafkaPrincipalBuilderTest.* | how a broker names an authenticated client
+KafkaPrincipalTest.* | equals and hashCode of the principal of a broker
+SslPrincipalMapperTest.* | how a broker maps certificate names to principals
+KerberosNameTest.* | the rules with which a broker maps Kerberos names to users
+KerberosRuleTest.* | the rules with which a broker maps Kerberos names to users
+SaslAuthenticatorTest.oldSaslPlainPlaintextClientWithoutSaslAuthenticateHeader | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslPlainPlaintextClientWithoutSaslAuthenticateHeaderFailure | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslPlainSslClientWithoutSaslAuthenticateHeader | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslPlainSslClientWithoutSaslAuthenticateHeaderFailure | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslScramPlaintextClientWithoutSaslAuthenticateHeader | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslScramPlaintextClientWithoutSaslAuthenticateHeaderFailure | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslScramSslClientWithoutSaslAuthenticateHeader | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.oldSaslScramSslClientWithoutSaslAuthenticateHeaderFailure | a client or broker from before SaslAuthenticate (Kafka 1.0); Kafka 4 clients need brokers 2.1 or later
+SaslAuthenticatorTest.testInvalidLoginModule | JAAS, and login and callback classes that Java loads by name
+SaslAuthenticatorTest.testServerAuthenticateCallbackHandler | configuration of the server side of a broker
+SaslAuthenticatorTest.testServerLoginCallbackOverride | configuration of the server side of a broker
+SaslAuthenticatorTest.testServerLoginOverride | configuration of the server side of a broker
+SaslAuthenticatorTest.testJaasConfigurationForListener | configuration of the server side of a broker
+SaslAuthenticatorTest.testForBrokenSaslHandshakeVersionBump | guards the version of a generated message
+SslTransportLayerTest.testInterBrokerSslConfigValidation | configuration and checks of the server side of a broker
+SslTransportLayerTest.testInterBrokerSslConfigValidationFailure | configuration and checks of the server side of a broker
+SslTransportLayerTest.testServerRequestMetrics | configuration and checks of the server side of a broker
+SslFactoryTest.testCertificateEntriesValidation | a broker replaces its certificates while it runs
+SslFactoryTest.testPemCertificateEntriesValidation | a broker replaces its certificates while it runs
+SslFactoryTest.testDynamicUpdateCompatibility | a broker replaces its certificates while it runs
+SslFactoryTest.testKeyStoreTrustStoreValidation | a broker replaces its certificates while it runs
+SslFactoryTest.testKeystoreVerifiableUsingTruststore | a broker replaces its certificates while it runs
+SslFactoryTest.testPemKeystoreVerifiableUsingTruststore | a broker replaces its certificates while it runs
+SslFactoryTest.testPemReconfiguration | a broker replaces its certificates while it runs
+SslFactoryTest.testReconfiguration | a broker replaces its certificates while it runs
+SslFactoryTest.testReconfigurationWithoutKeystore | a broker replaces its certificates while it runs
+SslFactoryTest.testReconfigurationWithoutTruststore | a broker replaces its certificates while it runs
+SslFactoryTest.testUntrustedKeyStoreValidationFails | a broker replaces its certificates while it runs

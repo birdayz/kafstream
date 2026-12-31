@@ -1,0 +1,22 @@
+# The metrics library of Java. Tests that show what a client measures stay open
+JmxReporterTest.* | JMX
+KafkaMbeanTest.* | JMX
+KafkaMetricTest.* | the metrics library of Java
+KafkaMetricsContextTest.* | the metrics library of Java
+MetricsTest.* | the metrics library of Java
+SensorTest.* | the metrics library of Java
+TokenBucketTest.* | the metrics library of Java (quotas of brokers)
+IntGaugeSuiteTest.* | the metrics library of Java
+MetricsUtilsTest.* | the metrics library of Java
+PluginMetricsImplTest.* | metrics of Java plugins
+FrequenciesTest.* | statistics of the metrics library
+HistogramTest.* | statistics of the metrics library
+MeterTest.* | statistics of the metrics library
+RateTest.* | statistics of the metrics library
+SampledStatTest.* | statistics of the metrics library
+CommonClientConfigsTest.testMetricsReporters | metric reporters that Java loads by class name
+KafkaMetricsCollectorTest.* | reads the values out of the Java metrics library for telemetry
+SinglePointMetricTest.* | builds OpenTelemetry messages from objects of the Java metrics library
+LastValueTrackerTest.* | a map of the Java telemetry collector
+TelemetryMetricNamingConventionTest.* | translates names of the Java metrics library for telemetry
+ClientTelemetryEmitterTest.* | how the Java telemetry collector hands over its metrics

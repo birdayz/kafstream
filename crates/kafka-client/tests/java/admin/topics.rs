@@ -1,0 +1,744 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use kafka_client::Error;
+use kafka_client::admin::{
+    CreatePartitionsOptions, CreateTopicsOptions, DeleteTopicsOptions, ElectionType, NewPartitions,
+    NewTopic, PartitionReassignment,
+};
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::alter_partition_reassignments_response::{
+    ReassignablePartitionResponse, ReassignableTopicResponse,
+};
+use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
+use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+use kafka_protocol::messages::delete_records_response::{
+    DeleteRecordsPartitionResult, DeleteRecordsTopicResult,
+};
+use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
+use kafka_protocol::messages::describe_cluster_response::DescribeClusterBroker;
+use kafka_protocol::messages::describe_topic_partitions_response::{
+    Cursor, DescribeTopicPartitionsResponsePartition, DescribeTopicPartitionsResponseTopic,
+};
+use kafka_protocol::messages::elect_leaders_response::{PartitionResult, ReplicaElectionResult};
+use kafka_protocol::messages::list_partition_reassignments_response::{
+    OngoingPartitionReassignment, OngoingTopicReassignment,
+};
+use kafka_protocol::messages::{
+    AlterPartitionReassignmentsRequest, AlterPartitionReassignmentsResponse, BrokerId,
+    CreatePartitionsRequest, CreatePartitionsResponse, CreateTopicsRequest, CreateTopicsResponse,
+    DeleteRecordsRequest, DeleteRecordsResponse, DeleteTopicsRequest, DeleteTopicsResponse,
+    DescribeClusterRequest, DescribeClusterResponse, DescribeTopicPartitionsRequest,
+    DescribeTopicPartitionsResponse, ElectLeadersRequest, ElectLeadersResponse,
+    ListPartitionReassignmentsRequest, ListPartitionReassignmentsResponse, MetadataRequest,
+};
+
+use super::mock::{Mock, topic_id};
+use super::{code, outcomes, str_bytes, topic, tp};
+
+fn created(name: &str, error: i16) -> CreatableTopicResult {
+    CreatableTopicResult::default()
+        .with_name(topic(name))
+        .with_error_code(error)
+}
+
+fn create_response(throttle_ms: i32, topics: &[(&str, i16)]) -> CreateTopicsResponse {
+    CreateTopicsResponse::default()
+        .with_throttle_time_ms(throttle_ms)
+        .with_topics(topics.iter().map(|&(t, e)| created(t, e)).collect())
+}
+
+fn names(request: &CreateTopicsRequest) -> Vec<&str> {
+    request.topics.iter().map(|t| t.name.0.as_str()).collect()
+}
+
+fn new_topics(names: &[&str]) -> Vec<NewTopic> {
+    names.iter().map(|n| NewTopic::new(*n, 1, 1)).collect()
+}
+
+const QUOTA: ResponseError = ResponseError::ThrottlingQuotaExceeded;
+const EXISTS: ResponseError = ResponseError::TopicAlreadyExists;
+
+/// Java: KafkaAdminClientTest.testCreateTopics
+#[tokio::test(start_paused = true)]
+async fn topics_are_created_by_the_controller() {
+    let mock = Mock::new();
+    mock.state().controller = 2;
+    mock.on::<CreateTopicsRequest>(|broker, request| {
+        assert_eq!(broker, 2);
+        assert_eq!(names(&request), ["a"]);
+        let t = &request.topics[0];
+        assert_eq!((t.num_partitions, t.replication_factor), (-1, -1));
+        assert_eq!(t.assignments[0].broker_ids, [0, 1, 2].map(BrokerId));
+        assert_eq!(t.configs[0].name.as_str(), "cleanup.policy");
+        let result = created("a", 0)
+            .with_topic_id(topic_id("a"))
+            .with_num_partitions(1)
+            .with_replication_factor(3);
+        CreateTopicsResponse::default().with_topics(vec![result])
+    });
+    let assignments = BTreeMap::from([(0, vec![0, 1, 2])]);
+    let new = NewTopic::assigned("a", assignments).config("cleanup.policy", "compact");
+    let results = mock.admin().create_topics([new]).await.unwrap();
+    let topic = results["a"].as_ref().unwrap();
+    assert_eq!(topic.id, topic_id("a"));
+    assert_eq!(topic.metadata.as_ref().unwrap().replication_factor, 3);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testCreateTopicsPartialResponse
+#[tokio::test(start_paused = true)]
+async fn a_topic_that_the_response_leaves_out_fails() {
+    let mock = Mock::new();
+    mock.on::<CreateTopicsRequest>(|_, _| create_response(0, &[("a", 0)]));
+    let results = mock.admin().create_topics(new_topics(&["a", "b"])).await;
+    let failed = Some(ResponseError::UnknownServerError);
+    let expected = BTreeMap::from([("a".to_string(), None), ("b".to_string(), failed)]);
+    assert_eq!(outcomes(&results.unwrap()), expected);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testCreateTopicsHandleNotControllerException
+#[tokio::test(start_paused = true)]
+async fn a_new_controller_is_found() {
+    let mock = Mock::new();
+    let state = mock.clone();
+    mock.on::<CreateTopicsRequest>(move |broker, _| {
+        assert_eq!(broker, 0);
+        state.state().controller = 1;
+        create_response(0, &[("a", code(ResponseError::NotController))])
+    });
+    mock.on::<CreateTopicsRequest>(|broker, _| {
+        assert_eq!(broker, 1);
+        create_response(0, &[("a", 0)])
+    });
+    let results = mock
+        .admin()
+        .create_topics(new_topics(&["a"]))
+        .await
+        .unwrap();
+    assert!(results["a"].is_ok(), "{results:?}");
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testCreateTopicsRetryThrottlingExceptionWhenEnabled
+#[tokio::test(start_paused = true)]
+async fn only_the_topics_that_wait_for_a_quota_are_sent_again() {
+    let mock = Mock::new();
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_eq!(names(&request), ["a", "b", "c"]);
+        create_response(1000, &[("a", 0), ("b", code(QUOTA)), ("c", code(EXISTS))])
+    });
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_eq!(names(&request), ["b"]);
+        create_response(1000, &[("b", code(QUOTA))])
+    });
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_eq!(names(&request), ["b"]);
+        create_response(0, &[("b", 0)])
+    });
+    let start = tokio::time::Instant::now();
+    let results = mock
+        .admin()
+        .create_topics(new_topics(&["a", "b", "c"]))
+        .await;
+    let results = outcomes(&results.unwrap());
+    assert_eq!(results["a"], None);
+    assert_eq!(results["b"], None);
+    assert_eq!(results["c"], Some(EXISTS));
+    // The broker has asked for a second each time.
+    assert!(
+        start.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testCreateTopicsDontRetryThrottlingExceptionWhenDisabled
+#[tokio::test(start_paused = true)]
+async fn a_quota_can_be_an_error_right_away() {
+    let mock = Mock::new();
+    mock.on::<CreateTopicsRequest>(|_, _| {
+        create_response(1000, &[("a", 0), ("b", code(QUOTA)), ("c", code(EXISTS))])
+    });
+    let options = CreateTopicsOptions {
+        retry_on_quota_violation: false,
+        ..Default::default()
+    };
+    let topics = new_topics(&["a", "b", "c"]);
+    let results = mock.admin().create_topics_with(topics, options).await;
+    let results = outcomes(&results.unwrap());
+    assert_eq!(results["a"], None);
+    assert_eq!(results["b"], Some(QUOTA));
+    assert_eq!(results["c"], Some(EXISTS));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testCreateTopicsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
+#[tokio::test(start_paused = true)]
+async fn a_quota_that_never_has_room_is_the_error_at_the_end() {
+    let mock = Mock::new();
+    mock.on::<CreateTopicsRequest>(|_, _| {
+        create_response(1000, &[("a", 0), ("b", code(QUOTA)), ("c", code(EXISTS))])
+    });
+    mock.on::<CreateTopicsRequest>(|_, _| create_response(1000, &[("b", code(QUOTA))]));
+    mock.silent::<CreateTopicsRequest>();
+    let admin = mock.admin().with_timeout(Duration::from_secs(20));
+    let results = admin.create_topics(new_topics(&["a", "b", "c"])).await;
+    let results = outcomes(&results.unwrap());
+    assert_eq!(results["a"], None);
+    assert_eq!(results["b"], Some(QUOTA));
+    assert_eq!(results["c"], Some(EXISTS));
+    mock.done();
+}
+
+fn deleted(name: &str, error: i16) -> DeletableTopicResult {
+    DeletableTopicResult::default()
+        .with_name(Some(topic(name)))
+        .with_topic_id(topic_id(name))
+        .with_error_code(error)
+}
+
+fn delete_response(throttle_ms: i32, topics: &[(&str, i16)]) -> DeleteTopicsResponse {
+    DeleteTopicsResponse::default()
+        .with_throttle_time_ms(throttle_ms)
+        .with_responses(topics.iter().map(|&(t, e)| deleted(t, e)).collect())
+}
+
+/// Java: KafkaAdminClientTest.testDeleteTopics, KafkaAdminClientTest.testDeleteTopicsPartialResponse
+#[tokio::test(start_paused = true)]
+async fn topics_are_deleted_by_name_and_by_id() {
+    let mock = Mock::new();
+    let denied = ResponseError::TopicDeletionDisabled;
+    mock.on::<DeleteTopicsRequest>(move |_, request| {
+        assert_eq!(request.topics.len(), 3);
+        delete_response(0, &[("a", 0), ("b", code(denied))])
+    });
+    let admin = mock.admin();
+    let results = admin.delete_topics(["a", "b", "c"]).await.unwrap();
+    let results = outcomes(&results);
+    assert_eq!(results["a"], None);
+    assert_eq!(results["b"], Some(denied));
+    assert_eq!(results["c"], Some(ResponseError::UnknownServerError));
+
+    mock.on::<DeleteTopicsRequest>(|_, request| {
+        let ids: Vec<_> = request.topics.iter().map(|t| t.topic_id).collect();
+        assert_eq!(ids, [topic_id("a"), topic_id("b")]);
+        delete_response(0, &[("a", 0)])
+    });
+    let results = admin
+        .delete_topics_by_id([topic_id("a"), topic_id("b")])
+        .await;
+    let results = outcomes(&results.unwrap());
+    assert_eq!(results[&topic_id("a")], None);
+    assert_eq!(
+        results[&topic_id("b")],
+        Some(ResponseError::UnknownServerError)
+    );
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDeleteTopicsRetryThrottlingExceptionWhenEnabled,
+/// Java: KafkaAdminClientTest.testDeleteTopicsDontRetryThrottlingExceptionWhenDisabled,
+/// Java: KafkaAdminClientTest.testDeleteTopicsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
+#[tokio::test(start_paused = true)]
+async fn deleting_waits_for_quotas_as_creating_does() {
+    let mock = Mock::new();
+    let first = |_, _: DeleteTopicsRequest| delete_response(1000, &[("a", 0), ("b", code(QUOTA))]);
+    mock.on::<DeleteTopicsRequest>(first);
+    mock.on::<DeleteTopicsRequest>(|_, request| {
+        assert_eq!(request.topics.len(), 1);
+        delete_response(0, &[("b", 0)])
+    });
+    let admin = mock.admin();
+    let results = admin.delete_topics(["a", "b"]).await.unwrap();
+    assert!(results.values().all(Result::is_ok), "{results:?}");
+
+    mock.on::<DeleteTopicsRequest>(first);
+    let options = DeleteTopicsOptions {
+        retry_on_quota_violation: false,
+    };
+    let results = admin.delete_topics_with(["a", "b"], options).await;
+    assert_eq!(outcomes(&results.unwrap())["b"], Some(QUOTA));
+
+    mock.on::<DeleteTopicsRequest>(first);
+    mock.silent::<DeleteTopicsRequest>();
+    let short = admin.with_timeout(Duration::from_secs(20));
+    let results = short.delete_topics(["a", "b"]).await.unwrap();
+    assert_eq!(outcomes(&results)["b"], Some(QUOTA));
+    mock.done();
+}
+
+fn partitions_response(throttle_ms: i32, topics: &[(&str, i16)]) -> CreatePartitionsResponse {
+    let results = topics.iter().map(|&(t, error)| {
+        CreatePartitionsTopicResult::default()
+            .with_name(topic(t))
+            .with_error_code(error)
+    });
+    CreatePartitionsResponse::default()
+        .with_throttle_time_ms(throttle_ms)
+        .with_results(results.collect())
+}
+
+fn more(topics: &[&str]) -> Vec<(String, NewPartitions)> {
+    let more = |t: &&str| (t.to_string(), NewPartitions::increase_to(3));
+    topics.iter().map(more).collect()
+}
+
+/// Java: KafkaAdminClientTest.testCreatePartitions,
+/// Java: KafkaAdminClientTest.testCreatePartitionsRetryThrottlingExceptionWhenEnabled,
+/// Java: KafkaAdminClientTest.testCreatePartitionsDontRetryThrottlingExceptionWhenDisabled,
+/// Java: KafkaAdminClientTest.testCreatePartitionsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
+#[tokio::test(start_paused = true)]
+async fn partitions_are_added_and_quotas_are_waited_for() {
+    let mock = Mock::new();
+    let first = |_, _: CreatePartitionsRequest| {
+        let exists = code(ResponseError::InvalidPartitions);
+        partitions_response(1000, &[("a", 0), ("b", code(QUOTA)), ("c", exists)])
+    };
+    mock.on::<CreatePartitionsRequest>(first);
+    mock.on::<CreatePartitionsRequest>(|_, request| {
+        assert_eq!(request.topics.len(), 1);
+        assert_eq!(request.topics[0].count, 3);
+        partitions_response(0, &[("b", 0)])
+    });
+    let admin = mock.admin();
+    let results = admin.create_partitions(more(&["a", "b", "c"])).await;
+    let results = outcomes(&results.unwrap());
+    assert_eq!(results["a"], None);
+    assert_eq!(results["b"], None);
+    assert_eq!(results["c"], Some(ResponseError::InvalidPartitions));
+
+    mock.on::<CreatePartitionsRequest>(first);
+    let options = CreatePartitionsOptions {
+        retry_on_quota_violation: false,
+        ..Default::default()
+    };
+    let results = admin
+        .create_partitions_with(more(&["a", "b", "c"]), options)
+        .await;
+    assert_eq!(outcomes(&results.unwrap())["b"], Some(QUOTA));
+
+    mock.on::<CreatePartitionsRequest>(first);
+    mock.silent::<CreatePartitionsRequest>();
+    let short = admin.with_timeout(Duration::from_secs(20));
+    let results = short.create_partitions(more(&["a", "b", "c"])).await;
+    assert_eq!(outcomes(&results.unwrap())["b"], Some(QUOTA));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testInvalidTopicNames
+#[tokio::test(start_paused = true)]
+async fn a_topic_without_a_name_is_not_sent() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let invalid = Some(ResponseError::InvalidTopicException);
+    let results = admin.delete_topics([""]).await.unwrap();
+    assert_eq!(outcomes(&results)[""], invalid);
+    let results = admin.describe_topics([""]).await.unwrap();
+    assert_eq!(outcomes(&results)[""], invalid);
+    let results = admin
+        .create_topics([NewTopic::new("", 1, 1)])
+        .await
+        .unwrap();
+    assert_eq!(outcomes(&results)[""], invalid);
+    assert_eq!(mock.seen::<MetadataRequest>(), [] as [i32; 0]);
+    mock.done();
+}
+
+fn cluster_response() -> DescribeClusterResponse {
+    let brokers = (0..3).map(|id| {
+        DescribeClusterBroker::default()
+            .with_broker_id(BrokerId(id))
+            .with_host(str_bytes(&format!("broker{id}")))
+            .with_port(9092)
+    });
+    DescribeClusterResponse::default()
+        .with_cluster_id(str_bytes("mock"))
+        .with_controller_id(BrokerId(0))
+        .with_brokers(brokers.collect())
+}
+
+fn described(
+    name: &str,
+    partitions: &[i32],
+    operations: i32,
+) -> DescribeTopicPartitionsResponseTopic {
+    let partitions = partitions.iter().map(|&p| {
+        DescribeTopicPartitionsResponsePartition::default()
+            .with_partition_index(p)
+            .with_leader_id(BrokerId(1))
+            .with_replica_nodes(vec![BrokerId(1), BrokerId(2)])
+            .with_isr_nodes(vec![BrokerId(1)])
+    });
+    DescribeTopicPartitionsResponseTopic::default()
+        .with_name(Some(topic(name)))
+        .with_topic_id(topic_id(name))
+        .with_partitions(partitions.collect())
+        .with_topic_authorized_operations(operations)
+}
+
+fn page(
+    topics: Vec<DescribeTopicPartitionsResponseTopic>,
+    next: Option<(&str, i32)>,
+) -> DescribeTopicPartitionsResponse {
+    let next = next.map(|(t, p)| {
+        Cursor::default()
+            .with_topic_name(topic(t))
+            .with_partition_index(p)
+    });
+    DescribeTopicPartitionsResponse::default()
+        .with_topics(topics)
+        .with_next_cursor(next)
+}
+
+fn asked(request: &DescribeTopicPartitionsRequest) -> (Vec<&str>, Option<(&str, i32)>) {
+    let topics = request.topics.iter().map(|t| t.name.0.as_str()).collect();
+    let cursor = request.cursor.as_ref();
+    let cursor = cursor.map(|c| (c.topic_name.0.as_str(), c.partition_index));
+    (topics, cursor)
+}
+
+/// Java: KafkaAdminClientTest.testDescribeTopicsWithDescribeTopicPartitionsApiBasic,
+/// Java: KafkaAdminClientTest.testDescribeTopicsWithDescribeTopicPartitionsApiEdgeCase
+#[tokio::test(start_paused = true)]
+async fn a_description_that_needs_several_responses_is_put_together() {
+    let mock = Mock::new();
+    mock.on::<DescribeClusterRequest>(|_, _| cluster_response());
+    mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+        assert_eq!(asked(&request), (vec!["a", "b", "c"], None));
+        let none = i32::MIN;
+        let topics = vec![described("a", &[0], none), described("b", &[0], none)];
+        page(topics, Some(("b", 1)))
+    });
+    mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+        assert_eq!(asked(&request), (vec!["b", "c"], Some(("b", 1))));
+        let none = i32::MIN;
+        let topics = vec![described("b", &[1], none), described("c", &[0], none)];
+        page(topics, Some(("c", 1)))
+    });
+    mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+        assert_eq!(asked(&request), (vec!["c"], Some(("c", 1))));
+        page(vec![described("c", &[1], i32::MIN)], None)
+    });
+    let results = mock.admin().describe_topics(["b", "a", "c"]).await.unwrap();
+    let count = |t: &str| results[t].as_ref().unwrap().partitions.len();
+    assert_eq!([count("a"), count("b"), count("c")], [1, 2, 2]);
+    let b = results["b"].as_ref().unwrap();
+    assert_eq!(b.partitions[1].partition, 1);
+    assert_eq!(&*b.partitions[1].leader.as_ref().unwrap().host, "broker1");
+    assert_eq!(b.authorized_operations, None);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDescribeTopicsWithDescribeTopicPartitionsApiErrorHandling,
+/// Java: KafkaAdminClientTest.testDescribeTopicPartitionsApiWithAuthorizedOps,
+/// Java: KafkaAdminClientTest.testDescribeTopicPartitionsApiWithoutAuthorizedOps
+#[tokio::test(start_paused = true)]
+async fn a_topic_can_fail_alone_and_say_who_may_do_what() {
+    let mock = Mock::new();
+    mock.on::<DescribeClusterRequest>(|_, _| cluster_response());
+    mock.on::<DescribeTopicPartitionsRequest>(|_, _| {
+        let denied = code(ResponseError::TopicAuthorizationFailed);
+        // Read is the third bit.
+        let fine = described("a", &[0], 1 << 3);
+        let bad = described("b", &[], i32::MIN).with_error_code(denied);
+        page(vec![fine, bad], None)
+    });
+    let options = kafka_client::admin::DescribeTopicsOptions {
+        include_authorized_operations: true,
+        ..Default::default()
+    };
+    let results = mock.admin().describe_topics_with(["a", "b"], options).await;
+    let results = results.unwrap();
+    assert_eq!(
+        outcomes(&results)["b"],
+        Some(ResponseError::TopicAuthorizationFailed)
+    );
+    let operations = results["a"].as_ref().unwrap().authorized_operations.clone();
+    let read = kafka_client::admin::AclOperation::Read;
+    assert_eq!(operations.unwrap().into_iter().collect::<Vec<_>>(), [read]);
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_broker_describes_topics_in_its_metadata() {
+    let mock = Mock::new();
+    mock.without::<DescribeTopicPartitionsRequest>();
+    mock.state().topics.insert("a".to_string(), vec![1, 2]);
+    mock.on::<DescribeClusterRequest>(|_, _| cluster_response());
+    let results = mock.admin().describe_topics(["a", "b"]).await.unwrap();
+    assert_eq!(results["a"].as_ref().unwrap().partitions.len(), 2);
+    assert_eq!(
+        outcomes(&results)["b"],
+        Some(ResponseError::UnknownTopicOrPartition)
+    );
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDescribeTopicsByIds
+#[tokio::test(start_paused = true)]
+async fn topics_are_described_by_their_ids() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1]);
+    let admin = mock.admin();
+    let ids = [topic_id("a"), topic_id("b"), uuid::Uuid::nil()];
+    let results = admin.describe_topics_by_id(ids).await.unwrap();
+    assert_eq!(results[&topic_id("a")].as_ref().unwrap().name, "a");
+    let results = outcomes(&results);
+    assert_eq!(results[&topic_id("b")], Some(ResponseError::UnknownTopicId));
+    assert_eq!(
+        results[&uuid::Uuid::nil()],
+        Some(ResponseError::InvalidTopicException)
+    );
+    mock.done();
+}
+
+fn reassigned(name: &str, partitions: &[(i32, i16)]) -> ReassignableTopicResponse {
+    let partitions = partitions.iter().map(|&(p, error)| {
+        ReassignablePartitionResponse::default()
+            .with_partition_index(p)
+            .with_error_code(error)
+    });
+    ReassignableTopicResponse::default()
+        .with_name(topic(name))
+        .with_partitions(partitions.collect())
+}
+
+/// Java: KafkaAdminClientTest.testAlterPartitionReassignments
+#[tokio::test(start_paused = true)]
+async fn reassignments_have_a_result_for_each_partition() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let both = || [(tp("a", 0), Some(vec![1, 2])), (tp("a", 1), None)];
+    let results = |errors: [i16; 2]| {
+        let partitions = [(0, errors[0]), (1, errors[1])];
+        AlterPartitionReassignmentsResponse::default()
+            .with_responses(vec![reassigned("a", &partitions)])
+    };
+    let run = async |response: AlterPartitionReassignmentsResponse| {
+        mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| response.clone());
+        outcomes(&admin.alter_partition_reassignments(both()).await.unwrap())
+    };
+    let got = run(results([0, 0])).await;
+    assert_eq!([got[&tp("a", 0)], got[&tp("a", 1)]], [None, None]);
+    let no = ResponseError::NoReassignmentInProgress;
+    let got = run(results([0, code(no)])).await;
+    assert_eq!([got[&tp("a", 0)], got[&tp("a", 1)]], [None, Some(no)]);
+    // An error of the whole response is that of each partition.
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    let got = run(results([0, 0]).with_error_code(code(denied))).await;
+    assert_eq!([got[&tp("a", 0)], got[&tp("a", 1)]], [Some(denied); 2]);
+    let short = AlterPartitionReassignmentsResponse::default()
+        .with_responses(vec![reassigned("a", &[(0, 0)])]);
+    let got = run(short).await;
+    assert_eq!(got[&tp("a", 1)], Some(ResponseError::UnknownServerError));
+
+    let not_controller = code(ResponseError::NotController);
+    mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| {
+        AlterPartitionReassignmentsResponse::default().with_error_code(not_controller)
+    });
+    let got = run(results([0, 0])).await;
+    assert_eq!([got[&tp("a", 0)], got[&tp("a", 1)]], [None, None]);
+
+    let bad = [(tp("", 0), None), (tp("a", -1), None)];
+    let got = admin.alter_partition_reassignments(bad).await.unwrap();
+    let invalid = Some(ResponseError::InvalidTopicException);
+    assert!(outcomes(&got).values().all(|e| *e == invalid));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testListPartitionReassignments
+#[tokio::test(start_paused = true)]
+async fn reassignments_are_listed() {
+    let mock = Mock::new();
+    let denied = ResponseError::UnknownTopicOrPartition;
+    let not_controller = code(ResponseError::NotController);
+    mock.on::<ListPartitionReassignmentsRequest>(move |_, _| {
+        ListPartitionReassignmentsResponse::default().with_error_code(not_controller)
+    });
+    mock.on::<ListPartitionReassignmentsRequest>(|_, request| {
+        assert_eq!(request.topics, None);
+        let partition = OngoingPartitionReassignment::default()
+            .with_partition_index(1)
+            .with_replicas(vec![BrokerId(1), BrokerId(2)])
+            .with_adding_replicas(vec![BrokerId(2)]);
+        let topic = OngoingTopicReassignment::default()
+            .with_name(topic("a"))
+            .with_partitions(vec![partition]);
+        ListPartitionReassignmentsResponse::default().with_topics(vec![topic])
+    });
+    let admin = mock.admin();
+    let all = admin.list_partition_reassignments(None).await.unwrap();
+    let expected = PartitionReassignment {
+        replicas: vec![1, 2],
+        adding_replicas: vec![2],
+        removing_replicas: vec![],
+    };
+    assert_eq!(all, BTreeMap::from([(tp("a", 1), expected)]));
+    mock.on::<ListPartitionReassignmentsRequest>(move |_, _| {
+        ListPartitionReassignmentsResponse::default().with_error_code(code(denied))
+    });
+    let error = admin.list_partition_reassignments(None).await.unwrap_err();
+    assert_eq!(error.code(), Some(denied));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testElectLeaders
+#[tokio::test(start_paused = true)]
+async fn leaders_are_elected() {
+    let needless = ResponseError::ElectionNotNeeded;
+    for election in [ElectionType::Preferred, ElectionType::Unclean] {
+        let mock = Mock::new();
+        mock.on::<ElectLeadersRequest>(move |_, request| {
+            assert_eq!(
+                request.election_type,
+                i8::from(election == ElectionType::Unclean)
+            );
+            let partition = |p: i32, error| {
+                PartitionResult::default()
+                    .with_partition_id(p)
+                    .with_error_code(error)
+            };
+            let result = ReplicaElectionResult::default()
+                .with_topic(topic("a"))
+                .with_partition_result(vec![partition(0, 0), partition(1, code(needless))]);
+            ElectLeadersResponse::default().with_replica_election_results(vec![result])
+        });
+        let admin = mock.admin();
+        let partitions = Some(vec![tp("a", 0), tp("a", 1)]);
+        let results = admin.elect_leaders(election, partitions).await.unwrap();
+        let results = outcomes(&results);
+        assert_eq!(
+            [results[&tp("a", 0)], results[&tp("a", 1)]],
+            [None, Some(needless)]
+        );
+        let timeout = ResponseError::RequestTimedOut;
+        mock.on::<ElectLeadersRequest>(move |_, _| {
+            ElectLeadersResponse::default().with_error_code(code(timeout))
+        });
+        let error = admin.elect_leaders(election, None).await.unwrap_err();
+        assert_eq!(error.code(), Some(timeout));
+        mock.done();
+    }
+}
+
+fn records_response(partitions: &[(i32, i64, i16)]) -> DeleteRecordsResponse {
+    let partitions = partitions.iter().map(|&(p, low, error)| {
+        DeleteRecordsPartitionResult::default()
+            .with_partition_index(p)
+            .with_low_watermark(low)
+            .with_error_code(error)
+    });
+    let topic = DeleteRecordsTopicResult::default()
+        .with_name(topic("a"))
+        .with_partitions(partitions.collect());
+    DeleteRecordsResponse::default().with_topics(vec![topic])
+}
+
+fn partitions_of(request: &DeleteRecordsRequest) -> Vec<i32> {
+    let partitions = request.topics.iter().flat_map(|t| &t.partitions);
+    partitions.map(|p| p.partition_index).collect()
+}
+
+/// Java: KafkaAdminClientTest.testDeleteRecords,
+/// Java: KafkaAdminClientTest.testDeleteRecordsTopicAuthorizationError
+/// Java: DeleteRecordsHandlerTest.testBuildRequestSimple,
+/// Java: DeleteRecordsHandlerTest.testHandleSuccessfulResponse,
+/// Java: DeleteRecordsHandlerTest.testHandlePartitionErrorResponse,
+/// Java: DeleteRecordsHandlerTest.testHandleUnexpectedPartitionErrorResponse,
+/// Java: DeleteRecordsHandlerTest.testHandleRetriablePartitionTimeoutResponse,
+/// Java: DeleteRecordsHandlerTest.testHandleLookupRetriablePartitionInvalidMetadataResponse,
+/// Java: DeleteRecordsHandlerTest.testMixedResponse,
+#[tokio::test(start_paused = true)]
+async fn records_are_deleted_by_the_leaders() {
+    let mock = Mock::new();
+    mock.state()
+        .topics
+        .insert("a".to_string(), vec![1, 1, 1, 1, 1]);
+    let not_leader = code(ResponseError::NotLeaderOrFollower);
+    let out_of_range = ResponseError::OffsetOutOfRange;
+    let denied = ResponseError::TopicAuthorizationFailed;
+    mock.on::<DeleteRecordsRequest>(move |broker, request| {
+        assert_eq!(broker, 1);
+        assert_eq!(partitions_of(&request), [0, 1, 2, 3, 4]);
+        records_response(&[
+            (0, 3, 0),
+            (1, -1, code(out_of_range)),
+            (2, -1, code(denied)),
+            (3, -1, not_leader),
+            (4, -1, code(ResponseError::RequestTimedOut)),
+        ])
+    });
+    // One goes again to the same leader, and the other one when its leader is found.
+    for _ in 0..2 {
+        mock.on::<DeleteRecordsRequest>(|_, request| {
+            let partitions = partitions_of(&request);
+            assert!(partitions == [3] || partitions == [4], "{partitions:?}");
+            records_response(&[(partitions[0], 3, 0)])
+        });
+    }
+    let before = (0..5).map(|p| (tp("a", p), 3));
+    let results = mock.admin().delete_records(before).await.unwrap();
+    assert_eq!(*results[&tp("a", 0)].as_ref().unwrap(), 3);
+    let results = outcomes(&results);
+    assert_eq!(results[&tp("a", 1)], Some(out_of_range));
+    assert_eq!(results[&tp("a", 2)], Some(denied));
+    assert_eq!([results[&tp("a", 3)], results[&tp("a", 4)]], [None, None]);
+    // Once at first, and once more for the leader that has moved.
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testDeleteRecordsMultipleSends
+/// Java: DeleteRecordsHandlerTest.testBuildRequestMultipleLeaders,
+#[tokio::test(start_paused = true)]
+async fn each_leader_gets_its_partitions_and_can_fail_alone() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1, 2]);
+    mock.on::<DeleteRecordsRequest>(|_, request| {
+        assert_eq!(request.topics.len(), 1);
+        records_response(&[(partitions_of(&request)[0], 3, 0)])
+    });
+    mock.on::<DeleteRecordsRequest>(|_, request| {
+        let denied = code(ResponseError::PolicyViolation);
+        records_response(&[(partitions_of(&request)[0], -1, denied)])
+    });
+    let before = [(tp("a", 0), 3), (tp("a", 1), 3)];
+    let results = mock.admin().delete_records(before).await.unwrap();
+    assert_eq!(mock.seen::<DeleteRecordsRequest>().len(), 2);
+    assert_eq!(results.values().filter(|r| r.is_ok()).count(), 1);
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_ends_when_its_time_is_over() {
+    let mock = Mock::new();
+    for _ in 0..100 {
+        mock.disconnect::<DeleteTopicsRequest>();
+    }
+    let start = tokio::time::Instant::now();
+    let admin = mock.admin().with_timeout(Duration::from_secs(5));
+    let results = admin.delete_topics(["a"]).await.unwrap();
+    let error = results["a"].as_ref().unwrap_err();
+    assert!(matches!(error, Error::GaveUp(_)), "{error}");
+    assert_eq!(start.elapsed().as_secs(), 5);
+}
+
+/// Java: DeleteRecordsHandlerTest.testHandleResponseSanityCheck
+#[tokio::test(start_paused = true)]
+async fn a_partition_that_the_leader_leaves_out_fails() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".to_string(), vec![1, 1]);
+    mock.on::<DeleteRecordsRequest>(|_, _| records_response(&[(0, 3, 0)]));
+    let before = [(tp("a", 0), 3), (tp("a", 1), 3)];
+    let results = mock.admin().delete_records(before).await.unwrap();
+    let results = outcomes(&results);
+    assert_eq!(results[&tp("a", 0)], None);
+    assert_eq!(
+        results[&tp("a", 1)],
+        Some(ResponseError::UnknownServerError)
+    );
+    mock.done();
+}

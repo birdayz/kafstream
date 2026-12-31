@@ -10,7 +10,7 @@ use kstreams::runtime::{Bug, World};
 use kstreams::{App, Config, Topic, Topology};
 use simulation::network::Wire;
 use simulation::run::{Options, find_failure, run};
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 #[test]
@@ -61,7 +61,7 @@ fn a_function_that_panics_leaves_no_database_behind() {
     runtime.block_on(async {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 1);
         let tries = Arc::new(AtomicUsize::new(0));
         let t = Topology::new("app");
@@ -255,7 +255,7 @@ fn an_empty_partition_commits_its_first_position_and_releases_all_readers() {
         let sim = Sim::new(1);
         sim.calm();
         let start = sim.now_ms();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 32);
         for p in 0..31 {
             cluster.append("in", p, start, Some(b"key"), Some(&1u64.to_be_bytes()));
@@ -328,7 +328,7 @@ fn longest_wait(bug: Option<Bug>) -> Duration {
         const OUT: Topic<String, u64> = Topic::new("out");
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 1);
         for i in 0..200u64 {
             cluster.append("in", 0, 0, Some(b"key"), Some(&i.to_be_bytes()));

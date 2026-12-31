@@ -1,0 +1,12 @@
+# Small classes of the Java producer that have no counterpart here
+RecordAccumulatorTest.testAppendLargeOldMessageFormatCompressed | the message formats before v2, which we never write
+RecordAccumulatorTest.testAppendLargeOldMessageFormatNonCompressed | the message formats before v2, which we never write
+MemoryRecordsBuilderTest.testUnsupportedCompress | the message formats before v2, which we never write
+BufferPoolTest.testCleanupMemoryAvailabilityOnMetricsException | exceptions of the Java metrics while a thread waits
+ProducerConfigTest.testTwoPhaseCommitIncompatibleWithTransactionTimeout | two-phase commit (KIP-939), which the producer of 4.1 has no call for
+PreparedTxnStateTest.* | two-phase commit (KIP-939), which the producer of 4.1 has no call for
+ProducerInterceptorsTest.* | interceptors, which are Java objects made from class names; here the application wraps the producer
+RoundRobinPartitionerTest.* | partitioners that are Java classes; here the application names the partition if it does not want ours
+KafkaProducerTest.negativePartitionShouldThrow | partitioners that are Java classes; here the application names the partition if it does not want ours
+KafkaProducerTest.configurableObjectsShouldSeeGeneratedClientId | objects that Java creates from class names in the configuration
+KafkaProducerTest.testUnusedConfigs | the list of unused settings of Java; an unknown name is an error here (K-22)

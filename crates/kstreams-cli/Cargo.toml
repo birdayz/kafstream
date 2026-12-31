@@ -22,5 +22,5 @@ rmp-serde = "1"
 prost-reflect = { version = "0.16", features = ["serde"] }
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
-slatedb = "0.18"
+slatedb = { version = "0.18", default-features = false, features = ["aws"] }
 tokio = { version = "1", features = ["full"] }

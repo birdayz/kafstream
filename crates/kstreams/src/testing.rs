@@ -9,11 +9,11 @@ use std::sync::{Arc, LazyLock};
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::block_cache::FoyerCache;
 use atomic_refcell::AtomicRefCell;
 use bytes::BytesMut;
 use kafka_client::compression::KafkaCompression;
 use kafka_client::records::{HeadersRef, Record as RawRecord, Stamp, batches};
-use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 

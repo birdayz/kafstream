@@ -1,0 +1,214 @@
+# 24 Parts of the Kafka client
+
+What [11](11-kafka-client.md) promises, and which part does it. The Java client says how it behaves (K-19), and this
+says how it is built.
+
+**K-21** (building) **One task owns each piece of state, and decisions are pure functions.** A part is a state
+machine: it gets events (a call, an answer, a time) and returns what to do next. It knows no network and no
+clock, so tests of the Java client run on it directly. Around it is one tokio task that sends requests, waits and
+passes events on. Handles for the application talk to that task and can be cloned, dropped and used from
+anywhere. Dropping the last handle ends the task.
+
+| Part | Does | Java |
+|---|---|---|
+| `conn` | one connection: requests in order, answers, versions, throttling | `NetworkClient`, `Selector`, `InFlightRequests` |
+| `client` | finds brokers, leaders and coordinators; opens connections, waits between attempts | `Metadata`, `ClusterConnectionStates` |
+| `security` | TLS and logins | `SslTransportLayer`, `SaslClientAuthenticator` |
+| `records`, `compression` | the bytes of batches | `DefaultRecordBatch`, `MemoryRecords` |
+| `producer` | `BatchProducer`: batches that somebody else has made, in order and once, transactions | `Sender`, `TransactionManager` |
+| `send` | `Producer`: single records, chooses partitions, collects batches | `KafkaProducer`, `RecordAccumulator` |
+| `fetcher` | batches of many partitions with few requests | `Fetcher`, `FetchSessionHandler` |
+| `consumer` | `Consumer`: positions, resets, commits, groups | `KafkaConsumer`, `SubscriptionState`, `ConsumerCoordinator` |
+| `assignor` | who gets which partition | `ConsumerPartitionAssignor` |
+| `admin` | everything else that one can ask a broker | `KafkaAdminClient` |
+
+**K-22** (building) **Settings have the names, defaults and limits of Java**, as fields of plain structs:
+`linger.ms` is `linger: Duration`. They can also be read from pairs of names and values as in a properties file, and
+an unknown name is an error. Where a Java default makes no sense for us, the rule and the documentation say so.
+
+**K-23** (building) **`Producer::send` is one `async` function that returns when there is room, with a future for the
+result.**
+
+```rust
+let producer = Producer::new(client, ProducerConfig::default()).await?;
+let sent = producer.send(Record::new("orders").key("ann").value("tea")).await?; // waits if the memory is full
+let at = sent.await?;                                                           // partition, offset and timestamp
+```
+
+Closing or committing stops new records before the sender scans its queues. If a call to `send` saw the old
+transaction and has not yet published a new queue, it fails rather than coming in late or entering another
+transaction. The new transaction number is set before any record can enter it.
+Proven by `ProducerShutdown.lean::a_sealed_scan_cannot_miss_a_publication`.
+Checked by `end.rs::a_new_queue_cannot_be_published_after_the_commit_scan`.
+
+**K-24** (building) **A `Consumer` belongs to one task of the application**, so its functions take `&mut self`, and there
+is no `wakeup`: whoever stops waiting drops the future, and nothing is lost by that. Heartbeats go on meanwhile.
+`max.poll.interval.ms` counts as in Java. Waiting for a position does not consume assignment events or keep
+waking the driver while nothing about the position has changed.
+
+Offset and partition lookups report broker authentication failures instead of retrying them. An offset
+lookup spanning several leaders returns a terminal error as soon as it sees one, without waiting for
+other leaders. Proven by `OffsetLookup.lean::terminal_does_not_wait`.
+Checked by `network.rs::beginning_offsets_report_a_login_failure`, `network.rs::end_offsets_report_a_login_failure`,
+`network.rs::offsets_for_times_report_a_login_failure`, `network.rs::partitions_for_reports_a_login_failure`
+and `network.rs::offsets_report_a_login_failure_without_waiting_for_other_leaders`.
+
+After a seek, a consumer can have a position but no leader. In that case a terminal error while loading
+metadata, including a login refusal, reaches the waiting poll. It is not retried silently. Poll reports the
+pending error once, without changing the position. A later metadata lookup can succeed. A consumer that
+already has all its leaders does not inherit this error from another user of the same client.
+Proven by `Poll.lean::report_missing_leader_once`. Checked by `network.rs::a_seek_does_not_hide_a_login_failure`
+and `network.rs::a_seek_does_not_hide_a_metadata_failure`.
+
+A position reset is different from a lookup by the application. Each leader answers independently. A consumer
+can read a partition as soon as its reset succeeds, even if another partition in that same reply needs a retry
+or another leader has not answered. Only failed partitions retry, after the backoff. If no leader is known,
+the first attempt starts as soon as metadata names one. An intervening seek wins over a late reply. This
+applies to both group protocols. Explicit lookups still wait for all results or fail on a terminal error.
+Proven by `OffsetLookup.lean::other_reset_does_not_block`, `OffsetLookup.lean::seek_wins` and
+`OffsetLookup.lean::first_attempt_needs_no_backoff`. Checked by `network.rs::a_partial_reset_does_not_hold_back_fetches`,
+`network.rs::a_reset_follows_the_leader` and `positions.rs::only_the_missing_position_is_asked_for_again`.
+
+With `group.protocol=consumer`, an overdue interval commit does not reset its timer while a previous interval
+commit is outstanding. After the reply, the next poll can commit the newest consumed positions if the interval is
+already overdue. Ordinary broker errors, including retriable ones, do not reset the interval on reply. Rediscovery
+of a lost coordinator also respects the minimum retry backoff measured from the latest successful lookup, even
+if that coordinator immediately replies `NOT_COORDINATOR`. Failed lookups still back off exponentially. A heartbeat
+rejected by the wrong coordinator does not add to the heartbeat retry backoff at the next coordinator.
+Proven by `ConsumerTimers.lean::overdue_after_reply` and `ConsumerTimers.lean::no_early_rediscovery`.
+Checked by `modern.rs::overdue_auto_commit_waits_only_for_the_reply` and
+`modern.rs::interval_commit_failure_does_not_move_the_interval`, and
+`modern.rs::rediscovery_waits_after_a_successful_lookup`.
+
+`max.poll.records` limits one poll, not a fetch request. It counts records across all partitions, even when the
+limit falls inside a compressed batch. After a seek, earlier records in that batch do not count. A poll can
+return fewer than the limit. The consumer keeps the rest in order. A pause keeps it; a seek or loss of the
+partition discards it. The position used for commits never passes a record that still has to be returned.
+If a fetch contains valid records followed by a corrupt record or batch, the poll returns the valid prefix.
+Later polls report the error at the first unread offset until the application seeks or loses the partition.
+A seek can skip an earlier uncompressed legacy record with a bad checksum, but not a broken length field:
+the reader still needs to know where the next record begins. A v2 checksum protects the whole batch.
+The simulated application retries transient wire corruption by seeking to the same offset, never past it.
+Proven by `Poll.lean::blocked_until_seek`. Checked by `network.rs::a_corrupt_record_blocks_until_a_seek`.
+If the broker denies a fetch, the poll reports the name of the denied topic and keeps the broker error code.
+It does not advance that partition. Once access is restored, the same consumer can read from that position.
+
+A partition awaiting the assignment callback, pending revocation, or waiting for an offset reset does not
+supply records or start new fetches. A fetch already in flight cannot advance its consumed position. Other
+partitions on that broker keep fetching. With a reset policy, an out-of-range fetch requests a reset without
+returning a record or committing a position for that partition.
+Proven by `Poll.lean::pending_cannot_advance`. Checked by `poll.rs::pending_partitions_do_not_supply_records` and
+`poll.rs::a_buffered_but_unfetchable_partition_does_not_block_others`.
+
+The fetcher can read ahead while the application works. Unlike Java's `AbstractFetch`, it can ask for more
+when a partition still has a chunk queued, up to `FetchConfig::buffered` (two by default). This does not move
+the consumer's position.
+
+```rust
+let mut consumer = Consumer::new(client, ConsumerConfig::group("billing"))?;
+consumer.subscribe(["orders"]);
+loop {
+    let records = consumer.poll().await?;      // records of one or more partitions
+    for r in records.iter() { bill(r?)?; }
+    consumer.commit().await?;
+}
+```
+
+**K-25** (planned) **The newest protocol that both sides know.** Transactions of Kafka 4 (KIP-890), groups that the
+broker assigns (KIP-848), topic IDs, fetch sessions. An older broker gets the older one, back to Kafka 2.1, as with Java.
+
+**K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of
+producers, consumers and admin calls, and faults at any point. For one seed, `--history` prints the original
+history even on failure. `--keep` skips the search for a smaller plan, not the history. Whatever happens,
+all of these hold:
+
+1. What was acknowledged is there, once with an idempotent producer. For a producer that guarantees order,
+   the first appearances in each partition are in the order of the calls, and acknowledged offsets, when
+   reported, increase in that order. A non-idempotent producer can write a whole batch again after losing
+   its answer; its extra copies do not count as new first appearances.
+2. What was not acknowledged is there at most once, and the caller has got an error.
+3. A committed transaction is seen as a whole, and an aborted one by nobody with `read_committed`.
+4. A group processes each record at least once, and its committed position never gets ahead of what was returned.
+5. No partition belongs to two members of a cooperative group in the same generation.
+6. When the faults end, everybody gets on within a bound. Nobody waits forever.
+7. When all handles are dropped, no task and no connection is left.
+   After the last producer handle is dropped, allow up to the delivery timeout to send pending records, plus the
+   transaction timeout for a transactional producer to end its transaction. After this bound, stop retrying and fail
+   unfinished work, even if the coordinator cannot be reached. Explicit producer close uses the caller's timeout.
+
+Proven by `ProducerOrder.lean::known_copies_do_not_change_first_appearances` and
+`ProducerOrder.lean::unreported_copies_do_not_change_reported_order`.
+Checked by `check.rs::a_retried_batch_keeps_the_order_of_its_records`,
+`check.rs::reordered_first_appearances_are_found`, and `check.rs::reordered_acknowledged_offsets_are_found`.
+
+Generated workers and consumers use session timeouts inside the classic broker defaults (6,000 to 1,800,000 ms).
+Out-of-range timeouts belong in the rejection tests, not in workloads that must make progress.
+An independent consumer can seek backwards during the workload. Once all writers have finished and
+the final offsets are known, it reads to those offsets without asking to start over again.
+A simulated group member can also seek backwards during the workload. Once the source writers finish
+and the input ends are stable, its group starts draining and nobody starts another backward seek. An earlier seek is not done just
+because its group already committed a high offset before it: the group must process and acknowledge a
+commit through at least the old cursor. This obligation belongs to the group partition, not the member,
+so a replacement can finish it after a revoke or a crash. A replay commit refused during a rebalance
+leaves the obligation in place until a retry succeeds. Only then can group shutdown finish.
+Proven by `ReplayDrain.lean::completion_requires_an_acknowledged_replay` and `ReplayDrain.lean::retry_keeps_debt`.
+Checked by `histories.rs::a_group_drains_its_replay_before_closing` and `replays.rs::a_successor_can_finish_the_replay`.
+
+A simulated application that cannot finish a transaction discards the failed work and rejoins before reading again.
+It explicitly leaves even when it uses static membership: reusing a stable assignment could lose a pending cooperative
+revocation and leave the partition unassigned. For an identified static member, the application confirms the old member's
+removal before joining again, retrying at the current coordinator. Leave names the old member ID, not just its static
+instance ID, so a delayed retry cannot remove the replacement. The replacement reads from the offsets the group
+actually committed. Proven by `ClassicGroupParity.lean::lateLeaveKeepsReplacement` and
+`ClassicGroupParity.lean::confirmedLeaveExcludesOldMember`. Checked by `histories.rs::a_moved_coordinator_does_not_skip_static_leave`.
+
+A generated application is the only owner of its static member identity. If a delayed join fences it, the application
+logs the error, drops that consumer without committing and creates another one with the same identity. The Kafka
+client still reports fencing as a terminal error; an application must not use this recovery to replace another live owner.
+Generated applications set `metadata.max.age.ms` to 30,000, so a warm client refreshes metadata periodically
+while there is still time to recover before the progress bound. An injected topic authorization or unknown
+server error can temporarily hide a topic; the application reports any poll error and relies on normal
+client refreshes to rediscover the topic, without forcing a request in response to the error. The default
+for clients outside these workloads is unchanged.
+Checked by `histories.rs::a_consumer_refreshes_metadata_after_a_temporary_denial`.
+At a planned graceful rotation, if the identified static member saw topic authorization denied while polling
+and still has an empty assignment, it confirms that its exact old membership is gone before replacing it.
+Otherwise a static rejoin could preserve an empty assignment even after metadata recovers. On an abrupt
+rotation, the old consumer drops without sending a leave. The application keeps the old member ID for the
+same denial and empty assignment case. Only on restart, after the time away, it confirms removal of that
+exact ID before subscribing. An empty assignment alone is not a reason to leave. No metadata retry is forced.
+Proven by `ClassicGroupParity.lean::ungraceful_drop_does_not_confirm_leave`,
+`ClassicGroupParity.lean::recover_only_at_one_end_of_a_rotation` and
+`ClassicGroupParity.lean::confirmedLeaveExcludesOldMember`.
+Checked by `histories.rs::a_denied_empty_static_member_leaves_before_its_next_shift` and
+`histories.rs::a_dropped_static_member_recovers_on_restart`.
+
+A rebalance can race a transactional offset commit without injected faults. The history records a rejection as a rebalance,
+not an unexpected error, only when the classic coordinator rejected the same live member’s older generation
+that it had previously assigned, and the wire request carried exactly the metadata and offsets the application
+supplied, for existing partitions. All other `ILLEGAL_GENERATION` replies still count as errors in fault-free
+runs. This does not turn the offset call into a success: the application must discard the transaction and
+leave before reading again.
+Checked by `histories.rs::transactional_offset_rejections_during_rebalance_are_recovered`.
+
+Planted bugs show that each of them would be noticed (V-20). The same histories run against real brokers, without
+the faults that only a simulation can make, and must give answers of the same kind. So the simulation cannot be
+nicer than Kafka is. The wire checker sends each request at every exact version supported by both the client
+and the target broker, with any prerequisite state established first. Random histories additionally vary
+request order, data, and refreshes of that state. Classic consumer-group histories encode subscriptions and
+assignments using the consumer protocol; distinguishing fixture bytes go in the opaque user-data fields. The
+checker compares the returned metadata and assignment bytes without lossy text decoding.
+The owned single-broker fixtures use one simulated broker too,
+so routing does not hide a closed connection. After an unanswered Produce the checker sends a version query
+on that same socket before routing another request; this distinguishes silence from a disconnect. The checker
+waits for the coordinator to answer a read-only request before group-related histories. Exact histories that
+initialize a producer establish allocator readiness first by allocating and discarding a separate
+anonymous identity on both sides. For exact histories that initialize a named transaction, Apache releases
+with DescribeTransactions v0 must be able to read each fixture ID before sending the recorded frames. Neither
+prerequisite initializes a named producer. A failed prerequisite is reported as setup, and the target InitProducerId
+requests still send and compare all their normal replies. After observations it
+settles initialized transactions before deleting their topics, so cleanup does not leave the broker retrying
+transaction markers indefinitely. Setup and cleanup failures are reported separately.
+It compares the first unequal answer or connection outcome
+in causal order. It reports untested API/version pairs and names any allowed difference, its broker and
+version, and why that difference does not invalidate the client check.

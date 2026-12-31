@@ -12,7 +12,7 @@ use kstreams::{
 };
 use simulation::kafka::Raw;
 use simulation::network::Wire;
-use simulation::{Cluster, Host, Sim};
+use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
 
 const IN: Topic<String, u64> = Topic::new("in");
@@ -29,7 +29,7 @@ impl Setup {
     fn new() -> Self {
         let sim = Sim::new(1);
         sim.calm();
-        let cluster = Cluster::start(sim.clone());
+        let cluster = simulation::cluster(sim.clone());
         cluster.create_topic("in", 1);
         cluster.create_topic("out", 1);
         let state = Arc::new(InMemory::new());

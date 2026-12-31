@@ -1,0 +1,74 @@
+# Tests of the Java consumer that are about its Java API or its threads
+AsyncKafkaConsumerTest.testWakeupBeforeCallingPoll | wakeup() and interrupts of Java threads
+AsyncKafkaConsumerTest.testWakeupCommitted | wakeup() and interrupts of Java threads
+AsyncKafkaConsumerTest.testClearWakeupTriggerAfterPoll | wakeup() and interrupts of Java threads
+AsyncKafkaConsumerTest.testPollThrowsInterruptExceptionIfInterrupted | wakeup() and interrupts of Java threads
+AsyncKafkaConsumerTest.testProcessBackgroundEventsTimesOut | the events between the two Java threads
+AsyncKafkaConsumerTest.testProcessBackgroundEventsWithInitialDelay | the events between the two Java threads
+AsyncKafkaConsumerTest.testProcessBackgroundEventsWithoutDelay | the events between the two Java threads
+AsyncKafkaConsumerTest.testReaperInvokedInClose | the events between the two Java threads
+AsyncKafkaConsumerTest.testReaperInvokedInPoll | the events between the two Java threads
+AsyncKafkaConsumerTest.testReaperInvokedInUnsubscribe | the events between the two Java threads
+AsyncKafkaConsumerTest.testRecordBackgroundEventQueueSizeAndBackgroundEventQueueTime | the events between the two Java threads
+AsyncKafkaConsumerTest.testAssignOnNullTopicInPartition | null arguments, which Rust types do not allow
+AsyncKafkaConsumerTest.testAssignOnNullTopicPartition | null arguments, which Rust types do not allow
+AsyncKafkaConsumerTest.testSubscriptionOnNullTopic | null arguments, which Rust types do not allow
+AsyncKafkaConsumerTest.testSubscribeToNullTopicCollection | null arguments, which Rust types do not allow
+AsyncKafkaConsumerTest.testBeginningOffsetsFailsIfNullPartitions | null arguments, which Rust types do not allow
+AsyncKafkaConsumerTest.testOffsetsForTimesOnNullPartitions | null arguments, which Rust types do not allow
+AsyncKafkaConsumerTest.testEmptyStreamRebalanceData | the group protocol of Kafka Streams, see docs/kip-1071.md
+AsyncKafkaConsumerTest.testStreamRebalanceData | the group protocol of Kafka Streams, see docs/kip-1071.md
+KafkaConsumerTest.testPollThrowsInterruptExceptionIfInterrupted | interrupts, wakeup() and use by several Java threads
+KafkaConsumerTest.testInvalidGroupMetadata | poll borrows the consumer exclusively, so Rust rejects a concurrent call to group_metadata at compile time (K-24)
+KafkaConsumerTest.testPreventMultiThread | interrupts, wakeup() and use by several Java threads
+KafkaConsumerTest.testAssignOnNullTopicInPartition | null arguments, which Rust types do not allow
+KafkaConsumerTest.testAssignOnNullTopicPartition | null arguments, which Rust types do not allow
+KafkaConsumerTest.testSubscriptionOnNullPattern | null arguments, which Rust types do not allow
+KafkaConsumerTest.testSubscriptionOnNullTopic | null arguments, which Rust types do not allow
+KafkaConsumerTest.testSubscriptionOnNullTopicCollection | null arguments, which Rust types do not allow
+KafkaConsumerTest.testConstructorInvalidMetricReporters | objects that Java creates from class names in the configuration
+KafkaConsumerTest.testMonitorablePlugins | objects that Java creates from class names in the configuration
+KafkaConsumerTest.testConsumerJmxPrefix | JMX and metric reporters of Java
+ApplicationEventProcessorTest.testApplicationEventIsProcessed | only the dispatch of events between the two Java threads
+ApplicationEventProcessorTest.testListOffsetsEventIsProcessed | only the dispatch of events between the two Java threads
+ApplicationEventProcessorTest.testStreamsOnAllTasksLostCallbackCompletedEvent | the group protocol of Kafka Streams, see docs/kip-1071.md
+ApplicationEventProcessorTest.testStreamsOnAllTasksLostCallbackCompletedEventWithoutStreamsMembershipManager | the group protocol of Kafka Streams, see docs/kip-1071.md
+ApplicationEventProcessorTest.testStreamsOnTasksAssignedCallbackCompletedEvent | the group protocol of Kafka Streams, see docs/kip-1071.md
+ApplicationEventProcessorTest.testStreamsOnTasksAssignedCallbackCompletedEventWithoutStreamsMembershipManager | the group protocol of Kafka Streams, see docs/kip-1071.md
+ApplicationEventProcessorTest.testStreamsOnTasksRevokedCallbackCompletedEvent | the group protocol of Kafka Streams, see docs/kip-1071.md
+ApplicationEventProcessorTest.testStreamsOnTasksRevokedCallbackCompletedEventWithoutStreamsMembershipManager | the group protocol of Kafka Streams, see docs/kip-1071.md
+ApplicationEventHandlerTest.* | the size of the event queue between the two Java threads
+BackgroundEventHandlerTest.* | the size of the event queue between the two Java threads
+AsyncConsumerMetricsTest.shouldRecordApplicationEventQueueProcessingTime | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordApplicationEventQueueSize | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordApplicationEventQueueTime | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordBackgroundEventQueueProcessingTime | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordBackgroundEventQueueSize | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordBackgroundEventQueueTime | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordTimeBetweenNetworkThreadPoll | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordUnsentRequestsQueueSize | metrics of the event queues and the network thread of Java
+AsyncConsumerMetricsTest.shouldRecordUnsentRequestsQueueTime | metrics of the event queues and the network thread of Java
+NetworkClientDelegateTest.testPollResultTimer | the request queue of the Java network thread
+NetworkClientDelegateTest.testRecordUnsentRequestsQueueTime | the request queue of the Java network thread
+OffsetCommitCallbackInvokerTest.testNoOnCommitOnEmptyInterceptors | runs callbacks and interceptors on the Java application thread
+CommitRequestManagerTest.testOffsetFetchRequestStateToStringBase | toString of a Java class
+ConsumerHeartbeatRequestManagerTest.testHeartBeatRequestStateToStringBase | logging and toString of Java classes
+CoordinatorRequestManagerTest.testMarkCoordinatorUnknownLoggingAccuracy | logging and a null argument
+CoordinatorRequestManagerTest.testNullGroupIdShouldThrow | logging and a null argument
+CompletedFetchTest.testNegativeFetchCount | a negative count, which an unsigned type does not allow
+AutoOffsetResetStrategyTest.testEqualsAndHashCode | equals and hashCode of Java
+ConsumerConfigTest.testAppendDeserializerToConfig | deserializer classes in Java configuration
+ConsumerConfigTest.testAppendDeserializerToConfigWithException | deserializer classes in Java configuration
+ConsumerPartitionAssignorTest.shouldBeConfigurable | creates assignors from Java class names
+ConsumerPartitionAssignorTest.shouldInstantiateAssignor | creates assignors from Java class names
+ConsumerPartitionAssignorTest.shouldInstantiateFromClassType | creates assignors from Java class names
+ConsumerPartitionAssignorTest.shouldThrowKafkaExceptionOnListWithNonAssignorClassType | creates assignors from Java class names
+ConsumerPartitionAssignorTest.shouldThrowKafkaExceptionOnNonAssignor | creates assignors from Java class names
+ConsumerGroupMetadataTest.testInvalidGroupId | null arguments, which Rust types do not allow
+ConsumerGroupMetadataTest.testInvalidInstanceId | null arguments, which Rust types do not allow
+ConsumerGroupMetadataTest.testInvalidMemberId | null arguments, which Rust types do not allow
+CloseOptionsTest.operationShouldNotBeNull | null arguments, which Rust types do not allow
+ConsumerRecordsTest.testRecordsByNullTopic | immutability and null arguments of Java collections
+OffsetAndMetadataTest.testSerializationRoundtrip | Java serialization
+OffsetAndMetadataTest.testDeserializationCompatibilityBeforeLeaderEpoch | Java serialization
+OffsetAndMetadataTest.testDeserializationCompatibilityWithLeaderEpoch | Java serialization

@@ -1,0 +1,45 @@
+namespace KStreams.ConsumerTimers
+
+structure IntervalCommit where
+  due : Nat
+  pending : Bool
+
+def pollCommit (s : IntervalCommit) (now interval : Nat) : IntervalCommit :=
+  if s.pending || decide (now < s.due) then s else ⟨now + interval, true⟩
+
+def commitFinished (s : IntervalCommit) : IntervalCommit :=
+  { s with pending := false }
+
+theorem pending_preserves_due (s : IntervalCommit) (now interval : Nat) (h : s.pending = true) :
+    pollCommit s now interval = s := by
+  simp [pollCommit, h]
+
+theorem overdue_after_reply (s : IntervalCommit) (now interval : Nat) (h : s.due ≤ now) :
+    pollCommit (commitFinished s) now interval = ⟨now + interval, true⟩ := by
+  simp [pollCommit, commitFinished, Nat.not_lt.mpr h]
+
+inductive Coordinator where
+  | unknown (notBefore : Nat)
+  | looking
+  | known (notBefore : Nat)
+
+def found (now backoff : Nat) : Coordinator := .known (now + backoff)
+
+def lost : Coordinator → Coordinator
+  | .known notBefore => .unknown notBefore
+  | s => s
+
+def mayDiscover (s : Coordinator) (now : Nat) : Bool :=
+  match s with
+  | .unknown notBefore => decide (notBefore ≤ now)
+  | _ => false
+
+theorem no_early_rediscovery (foundAt backoff now : Nat) (h : now < foundAt + backoff) :
+    mayDiscover (lost (found foundAt backoff)) now = false := by
+  simp [mayDiscover, lost, found, Nat.not_le.mpr h]
+
+theorem rediscovery_when_due (foundAt backoff now : Nat) (h : foundAt + backoff ≤ now) :
+    mayDiscover (lost (found foundAt backoff)) now = true := by
+  simp [mayDiscover, lost, found, h]
+
+end KStreams.ConsumerTimers

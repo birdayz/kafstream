@@ -98,6 +98,34 @@ theorem recognized {s : Sys} (h : Reachable remembered s) (k : Nat) (hk : s.acke
     s.log.length ≤ k + remembered := by
   have i := inv h; have := i.known; have := i.most; omega
 
+/-- The first unacknowledged batch is sent alone. Once acknowledged, the usual window can open. -/
+def maySend (most : Nat) (s : Sys) : Prop :=
+  s.sent < s.acked + most ∧ (s.acked = 0 → s.sent = 0)
+
+/-- Even a broker that takes any first sequence cannot start this producer's log with a gap. -/
+theorem a_new_producer_cannot_start_with_a_gap {most : Nat} {s : Sys}
+    (i : Inv most s) (single : s.acked = 0 → s.sent ≤ 1) (empty : s.log = [])
+    (k : Nat) (sent : k < s.sent) : k = 0 := by
+  have safe := i.safe
+  have acked := i.acked
+  simp [empty] at safe
+  have first := single (by omega)
+  omega
+
+/-- The gate preserves the one-batch bound before the first acknowledgment. -/
+theorem gate_keeps_one_before_the_first_ack {most : Nat} {s s' : Sys}
+    (single : s.acked = 0 → s.sent ≤ 1) (h : Step most s s')
+    (gate : s.sent < s'.sent → maySend most s) : s'.acked = 0 → s'.sent ≤ 1 := by
+  cases h with
+  | send _ =>
+    intro zero
+    have first := (gate (Nat.lt_succ_self _)).2 zero
+    simp [first]
+  | arrive k h => exact single
+  | replicate h => exact single
+  | move n h => exact single
+  | answer h hs hr => simp
+
 inductive Run (most : Nat) : Sys → Sys → Prop where
   | refl (s) : Run most s s
   | step {s s' s''} (hs : Step most s s') (h : Run most s' s'') : Run most s s''
@@ -140,6 +168,23 @@ theorem six_are_too_many :
       simpa [List.range_succ] using h2
   exact ⟨_, go 6 (Nat.le_refl _), rfl, by simp, by simp [remembered]⟩
 
+/-- The next sequence after a final refusal. An earlier attempt may already be in the log.
+    Only if all attempts failed before appending can we give the numbers back. -/
+def afterRefusal (first count uncertainAttempts : Nat) : Nat :=
+  if uncertainAttempts = 0 then first else first + count
+
+/-- If a later batch settles the gap, continue beyond the failed range. Otherwise a new epoch
+    is necessary, or the producer must stop. No key in the range can identify new records. -/
+theorem refused_retry_does_not_reuse_numbers (first count uncertainAttempts epoch : Nat)
+    (retried : uncertainAttempts > 0) (next : Option (Nat × Nat))
+    (safe : next = none ∨ next = some (epoch + 1, 0) ∨
+      ∃ n, next = some (epoch, n) ∧ afterRefusal first count uncertainAttempts ≤ n)
+    (k : Nat) (old : first ≤ k ∧ k < first + count) : next ≠ some (epoch, k) := by
+  simp [afterRefusal, Nat.ne_of_gt retried] at safe
+  rintro rfl
+  simp at safe
+  omega
+
 /-!
 ## Requests to the coordinators (K-16)
 
@@ -160,21 +205,35 @@ structure Sys where
 
 def init : Sys := ⟨0, 0, false, []⟩
 
-/-- With `renew`, the producer takes a new epoch after a transaction with a request that got lost. -/
-inductive Step (renew : Bool) : Sys → Sys → Prop where
+/-- When the producer takes a new epoch. -/
+inductive Renew where
+  | never
+  /-- After a transaction with a request that got lost. -/
+  | afterLoss
+  /-- After each transaction, as in Kafka 4 (KIP-890). There, batches add their partition to the transaction, so they are
+  requests of this kind as well. -/
+  | always
+
+def Renew.next (r : Renew) (lost : Bool) (epoch : Nat) : Nat :=
+  match r with
+  | never => epoch
+  | afterLoss => if lost then epoch + 1 else epoch
+  | always => epoch + 1
+
+inductive Step (renew : Renew) : Sys → Sys → Prop where
   | noAnswer {s} : Step renew s { s with lost := true, copies := (s.epoch, s.txn) :: s.copies }
   | finish {s} : Step renew s { s with
-      txn := s.txn + 1, lost := false, epoch := if s.lost && renew then s.epoch + 1 else s.epoch }
+      txn := s.txn + 1, lost := false, epoch := renew.next s.lost s.epoch }
   | takeover {s} : Step renew s { s with txn := s.txn + 1, lost := false, epoch := s.epoch + 1 }
 
-inductive Reachable (renew : Bool) : Sys → Prop where
+inductive Reachable (renew : Renew) : Sys → Prop where
   | init : Reachable renew init
   | step {s s'} (h : Reachable renew s) (hs : Step renew s s') : Reachable renew s'
 
 /-- **A copy that a coordinator accepts belongs to the transaction that is open.** So no old one ends the next
 transaction, or brings old offsets into it. -/
-theorem accepted_is_right {s : Sys} (h : Reachable true s) (e t : Nat) (hc : (e, t) ∈ s.copies) (he : e = s.epoch) :
-    t = s.txn := by
+theorem accepted_is_right {renew : Renew} (hr : renew ≠ .never) {s : Sys} (h : Reachable renew s) (e t : Nat)
+    (hc : (e, t) ∈ s.copies) (he : e = s.epoch) : t = s.txn := by
   suffices i : (∀ e t, (e, t) ∈ s.copies → e ≤ s.epoch ∧ (e = s.epoch → t = s.txn ∧ s.lost = true)) from
     ((i e t hc).2 he).1
   clear hc he e t
@@ -190,20 +249,63 @@ theorem accepted_is_right {s : Sys} (h : Reachable true s) (e t : Nat) (hc : (e,
     | finish =>
       intro e t h
       have := ih e t h
-      cases l : s.lost
-      · simp only [Bool.false_and, Bool.false_eq_true, ite_false]
-        exact ⟨this.1, fun x => by have := (this.2 x).2; rw [l] at this; cases this⟩
-      · simp only [Bool.true_and, ite_true]
-        exact ⟨Nat.le_succ_of_le this.1, fun x => by have := this.1; omega⟩
+      have up : e ≤ s.epoch + 1 ∧ (e = s.epoch + 1 → t = s.txn + 1 ∧ false = true) :=
+        ⟨Nat.le_succ_of_le this.1, fun x => by have := this.1; omega⟩
+      cases renew with
+      | never => exact absurd rfl hr
+      | always => exact up
+      | afterLoss =>
+        cases l : s.lost
+        · simp only [Renew.next, Bool.false_eq_true, ite_false]
+          exact ⟨this.1, fun x => by have := (this.2 x).2; rw [l] at this; cases this⟩
+        · simp only [Renew.next, ite_true]; exact up
     | takeover =>
       intro e t h
       have := (ih e t h).1
       exact ⟨Nat.le_succ_of_le this, fun x => by simp only at x; omega⟩
 
+/-- The coordinator has replied to EndTxn. Renewal may still fail. Only a live producer can send again. -/
+def afterDecision (s : Sys) (commit renewed : Bool) : Bool × Option Sys :=
+  let next := { s with txn := s.txn + 1, lost := false, epoch := Renew.afterLoss.next s.lost s.epoch }
+  if s.lost && !renewed then (commit, none) else (commit, some next)
+
+theorem failed_renewal_stops_the_next_transaction (s : Sys) (lost : s.lost = true) (commit : Bool) :
+    afterDecision s commit false = (commit, none) ∧
+      ∀ next, (afterDecision s commit true).2 = some next → Step .afterLoss s next := by
+  simp [afterDecision, lost]
+  simpa [lost] using (Step.finish (renew := .afterLoss) (s := s))
+
 /-- With the same epoch, a copy of "commit" can end the next transaction. -/
-theorem same_epoch_is_wrong : ∃ s, Reachable false s ∧ ∃ t, (s.epoch, t) ∈ s.copies ∧ t ≠ s.txn :=
-  ⟨_, (Reachable.init.step .noAnswer).step .finish, 0, by simp [init], by simp [init]⟩
+theorem same_epoch_is_wrong : ∃ s, Reachable .never s ∧ ∃ t, (s.epoch, t) ∈ s.copies ∧ t ≠ s.txn :=
+  ⟨_, (Reachable.init.step .noAnswer).step .finish, 0, by simp [init, Renew.next], by simp [init]⟩
 
 end Late
+
+-- K-28. Later authorizations apply only to new batches, not to an older retry.
+structure LimitedBatch where
+  sequence : Nat
+  deadline : Nat
+
+def mayWrite (sealed : Bool) (batch : LimitedBatch) (now writeLimit : Nat) : Prop :=
+  sealed = false ∧ now < min batch.deadline writeLimit
+
+theorem no_late_retry (batch : LimitedBatch) (now limit : Nat) (expired : batch.deadline ≤ now) :
+    ¬ mayWrite false batch now limit := by
+  intro h
+  exact Nat.not_lt_of_ge expired (Nat.lt_of_lt_of_le h.2 (Nat.min_le_left _ _))
+
+def trySeal (pending : List LimitedBatch) : Option Bool :=
+  match pending with
+  | [] => some true
+  | _ :: _ => none
+
+theorem seal_requires_acknowledgements (pending : List LimitedBatch) (ok : trySeal pending = some true) :
+    pending = [] := by
+  cases pending <;> first | rfl | contradiction
+
+theorem sealed_cannot_write (batch : LimitedBatch) (now limit : Nat) :
+    ¬ mayWrite true batch now limit := by
+  intro h
+  exact Bool.noConfusion h.1
 
 end KStreams.Resend

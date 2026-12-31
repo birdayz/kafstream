@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use slatedb::db_cache::foyer::FoyerCache;
+use crate::block_cache::FoyerCache;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 use tokio::sync::{mpsc, oneshot};

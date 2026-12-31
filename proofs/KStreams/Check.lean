@@ -9,10 +9,25 @@ import KStreams.Merge
 import KStreams.Later
 import KStreams.Dedupe
 import KStreams.Groups
+import KStreams.ConsumerGroup
+import KStreams.ConsumerTimers
+import KStreams.Poll
 import KStreams.Early
 import KStreams.Memory
 import KStreams.Wal
 import KStreams.Lease
+import KStreams.KafkaVersions
+import KStreams.ClassicGroupParity
+import KStreams.CoordinatorBatchParity
+import KStreams.KafkaTxnVerification
+import KStreams.RedpandaGroupTxn
+import KStreams.RedpandaGroupWire
+import KStreams.RedpandaTxnParity
+import KStreams.ProducerLanes
+import KStreams.OffsetLookup
+import KStreams.ConnectionClose
+import KStreams.ReplayDrain
+import KStreams.SimWait
 import KStreams.AtLeastOnce
 import KStreams.LooseSink
 import KStreams.Keys
@@ -28,6 +43,8 @@ import KStreams.SharedSink
 import KStreams.Parking
 import KStreams.Ownership
 import KStreams.Resend
+import KStreams.ProducerShutdown
+import KStreams.ProducerOrder
 
 /-!
 Fails to build if one of the main theorems depends on anything but the axioms of Lean itself. An unfinished
@@ -279,12 +296,33 @@ namespace KStreams
 #guard_msgs in #print axioms Resend.recognized
 /-- info: 'KStreams.Resend.way_forward' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Resend.way_forward
+/-- info: 'KStreams.ProducerShutdown.a_sealed_scan_cannot_miss_a_publication' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ProducerShutdown.a_sealed_scan_cannot_miss_a_publication
+/-- info: 'KStreams.ProducerOrder.known_copies_do_not_change_first_appearances' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ProducerOrder.known_copies_do_not_change_first_appearances
+/-- info: 'KStreams.ProducerOrder.unreported_copies_do_not_change_reported_order' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ProducerOrder.unreported_copies_do_not_change_reported_order
+/-- info: 'KStreams.Resend.a_new_producer_cannot_start_with_a_gap' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.a_new_producer_cannot_start_with_a_gap
+/-- info: 'KStreams.Resend.gate_keeps_one_before_the_first_ack' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.gate_keeps_one_before_the_first_ack
 /-- info: 'KStreams.Resend.six_are_too_many' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Resend.six_are_too_many
+/-- info: 'KStreams.Resend.refused_retry_does_not_reuse_numbers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Resend.refused_retry_does_not_reuse_numbers
 /-- info: 'KStreams.Resend.Late.accepted_is_right' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Resend.Late.accepted_is_right
+/-- info: 'KStreams.Resend.Late.failed_renewal_stops_the_next_transaction' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Resend.Late.failed_renewal_stops_the_next_transaction
 /-- info: 'KStreams.Resend.Late.same_epoch_is_wrong' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Resend.Late.same_epoch_is_wrong
+/-- info: 'KStreams.Resend.no_late_retry' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Resend.no_late_retry
+/-- info: 'KStreams.Resend.seal_requires_acknowledgements' does not depend on any axioms -/
+#guard_msgs in #print axioms Resend.seal_requires_acknowledgements
+/-- info: 'KStreams.Resend.sealed_cannot_write' does not depend on any axioms -/
+#guard_msgs in #print axioms Resend.sealed_cannot_write
+
 /-- info: 'KStreams.Early.gone_is_right' does not depend on any axioms -/
 #guard_msgs in #print axioms Early.gone_is_right
 /-- info: 'KStreams.Early.gone_has_its_value' depends on axioms: [propext] -/
@@ -343,5 +381,239 @@ namespace KStreams
 #guard_msgs in #print axioms Lease.impatient_ones_overlap
 /-- info: 'KStreams.Lease.stopping_before_the_begin_says_nothing' does not depend on any axioms -/
 #guard_msgs in #print axioms Lease.stopping_before_the_begin_says_nothing
+
+/-- info: 'KStreams.ConnectionClose.close_clears_pending' does not depend on any axioms -/
+#guard_msgs in #print axioms ConnectionClose.close_clears_pending
+/-- info: 'KStreams.ConnectionClose.closing_wins_writer_race' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConnectionClose.closing_wins_writer_race
+/-- info: 'KStreams.ConnectionClose.reply_keeps_socket' does not depend on any axioms -/
+#guard_msgs in #print axioms ConnectionClose.reply_keeps_socket
+/-- info: 'KStreams.ConnectionClose.no_owner_closes_socket' does not depend on any axioms -/
+#guard_msgs in #print axioms ConnectionClose.no_owner_closes_socket
+
+/-- info: 'KStreams.OffsetLookup.terminal_does_not_wait' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.terminal_does_not_wait
+
+/-- info: 'KStreams.OffsetLookup.other_reset_does_not_block' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.other_reset_does_not_block
+/-- info: 'KStreams.OffsetLookup.seek_wins' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.seek_wins
+/-- info: 'KStreams.OffsetLookup.first_attempt_needs_no_backoff' does not depend on any axioms -/
+#guard_msgs in #print axioms OffsetLookup.first_attempt_needs_no_backoff
+/-- info: 'KStreams.OffsetLookup.missing_leader_backs_off' does not depend on any axioms -/
+#guard_msgs in #print axioms OffsetLookup.missing_leader_backs_off
+
+/-- info: 'KStreams.ReplayDrain.completion_requires_an_acknowledged_replay' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ReplayDrain.completion_requires_an_acknowledged_replay
+/-- info: 'KStreams.ReplayDrain.retry_keeps_debt' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ReplayDrain.retry_keeps_debt
+
+/-- info: 'KStreams.ProducerLanes.shared_release_keeps_connection' does not depend on any axioms -/
+#guard_msgs in #print axioms ProducerLanes.shared_release_keeps_connection
+/-- info: 'KStreams.ProducerLanes.last_release_closes_connection' does not depend on any axioms -/
+#guard_msgs in #print axioms ProducerLanes.last_release_closes_connection
+/-- info: 'KStreams.ProducerLanes.released_dial_cannot_install' does not depend on any axioms -/
+#guard_msgs in #print axioms ProducerLanes.released_dial_cannot_install
+
+/-- info: 'KStreams.KafkaVersions.unsupported_never_dispatches' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.unsupported_never_dispatches
+
+/-- info: 'KStreams.KafkaVersions.muted_never_dispatches' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.muted_never_dispatches
+
+/-- info: 'KStreams.KafkaVersions.no_application_before_login' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.no_application_before_login
+/-- info: 'KStreams.KafkaVersions.login_expires' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.login_expires
+/-- info: 'KStreams.KafkaVersions.refusal_only_during_backoff' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.refusal_only_during_backoff
+
+/-- info: 'KStreams.KafkaVersions.clean_election_keeps_log' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.clean_election_keeps_log
+/-- info: 'KStreams.KafkaVersions.election_advances_epoch' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.election_advances_epoch
+
+/-- info: 'KStreams.KafkaVersions.recreated_topic_rejects_old_id' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.recreated_topic_rejects_old_id
+
+/-- info: 'KStreams.KafkaVersions.stale_fetch_does_not_change_session' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.stale_fetch_does_not_change_session
+/-- info: 'KStreams.KafkaVersions.deleting_keeps_the_log_end' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.deleting_keeps_the_log_end
+
+/-- info: 'KStreams.KafkaVersions.late_marker_preserves_newer_offset' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.late_marker_preserves_newer_offset
+/-- info: 'KStreams.KafkaVersions.growing_partitions_keeps_the_prefix' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.growing_partitions_keeps_the_prefix
+
+/-- info: 'KStreams.KafkaVersions.v2_changes_the_identity' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.v2_changes_the_identity
+/-- info: 'KStreams.KafkaVersions.v2_retry_uses_the_same_identity' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.v2_retry_uses_the_same_identity
+/-- info: 'KStreams.KafkaVersions.previous_epoch_cannot_reverse_a_decision' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.previous_epoch_cannot_reverse_a_decision
+/-- info: 'KStreams.KafkaVersions.previous_epoch_waits_for_markers' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.previous_epoch_waits_for_markers
+
+/-- info: 'KStreams.KafkaVersions.timestamp_lookup_respects_the_log_start' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.timestamp_lookup_respects_the_log_start
+
+/-- info: 'KStreams.ConsumerGroup.no_grant_during_revocation' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.no_grant_during_revocation
+/-- info: 'KStreams.ConsumerGroup.no_grant_without_explicit_ack' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.no_grant_without_explicit_ack
+/-- info: 'KStreams.ConsumerGroup.static_replacement_keeps_reservation' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.static_replacement_keeps_reservation
+/-- info: 'KStreams.ConsumerGroup.heartbeat_recovery_does_not_allow_stale_commit' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.heartbeat_recovery_does_not_allow_stale_commit
+/-- info: 'KStreams.ConsumerGroup.switching_protocol_keeps_offsets' does not depend on any axioms -/
+#guard_msgs in #print axioms ConsumerGroup.switching_protocol_keeps_offsets
+/-- info: 'KStreams.ConsumerGroup.repair_keeps_assignment' does not depend on any axioms -/
+#guard_msgs in #print axioms ConsumerGroup.repair_keeps_assignment
+/-- info: 'KStreams.ConsumerGroup.same_echo_does_not_loop' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.same_echo_does_not_loop
+/-- info: 'KStreams.ConsumerGroup.stale_topic_needs_a_new_answer' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.stale_topic_needs_a_new_answer
+/-- info: 'KStreams.ConsumerGroup.the_new_answer_unblocks_assignment' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.the_new_answer_unblocks_assignment
+
+/-- info: 'KStreams.Poll.bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Poll.bounded
+/-- info: 'KStreams.Poll.in_order' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Poll.in_order
+/-- info: 'KStreams.Poll.blocked_until_seek' does not depend on any axioms -/
+#guard_msgs in #print axioms Poll.blocked_until_seek
+/-- info: 'KStreams.Poll.pending_cannot_advance' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Poll.pending_cannot_advance
+/-- info: 'KStreams.Poll.report_missing_leader_once' does not depend on any axioms -/
+#guard_msgs in #print axioms Poll.report_missing_leader_once
+
+/-- info: 'KStreams.ConsumerTimers.overdue_after_reply' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerTimers.overdue_after_reply
+/-- info: 'KStreams.ConsumerTimers.no_early_rediscovery' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerTimers.no_early_rediscovery
+
+/-- info: 'KStreams.KafkaVersions.unacknowledged_produce_never_replies' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.unacknowledged_produce_never_replies
+/-- info: 'KStreams.KafkaVersions.late_write_waits_only_for_a_reply' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.late_write_waits_only_for_a_reply
+
+/-- info: 'ClassicGroupParity.invalidTimeoutDoesNotChangeId' does not depend on any axioms -/
+#guard_msgs in #print axioms ClassicGroupParity.invalidTimeoutDoesNotChangeId
+/-- info: 'ClassicGroupParity.below_minimum_preserves_member' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.below_minimum_preserves_member
+
+/-- info: 'ClassicGroupParity.rejected_commit_is_live_but_unlisted' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.rejected_commit_is_live_but_unlisted
+/-- info: 'ClassicGroupParity.only_its_shard_can_publish' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.only_its_shard_can_publish
+/-- info: 'ClassicGroupParity.deleted_group_stays_absent' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.deleted_group_stays_absent
+
+/-- info: 'ClassicGroupParity.join_visibility_boundary' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.join_visibility_boundary
+/-- info: 'ClassicGroupParity.join_does_not_extend_linger' does not depend on any axioms -/
+#guard_msgs in #print axioms ClassicGroupParity.join_does_not_extend_linger
+/-- info: 'ClassicGroupParity.new_join_owns_reply' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.new_join_owns_reply
+/-- info: 'ClassicGroupParity.static_replacement_fences_old_join' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.static_replacement_fences_old_join
+/-- info: 'ClassicGroupParity.late_join_cannot_block_close' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.late_join_cannot_block_close
+
+/-- info: 'ClassicGroupParity.last_leave_is_empty_before_next_request' does not depend on any axioms -/
+#guard_msgs in #print axioms ClassicGroupParity.last_leave_is_empty_before_next_request
+
+/-- info: 'ClassicGroupParity.pending_announcement_delays_completion' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.pending_announcement_delays_completion
+
+/-- info: 'ClassicGroupParity.lateLeaveKeepsReplacement' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.lateLeaveKeepsReplacement
+/-- info: 'ClassicGroupParity.confirmedLeaveExcludesOldMember' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ClassicGroupParity.confirmedLeaveExcludesOldMember
+/-- info: 'ClassicGroupParity.ungraceful_drop_does_not_confirm_leave' does not depend on any axioms -/
+#guard_msgs in #print axioms ClassicGroupParity.ungraceful_drop_does_not_confirm_leave
+/-- info: 'ClassicGroupParity.recover_only_at_one_end_of_a_rotation' does not depend on any axioms -/
+#guard_msgs in #print axioms ClassicGroupParity.recover_only_at_one_end_of_a_rotation
+
+/-- info: 'KafkaTxnVerification.invalid_request_keeps_enrollment' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaTxnVerification.invalid_request_keeps_enrollment
+
+/-- info: 'KafkaTxnVerification.accepted_stage_is_current' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaTxnVerification.accepted_stage_is_current
+
+/-- info: 'KafkaTxnVerification.invalid_stage_keeps_enrollment' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaTxnVerification.invalid_stage_keeps_enrollment
+
+/-- info: 'KafkaTxnVerification.fresh_after_marker_cannot_stage' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaTxnVerification.fresh_after_marker_cannot_stage
+
+/-- info: 'KafkaTxnVerification.init_reuses_completed_fence_epoch' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaTxnVerification.init_reuses_completed_fence_epoch
+
+/-- info: 'KafkaTxnVerification.init_without_expected_bumps_again' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaTxnVerification.init_without_expected_bumps_again
+
+/--
+info: 'KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch
+
+/-- info: 'KafkaTxnVerification.guard_does_not_forget_a_lower_attempt' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaTxnVerification.guard_does_not_forget_a_lower_attempt
+
+/-- info: 'KafkaTxnVerification.new_epoch_clears_the_old_floor' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaTxnVerification.new_epoch_clears_the_old_floor
+
+/-- info: 'KafkaTxnVerification.v2_guard_requires_zero_on_cold_partition' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaTxnVerification.v2_guard_requires_zero_on_cold_partition
+
+/-- info: 'KafkaTxnVerification.old_identity_recovers_rotation_once' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaTxnVerification.old_identity_recovers_rotation_once
+
+/-- info: 'KStreams.KafkaVersions.validate_only_does_not_create' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.validate_only_does_not_create
+
+/-- info: 'KStreams.KafkaVersions.rejected_append_keeps_producer_epoch' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.rejected_append_keeps_producer_epoch
+
+/-- info: 'KStreams.KafkaVersions.sentinel_does_not_establish_a_sequence' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.sentinel_does_not_establish_a_sequence
+
+/-- info: 'KStreams.KafkaVersions.verification_precedes_ack_validation' does not depend on any axioms -/
+#guard_msgs in #print axioms KafkaVersions.verification_precedes_ack_validation
+
+/-- info: 'CoordinatorBatchParity.deletedOffsetsCannotBePublished' depends on axioms: [propext] -/
+#guard_msgs in #print axioms CoordinatorBatchParity.deletedOffsetsCannotBePublished
+
+/-- info: 'CoordinatorBatchParity.stableFetchDoesNotRevealPending' does not depend on any axioms -/
+#guard_msgs in #print axioms CoordinatorBatchParity.stableFetchDoesNotRevealPending
+
+/-- info: 'RedpandaTxnParity.staged_implies_enrolled' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms RedpandaTxnParity.staged_implies_enrolled
+
+/-- info: 'RedpandaTxnParity.terminal_cannot_stage' depends on axioms: [propext] -/
+#guard_msgs in #print axioms RedpandaTxnParity.terminal_cannot_stage
+
+/-- info: 'RedpandaTxnParity.marker_after_delete' depends on axioms: [propext] -/
+#guard_msgs in #print axioms RedpandaTxnParity.marker_after_delete
+
+/-- info: 'RedpandaGroupWire.legacyLeaderDifference' does not depend on any axioms -/
+#guard_msgs in #print axioms RedpandaGroupWire.legacyLeaderDifference
+
+/-- info: 'RedpandaGroupWire.repeatedDeletionSeesNewState' does not depend on any axioms -/
+#guard_msgs in #print axioms RedpandaGroupWire.repeatedDeletionSeesNewState
+
+/-- info: 'RedpandaGroupTxn.staleMarkerKeepsNewEnrollment' depends on axioms: [propext] -/
+#guard_msgs in #print axioms RedpandaGroupTxn.staleMarkerKeepsNewEnrollment
+
+/-- info: 'KStreams.SimWait.wake_in_order' depends on axioms: [propext] -/
+#guard_msgs in #print axioms SimWait.wake_in_order
+/-- info: 'KStreams.SimWait.no_missed_change' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms SimWait.no_missed_change
 
 end KStreams

@@ -4,31 +4,53 @@ description = "Kafka client for kstreams-rs"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-# Parts are ported from franz-go, see LICENSE-franz-go.
-license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+# Parts are ported from franz-go, see LICENSE-franz-go. `src/assignor` and `tests/java` come from Apache Kafka, which is
+# under the Apache License, see LICENSE-kafka and NOTICE-kafka.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND Apache-2.0"
+
+[features]
+# Tokens from an OAuth or OpenID provider over HTTP (`security::ClientCredentials`).
+oidc = ["dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
 crc32c = "0.6"
+crc32fast = "1"
+des = "0.8"
 flate2 = "1"
 kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client"] }
+lz4 = "1"
 lz4_flex = "0.11"
 futures = "0.3"
 hmac = "0.12"
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
 parking_lot = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-rand = "0.8"
+pkcs5 = { version = "0.7", features = ["3des", "alloc", "pbes2", "sha1-insecure"] }
+rand = { version = "0.8", features = ["small_rng"] }
+regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
+serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 snap = "1"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1"
+twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
+uuid = "1"
+x509-cert = "0.2"
 zstd = "0.13"
 
 [dev-dependencies]
+kafka-sim = { path = "../kafka-sim" }
 tokio = { version = "1", features = ["full", "test-util"] }
