@@ -555,12 +555,14 @@ of `64d0c5b`, among them all seeds under *Stable groups with
 missing partitions*, *Interrupted cooperative transfers*, *Mixed cooperative group*, *Static leader
 restart* and the three stranded watchdog cases. The other eight fail with and without it. In 328968,
 358844, 595384 and 808770 the generated application stops reading for good after its `LeaveGroup` is
-refused. 168722 is the application replay loop above. In 441168 and 659778 every partition behind has an owner,
+refused. 168722 is the application replay loop above. 312155 is the poll expiry case below.
+In 441168 and 659778 every partition behind has an owner,
 and the cause is not yet known. The Java results above still hold for Java.
 
 **Poll expiry with no intervening commit (312155).** On replay at `2adb06a`, group-1's static
 client 3 owns t0/0. It has no automatic or per-record commits; the generated application commits
-on idle polls. A processing pause can last 15,000 ms against a 10,246 ms poll interval. After
+on idle polls. A processing pause can last 15,000 ms against a 10,246 ms poll interval
+and a 10,246 ms session timeout. After
 committing 56 it keeps reading, but loses its position before catching up. There are 467 poll
 expirations and 467 releases followed by reassignment in generation 2. Each new reader starts at
 56; the highest record offset reached is 190. The unchanged history fails GetsOn at 56 of 299.
