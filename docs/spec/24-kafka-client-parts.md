@@ -55,6 +55,12 @@ its old position. With manual commits, a partition with a committed offset start
 offset, not after the last record returned before expiry.
 Checked by `coordinator.rs::static_poll_expiry_rewinds_without_a_generation_change`.
 
+A dynamic broker-assigned member that exceeds the poll interval sends a leave heartbeat and
+rejoins at epoch zero after reporting loss. Even when it gets the same partitions back, it must
+fetch their committed offsets again. With no commit and earliest reset, use the broker’s log
+start, not the position before loss.
+Checked by `modern.rs::poll_expiry_resets_an_uncommitted_partition`.
+
 For committed offsets, use the negotiated OffsetFetch version, not the shape of the reply. In v1 the first
 partition error other than `UNKNOWN_TOPIC_OR_PARTITION` or `TOPIC_AUTHORIZATION_FAILED` is the group
 error. In v2–7 use the top-level error. A group error supplies no offsets. From v8 look up each requested
@@ -556,7 +562,7 @@ missing partitions*, *Interrupted cooperative transfers*, *Mixed cooperative gro
 restart* and the three stranded watchdog cases. The other eight fail with and without it. In 328968,
 358844, 595384 and 808770 the generated application stops reading for good after its `LeaveGroup` is
 refused. 168722 is the application replay loop above. 312155 is the poll expiry case below.
-In 441168 and 659778 every partition behind has an owner,
+441168 is the dynamic member case below. In 659778 every partition behind has an owner,
 and the cause is not yet known. The Java results above still hold for Java.
 
 **Poll expiry with no intervening commit (312155).** On replay at `2adb06a`, group-1's static
@@ -574,3 +580,15 @@ rewind, not the full generated history. The static member paused for 15 seconds 
 poll and session timeouts as above. It reported loss and rejoined with a new member ID before
 broker eviction. Both peers stayed in generation 2. With no stored offset and earliest reset it
 went from position 2 to reading offset 0; with 5 stored it went from position 7 to reading 5.
+
+**Poll expiry without any commit (441168).** In the unchanged replay at `388a69c`, dynamic
+client 1 is the only member of group-1. It can pause for 15,000 ms between polls against a
+7,728 ms poll interval. Its random commit probability is zero and it never reaches an idle
+commit. In three simulated hours without a fault it expires 722 times, gets 723 assignments
+and never commits any of t0's three partitions. The group remains at zero against ends 64,
+22 and 35. This is another generated application GetsOn failure, not a missing grant.
+
+In an isolated Java 4.4.0 control on Kafka 4.4.0, a single dynamic consumer paused for 15 seconds
+with the same poll interval, earliest reset and no commits. It sent epoch −1 and reported loss
+of all three partitions on the next poll. The same member ID rejoined at epoch 4 instead of 2.
+The partitions had reached positions 2, 1 and 1; each returned offset 0 again.

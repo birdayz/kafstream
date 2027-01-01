@@ -1227,6 +1227,63 @@ fn leaving_during_join() {
     assert_eq!(goodbye.rebalance_timeout_ms, -1);
 }
 
+/// A new grant of the same partition after a poll timeout is not a continuation (441168).
+#[test]
+fn poll_expiry_resets_an_uncommitted_partition() {
+    let mut rig = rig(modern(false));
+    prepare(&mut rig, target(1, &[(1, &[0])]));
+    prepare(&mut rig, beat(1));
+    rig.poll().unwrap();
+    let part = t1p();
+    rig.respond("FetchOffsets", offsets_response(&part, None, (-1).into()));
+    rig.poll().unwrap();
+    let start = Position {
+        offset: 5,
+        epoch: None,
+    };
+    rig.respond("ListOffsets", BTreeMap::from([(part.clone(), start)]));
+    assert_eq!(rig.position(&part), Some(5));
+    rig.core
+        .subscriptions
+        .advance(
+            &part,
+            Position {
+                offset: 17,
+                epoch: None,
+            },
+        )
+        .unwrap();
+    busy(&mut rig);
+    check(&mut rig, |beat| assert_eq!(beat.member_epoch, -1), beat(-1));
+    rig.jump(REBALANCE);
+    rig.sleep(Duration::ZERO);
+    assert_eq!(rig.core.modern.member, Member::Stale);
+    check(
+        &mut rig,
+        |beat| assert_eq!(beat.member_epoch, 0),
+        target(3, &[(1, &[0])]),
+    );
+    prepare(&mut rig, beat(3));
+    rig.poll().unwrap();
+    assert_eq!(rig.told(), (2, 0, 1));
+    assert_eq!(rig.position(&part), None);
+    rig.respond("FetchOffsets", offsets_response(&part, None, (-1).into()));
+    rig.check(
+        "ListOffsets",
+        |order| {
+            let Order::Reset(_, asked) = order else {
+                panic!("expected reset")
+            };
+            assert_eq!(*asked, BTreeMap::from([(t1p(), OffsetReset::Earliest)]));
+        },
+        BTreeMap::from([(part.clone(), start)]),
+    );
+    rig.poll().unwrap();
+    assert!(rig.script.is_empty());
+    assert_eq!(rig.position(&part), Some(5));
+    assert!(!rig.sent.contains(&"Commit"));
+}
+
 #[test]
 fn poll_expiry_keeps_the_subscription() {
     let mut rig = joined(modern(false));
