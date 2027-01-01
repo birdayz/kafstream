@@ -745,7 +745,7 @@ impl BatchProducer {
             codes.find(|c| *c != 0).unwrap_or(0)
         };
         // V2 skipped AddOffsetsToTxn. Only v5 and newer enroll the group here.
-        let versions = if self.v2 { 5..=5 } else { 0..=3 };
+        let versions = if self.v2 { 5..=5 } else { 0..=4 };
         self.ask(Some(group), "TxnOffsetCommit", &req, versions, code)
             .await?;
         Ok(())

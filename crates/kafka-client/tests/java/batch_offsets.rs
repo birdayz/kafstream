@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use kafka_client::Error;
 use kafka_client::producer::{BatchProducer, OffsetCommit};
+use kafka_protocol::error::ResponseError;
 use kafka_protocol::messages::txn_offset_commit_response::{
     TxnOffsetCommitResponsePartition, TxnOffsetCommitResponseTopic,
 };
@@ -16,7 +17,9 @@ use super::admin::mock::{Action, Mock};
 #[tokio::test(start_paused = true)]
 async fn batch_offsets_require_group_enrollment() {
     for (v2, max, reconnect) in [
+        (false, 3, false),
         (false, 4, false),
+        (false, 6, false),
         (true, 5, false),
         (true, 4, false),
         (true, 4, true),
@@ -66,16 +69,32 @@ async fn batch_offsets_require_group_enrollment() {
             );
             assert!(mock.seen::<EndTxnRequest>().is_empty());
         } else {
+            let abortable = !v2 && max == 6;
             mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
-                assert_eq!(version, if v2 { 5 } else { 3 });
+                assert_eq!(version, if v2 { 5 } else { max.min(4) });
+                assert_eq!(request.topics[0].name.as_str(), "input");
+                assert_eq!(request.topics[0].partitions[0].committed_offset, 37);
+                let code = if abortable {
+                    ResponseError::TransactionAbortable.code()
+                } else {
+                    0
+                };
                 let topic = TxnOffsetCommitResponseTopic::default()
                     .with_name(request.topics[0].name.clone())
                     .with_partitions(vec![
-                        TxnOffsetCommitResponsePartition::default().with_partition_index(0),
+                        TxnOffsetCommitResponsePartition::default()
+                            .with_partition_index(0)
+                            .with_error_code(code),
                     ]);
                 Action::Reply(TxnOffsetCommitResponse::default().with_topics(vec![topic]))
             });
-            producer.stage_offsets("group", &offsets).await.unwrap();
+            if abortable {
+                let error = producer.commit("group", &offsets).await.unwrap_err();
+                assert_eq!(error.code(), Some(ResponseError::TransactionAbortable));
+                assert!(mock.seen::<EndTxnRequest>().is_empty());
+            } else {
+                producer.stage_offsets("group", &offsets).await.unwrap();
+            }
         }
         mock.done();
     }
