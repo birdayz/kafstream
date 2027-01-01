@@ -98,6 +98,8 @@ enum Waiter {
 
 struct Outgoing {
     id: i32,
+    /// Only internal ApiVersions during setup bypasses an earlier probe throttle.
+    probe: bool,
     api: i16,
     version: i16,
     head: Bytes,
@@ -228,6 +230,7 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::DescribeGroups
         | ApiKey::ListGroups
         | ApiKey::DeleteTopics
+        | ApiKey::ApiVersions
         | ApiKey::OffsetForLeaderEpoch
         | ApiKey::DescribeConfigs => 2,
         ApiKey::DeleteRecords
@@ -283,7 +286,7 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::StreamsGroupTopologyDescriptionUpdate
         | ApiKey::UnregisterController
         | ApiKey::UnregisterBroker => 0,
-        // The readers of `Produce` and `ApiVersions` handle their own throttle fields.
+        // The reader of `Produce` handles its own throttle field.
         _ => return Duration::ZERO,
     };
     if version < since {
@@ -297,10 +300,14 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
     if api == ApiKey::OffsetDelete && rest.try_get_i16().is_err() {
         return Duration::ZERO;
     }
-    // Token responses put the duration after the result, before any tags. Decode
+    // These responses put the duration after the result, before any tags. Decode
     // these infrequent admin replies here too, since the caller may never read them.
     use kafka_protocol::messages as wire;
     let millis = match api {
+        // A v0 fallback has no throttle, so a failed decode needs no retry here.
+        ApiKey::ApiVersions => {
+            ApiVersionsResponse::decode(&mut rest, version).map_or(0, |r| r.throttle_time_ms)
+        }
         ApiKey::CreateDelegationToken => {
             wire::CreateDelegationTokenResponse::decode(&mut rest, version)
                 .map_or(0, |r| r.throttle_time_ms)
@@ -514,11 +521,6 @@ impl Conn {
                 // The broker refused the probe, not the request waiting for this connection.
                 return Err(Error::Closed);
             }
-            if version >= 2 {
-                let millis = resp.throttle_time_ms.max(0) as u64;
-                let mut state = self.shared.state.lock();
-                state.throttle(Duration::from_millis(millis));
-            }
             return Ok(Versions::read(&resp));
         }
     }
@@ -728,6 +730,7 @@ impl Conn {
         head[..4].copy_from_slice(&len.to_be_bytes());
         let out = Outgoing {
             id,
+            probe: !self.is_open && R::KEY == ApiVersionsRequest::KEY,
             api: R::KEY,
             version,
             head: head.freeze(),
@@ -869,11 +872,13 @@ async fn write(
     let mut frames = Frames::default();
     let mut written = Vec::new();
     while let Some(first) = rx.recv().await {
-        loop {
-            let throttled = shared.state.lock().throttled_until;
-            match throttled {
-                Some(at) if Instant::now() < at => tokio::time::sleep_until(at).await,
-                _ => break,
+        if !first.probe {
+            loop {
+                let throttled = shared.state.lock().throttled_until;
+                match throttled {
+                    Some(at) if Instant::now() < at => tokio::time::sleep_until(at).await,
+                    _ => break,
+                }
             }
         }
         let mut next = Some(first);
@@ -1301,6 +1306,7 @@ mod tests {
         assert!(
             tx.send(Outgoing {
                 id: 1,
+                probe: false,
                 api: ApiVersionsRequest::KEY,
                 version: 0,
                 head: Bytes::from_static(b"frame"),
