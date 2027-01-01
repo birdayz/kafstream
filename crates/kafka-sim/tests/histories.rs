@@ -253,6 +253,38 @@ fn a_returning_member_uses_the_cached_topic_id() {
 }
 
 #[test]
+fn a_dropped_worker_call_is_cancelled() {
+    use kafka_sim::history::{Outcome, What};
+    use std::collections::BTreeSet;
+    let run = twice(&Plan::new(56));
+    assert!(run.violations.is_empty(), "{:?}", run.violations);
+    // Client 2 loses one partition while sending results for both.
+    let mut sends = BTreeSet::new();
+    let mut returned = BTreeSet::new();
+    let mut cancelled = 0;
+    let mut completed = 0;
+    for event in run.events.iter().filter(|e| e.client == 2) {
+        match &event.what {
+            What::Called(call, name) if name == "send results" => {
+                sends.insert(*call);
+            }
+            What::Returned(call, result) if sends.contains(call) => {
+                assert!(returned.insert(*call), "duplicate return for {call}");
+                match result {
+                    Outcome::Cancelled => cancelled += 1,
+                    Outcome::Ok => completed += 1,
+                    other => panic!("unexpected send result: {other:?}"),
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(sends, returned);
+    assert_eq!(cancelled, 1);
+    assert!(completed > 0);
+}
+
+#[test]
 fn a_delayed_grant_is_recovered_by_the_application() {
     use kafka_sim::history::{Tp, What};
     let outcome = twice(&Plan::new(7659));

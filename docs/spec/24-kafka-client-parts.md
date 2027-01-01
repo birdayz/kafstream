@@ -336,6 +336,13 @@ Proven by `ProducerOrder.lean::known_copies_do_not_change_first_appearances` and
 Checked by `check.rs::a_retried_batch_keeps_the_order_of_its_records`,
 `check.rs::reordered_first_appearances_are_found`, and `check.rs::reordered_acknowledged_offsets_are_found`.
 
+A simulated application call tracked by `Me::call` records one return when its future finishes
+or is dropped. Dropping the caller before a result records cancellation, including when a worker
+loses its partition. This ends the wait, not the broker operation. It says nothing about whether
+an append or commit took effect. A still pending call remains open at the watchdog snapshot.
+Proven for call removal by `SimWait.lean::return_preserves_other_waits`.
+Checked by `histories.rs::a_dropped_worker_call_is_cancelled`.
+
 A final end offset is not a snapshot of a quiet coordinator. After the input writers exit and again
 when the group workers exit, wait for the sender tasks of surviving processes **before** checking
 broker settlement and sampling the ends. A killed or powered-off host cannot send again. It need not
@@ -562,8 +569,8 @@ missing partitions*, *Interrupted cooperative transfers*, *Mixed cooperative gro
 restart* and the three stranded watchdog cases. The other eight fail with and without it. In 328968,
 358844, 595384 and 808770 the generated application stops reading for good after its `LeaveGroup` is
 refused. 168722 is the application replay loop above. 312155 is the poll expiry case below.
-441168 is the dynamic member case below. In 659778 every partition behind has an owner,
-and the cause is not yet known. The Java results above still hold for Java.
+441168 is the dynamic member case below. 659778 combines poll expiry with an unrelated
+cancelled worker call. The Java results above still hold for Java.
 
 **Poll expiry with no intervening commit (312155).** On replay at `2adb06a`, group-1's static
 client 3 owns t0/0. It has no automatic or per-record commits; the generated application commits
@@ -580,6 +587,13 @@ rewind, not the full generated history. The static member paused for 15 seconds 
 poll and session timeouts as above. It reported loss and rejoined with a new member ID before
 broker eviction. Both peers stayed in generation 2. With no stored offset and earliest reset it
 went from position 2 to reading offset 0; with 5 stored it went from position 7 to reading 5.
+
+**A worker lost its partition (659778).** At `7391f4c` the watchdog also listed client 5's
+`send results` call as open. Its group-0 worker lost t0/1 at 2.603 s, four milliseconds after
+starting that call. Recording the dropped wait as cancelled leaves every other event unchanged.
+The real GetsOn failure remains: in group-1 static client 3 processes t0/1 with a 7,487 ms poll
+interval and pauses up to 15,000 ms. It commits 7, repeatedly loses uncommitted progress as in
+312155, and the group stays at 7 of 339. The replay logs 731 classic poll expirations.
 
 **Poll expiry without any commit (441168).** In the unchanged replay at `388a69c`, dynamic
 client 1 is the only member of group-1. It can pause for 15,000 ms between polls against a

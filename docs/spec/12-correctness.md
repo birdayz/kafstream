@@ -88,6 +88,7 @@ proof.
 | ListOffsets | K-25 | Every timestamp in the request and its isolation level fit the negotiated version. | `KafkaVersions.lean` |
 | Connection setup | K-14 | A refusal never makes a connection ready; only UnsupportedVersion above v0 retries, and an unencodable retry sends nothing | `KafkaVersions.lean` |
 | Producer write deadlines | K-28 | No write at or after the batch deadline or after sealing; sealing requires all acknowledgements | `Resend.lean` |
+| Application call history | K-26 | A return removes its call ID from the open waits and preserves every other ID. | `SimWait.lean` |
 | Producer shutdown | K-26 | The retry loop wakes at its deadline and stops. Final ends follow sender shutdown or host death, then broker settlement. | `ProducerShutdown.lean` |
 | Late requests | K-16 | What a coordinator accepts belongs to the transaction that is open | done |
 | Consumer poll | K-24 | Across partitions the limit holds, and what was returned followed by what is left is exactly the visible input | `Poll.lean` |

@@ -632,6 +632,21 @@ struct Me {
     rng: Arc<Mutex<Rng>>,
 }
 
+/// The caller can disappear at any await, for example when a worker loses a partition.
+/// Only its wait ends: the request itself may still reach the broker.
+struct Call<'a> {
+    me: &'a Me,
+    id: u64,
+    result: Option<End>,
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or(End::Cancelled);
+        self.me.add(What::Returned(self.id, result));
+    }
+}
+
 impl Me {
     fn add(&self, what: What) {
         self.w.history.add(self.name, what);
@@ -656,10 +671,14 @@ impl Me {
         cancel: Option<u32>,
         f: impl Future<Output = Result<T>>,
     ) -> Option<Result<T>> {
-        let call = self.w.history.number();
-        self.add(What::Called(call, name));
+        let mut call = Call {
+            me: self,
+            id: self.w.history.number(),
+            result: None,
+        };
+        self.add(What::Called(call.id, name));
         let result = polled(f, cancel).await;
-        self.add(What::Returned(call, outcome(&result)));
+        call.result = Some(outcome(&result));
         result
     }
 
