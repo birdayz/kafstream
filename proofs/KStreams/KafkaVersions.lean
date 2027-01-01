@@ -343,4 +343,17 @@ theorem offsets_stay_in_transaction (started current : Nat) (openGate : Bool)
     openGate = true ∧ started = current := by
   simpa [acceptOffsets] using accepted
 
+-- Kafka 4.4 InitProducerId: the stable client range starts at zero and ends before 2PC.
+def initProducerVersion (lo hi : Nat) : Option Nat :=
+  if lo ≤ min hi 5 then some (min hi 5) else none
+
+theorem init_producer_newest_stable (lo hi : Nat) :
+    match initProducerVersion lo hi with
+    | none => ¬ ∃ v, lo ≤ v ∧ v ≤ hi ∧ v < 6
+    | some v => lo ≤ v ∧ v ≤ hi ∧ v < 6 ∧ ∀ w, lo ≤ w → w ≤ hi → w < 6 → w ≤ v := by
+  by_cases h : lo ≤ min hi 5 <;> simp only [initProducerVersion, h, ↓reduceIte]
+  · exact ⟨trivial, Nat.min_le_left _ _, by omega, fun w _ _ _ => by omega⟩
+  · rintro ⟨v, _, _, _⟩
+    omega
+
 end KStreams.KafkaVersions

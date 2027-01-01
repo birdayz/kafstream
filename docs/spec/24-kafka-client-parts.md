@@ -238,6 +238,12 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+For idempotent and transactional initialization and epoch renewal, BatchProducer negotiates
+InitProducerId up to v5, the last stable version in Kafka 4.4.0. This limit is independent of
+transaction.version. Do not opt into the unstable two-phase commit protocol (v6).
+Proven by `KafkaVersions.lean::init_producer_newest_stable`.
+Checked by `batch_init.rs::batch_init_uses_the_newest_stable_version`.
+
 ListOffsets negotiates up to v11 (Kafka 4.4.0) for Admin, consumers and direct client calls.
 The minimum is v1, v2 for `read_committed`, and at least the highest minimum of the requested
 timestamps at that leader: v7 for maximum timestamp (-3), v8 for earliest local (-4), v9 for latest
