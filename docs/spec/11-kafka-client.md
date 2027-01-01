@@ -66,6 +66,16 @@ at the requested version, then at v0 if decoding failed. If neither works it is 
 zero if no version is given. Every other refusal, including `UnsupportedVersion` at zero, disconnects.
 The waiting request follows its ordinary retry and timeout rules. This does not change explicit Admin requests.
 
+From v2, a positive `ApiVersions` throttle starts on receipt, even for an explicit request
+whose caller drops the reply. A v0 fallback response has no throttle. As in Java 4.4.0,
+only the internal version probe can retry without waiting for the throttle: its decision uses
+channel readiness, not readiness for ordinary requests. Keep the latest throttle deadline
+across probe replies. After negotiation, ordinary requests including explicit `ApiVersions`
+wait for that deadline. The existing connection setup deadline still applies.
+Proven by `KafkaVersions.lean::probe_preserves_throttle`.
+Checked by `network.rs::api_versions_throttles_on_receipt` and
+`network.rs::a_probe_retry_preserves_the_throttle`.
+
 If the advertised version cannot be encoded, neither client sends a retry on that connection. Java 4.1.1
 has already stopped its connection setup timer. It can remain in `CHECKING_API_VERSIONS` while the
 call times out. Our setup deadline still bounds the entire attempt so that one broker cannot hold the

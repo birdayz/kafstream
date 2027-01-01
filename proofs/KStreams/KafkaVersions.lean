@@ -66,6 +66,18 @@ theorem unencodable_retry_stays_pending (v : Int) (outside : v < 0 ∨ 4 < v) :
   have invalid : ¬ (0 ≤ v ∧ v ≤ 4) := by omega
   simp [negotiate, wireRetry, invalid]
 
+-- The client can retry a probe immediately, but the next ordinary request
+-- must respect both the original delay and any delay on the retry.
+def writeAfter (probe : Bool) (now deadline : Nat) :=
+  if probe then now else max now deadline
+
+theorem probe_preserves_throttle (now first second : Nat) :
+    writeAfter true now first = now ∧
+    first ≤ writeAfter false now (max first second) ∧
+    second ≤ writeAfter false now (max first second) := by
+  simp [writeAfter]
+  omega
+
 -- A response starts a mute window. Only requests at or past its end can reach version dispatch.
 def next (now mutedUntil : Nat) (advertised apiVersions : Bool) : Option Action :=
   if now < mutedUntil then none else some (route advertised apiVersions)

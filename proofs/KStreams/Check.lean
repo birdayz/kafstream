@@ -479,6 +479,8 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.unencodable_retry_stays_pending' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.unencodable_retry_stays_pending
 
+/-- info: 'KStreams.KafkaVersions.probe_preserves_throttle' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.probe_preserves_throttle
 /-- info: 'KStreams.KafkaVersions.muted_never_dispatches' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.muted_never_dispatches
 

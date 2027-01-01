@@ -656,6 +656,72 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn api_versions_throttles_on_receipt() {
+    use kafka_protocol::messages::ApiVersionsRequest;
+
+    let net = Net::new();
+    let client = net.client(|_| {});
+    client.update_metadata(&[]).await.unwrap();
+    let conn = client.conn(0, Lane::Control).await.unwrap();
+    for version in 1..=5 {
+        net.script(|r| {
+            (r.api == ApiKey::ApiVersions)
+                .then(|| r.answer(&versions(|_| None).with_throttle_time_ms(100)))
+        });
+        let reply = conn
+            .start(&ApiVersionsRequest::default(), version, SEC)
+            .unwrap();
+        drop(reply);
+        settle().await;
+        net.script(|_| None);
+        let begin = Instant::now();
+        conn.start(&ApiVersionsRequest::default(), version, SEC)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        assert_eq!(
+            begin.elapsed(),
+            if version >= 2 {
+                100 * MS
+            } else {
+                Duration::ZERO
+            },
+            "v{version}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_retry_preserves_the_throttle() {
+    for (first, second) in [(100, 25), (25, 100)] {
+        let net = Net::new();
+        let mut initial = true;
+        net.script(move |r| {
+            if r.api != ApiKey::ApiVersions {
+                return None;
+            }
+            let answer = if std::mem::take(&mut initial) {
+                unsupported_versions(Some(2)).with_throttle_time_ms(first)
+            } else {
+                versions(|_| None).with_throttle_time_ms(second)
+            };
+            Some(r.answer(&answer))
+        });
+        let client = net.client(|_| {});
+        client.update_metadata(&[]).await.unwrap();
+        net.with(|s| {
+            let initial = &s.seen[0];
+            let retry = &s.seen[1];
+            assert_eq!((retry.api, retry.version), (ApiKey::ApiVersions, 2));
+            assert_eq!(retry.at, initial.at);
+            assert_eq!(s.seen[2].api, ApiKey::Metadata);
+            assert_eq!(s.seen[2].at - initial.at, 100 * MS);
+        });
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_impossible_version_sends_no_retry() {
     for (maximum, disconnect) in [(5, false), (-1, false), (5, true), (-1, true)] {
         let net = Net::new();
