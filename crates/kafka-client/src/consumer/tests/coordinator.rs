@@ -1430,6 +1430,53 @@ fn an_application_that_does_not_come_back_loses_its_place() {
     }
 }
 
+/// The broker still has the static member, but the client has lost its position (seed 312155).
+#[test]
+fn static_poll_expiry_rewinds_without_a_generation_change() {
+    let mut rig = Rig::subscribed(
+        ConsumerConfig {
+            group_instance_id: Some("instance".into()),
+            ..config()
+        },
+        RebalanceProtocol::Eager,
+    );
+    let part = t1p();
+    rig.follow(std::slice::from_ref(&part));
+    rig.respond("FetchOffsets", offsets_response(&part, None, 56.into()));
+    let generation = rig.generation().id;
+    for (next, member) in [(94, "second"), (191, "third")] {
+        assert_eq!(rig.position(&part), Some(56));
+        rig.core
+            .subscriptions
+            .advance(
+                &part,
+                Position {
+                    offset: next,
+                    epoch: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rig.position(&part), Some(next));
+        for _ in 0..REBALANCE.as_secs() / HEARTBEAT.as_secs() {
+            rig.prepare("Heartbeat", HeartbeatResponse::default());
+        }
+        rig.sleep(REBALANCE);
+        assert_eq!(rig.core.classic.member, Member::Unjoined);
+        rig.script.clear();
+        rig.prepare("Join", follower(generation, member));
+        rig.prepare("Sync", sync(std::slice::from_ref(&part)));
+        rig.join();
+        assert_eq!(rig.generation().member, member);
+        assert_eq!(rig.generation().id, generation);
+        assert_eq!(rig.position(&part), None);
+        rig.respond("FetchOffsets", offsets_response(&part, None, 56.into()));
+    }
+    assert_eq!(rig.position(&part), Some(56));
+    assert_eq!(rig.told(), (3, 0, 2));
+    assert!(!rig.sent.contains(&"Leave"));
+    assert!(!rig.sent.contains(&"Commit"));
+}
+
 /// Who waits for records is there, however long that takes.
 #[test]
 fn waiting_is_not_being_away() {
