@@ -124,11 +124,37 @@ async fn pending_upload_without_tiered_storage() {
 async fn transactional_offsets_on_apache_kafka() {
     use kafka_client::send::{GroupMetadata, Producer, ProducerConfig, TransactionOffset};
 
+    use kafka_client::{Client, network::Tcp};
+    use kafka_protocol::messages::RequestKind;
+    use kafka_sim::faults::{Faults, Faulty};
+    use std::sync::{Arc, Mutex};
+
     let broker = Broker::apache().await;
     let topic = "input";
     broker.create_topic(topic, 1, &[]).await;
     for (offset, group) in [(1, "cold"), (2, "warm")] {
-        let client = broker.client(group).await;
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let seen = commits.clone();
+        let faults = Faults::new(
+            0,
+            &[],
+            |_| {},
+            move |_, request| {
+                if let RequestKind::TxnOffsetCommit(commit) = request {
+                    seen.lock().unwrap().push(commit.topics.clone());
+                }
+            },
+        );
+        let network = Arc::new(Faulty {
+            inner: Arc::new(Tcp),
+            faults: Arc::new(faults),
+            client: 0,
+            buffer: 1 << 20,
+            clock: 0,
+        });
+        let client = Client::connect_on(network, &broker.address, group, Default::default())
+            .await
+            .unwrap();
         let producer = Producer::new(client.clone(), ProducerConfig::transactional(group)).unwrap();
         producer.init_transactions().await.unwrap();
         if group == "warm" {
@@ -148,6 +174,16 @@ async fn transactional_offsets_on_apache_kafka() {
             .await
             .unwrap();
         producer.commit().await.unwrap();
+        // Only v6 encodes the topic ID instead of the name on the wire.
+        let id = client.metadata().topic_id(topic).unwrap();
+        assert!(!id.is_nil());
+        let requests = std::mem::take(&mut *commits.lock().unwrap());
+        assert!(!requests.is_empty());
+        for topics in requests {
+            assert_eq!(topics.len(), 1);
+            assert_eq!(topics[0].topic_id, id);
+            assert!(topics[0].name.0.is_empty());
+        }
         let mut reader =
             Consumer::new(broker.client("check").await, ConsumerConfig::group(group)).unwrap();
         let key = (topic.to_owned(), 0);

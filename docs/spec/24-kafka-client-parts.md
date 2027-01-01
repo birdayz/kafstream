@@ -254,15 +254,19 @@ metadata must not send its offsets in a subsequent transaction. Use the shared c
 topics. After a metadata response, a missing ID is a reason to use names, not to wait for another response.
 
 For transaction V2, use TxnOffsetCommit v6 when the group coordinator supports it and every topic
-has a nonzero ID. Otherwise use v5 with names for the entire request. Keep the existing v5 floor for V2:
+has a distinct nonzero ID. Otherwise use v5 with names for the entire request. Keep the existing v5 floor for V2:
 unlike Java's request builder we do not fall back to a version that needs a separate AddOffsetsToTxn.
 V1 uses names through v4. Keep the topic mapping of the original request on retries. Resolve v6 replies
 only against that mapping, not current metadata. An unknown ID cannot acknowledge a partition.
 `UNKNOWN_TOPIC_ID` retries; `GROUP_ID_NOT_FOUND` and `STALE_MEMBER_EPOCH` require an abort like
-`ILLEGAL_GENERATION`. This rule concerns the general producer, not `BatchProducer`.
-Proven by `KafkaVersions.lean::ids_for_every_topic` and `KafkaVersions.lean::offsets_stay_in_transaction`.
+`ILLEGAL_GENERATION`. As a recovery safeguard beyond Java, explicit abort drops queued V2 offset
+commits, including retries, so a deleted topic cannot keep EndTxn behind its old ID. Process any
+in-flight reply first, including fatal errors. This rule concerns the general producer, not `BatchProducer`.
+Version ceiling, admission and abort queue rules proven by `KafkaVersions.lean::ids_for_every_topic`,
+`KafkaVersions.lean::offsets_stay_in_transaction` and `KafkaVersions.lean::abort_skips_offset_retries`.
 Checked by `txn_offsets.rs::transaction_offsets_use_one_format`, `txn_offsets.rs::retry_uses_the_original_ids`,
 `txn_offsets.rs::metadata_cannot_cross_transactions`, `txn_offsets.rs::metadata_and_commit_share_one_deadline`,
+`txn_offsets.rs::metadata_lookup_expires`, `offsets.rs::abort_stops_offset_retries`,
 `offsets.rs::transactional_offsets_on_apache_kafka` and `offsets.rs::an_error_of_an_offset_is_abortable_or_fatal`.
 
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of

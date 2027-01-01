@@ -317,11 +317,22 @@ theorem list_offsets_fits (isolation version : Nat) (ts : List Int)
 
 -- Topic IDs of each distinct name at submission. Zero means missing.
 def txnOffsetMax (v2 : Bool) (ids : List Nat) : Nat :=
-  if !v2 then 4 else if 0 ∈ ids then 5 else 6
+  if !v2 then 4 else if 0 ∈ ids ∨ ¬ids.Nodup then 5 else 6
 
 theorem ids_for_every_topic (v2 : Bool) (ids : List Nat) :
-    txnOffsetMax v2 ids = 6 ↔ v2 = true ∧ 0 ∉ ids := by
-  cases v2 <;> by_cases missing : 0 ∈ ids <;> simp [txnOffsetMax, missing]
+    txnOffsetMax v2 ids = 6 ↔ v2 = true ∧ 0 ∉ ids ∧ ids.Nodup := by
+  cases v2 <;> simp [txnOffsetMax]
+
+-- Once the in-flight answer is handled, queued V2 offset calls precede EndTxn.
+inductive Pending where
+  | offsets | endTxn
+  deriving DecidableEq
+
+def abortQueue (calls : List Pending) := calls.filter (· != .offsets)
+
+theorem abort_skips_offset_retries (n : Nat) (rest : List Pending) :
+    abortQueue (List.replicate n .offsets ++ .endTxn :: rest) = .endTxn :: abortQueue rest := by
+  simp [abortQueue]
 
 -- A successful begin advances the producer-local transaction number.
 def acceptOffsets (started current : Nat) (openGate : Bool) : Bool :=

@@ -724,6 +724,14 @@ impl Transactions {
                     continue;
                 }
             }
+            // A retry with a deleted topic's ID must not keep EndTxn from aborting.
+            if self.state == State::Aborting
+                && matches!(call.request, Request::CommitOffsets { v2: true, .. })
+            {
+                self.offsets.clear();
+                call.finish(Err(Error::Aborted));
+                continue;
+            }
             if call.request.is_end() && !self.started {
                 // The coordinator does not know of it, so there is nothing to end.
                 let _ = self.reset(call);

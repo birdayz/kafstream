@@ -153,6 +153,23 @@ async fn retry_uses_the_original_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn metadata_lookup_expires() {
+    let (mock, _, producer) = setup(true, 6).await;
+    mock.silent::<MetadataRequest>();
+    let start = tokio::time::Instant::now();
+    let result = producer
+        .send_offsets([(("input", 0), offset())], &GroupMetadata::new("group"))
+        .await;
+    assert!(
+        matches!(result, Err(Error::Expired(ref message)) if message.contains("offset topic metadata")),
+        "{result:?}"
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+    assert!(mock.seen::<TxnOffsetCommitRequest>().is_empty());
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn metadata_and_commit_share_one_deadline() {
     let (mock, _, producer) = setup(true, 6).await;
     mock.disconnect::<MetadataRequest>();

@@ -206,6 +206,23 @@ fn an_old_epoch_means_that_there_is_another_producer() {
     }
 }
 
+#[test]
+fn abort_stops_offset_retries() {
+    let mut w = initialized(true);
+    w.sender.begin().unwrap();
+    let result = send_offsets(&mut w, &[tp(0)]);
+    w.prepare_coordinator(Coordinator::Group, None);
+    w.prepare_commit_offsets(&[(tp(0), Some(E::UnknownTopicId))]);
+    w.run_until(|w| w.calls.is_empty());
+    assert!(result.get().is_none());
+    let abort = w.sender.abort().unwrap();
+    w.prepare_end(false, None, Some(NEXT_EPOCH));
+    w.finish(&abort).unwrap();
+    assert!(matches!(result.take(), Some(Err(Error::Aborted))));
+    w.sender.begin().unwrap();
+    assert!(!w.txn().has_offsets_to_commit());
+}
+
 /// Otherwise they would be committed although their records were aborted.
 #[test]
 fn offsets_of_an_aborted_transaction_do_not_get_into_the_next_one() {
