@@ -2,7 +2,7 @@
 //!
 //! If you know [`Iterator`], you know most of this library: a [`Stream`] has `filter`, `map` and
 //! `flat_map`, with your own types. What is different: it never ends, it runs on many machines, and each
-//! record counts exactly once by default. See [`Guarantee`] for lower latency across `key_by`.
+//! record counts exactly once by default. See [`Guarantee`] for lower latency across `repartition_by`.
 //!
 //! ```
 //! use kafstream::{Json, Key, Topic, Topology};
@@ -31,7 +31,7 @@
 //!     let t = Topology::new("order-totals");
 //!     t.stream(ORDERS)
 //!         .filter(|o| o.paid)
-//!         .key_by("by-customer", |o| CustomerId(o.customer.clone()))
+//!         .repartition_by("by-customer", |o| CustomerId(o.customer.clone()))
 //!         .aggregate("customers", |t: &mut Totals, o| {
 //!             t.orders += 1;
 //!             t.cents += o.cents;
@@ -67,9 +67,9 @@
 //!
 //! - **Names are only needed for what stays.** State and the topics in between have a name, because they
 //!   outlive the process. You can change everything else at any time.
-//! - **Only [`key_by`](Stream::key_by) moves records.** It is the only operator that goes on with other keys, and it
-//!   sends the records through a topic, so that all records of a key end up in the same task. If the records only leave
-//!   with another key, [`with_key`](Topic::with_key) does it without that topic.
+//! - **[`repartition_by`](Stream::repartition_by) sends records through a Kafka topic.** All records
+//!   with the same new key reach the same task. To change only the output key, use
+//!   [`with_key`](Topic::with_key) without an intermediate topic.
 //! - **Topics have types.** Reading or writing a topic with other types does not compile.
 
 // The order of a hash map is different in each run, so nothing may depend on it (V-10).

@@ -30,7 +30,7 @@ Checked by `export.rs::everything_gets_to_the_collector`.
 send orders                      whoever wrote the record
 └─ process orders                our first step
    ├─ check_fraud                a span of the application, in a function or a call of `map_async`
-   └─ send app-by-customer-repartition        a `key_by`
+   └─ send app-by-customer-repartition        a `repartition_by`
       └─ process app-by-customer-repartition  maybe on another instance
          ├─ send totals          until the checkpoint is committed, and others can read it
          │  └─ process totals    somebody who reads our output

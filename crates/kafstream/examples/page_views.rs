@@ -41,7 +41,7 @@ fn topology() -> Topology {
     let views = t.stream(VIEWS);
 
     // A dashboard wants to see the counters grow, and records that come late. So it gets the table.
-    let by_page = views.clone().key_by("by-page", |v| v.page.clone());
+    let by_page = views.clone().repartition_by("by-page", |v| v.page.clone());
     let minutes = by_page
         .clone()
         .window(Tumbling::new(Duration::from_mins(1)))
@@ -65,7 +65,7 @@ fn topology() -> Topology {
 
     // A visit is over when nothing has happened for 30 minutes.
     views
-        .key_by("by-user", |v| v.user.clone())
+        .repartition_by("by-user", |v| v.user.clone())
         .window(Session::new(Duration::from_mins(30)))
         .aggregate(
             "visits",

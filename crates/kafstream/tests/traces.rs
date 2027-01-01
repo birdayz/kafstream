@@ -118,7 +118,7 @@ fn topology() -> Topology {
 fn each_step_is_the_child_of_the_one_before() {
     let t = topology();
     t.stream(IN)
-        .key_by("by-number", |n| n.to_string())
+        .repartition_by("by-number", |n| n.to_string())
         .map_async(4, (), async |(), n| {
             tokio::time::sleep(Duration::from_millis(2)).await;
             global::tracer("test").in_span("lookup", |_| Ok(n + 1))

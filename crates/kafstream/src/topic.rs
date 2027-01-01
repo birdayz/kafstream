@@ -49,7 +49,7 @@ impl<K, V> Topic<K, V> {
     /// The records get this key in the topic, instead of that of the stream. Only for [`Stream::to`](crate::Stream::to).
     ///
     /// The stream ends there, so the records do not have to go through a topic first, as with
-    /// [`key_by`](crate::Stream::key_by). Records with the same new key are in order if they had the same key before, and
+    /// [`repartition_by`](crate::Stream::repartition_by). Records with the same new key are in order if they had the same key before, and
     /// otherwise mixed.
     ///
     /// Several tasks write to each partition. By default the records wait for the next checkpoint so that an open

@@ -298,7 +298,7 @@ Zero is the origin, not a tick. With ten seconds, 9 to 10 ticks, 10 to 19 does n
 Unlike `process`, there is no key to inherit. Check each key **before** forwarding: hash its Kafka bytes
 (`Key::write`, M-8) with the number of partitions of the task's **inputs** (M-3), not of a later destination.
 Reject a missing key or another partition. Report the processor, time, expected partition, actual partition if
-any and partition count. A subsequent `key_by` works as usual.
+any and partition count. A subsequent `repartition_by` works as usual.
 
 The key of a send can be absent from the prefetched keys. Then `send` waits until its state is there (F-2). A
 bad key, an error returned by `on_tick` or a downstream error during a tick fails the task, even with skip or

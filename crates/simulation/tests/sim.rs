@@ -268,7 +268,7 @@ fn an_empty_partition_commits_its_first_position_and_releases_all_readers() {
         let world = World::simulated(Arc::new(wire), sim.clock(), 1);
         let t = Topology::new("app");
         t.stream(IN)
-            .key_by("moved", |_| "key".to_string())
+            .repartition_by("moved", |_| "key".to_string())
             .count("counts");
         let app = App::new(t, Config::new(Cluster::address(), "unused"))
             .world(world)

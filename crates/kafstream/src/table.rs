@@ -400,7 +400,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// # assert_eq!(app.received(CENTS), [("tea".into(), 600)]);
     /// ```
     ///
-    /// If the keys are not the same, use [`key_by`](Self::key_by) first.
+    /// If the keys are not the same, use [`repartition_by`](Self::repartition_by) first.
     ///
     /// ```compile_fail
     /// # use kafstream::{Topic, Topology};

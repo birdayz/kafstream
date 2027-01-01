@@ -255,7 +255,7 @@ pub fn check_reversible<In: Clone + Debug, A: crate::Reversible<In>>(aggregate: 
 /// Checks that the order of the values does not matter: that of any two of them, and any three. Panics with the
 /// shortest example for which it does.
 ///
-/// Records of a key have an order. But if they come from several partitions, after [`Stream::key_by`](crate::Stream),
+/// Records of a key have an order. But if they come from several partitions, after [`Stream::repartition_by`](crate::Stream::repartition_by),
 /// that order can be another one each time.
 #[track_caller]
 pub fn check_any_order<In: Clone + Debug, A: Aggregate<In>>(aggregate: &A, values: &[In]) {

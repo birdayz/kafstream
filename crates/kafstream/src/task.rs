@@ -1133,7 +1133,7 @@ impl Task {
             p == self.id.partition,
             "{topic} has a key in partition {} that belongs to partition {p}, so its records cannot meet those of other \
              topics. Its producer does not use the default partitioner of the Java client (murmur2). Change that, or use \
-             `key_by` first",
+             `repartition_by` first",
             self.id.partition
         );
         Ok(())

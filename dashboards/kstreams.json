@@ -121,7 +121,7 @@
       "id": 1,
       "type": "stat",
       "title": "Records/s",
-      "description": "Records that tasks have read. With a `key_by`, a record counts twice: before it and after it.",
+      "description": "Records that tasks have read. A record counts twice across `repartition_by`: once before and once after.",
       "datasource": {
         "type": "prometheus",
         "uid": "${prometheus}"

@@ -59,12 +59,12 @@ statistics and in `kafstream show`. `kafstream parked APP` lists them with their
 ## Open transactions
 
 **B-9** (open) A transaction that is open holds up all readers of the partitions that it has written to, also
-for the records of other tasks. With `key_by`, each task writes to all partitions of the next topic, so
+for the records of other tasks. With `repartition_by`, each task writes to all partitions of the next topic, so
 everybody waits for everybody.
 
 Measured with 32 tasks that write to 32 partitions, checkpoints of 250 ms (see
 [BENCHMARKS.md](../../BENCHMARKS.md)): the median until the result is visible is 1.0 to 1.1 s on Kafka and 1.3
-to 3.8 s on Redpanda, and 0.5 s and 0.3 s without transactions. Without `key_by` it is 0.3 s instead of 0.15 s.
+to 3.8 s on Redpanda, and 0.5 s and 0.3 s without transactions. Without `repartition_by` it is 0.3 s instead of 0.15 s.
 
 *What does not help:* writing the state to S3 before the output is sent, so that the transaction is open for a
 shorter time. It made no difference. What takes long is the commit itself: each one writes a marker to each

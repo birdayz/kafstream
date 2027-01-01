@@ -1,4 +1,4 @@
-//! A committed reader downstream of key_by need not wait for the first checkpoint (L-1).
+//! A committed reader downstream of repartition_by need not wait for the first checkpoint (L-1).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ async fn committed_readers_do_not_wait_for_the_checkpoint() -> anyhow::Result<()
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let t = Topology::new(name.clone());
     t.stream(Topic::<String, u64>::named(input.to_string()))
-        .key_by("move", |v| v.to_string())
+        .repartition_by("move", |v| v.to_string())
         .for_each(move |v| {
             let _ = tx.send(v);
         });

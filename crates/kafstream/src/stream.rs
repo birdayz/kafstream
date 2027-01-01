@@ -110,7 +110,7 @@ pub struct Stream<'t, K, V> {
     pub(crate) flow: Flow,
     upstream: RefCell<Upstream<'t, V>>,
     pub(crate) direct: bool,
-    /// The topic that `key_by` writes, right after it.
+    /// The topic that `repartition_by` writes, right after it.
     moved: Option<usize>,
     end: Option<End<'t>>,
     key: PhantomData<fn() -> K>,
@@ -496,12 +496,13 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         })
     }
 
-    /// Gives each record a new key, and moves it to the task of that key.
+    /// Routes records through Kafka so that all records with the same new key reach the same task.
     ///
-    /// The records go through a topic `<application>-<name>-repartition`, which is created when the
-    /// application starts. To change the name later means to start with a new and empty topic.
+    /// `key` selects the record key. `name` identifies the topic `<application>-<name>-repartition`.
+    /// Changing the name starts a new, empty topic. Use [`partitions`](Self::partitions) to set the
+    /// partition count at creation. To change only the output key, use [`Topic::with_key`] instead.
     #[track_caller]
-    pub fn key_by<K2: Key>(
+    pub fn repartition_by<K2: Key>(
         self,
         name: &str,
         key: impl Fn(&V) -> K2 + Send + Sync + 'static,
@@ -518,8 +519,8 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         topology.read(source).moved_by(sink)
     }
 
-    /// Directly after [`key_by`](Self::key_by): how many partitions its topic gets when it is created. Without it, as many
-    /// as the topic that the records come from.
+    /// Sets the partition count when creating the topic. Call directly after [`repartition_by`](Self::repartition_by).
+    /// By default the topic has as many partitions as the source.
     ///
     /// Each partition is a task, so this says how many can work at the same time. The number cannot be changed later: if
     /// the topic already has another one, that stays, and there is a warning.
@@ -530,7 +531,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// # const COUNTS: Topic<String, u64> = Topic::new("counts");
     /// # let t = Topology::new("app");
     /// t.stream(VISITS)
-    ///     .key_by("by-page", |page| page.clone())
+    ///     .repartition_by("by-page", |page| page.clone())
     ///     .partitions(32)
     ///     .count("visits-per-page")
     ///     .to(COUNTS);
@@ -540,7 +541,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         let at = Location::caller();
         match (self.moved, i32::try_from(partitions)) {
             (None, _) => self.topology.problem(format!(
-                "partitions at {at} has to come directly after `key_by`"
+                "partitions at {at} has to come directly after `repartition_by`"
             )),
             (_, Err(_) | Ok(0)) => (self.topology).problem(format!(
                 "partitions at {at}: a topic cannot have {partitions} partitions"
@@ -1219,7 +1220,7 @@ impl<'a> Rest<'a> {
     pub fn require_key(&self) -> Result<()> {
         anyhow::ensure!(
             self.key.is_some(),
-            "the record has no key, so there is no state for it; use `key_by` first"
+            "the record has no key, so there is no state for it; use `repartition_by` first"
         );
         Ok(())
     }

@@ -37,7 +37,7 @@ impl<K, V> Record<K, V> {
         }
     }
 
-    /// To change the key, use [`Stream::key_by`](crate::Stream::key_by).
+    /// To change the key, use [`Stream::repartition_by`](crate::Stream::repartition_by).
     pub fn key(&self) -> &K {
         &self.key
     }

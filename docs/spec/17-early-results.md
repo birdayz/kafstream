@@ -2,7 +2,7 @@
 
 This chapter describes the default, exactly once. For the other choice see [21](21-at-least-once.md).
 
-**The first step is built.** The [second one](#second-step-early-through-key_by) is planned.
+**The first step is built.** The [second one](#second-step-early-through-repartition_by) is planned.
 
 A task sends results **as soon as they exist**, while the transaction is still open, and the checkpoint confirms
 them. There is nothing to switch on, only [something to switch off](#why-early-is-the-default). **The
@@ -115,11 +115,11 @@ crashed right before its commit.
 
 **O-47** (done) **Where somebody else would have to wait, output waits for the checkpoint.** An open transaction
 holds up all `read_committed` readers of a partition, also for the records of others (B-9). Behind the operators
-only `key_by` and `with_key` (A-53) change a key. So if a topic has as many partitions as the task's input, each
+only `repartition_by` and `with_key` (A-53) change a key. So if a topic has as many partitions as the task's input, each
 task writes to one partition that is its own, and nobody has to wait. Records without a key go there too. These
 wait, because many tasks write to the same partitions:
 
-- the topics of `key_by` and `group_by`, until the [second step](#second-step-early-through-key_by),
+- the topics of `repartition_by` and `group_by`, until the [second step](#second-step-early-through-repartition_by),
 - topics that are written with `with_key`,
 - topics with another number of partitions than the input,
 - topics that several parts of the application write to, and dead letters.
@@ -185,13 +185,13 @@ Tried on 2026-12-27 with Redpanda 26.3.2 and Apache Kafka 4.4.0, one broker each
 says that Kafka Streams "requires speculative execution, where output messages can be read by downstream
 processors even before they are committed", and that this motivates `read_uncommitted`.
 
-## Second step: early through `key_by`
+## Second step: early through `repartition_by`
 
-With the rules above, only the last step is early, and this is what a `key_by` costs: the first one still waits
-for its checkpoint, because the next one only reads what is committed. So with one `key_by` and 10 seconds,
+With the rules above, only the last step is early, and this is what a `repartition_by` costs: the first one still waits
+for its checkpoint, because the next one only reads what is committed. So with one `repartition_by` and 10 seconds,
 results take about 5 seconds instead of 10. This part takes that away, and comes after the first one is built.
 
-**O-49** (planned) **The steps in between are early too.** A task reads records of a `key_by` that are not
+**O-49** (planned) **The steps in between are early too.** A task reads records of a `repartition_by` that are not
 committed yet, processes them at once, and sends its own early results. So a result needs milliseconds through
 any number of steps.
 
@@ -234,7 +234,7 @@ the simulation, aborts at every moment and in every step.
 after the new one, and its old value stays the last one in the topic for good. The same try showed that both
 brokers accept it. It would also need a version in each record, and a topic of its own.
 
-*A switch for the whole application*, like `at_least_once` in Kafka Streams: then the topics of `key_by` would
+*A switch for the whole application*, like `at_least_once` in Kafka Streams: then the topics of `repartition_by` would
 have records twice as well. A total behind it can be too high after a crash, and **stay** too high. This is the
 trade-off in [21](21-at-least-once.md).
 

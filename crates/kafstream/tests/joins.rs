@@ -174,7 +174,7 @@ fn all_kinds_of_steps_can_be_joined() {
     let names = t.table("names", TEXT);
     let counts = t
         .stream(A)
-        .key_by("moved", |v| (v % 2).to_string())
+        .repartition_by("moved", |v| (v % 2).to_string())
         .count("counts");
     let both = counts.join(&names, |n, name| format!("{name} {n}"));
     t.stream(B)

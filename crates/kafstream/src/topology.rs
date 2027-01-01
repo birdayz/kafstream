@@ -105,7 +105,7 @@ struct SourceDef {
     tables: usize,
     tail: usize,
     timestamp_by: Option<&'static Location<'static>>,
-    /// For topics that are created by `key_by`.
+    /// For topics that are created by `repartition_by`.
     at: Option<&'static Location<'static>>,
     /// The type of the values, if they can only be read with the schemas of their writers.
     needs_schemas: Option<String>,
@@ -343,7 +343,7 @@ impl Topology {
         }) = b.sources.iter().find(|s| s.topic == topic)
         {
             let problem =
-                format!("`key_by` is used twice with the name {name:?}: {other} and {at}");
+                format!("`repartition_by` is used twice with the name {name:?}: {other} and {at}");
             b.problems.push(problem);
         }
         (sink, b.source(name, topic, Some(at)))
@@ -929,7 +929,7 @@ mod tests {
     #[test]
     fn one_part_per_group_of_sources() {
         let t = Topology::new("app");
-        let moved = t.stream(OTHER).key_by("moved", |v| v.to_string());
+        let moved = t.stream(OTHER).repartition_by("moved", |v| v.to_string());
         t.stream(IN).merge(moved).count("counts").to(OUT);
         t.stream(IN).map(|v| v + 1).to(OUT);
         let subs = t.subs().unwrap();
@@ -996,10 +996,12 @@ mod tests {
         assert!(error.contains("\"same\""), "{error}");
         assert_eq!(error.matches("topology.rs:").count(), 2, "{error}");
         let t = Topology::new("app");
-        t.stream(IN).key_by("same", |v| *v).for_each(|_| {});
-        t.stream(OTHER).key_by("same", |v| *v).for_each(|_| {});
+        t.stream(IN).repartition_by("same", |v| *v).for_each(|_| {});
+        t.stream(OTHER)
+            .repartition_by("same", |v| *v)
+            .for_each(|_| {});
         let error = t.subs().err().unwrap().to_string();
-        assert!(error.contains("`key_by` is used twice"), "{error}");
+        assert!(error.contains("`repartition_by` is used twice"), "{error}");
         assert_eq!(error.matches("topology.rs:").count(), 2, "{error}");
         let t = Topology::new("app");
         t.stream(IN).to(IN);

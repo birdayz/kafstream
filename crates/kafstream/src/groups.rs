@@ -44,11 +44,11 @@ impl<'t, K: Key, V: Value> Table<'t, K, V> {
     /// # assert_eq!(app.table(PER_CITY), [("Paris".into(), 1), ("Rome".into(), 1)].into());
     /// ```
     ///
-    /// The changes go through a topic `<application>-<name>-repartition`, like those of [`key_by`](Stream::key_by). The
+    /// The changes go through a topic `<application>-<name>-repartition`, like those of [`repartition_by`](Stream::repartition_by). The
     /// store `<name>.members` has the group of each key and what it has added, so that this can be taken back.
     ///
     /// Windows have no `group_by`, because they are deleted after some time. Use the results of
-    /// [`closed`](crate::WindowTable::closed) with [`key_by`](Stream::key_by): each of them is sent once and never changes.
+    /// [`closed`](crate::WindowTable::closed) with [`repartition_by`](Stream::repartition_by): each of them is sent once and never changes.
     #[track_caller]
     pub fn group_by<G: Key>(
         &self,

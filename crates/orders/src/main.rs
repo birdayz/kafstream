@@ -472,7 +472,7 @@ async fn topology(args: &Run) -> Result<Topology> {
         .stream(Topic::<String, Order>::named(&args.topic))
         .filter(|o| o.status() == Status::Paid);
     if args.rekey {
-        orders = orders.key_by("by-customer", |o| o.customer.clone());
+        orders = orders.repartition_by("by-customer", |o| o.customer.clone());
     }
     let customers = orders.aggregate("customers", |t: &mut Totals, o| {
         t.orders += 1;
