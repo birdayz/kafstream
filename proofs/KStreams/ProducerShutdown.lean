@@ -44,4 +44,20 @@ theorem a_sealed_scan_cannot_miss_a_publication (s : Publication) (stamp : Nat) 
     (publish scanned stamp).pending = s.pending ∧ scanned.scanned = some s.pending := by
   simp [publish, closeGate, scan]
 
+-- Only after joining the writers is the list of sender completion times fixed.
+-- The broker is checked after the last completion, not while a sender can still enroll.
+def drainedAt (joined : Nat) : List Nat → Nat
+  | [] => joined
+  | t :: ts => max t (drainedAt joined ts)
+
+theorem final_end_needs_every_sender (joined settled : Nat) (senders : List Nat)
+    (afterDrain : drainedAt joined senders ≤ settled) :
+    joined ≤ settled ∧ ∀ t ∈ senders, t ≤ settled := by
+  induction senders with
+  | nil => exact ⟨afterDrain, by simp⟩
+  | cons t ts ih =>
+    have bounds := Nat.max_le.mp afterDrain
+    have rest := ih bounds.2
+    exact ⟨rest.1, by simpa using And.intro bounds.1 rest.2⟩
+
 end KStreams.ProducerShutdown

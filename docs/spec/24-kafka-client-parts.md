@@ -276,6 +276,17 @@ Proven by `ProducerOrder.lean::known_copies_do_not_change_first_appearances` and
 Checked by `check.rs::a_retried_batch_keeps_the_order_of_its_records`,
 `check.rs::reordered_first_appearances_are_found`, and `check.rs::reordered_acknowledged_offsets_are_found`.
 
+A final end offset is not a snapshot of a quiet coordinator. After the input writers exit and again
+when the group workers exit, wait for their producer tasks to finish **before** checking broker
+settlement and sampling the ends. `Producer::closed` observes termination without initiating close,
+keeping a handle alive or changing the delivery deadline. It does not report delivery success.
+Seed 388125 dropped a worker with `AddPartitionsToTxn` outstanding. The old transaction was already
+done, but the sender could still enlist, append three records and abort. A `read_uncommitted` reader
+must see those records before reporting completion. Keep the original faults, watchdog and log checks.
+Proven by `ProducerShutdown.lean::final_end_needs_every_sender`.
+Checked by `life.rs::a_dropped_producer_sends_everything_and_ends` and
+`histories.rs::reader_waits_for_the_last_worker_append`.
+
 Generated workers and consumers use session timeouts inside the classic broker defaults (6,000 to 1,800,000 ms).
 Out-of-range timeouts belong in the rejection tests, not in workloads that must make progress.
 An independent consumer can seek backwards during the workload. Once all writers have finished and
@@ -380,7 +391,9 @@ reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. R
   `InvalidTopicException`, respectively. Java's `TransactionManager` bumps the epoch and renumbers
   the pending retry from zero. With these responses injected in front of a real broker, a Java consumer
   read `[442, 444, 442, 450]`, `[56, 62, 68, 56]` and `[2782, 2784, 2786, 2782]` in the reduced cases.
-  Without the later refusals the retries kept their original offsets.
+  Without the later refusals the retries kept their original offsets. Java client and broker 4.4.0
+  reproduced all three readbacks. Without the later refusals the controls read `[442, 444, 446, 448, 450]`,
+  `[56, 62, 68, 74]` and `[2782, 2784, 2786, 2788]`.
 - **Duplicate after a sequence gap (57854).** Append 92 but report `NotEnoughReplicasAfterAppend`,
   acknowledge 94, refuse 96 with `PolicyViolation` before append. Kafka rejects 98 as out of sequence.
   Java retries 92 and 98 under the next epoch. Readback was `[92, 94, 92, 98]`, compared to

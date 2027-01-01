@@ -131,6 +131,24 @@ pub fn twice(plan: &Plan) -> Outcome {
     a
 }
 
+/// Observe the sender, not the handle: a dropped producer can still append and end a transaction.
+#[derive(Default)]
+struct Senders(Mutex<Vec<futures::future::BoxFuture<'static, ()>>>);
+
+impl Senders {
+    fn observe(&self, producer: &kafka_client::send::Producer) {
+        self.0.lock().unwrap().push(Box::pin(producer.closed()));
+    }
+
+    /// Called only after joining every task that can register another producer in this phase.
+    async fn drain(&self) {
+        let senders = std::mem::take(&mut *self.0.lock().unwrap());
+        for closed in senders {
+            closed.await;
+        }
+    }
+}
+
 struct World {
     plan: Plan,
     history: Arc<History>,
@@ -142,6 +160,8 @@ struct World {
     off: Mutex<Vec<Arc<Host>>>,
     /// How often the process of a client was killed.
     kills: BTreeMap<u32, watch::Sender<u32>>,
+    inputs: Senders,
+    outputs: Senders,
     /// The ends of all partitions, when nobody writes any more.
     ends: watch::Sender<Option<BTreeMap<Tp, i64>>>,
     /// Groups have processed everything.
@@ -211,6 +231,8 @@ async fn simulate(plan: &Plan) -> Outcome {
         hosts: Mutex::default(),
         off: Mutex::default(),
         kills: clients.map(|c| (c, watch::Sender::new(0))).collect(),
+        inputs: Senders::default(),
+        outputs: Senders::default(),
         ends: watch::Sender::new(None),
         processed: watch::Sender::new(false),
         replays: Mutex::default(),
@@ -328,12 +350,14 @@ async fn everybody(w: &Arc<World>) -> bool {
 
     let all = async {
         while writers.join_next().await.is_some() {}
+        w.inputs.drain().await;
         w.settle().await;
         let ends = w.ends();
         w.replays.lock().unwrap().start_draining();
         w.wait_for_groups(&ends).await;
         w.processed.send_replace(true);
         while workers.join_next().await.is_some() {}
+        w.outputs.drain().await;
         w.settle().await;
         w.ends.send_replace(Some(w.ends()));
         while readers.join_next().await.is_some() {}

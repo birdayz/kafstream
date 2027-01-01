@@ -312,6 +312,8 @@ namespace KStreams
 #guard_msgs in #print axioms Resend.way_forward
 /-- info: 'KStreams.ProducerShutdown.a_sealed_scan_cannot_miss_a_publication' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ProducerShutdown.a_sealed_scan_cannot_miss_a_publication
+/-- info: 'KStreams.ProducerShutdown.final_end_needs_every_sender' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ProducerShutdown.final_end_needs_every_sender
 /-- info: 'KStreams.ProducerOrder.known_copies_do_not_change_first_appearances' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ProducerOrder.known_copies_do_not_change_first_appearances
 /-- info: 'KStreams.ProducerOrder.unreported_copies_do_not_change_reported_order' depends on axioms: [propext] -/

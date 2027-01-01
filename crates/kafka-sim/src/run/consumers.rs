@@ -582,6 +582,7 @@ impl<'a> Reading<'a> {
             ..ProducerConfig::transactional(format!("results-{}", me.name))
         };
         let producer = Producer::new(self.client.clone(), config)?;
+        me.w.outputs.observe(&producer);
         me.sure("init transactions", producer.init_transactions())
             .await?;
         self.producer = Some((me.w.history.number(), producer));

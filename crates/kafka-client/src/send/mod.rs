@@ -459,6 +459,16 @@ impl Producer {
         self.ask_and_wait("abort", Command::Abort).await
     }
 
+    /// Resolves when the sender task stops. This does not start closing or keep the producer alive:
+    /// the future can be kept across the last handle's drop. For delivery results use the individual
+    /// records' futures.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let finished = self.0.finished.clone();
+        async move {
+            let _ = finished.wait().await;
+        }
+    }
+
     /// Takes no more records, and waits until those that are there are written, and the transaction has come to its end.
     /// After `timeout`, everything that is left fails.
     pub async fn close(&self, timeout: Duration) {

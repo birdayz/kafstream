@@ -26,14 +26,19 @@ fn a_dropped_producer_sends_everything_and_ends() {
                 ..mode.config()
             };
             let producer = mode.start(world, config).await;
+            let closed = producer.closed();
+            tokio::pin!(closed);
             let clone = producer.clone();
             let mut all = send(&producer, 100).await;
             let last = all.pop().unwrap();
             drop((all, producer));
             sleep(secs(10)).await;
             assert!(!last.is_done(), "{mode:?}: there is still a clone");
+            assert!(futures::poll!(&mut closed).is_pending());
             drop(clone);
             // Somebody still waits for this one.
+            closed.await;
+            assert!(last.is_done());
             last.await.unwrap();
             world.nothing_is_left().await;
             assert_eq!(world.all_values("t"), numbers(100), "{mode:?}");

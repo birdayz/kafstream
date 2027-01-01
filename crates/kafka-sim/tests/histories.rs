@@ -86,6 +86,36 @@ fn a_broker_assigned_group_replays_a_lost_join_answer() {
 }
 
 #[test]
+fn reader_waits_for_the_last_worker_append() {
+    use kafka_sim::history::{Tp, What};
+
+    let outcome = twice(&Plan::new(388125));
+    let log = &outcome.logs.parts[&Tp(1, 0)];
+    let tail: Vec<_> = log
+        .iter()
+        .rev()
+        .filter(|e| e.id.is_some())
+        .take(3)
+        .collect();
+    assert_eq!(tail.len(), 3);
+    let complete = outcome
+        .events
+        .iter()
+        .rposition(|e| e.client == 7 && matches!(e.what, What::Complete(_)))
+        .unwrap();
+    let What::Complete(reader) = outcome.events[complete].what else {
+        unreachable!()
+    };
+    for entry in tail {
+        assert!(!entry.committed);
+        assert!(outcome.events[..complete].iter().filter(|e| e.client == 7).any(|e| {
+            matches!(e.what, What::Read { reader: r, offset, id } if r == reader && offset == entry.offset && id == entry.id)
+        }), "missed {entry:?}");
+    }
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+}
+
+#[test]
 fn a_slow_member_cannot_commit_as_an_anonymous_producer() {
     use kafka_sim::history::What;
     for seed in [841, 965] {
