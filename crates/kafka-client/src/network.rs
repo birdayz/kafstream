@@ -83,8 +83,10 @@ impl Network for Tcp {
             let addr = match addr.parse() {
                 Ok(addr) => addr,
                 Err(_) => {
-                    let first = tokio::net::lookup_host(addr).await?.next();
-                    first.ok_or(io::ErrorKind::NotFound)?
+                    let all: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+                    let first = preferred(all.iter().map(SocketAddr::ip)).first().copied();
+                    let first = first.and_then(|ip| all.iter().find(|a| a.ip() == ip));
+                    *first.ok_or(io::ErrorKind::NotFound)?
                 }
             };
             let new = match addr {
@@ -115,7 +117,7 @@ impl Network for Tcp {
                 return Ok(vec![host.to_string()]);
             }
             let all = tokio::net::lookup_host((host, 0)).await?;
-            let all = of_one_kind(all.map(|a| a.ip()));
+            let all = preferred(all.map(|a| a.ip()));
             if all.is_empty() {
                 return Err(io::ErrorKind::NotFound.into());
             }
@@ -137,6 +139,14 @@ fn of_one_kind(all: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
         }
     }
     out
+}
+
+/// What we try for a name, from what the system says.
+fn preferred(all: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut all: Vec<IpAddr> = all.collect();
+    // Stable, so the order of the system stays within each kind.
+    all.sort_by_key(IpAddr::is_ipv6);
+    of_one_kind(all.into_iter())
 }
 
 /// `host:port`, with brackets around an IPv6 address.
@@ -162,6 +172,21 @@ mod tests {
         assert_eq!(of_one_kind(both.into_iter()), v4);
         let both = [v6.clone(), v4].concat();
         assert_eq!(of_one_kind(both.into_iter()), v6);
+    }
+
+    /// Java lists IPv4 before IPv6 (`java.net.preferIPv6Addresses` is false), whatever the system says. With
+    /// `localhost` as `::1` first, it still connects to a broker that only listens on `127.0.0.1`.
+    #[test]
+    fn a_name_with_both_kinds_is_ipv4() {
+        let ips =
+            |all: &[&str]| -> Vec<IpAddr> { all.iter().map(|a| a.parse().unwrap()).collect() };
+        let system = ips(&["::1", "127.0.0.1", "10.0.0.1"]);
+        assert_eq!(
+            preferred(system.into_iter()),
+            ips(&["127.0.0.1", "10.0.0.1"])
+        );
+        let only = ips(&["fd00::1", "fd00::2"]);
+        assert_eq!(preferred(only.clone().into_iter()), only);
     }
 
     #[test]
