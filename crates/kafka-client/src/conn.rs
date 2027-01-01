@@ -269,6 +269,13 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::DeleteShareGroupOffsets
         | ApiKey::AddRaftVoter
         | ApiKey::RemoveRaftVoter
+        | ApiKey::ShareGroupHeartbeat
+        | ApiKey::StreamsGroupHeartbeat
+        | ApiKey::ShareFetch
+        | ApiKey::ShareAcknowledge
+        | ApiKey::GetTelemetrySubscriptions
+        | ApiKey::PushTelemetry
+        | ApiKey::UpdateRaftVoter
         | ApiKey::UnregisterBroker => 0,
         // The readers of `Produce` and `ApiVersions` handle their own throttle fields.
         _ => return Duration::ZERO,
@@ -1175,6 +1182,13 @@ mod tests {
         check!(DeleteShareGroupOffsetsRequest);
         check!(AddRaftVoterRequest);
         check!(RemoveRaftVoterRequest);
+        check!(ShareGroupHeartbeatRequest);
+        check!(StreamsGroupHeartbeatRequest);
+        check!(ShareFetchRequest);
+        check!(ShareAcknowledgeRequest);
+        check!(GetTelemetrySubscriptionsRequest);
+        check!(PushTelemetryRequest);
+        check!(UpdateRaftVoterRequest);
     }
 
     fn versions(all: &[(i16, i16, i16)]) -> Versions {

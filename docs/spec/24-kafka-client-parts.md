@@ -263,11 +263,13 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
-When Java 4.4.0 uses the default `AbstractResponse.shouldClientThrottle`, apply a positive
+For the following client and admin APIs where Java 4.4.0 uses the default `AbstractResponse.shouldClientThrottle`, apply a positive
 leading `throttle_time_ms` after the negotiated response header. This includes OffsetForLeaderEpoch
-from v2, consumer group heartbeats and descriptions, share and streams group descriptions,
-share group offset administration, client quotas, feature updates, cluster, producer and transaction
-descriptions, transaction and config resource listings, and adding or removing Raft voters. Use
+from v2, consumer, share and streams group heartbeats and descriptions, share fetch and
+acknowledgement, share group offset administration, telemetry subscriptions and pushes, client
+quotas, feature updates, cluster, producer and transaction descriptions, transaction and config
+resource listings, and adding, updating or removing Raft voters. This covers direct `Conn` calls
+even without a high-level client API. Broker-internal replication is outside this rule. Use
 the existing connection throttle even if the caller drops the reply. Do not lower version thresholds
 for older APIs that override this default.
 Checked by `conn.rs::modern_response_throttles` and `network.rs::a_throttle_counts_without_a_reader`.
