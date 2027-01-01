@@ -971,6 +971,62 @@ async fn offset_delete_throttle_follows_the_error_code() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn delegation_token_throttles_follow_the_result() {
+    use kafka_protocol::messages as wire;
+    use kafka_protocol::protocol::Message;
+
+    let net = Net::new();
+    let client = net.client(|_| {});
+    client.update_metadata(&[]).await.unwrap();
+    let conn = client.conn(0, Lane::Control).await.unwrap();
+    macro_rules! check {
+        ($request:ident) => {{
+            type R = wire::$request;
+            type Answer = <R as Request>::Response;
+            for version in R::VERSIONS.min..=R::VERSIONS.max {
+                net.script(move |r| {
+                    let mut answer = Answer::default()
+                        .with_error_code(31)
+                        .with_throttle_time_ms(100);
+                    if version >= 2 {
+                        answer
+                            .unknown_tagged_fields
+                            .insert(42, Bytes::from_static(b"extra"));
+                    }
+                    (r.api as i16 == R::KEY).then(|| r.answer(&answer))
+                });
+                let reply = conn.start(&R::default(), version, SEC).unwrap();
+                if version == 1 {
+                    drop(reply);
+                    settle().await;
+                } else {
+                    let answer = reply.recv().await.unwrap();
+                    assert_eq!(answer.error_code, 31);
+                    assert_eq!(answer.throttle_time_ms, 100);
+                }
+                net.script(|_| None);
+                let begin = Instant::now();
+                conn.start(&produce(), 9, SEC)
+                    .unwrap()
+                    .recv()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    begin.elapsed(),
+                    100 * MS,
+                    "{} v{version}",
+                    stringify!($request)
+                );
+            }
+        }};
+    }
+    check!(CreateDelegationTokenRequest);
+    check!(DescribeDelegationTokenRequest);
+    check!(RenewDelegationTokenRequest);
+    check!(ExpireDelegationTokenRequest);
+}
+
 /// Java: NetworkClientTest.testConnectionTimeoutAfterThrottling
 #[tokio::test(start_paused = true)]
 async fn throttling_does_not_count_for_timeouts() {

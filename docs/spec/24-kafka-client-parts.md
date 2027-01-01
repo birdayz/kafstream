@@ -276,6 +276,11 @@ the existing connection throttle even if the caller drops the reply. Do not lowe
 for older APIs that override this default.
 Checked by `conn.rs::modern_response_throttles` and `network.rs::a_throttle_counts_without_a_reader`.
 
+Create, describe, renew and expire delegation token responses from v1 place the throttle
+after the result fields and before any tagged fields. Decode it on arrival, not when the
+caller reads the reply. A dropped reply still delays the next request on this connection.
+Checked by `network.rs::delegation_token_throttles_follow_the_result`.
+
 For OffsetDelete v0 the response body starts with a two-byte error code, then a four-byte
 signed throttle duration in milliseconds. Apply a positive duration to the connection even
 on an error or if the caller dropped its reply. Zero and negative durations do not delay
