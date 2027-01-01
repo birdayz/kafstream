@@ -50,13 +50,15 @@ Checked by `network.rs::a_connection_does_not_depend_on_who_asked_first`,
 `network.rs::an_unpolled_caller_does_not_hold_up_a_successful_connection`,
 `network.rs::abandoned_connections_do_not_start`, `network.rs::dropping_the_last_subscription_stops_discovery`,
 `conn.rs::the_last_reply_closes_both_halves` and `conn.rs::an_abandoned_reply_does_not_wait_for_the_peer`.
-A name is tried with the addresses of one kind, one after the other. As with Java's defaults, that is IPv4
-if it has any, whatever the system lists first, so localhost reaches a broker that only listens on IPv4. Checked by
-`network.rs::a_name_with_both_kinds_is_ipv4` and `network.rs::the_first_address_says_which_kind_is_used`.
 
 *Why it is a rule:* only one can connect to a broker at a time. When it was the first one who asked, and nobody
 polled it any more, all others waited for it forever. A task could neither start nor stop. The simulation found
 it.
+
+A name is tried with the addresses of one kind, one after the other. As with Java's defaults, that is IPv4
+if it has any, whatever the system lists first, so localhost reaches a broker that only listens on IPv4. Checked by
+`network.rs::a_name_with_both_kinds_is_ipv4`, `network.rs::localhost_prefers_ipv4`
+and `network.rs::the_first_address_says_which_kind_is_used`.
 
 On a new connection, only a successful `ApiVersions` answer lets the client proceed. Decode the reply
 at the requested version, then at v0 if decoding failed. If neither works it is a protocol error.

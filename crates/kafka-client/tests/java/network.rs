@@ -2571,6 +2571,26 @@ async fn polling_reports_topic_authorization_from_metadata() {
     );
 }
 
+#[tokio::test]
+async fn localhost_prefers_ipv4() {
+    let mut system = tokio::net::lookup_host(("localhost", 0)).await.unwrap();
+    let Some(ip) = system.find(|a| a.is_ipv4()).map(|a| a.ip()) else {
+        return; // IPv6-only localhost.
+    };
+    let resolved = Tcp.resolve("localhost").await.unwrap();
+    assert_eq!(resolved.first(), Some(&ip.to_string()));
+    assert!(
+        resolved
+            .iter()
+            .all(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+    );
+
+    let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let address = format!("localhost:{port}");
+    let (_r, _w) = Tcp.connect(&address, &Socket::default()).await.unwrap();
+}
+
 /// Java: ClientUtilsTest.testResolveDnsLookup, ClientUtilsTest.testResolveUnknownHostException
 #[tokio::test]
 async fn names_of_the_system() {

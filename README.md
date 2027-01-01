@@ -140,8 +140,7 @@ the Java client and librdkafka on Apache Kafka and Redpanda, and in a
 [deterministic simulation](docs/spec/13-simulation.md) with injected faults.
 
 **Not there yet:** share groups (KIP-932) for consuming, client metrics and telemetry, and Kerberos. It is
-pre-release, and parts of the [Java test suite](dev/java-tests.py) are still to be ported. Its license also
-covers code from franz-go and Apache Kafka, see [`Cargo.toml`](crates/kafka-client/Cargo.toml).
+pre-release, and parts of the [Java test suite](dev/java-tests.py) are still to be ported. See the [license](#license) and [client manifest](crates/kafka-client/Cargo.toml).
 
 ## OpenTelemetry and Grafana
 

@@ -126,7 +126,7 @@ impl Network for Tcp {
     }
 }
 
-/// Only IPv4 or only IPv6, whatever the first one is: that is what the system prefers.
+/// Only IPv4 or only IPv6, whichever comes first in the supplied order.
 fn of_one_kind(all: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
     for ip in all {
