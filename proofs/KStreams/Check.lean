@@ -651,6 +651,9 @@ namespace KStreams
 /-- info: 'ClassicGroupParity.recover_only_at_one_end_of_a_rotation' does not depend on any axioms -/
 #guard_msgs in #print axioms ClassicGroupParity.recover_only_at_one_end_of_a_rotation
 
+/-- info: 'KafkaTxnVerification.retry_only_before_deadline' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms KafkaTxnVerification.retry_only_before_deadline
+
 /-- info: 'KafkaTxnVerification.invalid_request_keeps_enrollment' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaTxnVerification.invalid_request_keeps_enrollment
 
