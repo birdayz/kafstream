@@ -47,6 +47,10 @@ Upgrading from `kstreams`? Change the package names, Rust imports, CLI command a
 from `kstreams` to `kafstream`. Replace `key_by` with `repartition` and keep the same arguments to
 reuse the existing topic. `KSTREAMS_STATE` and the `kstreams.*` metric names are unchanged.
 
+When the CLI connects to Kafka, its `client.id` changes from `kstreams-cli` to `kafstream-cli`.
+The Kafka client now reports `kafstream` instead of `kstreams-rs` as its software name in `ApiVersions`.
+Before rollout, copy any client-specific quotas to the new ID and update monitoring filters that match either name.
+
 This topology reads JSON orders, groups paid orders by customer and writes each customer's total in cents.
 `repartition` sends orders through a repartition topic so all orders for a customer reach the same task.
 
