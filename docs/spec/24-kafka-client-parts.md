@@ -245,7 +245,8 @@ tiered (-5), v11 for earliest pending upload (-6). Never send a special timestam
 version. With tiered storage disabled, Admin preserves the broker's successful unknown offset (-1).
 Proven by `KafkaVersions.lean::list_offsets_fits`.
 Checked by `offsets.rs::tiered_storage_needs_a_broker_that_knows_it`,
-`offsets.rs::list_offsets_negotiates_the_latest_common_version` `offsets.rs::isolation_needs_version_two` and `offsets.rs::pending_upload_without_tiered_storage`.
+`offsets.rs::list_offsets_negotiates_the_latest_common_version`, `offsets.rs::isolation_needs_version_two`,
+`offsets.rs::special_timestamps_need_support_on_direct_calls` and `offsets.rs::pending_upload_without_tiered_storage`.
 
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of
 producers, consumers and admin calls, and faults at any point. The seed selects V1 or V2 for the whole cluster

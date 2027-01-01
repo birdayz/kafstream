@@ -1492,7 +1492,31 @@ fn commits_wait_for_a_coordinator() {
 
 // Take the requests directly from the core so we can deliver the second reply first.
 fn committing() -> Consumer {
-    let client = Client::new(crate::ClientConfig::new("127.0.0.1:9092")).unwrap();
+    use crate::network::{Network, ReadHalf, Socket, WriteHalf};
+    use futures::future::BoxFuture;
+
+    // No real bootstrap traffic when paused time advances to the commit deadline.
+    struct Offline;
+    impl Network for Offline {
+        fn connect<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Socket,
+        ) -> BoxFuture<'a, std::io::Result<(ReadHalf, WriteHalf)>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn random(&self) -> [u8; 24] {
+            [0; 24]
+        }
+
+        fn now_ms(&self) -> i64 {
+            0
+        }
+    }
+    let mut config = crate::ClientConfig::new("broker:9092");
+    config.network = Arc::new(Offline);
+    let client = Client::new(config).unwrap();
     let consumer = Consumer::new(client, modern(false)).unwrap();
     consumer.shared.core.lock().coordinator = crate::consumer::core::Coordinator::Known {
         rediscover_at: None,

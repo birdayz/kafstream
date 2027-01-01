@@ -255,13 +255,38 @@ async fn list_offsets_negotiates_the_latest_common_version() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn special_timestamps_need_support_on_direct_calls() {
+    use kafka_client::offsets::OffsetSpec::Timestamp;
+    for (timestamp, max) in [(-3, 6), (-4, 7), (-5, 8), (-6, 10)] {
+        let mock = with_leaders(&[1, 1]);
+        mock.versions::<ListOffsetsRequest>(1, max);
+        let client = mock.client();
+        let one = client.list_offset("a", 0, timestamp, false).await;
+        assert!(
+            matches!(one, Err(kafka_client::Error::UnsupportedVersion(_))),
+            "{one:?}"
+        );
+        let specs = [("a", 0, Timestamp(42)), ("a", 1, Timestamp(timestamp))];
+        let both = client
+            .offsets(&specs, IsolationLevel::ReadUncommitted, None)
+            .await;
+        assert!(
+            matches!(both, Err(kafka_client::Error::UnsupportedVersion(_))),
+            "{both:?}"
+        );
+        assert!(mock.seen::<ListOffsetsRequest>().is_empty());
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn isolation_needs_version_two() {
     let mock = with_leaders(&[1]);
     mock.versions::<ListOffsetsRequest>(1, 1);
     let client = mock.client();
     let result = client.list_offset("a", 0, -1, true).await;
     assert!(
-        matches!(result, Err(kafka_client::Error::UnsupportedVersion(_))),
+        matches!(&result, Err(kafka_client::Error::UnsupportedVersion(message)) if message.contains("2 to 11 are needed")),
         "{result:?}"
     );
     assert!(mock.seen::<ListOffsetsRequest>().is_empty());

@@ -79,7 +79,7 @@ async fn offsets(broker: Broker) {
     }
 }
 
-/// Kafka 4.4.0 returns the same unknown offset to Java Admin on a local-only topic.
+/// Check the Rust client against the result observed separately with Java Admin 4.4.0.
 #[tokio::test]
 async fn pending_upload_without_tiered_storage() {
     use kafka_client::admin::{Admin, OffsetSpec};
