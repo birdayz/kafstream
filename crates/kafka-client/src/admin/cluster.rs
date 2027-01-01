@@ -312,7 +312,7 @@ impl Admin {
     pub async fn describe_features(&self) -> Result<Features> {
         self.one(
             Route::Any,
-            3..=4,
+            0..=5,
             |_, _| {
                 ApiVersionsRequest::default()
                     .with_client_software_name(str_bytes("kafstream"))

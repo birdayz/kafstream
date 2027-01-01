@@ -34,6 +34,21 @@ theorem v3_hides_zero_minimum (minima finalized : List Nat) :
       features 4 true true minima finalized = some (minima, finalized) := by
   exact ⟨minima.filter (· != 0), rfl, by simp, by simp, rfl⟩
 
+-- Unlike the initial probe, describeFeatures already knows the broker range.
+theorem admin_feature_versions (lo hi : Nat) (common : lo ≤ min hi 5)
+    (minima finalized : List Nat) :
+    let version := min hi 5
+    lo ≤ version ∧ version ≤ hi ∧ version ≤ 5 ∧
+      (∀ w, lo ≤ w → w ≤ hi → w ≤ 5 → w ≤ version) ∧
+      (version < 3 → features version true true minima finalized = some ([], [])) ∧
+      (4 ≤ version → features version true true minima finalized = some (minima, finalized)) := by
+  dsimp only
+  refine ⟨common, Nat.min_le_left _ _, Nat.min_le_right _ _, ?_, ?_, ?_⟩
+  · intros; omega
+  · intro old; simp [features, old]
+  · intro modern
+    simp [features, show ¬ min hi 5 < 3 by omega, show min hi 5 ≠ 3 by omega]
+
 -- The connection is not yet available to the caller waiting to send its own request.
 inductive Probe where
   | ready

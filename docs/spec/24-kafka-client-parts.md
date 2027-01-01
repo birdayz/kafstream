@@ -263,6 +263,14 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
+independently of the initial connection probe. A successful response before v3 has no feature
+maps or finalized epoch. From v3 send the client software name and version. As in Java 4.4.0's
+explicit Admin request, leave the v5 cluster and node checks unset (null and -1).
+Proven by `KafkaVersions.lean::admin_feature_versions`.
+Checked by `others.rs::admin_feature_versions` and
+`others.rs::features_are_what_a_broker_says_when_asked_for_its_versions`.
+
 For the following client and admin APIs where Java 4.4.0 uses the default `AbstractResponse.shouldClientThrottle`, apply a positive
 leading `throttle_time_ms` after the negotiated response header. This includes OffsetForLeaderEpoch
 from v2, consumer, share and streams group heartbeats and descriptions, share fetch and
