@@ -298,7 +298,9 @@ in-flight reply first, including fatal errors. This rule concerns the general pr
 `BatchProducer` also requires TxnOffsetCommit v5 or later for V2: the group is added by that
 request alone. Check this on each coordinator connection, including after a retry. Reject a
 coordinator that only supports earlier versions without sending offsets or committing. Keep
-name-based v5 for now. V1 still adds the group separately and uses versions through v3.
+name-based v5 for now. V1 adds the group separately and uses the highest common version
+through v4 with topic names, as in both V1 builders in Java 4.4.0. Version 4 allows the broker
+to report `TRANSACTION_ABORTABLE`. Return that error to the caller without sending a commit.
 Proven by `KafkaVersions.lean::batch_offsets_enroll_group`.
 Checked by `batch_offsets.rs::batch_offsets_require_group_enrollment`.
 Version ceiling, admission and abort queue rules proven by `KafkaVersions.lean::ids_for_every_topic`,
