@@ -4,6 +4,7 @@
 //! Each test names what it comes from, and `dev/java-tests.py` shows what is left.
 
 mod admin;
+mod assignment;
 mod assignor;
 mod batch_init;
 mod batch_offsets;

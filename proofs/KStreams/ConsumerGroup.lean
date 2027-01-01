@@ -67,6 +67,16 @@ def heartbeat (g : Grant) (epoch : Int) : Grant := { g with committing := epoch 
 theorem heartbeat_keeps_origin (g : Grant) (next : Int) :
     (heartbeat g next).origin = g.origin := rfl
 
+-- Metadata is indexed by name; the heartbeat grants partitions by topic ID.
+def initialTopics (wanted : List Nat) (cache : List (Nat × Nat)) :=
+  cache.filter (fun entry => entry.1 ∈ wanted)
+
+theorem initial_snapshot_resolves_cached_grants (wanted : List Nat) (cache : List (Nat × Nat))
+    (id : Nat) :
+    id ∈ (initialTopics wanted cache).map Prod.snd ↔
+      ∃ name ∈ wanted, (name, id) ∈ cache := by
+  simp [initialTopics, List.mem_map, and_comm]
+
 def missingGrant (stable sameMember sameEpoch : Bool) (localParts brokerParts : List Nat) : Prop :=
   stable ∧ sameMember ∧ sameEpoch ∧ ∃ p ∈ brokerParts, p ∉ localParts
 

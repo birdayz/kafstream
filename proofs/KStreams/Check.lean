@@ -535,6 +535,10 @@ namespace KStreams
 #guard_msgs in #print axioms ConsumerGroup.reconciliation_fences_an_old_join
 /-- info: 'KStreams.ConsumerGroup.heartbeat_keeps_origin' does not depend on any axioms -/
 #guard_msgs in #print axioms ConsumerGroup.heartbeat_keeps_origin
+/-- info: 'KStreams.ConsumerGroup.initial_snapshot_resolves_cached_grants' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.initial_snapshot_resolves_cached_grants
 /-- info: 'KStreams.ConsumerGroup.agreement_prevents_replacement' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms ConsumerGroup.agreement_prevents_replacement
 /-- info: 'KStreams.ConsumerGroup.switching_protocol_keeps_offsets' does not depend on any axioms -/

@@ -86,6 +86,9 @@ pub(super) async fn run(client: Client, shared: Arc<Shared>) {
     let mut errors = client.watch_metadata_errors();
     let mut follow = client.follow(driver.interest(interest.as_ref()));
     let mut metadata = client.watch_metadata();
+    // subscribe() can precede this task. A new watch considers the cached snapshot seen,
+    // and following an already known topic does not request another update.
+    metadata.mark_changed();
     // Something has happened that the application may have waited for.
     let mut news = false;
     let mut changes = 0;
