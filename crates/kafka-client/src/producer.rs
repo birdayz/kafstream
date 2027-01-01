@@ -40,6 +40,8 @@ use crate::{Error, Result};
 
 /// Requests that may be waiting for an answer before `send` waits.
 const MAX_INFLIGHT: usize = 8;
+/// Last stable InitProducerId in Kafka 4.4. Version 6 is for two-phase commit.
+const INIT_PRODUCER_MAX: i16 = 5;
 /// Batches of a partition that may be without an answer. A broker recognizes the last 5 of a producer when they come
 /// again. With more, it could refuse one that it has.
 const MAX_UNANSWERED: usize = 5;
@@ -174,7 +176,7 @@ impl BatchProducer {
             .with_producer_id(ProducerId(-1))
             .with_producer_epoch(-1);
         let resp = retry(|| async {
-            let resp = request(&*client.any_conn().await?, &req, 4).await?;
+            let resp = request(&*client.any_conn().await?, &req, INIT_PRODUCER_MAX).await?;
             check("InitProducerId", resp.error_code)?;
             Ok(resp)
         })
@@ -203,7 +205,13 @@ impl BatchProducer {
             .with_producer_epoch(-1);
         let coordinator = (Coordinator::Transaction, txn_id);
         let resp = client
-            .coordinator_request(coordinator, "InitProducerId", &req, 4, |r| r.error_code)
+            .coordinator_request(
+                coordinator,
+                "InitProducerId",
+                &req,
+                INIT_PRODUCER_MAX,
+                |r| r.error_code,
+            )
             .await?;
         let id = Some(txn_id.to_string());
         let (producer_id, epoch) = (resp.producer_id.0, resp.producer_epoch);
@@ -233,7 +241,9 @@ impl BatchProducer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch);
         let resp = self
-            .ask(None, "InitProducerId", &req, 4, |r| r.error_code)
+            .ask(None, "InitProducerId", &req, INIT_PRODUCER_MAX, |r| {
+                r.error_code
+            })
             .await?;
         self.next_epoch(resp.producer_id.0, resp.producer_epoch);
         Ok(())
