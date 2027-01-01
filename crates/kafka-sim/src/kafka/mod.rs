@@ -856,7 +856,7 @@ impl Cluster {
             ApiKey::Produce => {
                 let req = ProduceRequest::decode(&mut frame, version)?;
                 let acks = req.acks;
-                let mut response = self.produce(broker, version, req);
+                let mut response = self.produce(broker, version, req).await;
                 if acks == 0 {
                     let failed = response
                         .responses
@@ -1329,7 +1329,64 @@ impl Cluster {
         OffsetForLeaderEpochResponse::default().with_topics(topics)
     }
 
-    fn produce(&self, broker: i32, version: i16, req: ProduceRequest) -> ProduceResponse {
+    // A pending marker is the only source of ConcurrentTransactions in add_partition_v2.
+    // Start the leader guards before waiting, but do not append even unrelated batches yet.
+    fn pending_verification(
+        &self,
+        broker: i32,
+        version: i16,
+        req: &ProduceRequest,
+        id: &str,
+    ) -> bool {
+        let mut state = self.state();
+        let Some(txn) = state
+            .txns
+            .get(id)
+            .filter(|txn| matches!(txn.phase, txn::Phase::Ending(_)))
+        else {
+            return false;
+        };
+        let current = (txn.producer_id, txn.epoch);
+        let mut pending = false;
+        for topic in &req.topic_data {
+            let name = if version >= 13 {
+                let Some(name) = state.topic_name(topic.topic_id) else {
+                    continue;
+                };
+                name.to_string()
+            } else {
+                topic.name.0.to_string()
+            };
+            for part in &topic.partition_data {
+                if let Some(h) = part.records.as_ref().and_then(|data| Header::read(data))
+                    && h.transactional
+                    && (h.producer_id, h.epoch) == current
+                    && let Some(log) = state.partition(&name, part.index)
+                    && log.is_led_by(broker)
+                    && log.start_verification(&h, true).is_ok()
+                {
+                    pending = true;
+                }
+            }
+        }
+        pending
+    }
+
+    async fn produce(&self, broker: i32, version: i16, req: ProduceRequest) -> ProduceResponse {
+        if version >= 12
+            && !self.redpanda.load(Relaxed)
+            && self.transaction_v2.load(Relaxed)
+            && let Some(id) = &req.transactional_id
+        {
+            // ReplicaManager retries verification, not the Produce request. The broker's
+            // default retry budget is independent of the client's Produce timeout.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100)
+                && self.pending_verification(broker, version, &req, &id.0)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         let mut state = self.state();
         let txn = req.transactional_id.as_ref().map(|t| t.0.to_string());
         let redpanda = self.redpanda.load(Relaxed);

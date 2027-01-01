@@ -200,6 +200,14 @@ set of markers; if markers are still on the way the retry is told to wait. After
 identity cannot affect it. An empty abort may advance the epoch; an empty commit is refused. At epoch
 rollover the markers still belong to the old producer ID, and the next request uses a fresh ID. The default
 still uses transaction V1.
+
+For V2 Produce, a leader that encounters `CONCURRENT_TRANSACTIONS` during verification retries
+verification of the request before appending any batches. As in Kafka’s ReplicaManager with default
+broker settings, it backs off 20 ms while elapsed verification time is below 100 ms. Each attempt
+checks the current producer identity and leader again. The final result stands even if still concurrent;
+no append or append fault is replayed. A stale producer alone does not trigger a retry.
+Proven by `KafkaTxnVerification.lean::retry_only_before_deadline`.
+Checked by `txn.rs::produce_rechecks_pending_markers`.
 Proven by `KafkaVersions.lean::v2_changes_the_identity`, `KafkaVersions.lean::v2_retry_uses_the_same_identity`.
 Checked by `transactions_v2.rs::transactions_v2_fence_the_previous_epoch`, `transactions_v2.rs::simulated_transactions_v2`,
 `txn.rs::v2_rollover_marks_the_old_producer`.

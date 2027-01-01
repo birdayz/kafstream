@@ -155,4 +155,22 @@ theorem old_identity_recovers_rotation_once (s : Rotation)
       recoverRotation { next with previous := none } s.current = none := by
   simp [rotate, recoverRotation, fresh]
 
+-- One leader verification attempt. Only the final result can reach append.
+inductive Attempt where
+  | retry (afterMs : Nat) | reject | append
+  deriving DecidableEq
+
+def verifyProduce (txn : Txn) (incoming : Identity) (elapsed : Nat) : Attempt :=
+  if incoming ≠ txn.identity then .reject
+  else if txn.phase ≠ .ending then .append
+  else if elapsed < 100 then .retry 20 else .reject
+
+theorem retry_only_before_deadline (txn : Txn) (incoming : Identity) (elapsed delay : Nat) :
+    verifyProduce txn incoming elapsed = .retry delay ↔
+      incoming = txn.identity ∧ txn.phase = .ending ∧ elapsed < 100 ∧ delay = 20 := by
+  unfold verifyProduce
+  split <;> simp_all
+  split <;> simp_all
+  split <;> simp_all [eq_comm] <;> omega
+
 end KafkaTxnVerification

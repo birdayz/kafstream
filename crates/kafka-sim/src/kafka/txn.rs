@@ -1287,6 +1287,69 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn produce_rechecks_pending_markers() {
+        use kafka_client::compression::KafkaCompression;
+        use kafka_client::records::{BatchBuilder, Stamp};
+        use kafka_protocol::messages::ProduceRequest;
+        use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+
+        let sim = crate::Sim::new(1);
+        sim.calm();
+        let cluster = Cluster::start_in(sim, Era::Kafka4_1);
+        cluster.set_transaction_v2(true);
+        cluster.create_topic("t", 1);
+        let (pid, epoch) = cluster
+            .init_producer("tx", None, Duration::from_secs(60))
+            .unwrap();
+        let request = |producer_epoch| {
+            let mut batch = BatchBuilder::default();
+            batch.push(0, None, Some(b"value"));
+            let bytes = batch
+                .finish(
+                    KafkaCompression::None,
+                    Stamp {
+                        producer_id: pid,
+                        producer_epoch,
+                        base_sequence: 0,
+                        transactional: true,
+                    },
+                )
+                .unwrap();
+            ProduceRequest::default()
+                .with_transactional_id(Some(text("tx").into()))
+                .with_acks(-1)
+                .with_topic_data(vec![
+                    TopicProduceData::default()
+                        .with_name(text("t").into())
+                        .with_partition_data(vec![
+                            PartitionProduceData::default().with_records(Some(bytes)),
+                        ]),
+                ])
+        };
+        let send = async |epoch| {
+            let reply = cluster.produce(0, 12, request(epoch)).await;
+            reply.responses[0].partition_responses[0].error_code
+        };
+        // Hold the coordinator in completion without scheduling any markers.
+        cluster.state().txns.get_mut("tx").unwrap().phase = Phase::Ending(true);
+        let start = Instant::now();
+        assert_eq!(send(epoch + 1).await, E::InvalidProducerEpoch.code());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(send(epoch).await, E::ConcurrentTransactions.code());
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert_eq!(cluster.state().partition_view("t", 0).unwrap().end, 0);
+
+        cluster.state().txns.get_mut("tx").unwrap().phase = Phase::Empty;
+        assert_eq!(send(epoch).await, 0);
+        let (_, next) = cluster.end_txn_v2("tx", (pid, epoch), true).unwrap();
+        let start = Instant::now();
+        assert_eq!(send(next).await, 0);
+        assert_eq!(start.elapsed(), Duration::from_millis(20));
+        // One batch, its marker, and the next batch exactly once.
+        assert_eq!(cluster.state().partition_view("t", 0).unwrap().end, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn v2_rollover_marks_the_old_producer() {
         let cluster = Cluster::start(crate::Sim::new(1));
         cluster.create_topic("rollover", 1);
