@@ -277,14 +277,19 @@ Checked by `check.rs::a_retried_batch_keeps_the_order_of_its_records`,
 `check.rs::reordered_first_appearances_are_found`, and `check.rs::reordered_acknowledged_offsets_are_found`.
 
 A final end offset is not a snapshot of a quiet coordinator. After the input writers exit and again
-when the group workers exit, wait for their producer tasks to finish **before** checking broker
-settlement and sampling the ends. `Producer::closed` observes termination without initiating close,
+when the group workers exit, wait for the sender tasks of surviving processes **before** checking
+broker settlement and sampling the ends. A killed or powered-off host cannot send again. It need not
+finish its client timeout, even if a replacement has the same name. The broker still has to settle.
+`Producer::closed` observes termination without initiating close,
 keeping a handle alive or changing the delivery deadline. It does not report delivery success.
 Seed 388125 dropped a worker with `AddPartitionsToTxn` outstanding. The old transaction was already
 done, but the sender could still enlist, append three records and abort. A `read_uncommitted` reader
 must see those records before reporting completion. Keep the original faults, watchdog and log checks.
-Proven by `ProducerShutdown.lean::final_end_needs_every_sender`.
-Checked by `life.rs::a_dropped_producer_sends_everything_and_ends` and
+For a fixed list after joining, the drain time bounds every sender's last possible send
+(termination or host death), by `ProducerShutdown.lean::final_end_needs_every_sender`.
+The worker ordering is checked by the history below;
+input writers also await delivery results in `records.rs::leave` and use the same drain, without a separate seed.
+Checked by `life.rs::a_dropped_producer_sends_everything_and_ends`, `mod.rs::only_live_senders_hold_the_drain` and
 `histories.rs::reader_waits_for_the_last_worker_append`.
 
 Generated workers and consumers use session timeouts inside the classic broker defaults (6,000 to 1,800,000 ms).
@@ -394,6 +399,13 @@ reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. R
   Without the later refusals the retries kept their original offsets. Java client and broker 4.4.0
   reproduced all three readbacks. Without the later refusals the controls read `[442, 444, 446, 448, 450]`,
   `[56, 62, 68, 74]` and `[2782, 2784, 2786, 2788]`.
+- **Refused yet duplicated (526216).** At `4958a0c` record 49 was refused but appeared at offsets
+  9 and 10. A reduced Java 4.4.0 control on Kafka 4.4.0 also returned `TopicAuthorizationException`
+  for 49 and read `[49, 49]`. After one successful batch, send 49 and 51 in one flight. Let 49 append
+  but return `RequestTimedOut`, refuse 51 with `TopicAuthorizationFailed` before append. The retry of
+  49 uses the next epoch at sequence zero. Again let it append but report timeout, then refuse its next
+  attempt with `TopicAuthorizationFailed`. Changing only the refusal of 51 to success kept 49's original
+  sequence on retry and read `[49, 51]`. This remains an at-most-once violation, not a passing seed.
 - **Duplicate after a sequence gap (57854).** Append 92 but report `NotEnoughReplicasAfterAppend`,
   acknowledge 94, refuse 96 with `PolicyViolation` before append. Kafka rejects 98 as out of sequence.
   Java retries 92 and 98 under the next epoch. Readback was `[92, 94, 92, 98]`, compared to

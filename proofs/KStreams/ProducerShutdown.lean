@@ -44,7 +44,7 @@ theorem a_sealed_scan_cannot_miss_a_publication (s : Publication) (stamp : Nat) 
     (publish scanned stamp).pending = s.pending ∧ scanned.scanned = some s.pending := by
   simp [publish, closeGate, scan]
 
--- Only after joining the writers is the list of sender completion times fixed.
+-- After joining, the list of last possible send times is fixed (sender exit or host death).
 -- The broker is checked after the last completion, not while a sender can still enroll.
 def drainedAt (joined : Nat) : List Nat → Nat
   | [] => joined

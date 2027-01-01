@@ -136,8 +136,13 @@ pub fn twice(plan: &Plan) -> Outcome {
 struct Senders(Mutex<Vec<futures::future::BoxFuture<'static, ()>>>);
 
 impl Senders {
-    fn observe(&self, producer: &kafka_client::send::Producer) {
-        self.0.lock().unwrap().push(Box::pin(producer.closed()));
+    fn observe(&self, host: Arc<Host>, closed: impl Future<Output = ()> + Send + 'static) {
+        self.0.lock().unwrap().push(Box::pin(async move {
+            // Polled after all faults end. A restart uses a different host.
+            if !matches!(host.health(), Health::Killed | Health::PoweredOff) {
+                closed.await;
+            }
+        }));
     }
 
     /// Called only after joining every task that can register another producer in this phase.
@@ -147,6 +152,26 @@ impl Senders {
             closed.await;
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn only_live_senders_hold_the_drain() {
+    use futures::{pin_mut, poll};
+    let senders = Senders::default();
+    for health in [Health::Killed, Health::PoweredOff] {
+        let old = Arc::new(Host::new("writer".into()));
+        senders.observe(old.clone(), std::future::pending());
+        old.set(health);
+    }
+    let replacement = Arc::new(Host::new("writer".into()));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    senders.observe(replacement, async move { rx.await.unwrap() });
+    let drain = senders.drain();
+    pin_mut!(drain);
+    assert!(poll!(&mut drain).is_pending());
+    tx.send(()).unwrap();
+    assert!(poll!(&mut drain).is_ready());
 }
 
 struct World {
@@ -643,11 +668,14 @@ impl Me {
         result.expect("nobody cancels it")
     }
 
+    fn host(&self) -> Arc<Host> {
+        self.w.hosts.lock().expect("no panics here")[&self.name].clone()
+    }
+
     async fn connect(&self) -> Client {
-        let hosts = || self.w.hosts.lock().expect("no panics here");
         let wire = Wire {
             sim: self.w.sim.clone(),
-            host: hosts()[&self.name].clone(),
+            host: self.host(),
             cluster: self.w.cluster.clone(),
         };
         let plan = self.w.plan.clients.iter().find(|c| c.name == self.name);

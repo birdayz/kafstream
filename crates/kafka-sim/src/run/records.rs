@@ -86,7 +86,7 @@ async fn new(me: &Me, plan: &Records, client: &Client, cancel: Option<u32>) -> O
         let new = async { Producer::new(client.clone(), config(me, plan)) };
         let producer = me.sure("new producer", new).await;
         let producer = producer.expect("the settings are fine");
-        me.w.inputs.observe(&producer);
+        me.w.inputs.observe(me.host(), producer.closed());
         let mut is_ready = !plan.transactional;
         for cancel in [cancel, None, None] {
             if is_ready {
