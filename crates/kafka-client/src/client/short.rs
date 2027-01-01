@@ -100,7 +100,7 @@ impl Client {
     where
         R::Response: 'static,
     {
-        self.coordinator_request_in(of, context, req, 0..=max_version, code, lost)
+        self.coordinator_request_in(of, context, req, 0..=max_version, |_, r| code(r), lost)
             .await
     }
 
@@ -111,7 +111,7 @@ impl Client {
         context: &'static str,
         req: &R,
         versions: RangeInclusive<i16>,
-        code: impl Fn(&R::Response) -> i16,
+        code: impl Fn(i16, &R::Response) -> i16,
         lost: &AtomicBool,
     ) -> Result<R::Response>
     where
@@ -125,7 +125,7 @@ impl Client {
                     .start(req, version, self.config().request_timeout)?
                     .recv()
                     .await?;
-                check(context, code(&resp))?;
+                check(context, code(version, &resp))?;
                 Ok(resp)
             }
             .await;

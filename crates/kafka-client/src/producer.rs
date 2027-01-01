@@ -242,9 +242,13 @@ impl BatchProducer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch);
         let resp = self
-            .ask(None, "InitProducerId", &req, 0..=INIT_PRODUCER_MAX, |r| {
-                r.error_code
-            })
+            .ask(
+                None,
+                "InitProducerId",
+                &req,
+                0..=INIT_PRODUCER_MAX,
+                |_, r| r.error_code,
+            )
             .await?;
         self.next_epoch(resp.producer_id.0, resp.producer_epoch);
         Ok(())
@@ -623,7 +627,7 @@ impl BatchProducer {
             .with_v3_and_below_producer_id(ProducerId(self.producer_id))
             .with_v3_and_below_producer_epoch(self.epoch)
             .with_v3_and_below_topics(topics);
-        let code = |r: &AddPartitionsToTxnResponse| {
+        let code = |_, r: &AddPartitionsToTxnResponse| {
             let topics = r.results_by_topic_v3_and_below.iter();
             let mut codes = topics
                 .flat_map(|t| &t.results_by_partition)
@@ -648,7 +652,7 @@ impl BatchProducer {
         context: &'static str,
         req: &R,
         versions: RangeInclusive<i16>,
-        code: impl Fn(&R::Response) -> i16,
+        code: impl Fn(i16, &R::Response) -> i16,
     ) -> Result<R::Response> {
         // If the caller stops waiting, the request may still be on its way as well.
         let lost = AtomicBool::new(std::mem::replace(&mut self.lost, true));
@@ -703,7 +707,7 @@ impl BatchProducer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch)
             .with_group_id(GroupId(str_bytes(group)));
-        self.ask(None, "AddOffsetsToTxn", &req, 0..=3, |r| r.error_code)
+        self.ask(None, "AddOffsetsToTxn", &req, 0..=3, |_, r| r.error_code)
             .await?;
         Ok(())
     }
@@ -720,14 +724,41 @@ impl BatchProducer {
                     .with_committed_metadata(Some(str_bytes(o.metadata))),
             );
         }
-        let topics = topics
+        // Snapshot names and IDs together. The codec writes only the field for the
+        // negotiated version, which can change when a coordinator moves.
+        let mut metadata = self.client.metadata();
+        if self.v2 {
+            let missing: Vec<_> = topics
+                .keys()
+                .copied()
+                .filter(|t| !metadata.topics.contains_key(*t))
+                .collect();
+            if !missing.is_empty() {
+                metadata = retry(|| self.client.update_metadata(&missing)).await?;
+            }
+        }
+        let mut ids = BTreeSet::new();
+        let topics: Vec<_> = topics
             .into_iter()
             .map(|(t, ps)| {
+                let id = metadata.topic_id(t).unwrap_or_default();
+                if !id.is_nil() {
+                    ids.insert(id);
+                }
                 TxnOffsetCommitRequestTopic::default()
                     .with_name(topic_name(t))
+                    .with_topic_id(id)
                     .with_partitions(ps)
             })
             .collect();
+        // V2 skipped AddOffsetsToTxn. Only v5 and newer enroll the group here.
+        let versions = if !self.v2 {
+            0..=4
+        } else if ids.len() == topics.len() {
+            5..=6
+        } else {
+            5..=5
+        };
         // No group generation: the transactional ID already fences old owners.
         let req = TxnOffsetCommitRequest::default()
             .with_transactional_id(self.transactional_id())
@@ -736,16 +767,32 @@ impl BatchProducer {
             .with_producer_epoch(self.epoch)
             .with_generation_id_or_member_epoch(-1)
             .with_topics(topics);
-        let code = |r: &TxnOffsetCommitResponse| {
+        let code = |version, r: &TxnOffsetCommitResponse| {
             let mut codes = r
                 .topics
                 .iter()
                 .flat_map(|t| &t.partitions)
                 .map(|p| p.error_code);
-            codes.find(|c| *c != 0).unwrap_or(0)
+            if let Some(error) = codes.find(|c| *c != 0) {
+                return error;
+            }
+            if version >= 6 {
+                // No success for an unrelated ID or a partial reply.
+                let acknowledged: BTreeSet<_> = r
+                    .topics
+                    .iter()
+                    .flat_map(|t| t.partitions.iter().map(|p| (t.topic_id, p.partition_index)))
+                    .collect();
+                for t in &req.topics {
+                    for p in &t.partitions {
+                        if !acknowledged.contains(&(t.topic_id, p.partition_index)) {
+                            return ResponseError::UnknownTopicId.code();
+                        }
+                    }
+                }
+            }
+            0
         };
-        // V2 skipped AddOffsetsToTxn. Only v5 and newer enroll the group here.
-        let versions = if self.v2 { 5..=5 } else { 0..=4 };
         self.ask(Some(group), "TxnOffsetCommit", &req, versions, code)
             .await?;
         Ok(())
@@ -762,7 +809,7 @@ impl BatchProducer {
             .with_committed(commit);
         let newest = if self.v2 { 5 } else { 3 };
         let resp = self
-            .ask(None, "EndTxn", &req, 0..=newest, |r| r.error_code)
+            .ask(None, "EndTxn", &req, 0..=newest, |_, r| r.error_code)
             .await?;
         self.in_txn.clear();
         self.txn_open = false;

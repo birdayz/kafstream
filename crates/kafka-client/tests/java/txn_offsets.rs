@@ -44,7 +44,7 @@ fn offset() -> TransactionOffset {
     }
 }
 
-fn response(
+pub(super) fn response(
     request: TxnOffsetCommitRequest,
     error: Option<ResponseError>,
 ) -> TxnOffsetCommitResponse {

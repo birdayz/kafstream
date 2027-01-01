@@ -132,7 +132,12 @@ async fn transactional_offsets_on_apache_kafka() {
     let broker = Broker::apache().await;
     let topic = "input";
     broker.create_topic(topic, 1, &[]).await;
-    for (offset, group) in [(1, "cold"), (2, "warm")] {
+    for (offset, group) in [
+        (1, "cold"),
+        (2, "warm"),
+        (3, "batch-cold"),
+        (4, "batch-warm"),
+    ] {
         let commits = Arc::new(Mutex::new(Vec::new()));
         let seen = commits.clone();
         let faults = Faults::new(
@@ -155,25 +160,51 @@ async fn transactional_offsets_on_apache_kafka() {
         let client = Client::connect_on(network, &broker.address, group, Default::default())
             .await
             .unwrap();
-        let producer = Producer::new(client.clone(), ProducerConfig::transactional(group)).unwrap();
-        producer.init_transactions().await.unwrap();
-        if group == "warm" {
-            assert_eq!(producer.partitions(topic).await.unwrap(), 1);
-        } else {
-            assert!(client.metadata().topic_id(topic).is_none());
-        }
-        producer.begin().await.unwrap();
         let metadata = format!("payload-{group}");
-        let value = TransactionOffset {
-            offset,
-            leader_epoch: Some(0),
-            metadata: metadata.clone(),
-        };
-        producer
-            .send_offsets([((topic, 0), value)], &GroupMetadata::new(group))
+        let batch = group.starts_with("batch-");
+        if batch {
+            use kafka_client::producer::{BatchProducer, OffsetCommit};
+            let mut producer = BatchProducer::transactional(
+                client.clone(),
+                group,
+                std::time::Duration::from_secs(60),
+                Default::default(),
+            )
             .await
             .unwrap();
-        producer.commit().await.unwrap();
+            if group == "batch-warm" {
+                client.refresh_metadata(&[topic]).await.unwrap();
+            } else {
+                assert!(client.metadata().topic_id(topic).is_none());
+            }
+            let offsets = [OffsetCommit {
+                topic,
+                partition: 0,
+                offset,
+                metadata: &metadata,
+            }];
+            producer.commit(group, &offsets).await.unwrap();
+        } else {
+            let producer =
+                Producer::new(client.clone(), ProducerConfig::transactional(group)).unwrap();
+            producer.init_transactions().await.unwrap();
+            if group == "warm" {
+                assert_eq!(producer.partitions(topic).await.unwrap(), 1);
+            } else {
+                assert!(client.metadata().topic_id(topic).is_none());
+            }
+            producer.begin().await.unwrap();
+            let value = TransactionOffset {
+                offset,
+                leader_epoch: Some(0),
+                metadata: metadata.clone(),
+            };
+            producer
+                .send_offsets([((topic, 0), value)], &GroupMetadata::new(group))
+                .await
+                .unwrap();
+            producer.commit().await.unwrap();
+        }
         // Only v6 encodes the topic ID instead of the name on the wire.
         let id = client.metadata().topic_id(topic).unwrap();
         assert!(!id.is_nil());
@@ -192,7 +223,7 @@ async fn transactional_offsets_on_apache_kafka() {
             offsets[&key],
             Some(OffsetAndMetadata {
                 offset,
-                leader_epoch: Some(0),
+                leader_epoch: (!batch).then_some(0),
                 metadata
             })
         );
