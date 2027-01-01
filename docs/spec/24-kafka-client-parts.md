@@ -338,6 +338,14 @@ only against that mapping, not current metadata. An unknown ID cannot acknowledg
 commits, including retries, so a deleted topic cannot keep EndTxn behind its old ID. Process any
 in-flight reply first, including fatal errors. This rule concerns the general producer, not `BatchProducer`.
 
+Both producers negotiate EndTxn on each coordinator connection for commits and aborts. For V1 use
+its highest common version through v4 (`TRANSACTION_ABORTABLE`), as in Kafka 4.4.0. For V2 require
+v5: unlike Java’s builder, never downgrade to a reply without the next producer ID and epoch.
+If the required range is unavailable, fail before sending on that connection and retain the current
+identity. This does not resolve a lost decision on a previous connection.
+Proven by `KafkaVersions.lean::end_txn_preserves_mode`.
+Checked by `batch_end.rs::end_txn_preserves_mode_on_each_connection`.
+
 `BatchProducer` also requires TxnOffsetCommit v5 or later for V2: the group is added by that
 request alone. Check this on each coordinator connection, including after a retry. Reject a
 coordinator that only supports earlier versions without sending offsets or committing. For V2, use the same v6 selection rule as the general producer. Look up uncached input topics

@@ -396,4 +396,15 @@ theorem batch_offsets_enroll_group (v2 : Bool) (ids : List Nat) (lo hi version :
       ((v2 = false ∧ version ≤ 4) ∨ (v2 = true ∧ version ≥ 5)) := by
   cases v2 <;> simp [batchOffsetVersion, txnOffsetMax] at sent ⊢ <;> omega
 
+-- V2 must receive the next identity. V1 must not ask for a new one.
+def endTxnVersion (v2 : Bool) (lo hi : Nat) : Option Nat :=
+  let floor := if v2 then 5 else 0
+  let ceiling := if v2 then 5 else 4
+  if max lo floor ≤ min hi ceiling then some (min hi ceiling) else none
+
+theorem end_txn_preserves_mode (v2 : Bool) (lo hi v : Nat) :
+    endTxnVersion v2 lo hi = some v ↔
+      lo ≤ v ∧ v ≤ hi ∧ ((v2 = false ∧ v = min hi 4) ∨ (v2 = true ∧ v = 5)) := by
+  cases v2 <;> simp [endTxnVersion] <;> omega
+
 end KStreams.KafkaVersions
