@@ -255,7 +255,8 @@ Checked by `offsets.rs::tiered_storage_needs_a_broker_that_knows_it`,
 `offsets.rs::special_timestamps_need_support_on_direct_calls` and `offsets.rs::pending_upload_without_tiered_storage`.
 
 `send::Producer::send_offsets` shares `max.block.ms` between looking up missing topic metadata
-and waiting for the offset commit. An empty set needs neither. A producer clone that waits for
+and waiting for the offset commit. An empty set needs neither. Closing the producer wakes callers
+waiting for offset topic metadata with a closed error, without submitting offsets. A producer clone that waits for
 metadata must not send its offsets in a subsequent transaction. Use the shared client cache for warm
 topics. After a metadata response, a missing ID is a reason to use names, not to wait for another response.
 
@@ -272,7 +273,7 @@ Version ceiling, admission and abort queue rules proven by `KafkaVersions.lean::
 `KafkaVersions.lean::offsets_stay_in_transaction` and `KafkaVersions.lean::abort_skips_offset_retries`.
 Checked by `txn_offsets.rs::transaction_offsets_use_one_format`, `txn_offsets.rs::retry_uses_the_original_ids`,
 `txn_offsets.rs::metadata_cannot_cross_transactions`, `txn_offsets.rs::metadata_and_commit_share_one_deadline`,
-`txn_offsets.rs::metadata_lookup_expires`, `offsets.rs::abort_stops_offset_retries`,
+`txn_offsets.rs::close_interrupts_offset_lookup`, `txn_offsets.rs::metadata_lookup_expires`, `offsets.rs::abort_stops_offset_retries`,
 `offsets.rs::transactional_offsets_on_apache_kafka` and `offsets.rs::an_error_of_an_offset_is_abortable_or_fatal`.
 
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of

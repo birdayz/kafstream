@@ -153,6 +153,34 @@ async fn retry_uses_the_original_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_interrupts_offset_lookup() {
+    let (mock, _client, producer) = setup(true, 6).await;
+    let (tx, mut asked) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    mock.act::<MetadataRequest>(move |_, _, _| {
+        tx.take().unwrap().send(()).unwrap();
+        Action::Silent
+    });
+    let group = GroupMetadata::new("group");
+    let start = tokio::time::Instant::now();
+    let call = producer.send_offsets([(("input", 0), offset())], &group);
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut asked => r.unwrap(),
+        r = &mut call => panic!("completed before metadata: {r:?}"),
+    }
+    producer.close(Duration::ZERO).await;
+    let result = call.await;
+    assert!(
+        matches!(result, Err(Error::State(ref message)) if message.contains("closed")),
+        "{result:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(mock.seen::<TxnOffsetCommitRequest>().is_empty());
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn metadata_lookup_expires() {
     let (mock, _, producer) = setup(true, 6).await;
     mock.silent::<MetadataRequest>();
