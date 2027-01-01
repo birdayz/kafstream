@@ -36,8 +36,9 @@ const READ_BUFFER: usize = 32 << 10;
 const WRITE_TOGETHER: usize = 32;
 /// How long to look for the reason when nothing can be written any more.
 const LAST_WORDS: Duration = Duration::from_millis(100);
-/// The one that Apache Kafka 4.1 has.
-const API_VERSIONS: i16 = 4;
+/// Initial probe (Kafka 4.1) and newest stable retry (Kafka 4.4). See K-14.
+const INITIAL_PROBE: i16 = 4;
+const API_VERSIONS: i16 = 5;
 
 /// What a broker can do (KIP-35, KIP-584).
 #[derive(Debug, Clone, Default)]
@@ -478,7 +479,7 @@ impl Conn {
     }
 
     async fn ask_for_versions(&self) -> Result<Versions> {
-        let mut version = API_VERSIONS;
+        let mut version = INITIAL_PROBE;
         loop {
             let mut req = ApiVersionsRequest::default();
             if version >= 3 {

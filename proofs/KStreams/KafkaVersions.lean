@@ -72,13 +72,13 @@ theorem zero_refusal_disconnects (code : Nat) (maximum : Option Int) :
 -- Java keeps checking versions if it cannot build the internal request.
 def wireRetry (probe : Probe) : Option Nat :=
   match probe with
-  | .retry v => if 0 ≤ v ∧ v ≤ 4 then some v.toNat else none
+  | .retry v => if 0 ≤ v ∧ v ≤ 5 then some v.toNat else none
   | _ => none
 
-theorem unencodable_retry_stays_pending (v : Int) (outside : v < 0 ∨ 4 < v) :
+theorem unencodable_retry_stays_pending (v : Int) (outside : v < 0 ∨ 5 < v) :
     let next := negotiate 4 (some 35) (some v)
     next = .retry v ∧ wireRetry next = none := by
-  have invalid : ¬ (0 ≤ v ∧ v ≤ 4) := by omega
+  have invalid : ¬ (0 ≤ v ∧ v ≤ 5) := by omega
   simp [negotiate, wireRetry, invalid]
 
 -- The client can retry a probe immediately, but the next ordinary request

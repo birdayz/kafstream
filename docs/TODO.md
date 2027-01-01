@@ -83,6 +83,12 @@ belongs to the client, the simulated broker or the generated application.
   (K-25). The general producer negotiates `TxnOffsetCommit` v6 with topic IDs. `BatchProducer`
   uses v4 or earlier for V1 and v6 with topic IDs or v5 with names for V2. Its `InitProducerId`
   uses stable versions up to v5.
+  Explicit Admin feature queries negotiate v0–5. Setup can retry through v5 but still starts
+  with v4. Switching to v5 first adds a round trip on the simulated 4.1.1 broker. In that run
+  client seed 94 failed with `Produce: InvalidProducerEpoch` after a delayed request aborted
+  the transaction at 3.252 s. Also resolve both pacing cases, the busy broker throttle and
+  the lost regression triggers in seeds 56, 7659 and 388125 without weakening the checks.
+  Send the known cluster and node together and handle REBOOTSTRAP_REQUIRED (KIP-1242).
   Check old and new brokers, flexible headers,
   tagged fields and null versus empty collections. Compare frames with Java in both directions,
   including the custom Produce body. Report unsupported and intentionally capped versions separately.

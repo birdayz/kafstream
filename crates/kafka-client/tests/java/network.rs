@@ -629,6 +629,7 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
     for (named, reply, second) in [
         (Some(2), 0, 2),
         (Some(4), 0, 4),
+        (Some(5), 0, 5),
         (None, 0, 0),
         (Some(1), 4, 1),
     ] {
@@ -649,6 +650,17 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
                 .collect::<Vec<_>>()
         });
         assert_eq!(asked[0], (ApiKey::ApiVersions, 4));
+        if second == 5 {
+            let probe =
+                net.with(|s| s.seen[1].read::<kafka_protocol::messages::ApiVersionsRequest>());
+            assert_eq!(probe.cluster_id, None);
+            assert_eq!(probe.node_id, -1);
+            assert_eq!(probe.client_software_name.as_str(), "kafstream");
+            assert_eq!(
+                probe.client_software_version.as_str(),
+                env!("CARGO_PKG_VERSION")
+            );
+        }
         assert_eq!(asked[1], (ApiKey::ApiVersions, second));
         assert_eq!(asked[2].0, ApiKey::Metadata);
         assert_eq!(net.addresses().len(), 1);
@@ -751,7 +763,7 @@ async fn a_probe_retry_preserves_the_throttle() {
 
 #[tokio::test(start_paused = true)]
 async fn an_impossible_version_sends_no_retry() {
-    for (maximum, disconnect) in [(5, false), (-1, false), (5, true), (-1, true)] {
+    for (maximum, disconnect) in [(6, false), (-1, false), (6, true), (-1, true)] {
         let net = Net::new();
         net.script(move |r| {
             if r.conn != 0 {
@@ -791,7 +803,7 @@ async fn an_impossible_version_sends_no_retry() {
 /// Java: RequestResponseTest.testApiVersionResponseParsingFallbackException
 #[tokio::test(start_paused = true)]
 async fn a_version_reply_can_be_in_the_requested_version_or_zero_but_not_empty() {
-    for version in 0..=4 {
+    for version in 0..=5 {
         for reply in [Some(version), Some(0), None] {
             let net = Net::new();
             net.script(move |r| {

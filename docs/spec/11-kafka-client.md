@@ -60,6 +60,9 @@ if it has any, whatever the system lists first, so localhost reaches a broker th
 `network.rs::a_name_with_both_kinds_is_ipv4`, `network.rs::localhost_prefers_ipv4`
 and `network.rs::the_first_address_says_which_kind_is_used`.
 
+Rust still starts with ApiVersions v4; Java 4.4.0 starts with v5. Both can retry at the
+advertised maximum through v5. A v5 retry carries the client software name and version,
+with cluster and node IDs unset (null and -1). Known-broker identity checks remain open.
 On a new connection, only a successful `ApiVersions` answer lets the client proceed. Decode the reply
 at the requested version, then at v0 if decoding failed. If neither works it is a protocol error.
 `UnsupportedVersion` above version zero asks again on that connection at the advertised maximum, or at
