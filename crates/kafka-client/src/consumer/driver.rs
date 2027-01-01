@@ -230,6 +230,9 @@ impl Driver {
                 self.ask_soon(id, &request, fit_heartbeat, Answer::Heartbeat);
             }
             Order::Leave(request) => self.ask_soon(id, &request, fit_leave, |_| Answer::Leave),
+            Order::DescribeGroup(request) => {
+                self.ask_soon(id, &request, |_, _| Ok(()), Answer::DescribeGroup);
+            }
             Order::ModernHeartbeat(request) => {
                 self.ask_soon(id, &request, fit_modern, Answer::ModernHeartbeat);
             }

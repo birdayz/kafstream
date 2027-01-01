@@ -1,0 +1,2 @@
+# Blank context lines of a diff are a single space.
+*.patch -whitespace

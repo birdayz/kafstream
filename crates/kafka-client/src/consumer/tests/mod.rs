@@ -23,8 +23,9 @@ use kafka_protocol::messages::offset_fetch_response::{
     OffsetFetchResponseGroup, OffsetFetchResponsePartitions, OffsetFetchResponseTopics,
 };
 use kafka_protocol::messages::{
-    ConsumerGroupHeartbeatResponse, HeartbeatResponse, JoinGroupRequest, JoinGroupResponse,
-    LeaveGroupResponse, OffsetCommitResponse, SyncGroupRequest, SyncGroupResponse,
+    ConsumerGroupHeartbeatResponse, DescribeGroupsResponse, HeartbeatResponse, JoinGroupRequest,
+    JoinGroupResponse, LeaveGroupResponse, OffsetCommitResponse, SyncGroupRequest,
+    SyncGroupResponse,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -187,6 +188,7 @@ fn name_of(order: &Order) -> &'static str {
         Order::Sync(_) => "Sync",
         Order::Heartbeat(_) => "Heartbeat",
         Order::Leave(_) => "Leave",
+        Order::DescribeGroup(_) => "DescribeGroup",
         Order::ModernHeartbeat(_) => "ModernHeartbeat",
         Order::Commit(_) => "Commit",
         Order::FetchOffsets(_) => "FetchOffsets",
@@ -496,7 +498,7 @@ macro_rules! outcomes {
     };
 }
 
-outcomes!(Join JoinGroupResponse, Sync SyncGroupResponse, Heartbeat HeartbeatResponse,
+outcomes!(Join JoinGroupResponse, DescribeGroup DescribeGroupsResponse, Sync SyncGroupResponse, Heartbeat HeartbeatResponse,
     Commit OffsetCommitResponse, FetchOffsets OffsetFetchResponseGroup, ListOffsets BTreeMap<TopicPartition, Position>,
     ModernHeartbeat ConsumerGroupHeartbeatResponse, Resolve BTreeMap<uuid::Uuid, String>);
 

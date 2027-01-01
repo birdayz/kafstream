@@ -539,6 +539,20 @@ namespace KStreams
 #guard_msgs in #print axioms ConsumerGroup.stale_topic_needs_a_new_answer
 /-- info: 'KStreams.ConsumerGroup.the_new_answer_unblocks_assignment' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms ConsumerGroup.the_new_answer_unblocks_assignment
+/-- info: 'KStreams.ConsumerGroup.forgotten_partition_is_found' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.forgotten_partition_is_found
+/-- info: 'KStreams.ConsumerGroup.handoff_is_left_alone' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.handoff_is_left_alone
+/-- info: 'KStreams.ConsumerGroup.complete_assignment_needs_nothing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms ConsumerGroup.complete_assignment_needs_nothing
+/-- info: 'KStreams.ConsumerGroup.a_rejoin_ends_the_look' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.a_rejoin_ends_the_look
+/-- info: 'KStreams.ConsumerGroup.done_stays_done' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.done_stays_done
+/-- info: 'KStreams.ConsumerGroup.an_old_answer_asks_again' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.an_old_answer_asks_again
+/-- info: 'KStreams.ConsumerGroup.an_old_snapshot_is_not_used' depends on axioms: [propext] -/
+#guard_msgs in #print axioms ConsumerGroup.an_old_snapshot_is_not_used
 
 /-- info: 'KStreams.Poll.bounded' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Poll.bounded

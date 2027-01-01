@@ -1,0 +1,304 @@
+diff --git a/clients/clients-integration-tests/src/test/java/org/apache/kafka/clients/consumer/StaticMemberCooperativeRestartTest.java b/clients/clients-integration-tests/src/test/java/org/apache/kafka/clients/consumer/StaticMemberCooperativeRestartTest.java
+new file mode 100644
+index 0000000..7771034
+--- /dev/null
++++ b/clients/clients-integration-tests/src/test/java/org/apache/kafka/clients/consumer/StaticMemberCooperativeRestartTest.java
+@@ -0,0 +1,221 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements. See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.kafka.clients.consumer;
++
++import org.apache.kafka.common.KafkaException;
++import org.apache.kafka.common.TopicPartition;
++import org.apache.kafka.common.serialization.ByteArrayDeserializer;
++import org.apache.kafka.common.test.ClusterInstance;
++import org.apache.kafka.common.test.api.ClusterConfigProperty;
++import org.apache.kafka.common.test.api.ClusterTest;
++import org.apache.kafka.common.test.api.ClusterTestDefaults;
++import org.apache.kafka.common.test.api.Type;
++import org.apache.kafka.test.TestUtils;
++
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++/**
++ * With the cooperative protocol a partition moves in two rebalances: its owner gives it up in the first one and joins
++ * again, and the second one assigns it. A static member that restarts in between has forgotten that it has to join
++ * again, and the coordinator of a stable group does not rebalance for it. The partition must still get an owner.
++ */
++@ClusterTestDefaults(types = {Type.KRAFT}, serverProperties = {
++    @ClusterConfigProperty(key = "offsets.topic.num.partitions", value = "1"),
++    @ClusterConfigProperty(key = "offsets.topic.replication.factor", value = "1"),
++    @ClusterConfigProperty(key = "group.initial.rebalance.delay.ms", value = "0")
++})
++public class StaticMemberCooperativeRestartTest {
++
++    @ClusterTest
++    public void testLeaderRestartsBeforeTheFollowUpRebalance(ClusterInstance cluster) throws Exception {
++        cluster.createTopic("two", 2, (short) 1);
++        try (Members members = new Members(cluster)) {
++            // The first member is the leader and owns everything.
++            Member leader = members.start("leader", "two");
++            members.pollUntil(() -> leader.owns(2));
++            members.start("follower", "two");
++            // It gives up one partition, and stops before it joins again.
++            members.stopBeforeFollowUp(leader);
++
++            members.start("leader", "two");
++            members.awaitOwners(partitions("two", 2));
++        }
++    }
++
++    @ClusterTest
++    public void testFollowerRestartsBeforeTheFollowUpRebalance(ClusterInstance cluster) throws Exception {
++        cluster.createTopic("one", 1, (short) 1);
++        cluster.createTopic("two", 2, (short) 1);
++        try (Members members = new Members(cluster)) {
++            // The leader reads another topic, so that only the follower has something to give up.
++            Member leader = members.start("leader", "one");
++            members.pollUntil(() -> leader.owns(1));
++            Member follower = members.start("follower", "two");
++            members.pollUntil(() -> follower.owns(2));
++            members.start("newcomer", "two");
++            members.stopBeforeFollowUp(follower);
++
++            members.start("follower", "two");
++            Set<TopicPartition> all = partitions("two", 2);
++            all.addAll(partitions("one", 1));
++            members.awaitOwners(all);
++        }
++    }
++
++    @ClusterTest
++    public void testRestartAfterTheHandoffDoesNotRebalance(ClusterInstance cluster) throws Exception {
++        cluster.createTopic("two", 2, (short) 1);
++        try (Members members = new Members(cluster)) {
++            Member leader = members.start("leader", "two");
++            members.pollUntil(() -> leader.owns(2));
++            Member follower = members.start("follower", "two");
++            members.pollUntil(() -> leader.owns(1) && follower.owns(1));
++            int generation = follower.consumer.groupMetadata().generationId();
++
++            members.stop(leader);
++            Member restarted = members.start("leader", "two");
++            members.pollUntil(() -> restarted.owns(1));
++            members.awaitOwners(partitions("two", 2));
++            assertEquals(generation, follower.consumer.groupMetadata().generationId());
++            assertEquals(generation, restarted.consumer.groupMetadata().generationId());
++        }
++    }
++
++    private static Set<TopicPartition> partitions(String topic, int count) {
++        Set<TopicPartition> partitions = new HashSet<>();
++        for (int i = 0; i < count; i++) partitions.add(new TopicPartition(topic, i));
++        return partitions;
++    }
++
++    private static final class Member implements RebalanceListener {
++        private final String instanceId;
++        private final Consumer<byte[], byte[]> consumer;
++        private boolean failOnRevocation = false;
++
++        private Member(ClusterInstance cluster, String instanceId, String topic) {
++            this.instanceId = instanceId;
++            this.consumer = new KafkaConsumer<>(Map.of(
++                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, cluster.bootstrapServers(),
++                ConsumerConfig.GROUP_ID_CONFIG, "group",
++                ConsumerConfig.GROUP_PROTOCOL_CONFIG, GroupProtocol.CLASSIC.name(),
++                ConsumerConfig.GROUP_INSTANCE_ID_CONFIG, instanceId,
++                ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG, CooperativeStickyAssignor.class.getName(),
++                ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 60_000,
++                ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 500,
++                ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false
++            ), new ByteArrayDeserializer(), new ByteArrayDeserializer());
++            consumer.setRebalanceListener(this);
++            consumer.subscribe(List.of(topic));
++        }
++
++        private boolean owns(int count) {
++            return consumer.assignment().size() == count;
++        }
++
++        @Override
++        public void onPartitionsRevoked(Collection<TopicPartition> partitions, RebalanceConsumer rebalanceConsumer) {
++            if (failOnRevocation && !partitions.isEmpty()) {
++                failOnRevocation = false;
++                throw new IllegalStateException("stop before the follow-up rebalance");
++            }
++        }
++
++        @Override
++        public void onPartitionsAssigned(Collection<TopicPartition> partitions, RebalanceConsumer rebalanceConsumer) {
++        }
++    }
++
++    private static final class Members implements AutoCloseable {
++        private final ClusterInstance cluster;
++        private final List<Member> running = new ArrayList<>();
++
++        private Members(ClusterInstance cluster) {
++            this.cluster = cluster;
++        }
++
++        private Member start(String instanceId, String topic) {
++            Member member = new Member(cluster, instanceId, topic);
++            running.add(member);
++            return member;
++        }
++
++        private void poll() {
++            running.forEach(member -> member.consumer.poll(Duration.ofMillis(100)));
++        }
++
++        private void pollUntil(java.util.function.BooleanSupplier done) throws InterruptedException {
++            TestUtils.waitForCondition(() -> {
++                poll();
++                return done.getAsBoolean();
++            }, 30_000, this::describe);
++        }
++
++        // A static member does not leave the group when it closes.
++        private void stop(Member member) {
++            running.remove(member);
++            member.consumer.close();
++        }
++
++        // The member sends the follow-up JoinGroup from the same poll() that revokes, unless the listener throws.
++        private void stopBeforeFollowUp(Member member) {
++            member.failOnRevocation = true;
++            assertThrows(KafkaException.class, () -> {
++                long deadline = System.currentTimeMillis() + 30_000;
++                while (System.currentTimeMillis() < deadline) poll();
++            });
++            // Let the others complete the generation in which nobody gets the revoked partition.
++            int generation = member.consumer.groupMetadata().generationId();
++            stop(member);
++            try {
++                pollUntil(() -> running.stream()
++                    .allMatch(other -> other.consumer.groupMetadata().generationId() == generation));
++            } catch (InterruptedException e) {
++                throw new AssertionError(e);
++            }
++        }
++
++        private void awaitOwners(Set<TopicPartition> expected) throws InterruptedException {
++            pollUntil(() -> {
++                Set<TopicPartition> owned = new HashSet<>();
++                running.forEach(member -> owned.addAll(member.consumer.assignment()));
++                return owned.equals(expected);
++            });
++        }
++
++        private String describe() {
++            StringBuilder text = new StringBuilder("partitions without an owner?");
++            running.forEach(member -> text.append(' ').append(member.instanceId)
++                .append("=").append(member.consumer.assignment())
++                .append("@").append(member.consumer.groupMetadata().generationId()));
++            return text.toString();
++        }
++
++        @Override
++        public void close() {
++            running.forEach(member -> member.consumer.close());
++        }
++    }
++}
+diff --git a/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java b/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
+index 25aaa2d..43a507e 100644
+--- a/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
++++ b/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
+@@ -18,6 +18,7 @@ package org.apache.kafka.coordinator.group;
+ 
+ import org.apache.kafka.clients.consumer.internals.ConsumerProtocol;
+ import org.apache.kafka.common.KafkaException;
++import org.apache.kafka.common.TopicPartition;
+ import org.apache.kafka.common.Uuid;
+ import org.apache.kafka.common.errors.ApiException;
+ import org.apache.kafka.common.errors.CoordinatorNotAvailableException;
+@@ -9065,6 +9066,8 @@ public class GroupMetadataManager {
+     ) {
+         String currentLeader = group.leaderOrNull();
+         ClassicGroupMember newMember = group.replaceStaticMember(request.groupInstanceId(), oldMemberId, newMemberId);
++        // Look before the member is updated, which drops what the previous process had told us.
++        boolean owesRejoin = group.isInState(STABLE) && owesFollowUpRejoin(group, newMember);
+ 
+         // Heartbeat of old member id will expire without effect since the group no longer contains that member id.
+         // New heartbeat shall be scheduled with new member id.
+@@ -9088,7 +9091,15 @@ public class GroupMetadataManager {
+             // and selected protocol consistent
+             String groupInstanceId = request.groupInstanceId();
+             String selectedProtocolForNextGeneration = group.selectProtocol();
+-            if (group.protocolName().orElse("").equals(selectedProtocolForNextGeneration)) {
++            if (owesRejoin) {
++                // Partitions that the previous process gave up are only assigned after it has joined again. The new
++                // process does not know that, and the group would stay without an owner for them.
++                return maybePrepareRebalanceOrCompleteJoin(
++                    group,
++                    "Static member " + newMember.memberId() + " with instance id " + groupInstanceId +
++                        " restarted before it joined again after revoking partitions"
++                );
++            } else if (group.protocolName().orElse("").equals(selectedProtocolForNextGeneration)) {
+                 log.info("[GroupId {}] Static member which joins during Stable stage and doesn't affect " +
+                     "the selected protocol will not trigger a rebalance.", group.groupId());
+ 
+@@ -9169,6 +9180,38 @@ public class GroupMetadataManager {
+         return maybeCompleteJoinPhase(group);
+     }
+ 
++    /**
++     * A consumer that loses partitions in a cooperative rebalance revokes them and joins again, and only the
++     * rebalance which that triggers assigns them to their new owner. This is the case if the member claimed
++     * partitions when it joined which its current assignment does not contain. With the eager protocol members
++     * claim nothing.
++     */
++    private boolean owesFollowUpRejoin(ClassicGroup group, ClassicGroupMember member) {
++        if (!group.protocolType().equals(Optional.of(ConsumerProtocol.PROTOCOL_TYPE))) {
++            return false;
++        }
++        try {
++            ConsumerProtocolSubscription subscription = ConsumerProtocol.deserializeConsumerProtocolSubscription(
++                ByteBuffer.wrap(member.metadata(group.protocolName().orElseThrow()))
++            );
++            if (subscription.ownedPartitions().isEmpty()) {
++                return false;
++            }
++            Set<TopicPartition> assigned = new HashSet<>();
++            ConsumerProtocol.deserializeConsumerProtocolAssignment(ByteBuffer.wrap(member.assignment()))
++                .assignedPartitions()
++                .forEach(topic -> topic.partitions()
++                    .forEach(partition -> assigned.add(new TopicPartition(topic.topic(), partition))));
++            return subscription.ownedPartitions().stream()
++                .anyMatch(topic -> topic.partitions().stream()
++                    .anyMatch(partition -> !assigned.contains(new TopicPartition(topic.topic(), partition))));
++        } catch (SchemaException e) {
++            log.warn("[GroupId {}] Cannot read the subscription or assignment of member {}.",
++                group.groupId(), member.memberId(), e);
++            return false;
++        }
++    }
++
+     /**
+      * Handle a SyncGroupRequest.
+      *

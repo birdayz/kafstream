@@ -1,5 +1,8 @@
 //! `ConsumerCoordinatorTest` and `AbstractCoordinatorTest`: joining a group and staying in it.
 
+use kafka_protocol::messages::DescribeGroupsResponse;
+use kafka_protocol::messages::describe_groups_response::{DescribedGroup, DescribedGroupMember};
+
 use super::*;
 use crate::consumer::classic::{Join, Member, Step};
 
@@ -1470,4 +1473,247 @@ fn an_event_is_there_until_the_application_has_seen_it() {
         (rig.core.classic.step, rig.core.classic.join.clone()),
         (Step::Idle, Join::None)
     );
+}
+
+// K-27: a static member that has come back looks for partitions that nobody is going to ask for. Java does not, and
+// leaves them without an owner after a restart between the two rebalances of a cooperative handoff.
+
+fn described(
+    state: &str,
+    members: &[(&[TopicPartition], &[TopicPartition])],
+) -> DescribeGroupsResponse {
+    let members = members.iter().map(|(assigned, claimed)| {
+        let subscription = Subscription {
+            owned: claimed.to_vec(),
+            generation: Some(1),
+            ..Subscription::default()
+        };
+        DescribedGroupMember::default()
+            .with_member_assignment(assignment(assigned))
+            .with_member_metadata(subscription.encode().unwrap())
+    });
+    let group = DescribedGroup::default()
+        .with_group_state(str_bytes(state))
+        .with_members(members.collect());
+    DescribeGroupsResponse::default().with_groups(vec![group])
+}
+
+/// A member that has just come back and has been given the first of the two partitions of `test1`.
+fn back(instance: Option<&str>) -> Rig {
+    let config = ConsumerConfig {
+        group_instance_id: instance.map(Into::into),
+        ..config()
+    };
+    let mut rig = Rig::subscribed(config, RebalanceProtocol::Cooperative);
+    rig.metadata = VecDeque::from([topics(&[("test1", 2)])]);
+    rig.follow(&[t1p()]);
+    rig.core.on_topics(topics(&[("test1", 2)]));
+    rig
+}
+
+#[test]
+fn forgotten_partitions_are_asked_for() {
+    let (first, second) = (t1p(), tp("test1", 1));
+    let (first, second) = (std::slice::from_ref(&first), std::slice::from_ref(&second));
+    // What the others have and claim, and whether we join again.
+    for (state, others, joins) in [
+        // Nobody has the second one, and nobody says that it is theirs.
+        ("Stable", (&[][..], &[][..]), true),
+        // Somebody has it.
+        ("Stable", (second, &[][..]), false),
+        // Somebody gives it up and is going to join again.
+        ("Stable", (&[][..], second), false),
+        // Another rebalance is on its way anyway.
+        ("PreparingRebalance", (&[][..], &[][..]), false),
+    ] {
+        let mut rig = back(Some("instance"));
+        assert_eq!(rig.in_flight("DescribeGroup"), 1);
+        rig.respond(
+            "DescribeGroup",
+            Outcome::from(described(state, &[(first, first), others])),
+        );
+        rig.poll().unwrap();
+        assert_eq!(
+            rig.in_flight("Join"),
+            usize::from(joins),
+            "{state} {others:?}"
+        );
+        // Once is enough, also after the join that follows.
+        if joins {
+            rig.respond("Join", follower(2, MEMBER));
+            rig.prepare("Sync", sync(&[t1p()]));
+            rig.poll().unwrap();
+            assert!(rig.script.is_empty());
+        }
+        assert_eq!(rig.in_flight("DescribeGroup"), 0);
+    }
+}
+
+#[test]
+fn only_a_static_member_looks_for_forgotten_partitions() {
+    let rig = back(None);
+    assert!(!rig.sent.contains(&"DescribeGroup"), "{:?}", rig.sent);
+}
+
+#[test]
+fn looking_for_forgotten_partitions_is_tried_again() {
+    let mut rig = back(Some("instance"));
+    // The broker says why in the group of its answer.
+    let refused = |error: ResponseError| {
+        let mut answer = described("", &[]);
+        answer.groups[0].error_code = error.code();
+        Outcome::from(answer)
+    };
+    for error in [
+        ResponseError::CoordinatorLoadInProgress,
+        ResponseError::NotCoordinator,
+    ] {
+        rig.sent.clear();
+        rig.respond("DescribeGroup", refused(error));
+        assert_eq!(rig.in_flight("DescribeGroup"), 0, "{error:?}");
+        // Nothing else is due that soon, so only this wakes the consumer up in time.
+        let wake = rig.core.wake_at(rig.now).unwrap();
+        assert!(wake <= rig.now + TIMES.retry_backoff_max);
+        rig.sleep(TIMES.retry_backoff_max);
+        rig.poll().unwrap();
+        assert_eq!(rig.in_flight("DescribeGroup"), 1, "{error:?}");
+        // A coordinator that has moved is looked up before we ask again.
+        let moved = error == ResponseError::NotCoordinator;
+        assert_eq!(
+            rig.sent.contains(&"FindCoordinator"),
+            moved,
+            "{:?}",
+            rig.sent
+        );
+    }
+    // A broker that does not let us look leaves us as Java is, and the application hears nothing of it.
+    rig.respond(
+        "DescribeGroup",
+        refused(ResponseError::GroupAuthorizationFailed),
+    );
+    rig.sleep(TIMES.retry_backoff_max);
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("DescribeGroup"), 0);
+    assert_eq!(rig.in_flight("Join"), 0);
+}
+
+#[test]
+fn forgotten_partitions_are_only_known_with_the_metadata() {
+    let mut rig = back(Some("instance"));
+    rig.core.on_topics(topics(&[]));
+    let mine = [t1p()];
+    rig.respond(
+        "DescribeGroup",
+        Outcome::from(described("Stable", &[(&mine, &mine)])),
+    );
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 0);
+    rig.core.on_topics(topics(&[("test1", 2)]));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 1);
+}
+
+#[test]
+fn an_answer_about_an_earlier_generation_is_asked_again() {
+    let mut rig = back(Some("instance"));
+    // Another rebalance comes while we ask.
+    rig.core.classic.request_rejoin("why not");
+    rig.prepare("Join", follower(2, MEMBER));
+    rig.prepare("Sync", sync(&[t1p()]));
+    rig.poll().unwrap();
+    assert!(rig.script.is_empty());
+    rig.respond(
+        "DescribeGroup",
+        Outcome::from(described("Stable", &[(&[], &[])])),
+    );
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 0);
+    assert_eq!(rig.in_flight("DescribeGroup"), 1);
+}
+
+#[test]
+fn a_topic_that_cannot_be_seen_does_not_hide_the_others() {
+    let config = ConsumerConfig {
+        group_instance_id: Some("instance".into()),
+        ..config()
+    };
+    let mut rig = Rig::new(config, RebalanceProtocol::Cooperative);
+    rig.subscribe(&["test1", "test2"]);
+    rig.metadata = VecDeque::from([topics(&[("test1", 2)])]);
+    rig.follow(&[t1p()]);
+    rig.core.on_topics(topics(&[("test1", 2)]));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 0);
+    rig.respond(
+        "DescribeGroup",
+        Outcome::from(described("Stable", &[(&[t1p()], &[t1p()])])),
+    );
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 1);
+}
+
+#[test]
+fn what_was_taken_in_an_earlier_generation_is_not_used() {
+    let mut rig = back(Some("instance"));
+    rig.core.on_topics(topics(&[]));
+    rig.respond(
+        "DescribeGroup",
+        Outcome::from(described("Stable", &[(&[t1p()], &[t1p()])])),
+    );
+    rig.core.classic.request_rejoin("why not");
+    rig.prepare("Join", follower(2, MEMBER));
+    rig.prepare("Sync", sync(&[t1p()]));
+    rig.poll().unwrap();
+    assert!(rig.script.is_empty());
+    rig.core.on_topics(topics(&[("test1", 2)]));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 0);
+    assert_eq!(rig.in_flight("DescribeGroup"), 1);
+}
+
+#[test]
+fn what_members_say_may_be_missing_or_unreadable() {
+    // The leader has left one out: it has no assignment at all, and the others still count.
+    let mine = [t1p()];
+    let mut group = described("Stable", &[(&mine, &mine), (&[], &[])]);
+    group.groups[0].members[1].member_assignment = Bytes::new();
+    let mut rig = back(Some("instance"));
+    rig.respond("DescribeGroup", Outcome::from(group.clone()));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 1);
+    // Of another kind of assignor: we stay as Java is.
+    group.groups[0].members[1].member_assignment = Bytes::from_static(b"x");
+    let mut rig = back(Some("instance"));
+    rig.respond("DescribeGroup", Outcome::from(group));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 0);
+    assert_eq!(rig.in_flight("DescribeGroup"), 0);
+}
+
+#[test]
+fn a_topic_with_an_error_has_not_been_seen() {
+    let config = ConsumerConfig {
+        group_instance_id: Some("instance".into()),
+        ..config()
+    };
+    let mut rig = Rig::new(config, RebalanceProtocol::Cooperative);
+    rig.subscribe(&["test1", "test2"]);
+    rig.follow(&[t1p()]);
+    let mut failed = topics(&[("test1", 1)]);
+    failed.0.insert(
+        "test2".into(),
+        failed_topic(ResponseError::UnknownTopicOrPartition),
+    );
+    rig.core.on_topics(failed);
+    let mine = [t1p()];
+    rig.respond(
+        "DescribeGroup",
+        Outcome::from(described("Stable", &[(&mine, &mine)])),
+    );
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 0);
+    // It is there after all, and nobody has any of it.
+    rig.core.on_topics(topics(&[("test1", 1), ("test2", 1)]));
+    rig.poll().unwrap();
+    assert_eq!(rig.in_flight("Join"), 1);
 }

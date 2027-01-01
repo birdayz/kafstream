@@ -94,6 +94,7 @@ proof.
 | Consumer group timers | K-24 | An overdue interval survives an in-flight commit, and losing the coordinator does not bypass the lookup backoff | `ConsumerTimers.lean` |
 | Consumer group reconciliation | D-31 to D-33 | A partition being revoked or parked stays reserved; a stale heartbeat cannot commit offsets; a protocol change preserves offsets | partition-level model |
 | Encoding of keys | A-6 | Different keys have different encodings, in the same order | done |
+| Look for forgotten partitions | K-27 | At most one rejoin of its own per join without a member ID; nothing from an earlier generation is used; a claimed partition is left alone | done |
 
 ### Assumptions
 
@@ -111,6 +112,7 @@ proof.
 | V-A8 | Kafka | An OffsetFetch without require_stable returns only committed offsets and metadata, not those of a pending transaction. Checked by `conformance.rs::pending_offsets_are_not_visible`. |
 | V-A11 | At least once | Bounds on elapsed time and on late appends, including buffers and pauses (L-4). Deployment assumption, not a guarantee of either broker. |
 | V-A12 | Kafka | The coordinator rejects an incompatible group protocol before replacing a static member, even the only member. Checked by `parity_groups.rs::legacy_static_replacement_and_group_delete`. |
+| V-A13 | Kafka | DescribeGroups of a Stable classic group returns each member's assignment and the metadata of its last join, which a static replacement replaces (K-27). Checked by `consumer_java.rs::a_restart_in_a_handoff_strands_nothing`. |
 
 ## Deterministic simulation
 

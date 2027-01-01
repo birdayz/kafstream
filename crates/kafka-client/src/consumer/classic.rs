@@ -14,12 +14,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::describe_groups_response::DescribedGroupMember;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::leave_group_request::MemberIdentity;
 use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
 use kafka_protocol::messages::{
-    HeartbeatRequest, HeartbeatResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest,
-    SyncGroupRequest, SyncGroupResponse,
+    DescribeGroupsRequest, DescribeGroupsResponse, HeartbeatRequest, HeartbeatResponse,
+    JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, SyncGroupRequest, SyncGroupResponse,
 };
 use kafka_protocol::protocol::StrBytes;
 use tokio::time::Instant;
@@ -84,6 +85,23 @@ enum LeaderTask {
     Send(Vec<SyncGroupRequestAssignment>),
 }
 
+/// A static member that has come back looks for partitions that nobody is going to ask for (K-27).
+#[derive(Debug, Default, PartialEq)]
+pub(super) enum Owners {
+    /// Nothing more to look for: it has looked, cannot look, or never had to.
+    #[default]
+    Done,
+    /// To be asked for after the next sync, or once more after an error.
+    Ask {
+        attempts: u32,
+        not_before: Option<Instant>,
+    },
+    /// DescribeGroups is on its way.
+    Asked { attempts: u32 },
+    /// What the members of this generation have or claim. Waits for the metadata of our topics.
+    Taken(Generation, BTreeSet<TopicPartition>),
+}
+
 /// The number and the racks of the partitions of each topic of the group. If they change, somebody has to assign again.
 type Snapshot = BTreeMap<String, Vec<BTreeSet<String>>>;
 
@@ -105,6 +123,7 @@ pub(super) struct Classic {
     joined_topics: Option<BTreeSet<String>>,
     pub is_leader: bool,
     leading: Option<Leading>,
+    owners: Owners,
     /// A delayed join claimed a partition we have given up (K-27). Check once per stale generation.
     stale_claim: Option<i32>,
     last_stale_claim: Option<i32>,
@@ -154,6 +173,7 @@ impl Classic {
             joined_topics: None,
             is_leader: false,
             leading: None,
+            owners: Owners::Done,
             stale_claim: None,
             last_stale_claim: None,
             snapshot: Snapshot::new(),
@@ -289,6 +309,9 @@ impl Core {
                 return false;
             }
             if !self.classic.rejoin_needed_or_pending(&self.subscriptions) {
+                if self.find_forgotten_partitions(now) {
+                    continue;
+                }
                 return true;
             }
             self.classic.wants_join = true;
@@ -341,6 +364,9 @@ impl Core {
     pub(super) fn classic_wake_at(&self) -> impl Iterator<Item = Instant> + use<> {
         let classic = &self.classic;
         let mut at: Vec<Instant> = classic.retry_at.into_iter().collect();
+        if let Owners::Ask { not_before, .. } = classic.owners {
+            at.extend(not_before);
+        }
         if let Step::Committing { until, .. } = classic.step {
             at.push(until);
         }
@@ -424,7 +450,112 @@ impl Core {
         self.classic.step = Step::Prepared;
     }
 
+    /// With a partition that nobody has or claims, a static member that restarted between the two rebalances of a
+    /// handoff would leave it without an owner. Returns true if we join again for that.
+    fn find_forgotten_partitions(&mut self, now: Instant) -> bool {
+        match &self.classic.owners {
+            Owners::Ask {
+                attempts,
+                not_before,
+            } => {
+                let attempts = *attempts;
+                if self.is_coordinator_known() && not_before.is_none_or(|at| at <= now) {
+                    let group = self.group_id().unwrap_or_default();
+                    let request = DescribeGroupsRequest::default().with_groups(vec![group]);
+                    let sent = self.classic.generation.clone();
+                    self.classic.owners = Owners::Asked { attempts };
+                    self.send(Order::DescribeGroup(request), Purpose::Owners(sent));
+                }
+                false
+            }
+            Owners::Taken(generation, taken) => {
+                if *generation != self.classic.generation {
+                    // There is another assignment now.
+                    self.classic.owners = Owners::Ask {
+                        attempts: 0,
+                        not_before: None,
+                    };
+                    return self.find_forgotten_partitions(now);
+                }
+                let (mut forgotten, mut complete) = (false, true);
+                for name in self.subscriptions.subscription() {
+                    // One topic that we cannot see does not hide what is missing in the others.
+                    let Some(topic) = self.topics.0.get(&name).filter(|t| t.error.is_none()) else {
+                        complete = false;
+                        continue;
+                    };
+                    let mut partitions = 0..topic.partitions.len() as i32;
+                    forgotten |= partitions.any(|p| !taken.contains(&(name.clone(), p)));
+                }
+                if forgotten || complete {
+                    self.classic.owners = Owners::Done;
+                }
+                if forgotten {
+                    self.classic
+                        .request_rejoin("nobody has or asks for some partitions");
+                }
+                forgotten
+            }
+            Owners::Done | Owners::Asked { .. } => false,
+        }
+    }
+
+    pub(super) fn on_owners(
+        &mut self,
+        result: Result<DescribeGroupsResponse>,
+        sent: &Generation,
+        now: Instant,
+    ) {
+        let Owners::Asked { attempts } = self.classic.owners else {
+            return;
+        };
+        let again = |attempts: u32, not_before| Owners::Ask {
+            attempts,
+            not_before,
+        };
+        if self.classic.generation != *sent {
+            // There is another assignment now.
+            self.classic.owners = again(0, None);
+            return;
+        }
+        let described = result.and_then(|resp| {
+            let group = resp.groups.into_iter().next();
+            let group = group.ok_or_else(|| Error::protocol("DescribeGroups without the group"))?;
+            let message = group.error_message.as_ref().map(|m| m.as_str());
+            crate::error::check_with("DescribeGroups", group.error_code, message)?;
+            Ok(group)
+        });
+        self.classic.owners = match described {
+            // Otherwise another join is coming anyway.
+            Ok(group) if group.group_state.as_str() == "Stable" => taken(&group.members)
+                .map_or_else(
+                    |error| {
+                        tracing::warn!("cannot read what the members of the group have: {error}");
+                        Owners::Done
+                    },
+                    |all| Owners::Taken(sent.clone(), all),
+                ),
+            Ok(_) => Owners::Done,
+            Err(error) if error.is_retriable() => {
+                self.lost_coordinator(&error);
+                let backoff = self.backoff(attempts);
+                again(attempts + 1, Some(now + backoff))
+            }
+            Err(error) => {
+                tracing::warn!("cannot look for forgotten partitions: {error}");
+                Owners::Done
+            }
+        };
+    }
+
     fn send_join(&mut self, now: Instant) {
+        // A process that begins does not know what the one before it still had to do.
+        if self.config.group_instance_id.is_some() && self.classic.generation.member.is_empty() {
+            self.classic.owners = Owners::Ask {
+                attempts: 0,
+                not_before: None,
+            };
+        }
         self.classic.member = Member::Preparing;
         self.classic.join = Join::InFlight;
         match self.join_request() {
@@ -991,4 +1122,17 @@ fn check_cooperative(members: &Members, assignments: &BTreeMap<String, Assignmen
             "the assignor supports the cooperative protocol, but moves partitions that their owners still have".into(),
         )),
     }
+}
+
+/// What the members of a stable group have, and what they say that they own.
+fn taken(members: &[DescribedGroupMember]) -> Result<BTreeSet<TopicPartition>> {
+    let mut all = BTreeSet::new();
+    for member in members {
+        // A member that the leader has left out has no bytes at all.
+        if !member.member_assignment.is_empty() {
+            all.extend(Assignment::decode(member.member_assignment.clone())?.partitions);
+        }
+        all.extend(Subscription::decode(member.member_metadata.clone())?.owned);
+    }
+    Ok(all)
 }

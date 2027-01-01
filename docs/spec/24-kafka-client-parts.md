@@ -382,15 +382,15 @@ reason to waive a history check. These seeds failed in the sweep at `79d6bd9`. R
   another revocation (129321). The leader rejoined with `skipAssignment=true` in generations 2, 2
   and 3, respectively. After heartbeats, the broker reported stable groups owning only two of three,
   one of two and two of three partitions. The uninterrupted controls assigned every partition in the
-  next generation. In simulation, 120554 still owes reads after a backward seek even though committed
+  next generation. In simulation at `79d6bd9`, 120554 still owed reads after a backward seek even though committed
   offsets are caught up.
 - **Mixed cooperative group (233092).** In a Java reduction, a static leader owns four partitions.
   A static and a dynamic follower join. Deliver poll expiry to the leader after the generation 2
   revocation. It rejoins with `skipAssignment=true` in the same generation. After successful
   heartbeats from all three members the broker reports a stable group with only partitions 0 and 1
   assigned. Without expiry the followers take 2 and 3 in generation 3.
-- **Static leader restart (244143).** In simulation a transactional offset commit fails with
-  `IllegalGeneration` and the application stops during cleanup. Reproduce the membership part
+- **Static leader restart (244143).** In simulation at `79d6bd9` a transactional offset commit failed with
+  `IllegalGeneration` and the application stopped during cleanup. Reproduce the membership part
   in Java with two dynamic followers and seven partitions across three topics. Restart the static
   leader after revocation but before the follow-up join. It rejoins generation 2 with
   `skipAssignment=true`. After heartbeats the stable group still owns only partition 0 of each
@@ -435,7 +435,7 @@ one partitions. For 749563, invoke the leader’s poll-expiry handler with one t
 On return the leader saw `skipAssignment=true` in the same generation.
 After successful heartbeats the broker reported a stable group with the follower empty and only
 partition 0 of each topic assigned. In all three uninterrupted controls the follower received the
-remaining partitions in the next generation. The interrupted cases still fail K-26 (`GetsOn`).
+remaining partitions in the next generation. At `79d6bd9` the interrupted cases fail K-26 (`GetsOn`).
 
 Seed 898987 passed. Its dynamic KIP-848 consumer could spend up to 15 seconds processing a poll
 with an 11,446 ms poll interval. It committed only occasionally, reading 2,801 records with 839
@@ -447,3 +447,13 @@ each 12-record batch. Without commits three polls started at 64; committing each
 This completes seeds 0 through 999999 at `79d6bd9`: 999,893 passed. The first reported violations
 were 68 `GetsOn`, 20 `NoErrors`, 17 `Acknowledged`, one `Reading` and one `AtMostOnce`. No seed
 failed repeatability. These totals describe the frozen revision, not a sweep of the current client.
+
+**Stranded partitions since then.** The client now asks for partitions that nobody has or claims
+after a static member comes back (K-27, [upstream](../upstream/static-cooperative-restart.md)). Of the 68
+`GetsOn` seeds of that sweep, 60 pass with the look for forgotten partitions on top
+of `64d0c5b`, among them all seeds under *Stable groups with
+missing partitions*, *Interrupted cooperative transfers*, *Mixed cooperative group*, *Static leader
+restart* and the three stranded watchdog cases. The other eight fail with and without it. In 328968,
+358844, 595384 and 808770 the generated application stops reading for good after its `LeaveGroup` is
+refused. 168722 is the application replay loop above. In 312155, 441168 and 659778 every partition
+behind has an owner, and the cause is not yet known. The Java results above still hold for Java.
