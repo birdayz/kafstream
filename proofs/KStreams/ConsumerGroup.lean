@@ -149,4 +149,71 @@ theorem the_new_answer_unblocks_assignment (issued : Nat) (changed missing stale
   unfold assignmentRefresh readyToAssign
   split <;> omega
 
+-- K-27: after its first sync a static member that has come back looks for partitions that nobody will ask for.
+def stranded (mine assigned claimed : List Nat) : List Nat :=
+  mine.filter fun p => !assigned.contains p && !claimed.contains p
+
+theorem forgotten_partition_is_found (mine assigned claimed : List Nat) (p : Nat)
+    (subscribed : p ∈ mine) (unowned : p ∉ assigned) (unclaimed : p ∉ claimed) :
+    p ∈ stranded mine assigned claimed := by
+  simp [stranded, subscribed, unowned, unclaimed]
+
+theorem handoff_is_left_alone (mine assigned claimed : List Nat) (p : Nat) (claim : p ∈ claimed) :
+    p ∉ stranded mine assigned claimed := by
+  simp [stranded, claim]
+
+theorem complete_assignment_needs_nothing (mine assigned claimed : List Nat)
+    (complete : ∀ p ∈ mine, p ∈ assigned) : stranded mine assigned claimed = [] := by
+  simp only [stranded, List.filter_eq_nil_iff]
+  intro p subscribed
+  simp [complete p subscribed]
+
+-- The states of that look. Only a join without a member ID begins it.
+inductive Look where
+  | done
+  | ask
+  | asked (sent : Nat)
+  | taken (generation : Nat)
+  deriving DecidableEq
+
+def answered (look : Look) (current : Nat) (stable : Bool) : Look :=
+  match look with
+  | .asked sent => if sent = current then (if stable then .taken sent else .done) else .ask
+  | other => other
+
+-- The second value says whether the member asks to join again.
+def looked (look : Look) (current : Nat) (forgotten complete : Bool) : Look × Bool :=
+  match look with
+  | .taken generation =>
+    if generation = current then
+      if forgotten then (.done, true) else if complete then (.done, false) else (look, false)
+    else (.ask, false)
+  | other => (other, false)
+
+theorem a_rejoin_ends_the_look (look : Look) (current : Nat) (forgotten complete : Bool)
+    (again : (looked look current forgotten complete).2 = true) :
+    (looked look current forgotten complete).1 = .done := by
+  cases look with
+  | taken generation =>
+    simp only [looked] at again ⊢
+    split at again
+    · split at again
+      · simp [*]
+      · split at again <;> simp at again
+    · simp at again
+  | _ => simp [looked] at again
+
+theorem done_stays_done (current : Nat) (stable forgotten complete : Bool) :
+    looked .done current forgotten complete = (.done, false) ∧ answered .done current stable = .done :=
+  ⟨rfl, rfl⟩
+
+theorem an_old_answer_asks_again (sent current : Nat) (stable : Bool) (old : sent ≠ current) :
+    answered (.asked sent) current stable = .ask := by
+  simp [answered, old]
+
+theorem an_old_snapshot_is_not_used (generation current : Nat) (forgotten complete : Bool)
+    (old : generation ≠ current) :
+    looked (.taken generation) current forgotten complete = (.ask, false) := by
+  simp [looked, old]
+
 end KStreams.ConsumerGroup

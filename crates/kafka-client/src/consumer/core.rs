@@ -13,9 +13,10 @@ use kafka_protocol::messages::offset_fetch_request::{
 };
 use kafka_protocol::messages::offset_fetch_response::OffsetFetchResponseGroup;
 use kafka_protocol::messages::{
-    ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse, GroupId, HeartbeatRequest,
-    HeartbeatResponse, JoinGroupRequest, JoinGroupResponse, LeaveGroupRequest, OffsetCommitRequest,
-    OffsetCommitResponse, OffsetFetchRequest, SyncGroupRequest, SyncGroupResponse,
+    ConsumerGroupHeartbeatRequest, ConsumerGroupHeartbeatResponse, DescribeGroupsRequest,
+    DescribeGroupsResponse, GroupId, HeartbeatRequest, HeartbeatResponse, JoinGroupRequest,
+    JoinGroupResponse, LeaveGroupRequest, OffsetCommitRequest, OffsetCommitResponse,
+    OffsetFetchRequest, SyncGroupRequest, SyncGroupResponse,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -62,6 +63,7 @@ pub(super) enum Order {
     Sync(SyncGroupRequest),
     Heartbeat(HeartbeatRequest),
     Leave(LeaveGroupRequest),
+    DescribeGroup(DescribeGroupsRequest),
     ModernHeartbeat(ConsumerGroupHeartbeatRequest),
     Commit(OffsetCommitRequest),
     FetchOffsets(OffsetFetchRequest),
@@ -81,6 +83,7 @@ pub(super) enum Answer {
     Sync(SyncGroupResponse),
     Heartbeat(HeartbeatResponse),
     Leave,
+    DescribeGroup(DescribeGroupsResponse),
     ModernHeartbeat(ConsumerGroupHeartbeatResponse),
     Commit(OffsetCommitResponse),
     FetchOffsets(OffsetFetchResponseGroup),
@@ -125,6 +128,7 @@ pub(super) enum Purpose {
     Sync(Generation),
     Heartbeat(Generation),
     Leave,
+    Owners(Generation),
     ModernHeartbeat {
         leaving: bool,
     },
@@ -588,6 +592,13 @@ impl Core {
             }
             (Purpose::Ends, Err(e)) => tracing::debug!("where partitions end is not known: {e}"),
             (Purpose::Reset(asked), result) => self.got_resets(&asked, result, now),
+            (Purpose::Owners(sent), result) => {
+                let result = result.and_then(|a| match a {
+                    Answer::DescribeGroup(resp) => Ok(resp),
+                    _ => Err(Error::protocol("an answer to another request")),
+                });
+                self.on_owners(result, &sent, now);
+            }
             (Purpose::Leave, Err(e)) => self.lost_coordinator(&e),
             (Purpose::Leave, Ok(_)) => {}
             (Purpose::ModernHeartbeat { leaving: true }, _) => {}

@@ -324,6 +324,38 @@ has seen, as Java's does. These observable differences are parity gaps under K-1
 - **`cooperative-sticky` ends.** With racks and different subscriptions, Java can take a partition away in one
   round and give it back in the next, for ever. When the claims of an earlier round come back, everybody gets
   what was planned in the round before, which takes nothing away.
+- **A static member that comes back does not strand a partition.** With `cooperative-sticky` a partition moves
+  in two rebalances: its owner gives it up in the first and joins again, and the second assigns it. A static
+  member that restarts in between has forgotten to join again, and the broker answers its new join from the
+  stable group. Java 4.4.0 then leaves the partition without an owner until something else triggers a
+  rebalance. This is a bug, tracked in [upstream](../upstream/static-cooperative-restart.md). So a static
+  member that has joined without a member ID asks DescribeGroups after its first sync. If a partition of one of
+  its topics is neither assigned to nor claimed by any member of the stable group, nobody is going to ask for
+  it, and the member joins again. A claimed partition is still on its way, so an ordinary handoff or restart
+  costs no rebalance. A topic without metadata does not hide what is missing in the others; the member keeps
+  looking until it has seen all of them. An answer about an earlier generation is dropped, and the member asks
+  again after the next sync. Having asked to join again, it does not look a second time, so it cannot loop. If
+  the group is not stable, another join is coming anyway. A broker that does not let it describe the group, or an assignment that it
+  cannot read, leaves it as Java is. A custom assignor that leaves partitions out on purpose causes one more
+  rebalance per start. A Java member that restarts still strands partitions until one of ours restarts or
+  something else rebalances.
+  Proven by `ConsumerGroup.lean::forgotten_partition_is_found`, `ConsumerGroup.lean::handoff_is_left_alone`,
+  `ConsumerGroup.lean::complete_assignment_needs_nothing`, `ConsumerGroup.lean::a_rejoin_ends_the_look`,
+  `ConsumerGroup.lean::done_stays_done`, `ConsumerGroup.lean::an_old_answer_asks_again` and
+  `ConsumerGroup.lean::an_old_snapshot_is_not_used`.
+  Checked by `coordinator.rs::an_answer_about_an_earlier_generation_is_asked_again`,
+  `coordinator.rs::a_topic_that_cannot_be_seen_does_not_hide_the_others`,
+  `coordinator.rs::what_was_taken_in_an_earlier_generation_is_not_used`,
+  `coordinator.rs::what_members_say_may_be_missing_or_unreadable`,
+  `coordinator.rs::a_topic_with_an_error_has_not_been_seen`,
+  `consumer.rs::a_member_that_comes_back_is_refused_the_description_of_its_group`,
+  `histories.rs::random_faults_refuse_descriptions_of_groups`, `coordinator.rs::forgotten_partitions_are_asked_for`,
+  `coordinator.rs::only_a_static_member_looks_for_forgotten_partitions`,
+  `coordinator.rs::looking_for_forgotten_partitions_is_tried_again`,
+  `coordinator.rs::forgotten_partitions_are_only_known_with_the_metadata`,
+  `consumer.rs::a_leader_that_comes_back_in_a_handoff_strands_nothing`,
+  `consumer.rs::a_follower_that_comes_back_in_a_handoff_strands_nothing` and, against Kafka,
+  `consumer_java.rs::a_restart_in_a_handoff_strands_nothing`.
 - **A late join cannot strand a partition that the leader released.** Kafka can replace the leader's subscription
   with one from an older generation while it waits for the other members. If the cooperative leader sees its own
   older claim to a partition it no longer holds, it still uses the broker's claims for this assignment, just as

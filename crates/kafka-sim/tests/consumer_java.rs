@@ -310,3 +310,65 @@ async fn in_a_group_with_java_that_the_broker_assigns() {
         ),
     );
 }
+
+/// K-27 against the real broker: a static member restarts between the two rebalances of a cooperative handoff. The
+/// broker answers from the stable group, so only the member itself can find the partition that has no owner.
+#[tokio::test]
+async fn a_restart_in_a_handoff_strands_nothing() {
+    let broker = Broker::start().await;
+    let client = broker.client().await;
+    client.create_topic("handoff", 2, 1, &[]).await.unwrap();
+    let config = |instance: &str| ConsumerConfig {
+        group_instance_id: Some(instance.into()),
+        partition_assignment_strategy: vec![Strategy::CooperativeSticky],
+        ..ConsumerConfig::group("handoff")
+    };
+    let start = async |instance: &str| {
+        let mut consumer = Consumer::new(broker.client().await, config(instance)).unwrap();
+        consumer.subscribe(["handoff"]).unwrap();
+        consumer
+    };
+    // Handles everything that happens until it has so many partitions, or for a while.
+    let drive = async |consumer: &mut Consumer, partitions: usize, time: Duration| {
+        let has = async {
+            while consumer.assignment().len() != partitions {
+                let _ = timeout(Duration::from_millis(100), consumer.event()).await;
+            }
+        };
+        timeout(time, has).await.is_ok()
+    };
+
+    let mut leader = start("one").await;
+    assert!(drive(&mut leader, 2, SOME_TIME).await);
+    let mut other = start("two").await;
+    let until_revoked =
+        async { while !matches!(leader.event().await.unwrap(), Event::Revoked(_)) {} };
+    tokio::select! {
+        () = until_revoked => {}
+        _ = drive(&mut other, usize::MAX, SOME_TIME) => panic!("nothing is taken away"),
+    }
+    // It stops before it joins again. The other one completes the generation in which nobody gets the partition.
+    drop(leader);
+    drive(&mut other, usize::MAX, Duration::from_secs(5)).await;
+    assert!(other.assignment().is_empty());
+
+    let mut leader = start("one").await;
+    // Both go on asking for records, as an application does.
+    let shared = async {
+        while leader.assignment().len() != 1 || other.assignment().len() != 1 {
+            tokio::select! {
+                _ = leader.event() => {}
+                _ = other.event() => {}
+                () = sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    };
+    let in_time = timeout(SOME_TIME, shared).await;
+    assert!(
+        in_time.is_ok(),
+        "{:?} and {:?}",
+        leader.assignment(),
+        other.assignment()
+    );
+    assert!(leader.assignment().is_disjoint(&other.assignment()));
+}

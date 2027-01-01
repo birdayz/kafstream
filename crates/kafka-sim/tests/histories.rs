@@ -37,6 +37,27 @@ fn a_seed_selects_protocols_for_the_cluster_and_the_group() {
     assert!(heartbeat_fault);
 }
 
+/// K-27: the random histories also refuse what a static member that comes back asks about its group.
+#[test]
+fn random_faults_refuse_descriptions_of_groups() {
+    use kafka_protocol::messages::ApiKey;
+    use kafka_sim::faults::What;
+    let mut seen = false;
+    for seed in 0..500 {
+        let mut plan = Plan::new(seed);
+        let (calm, all) = (plan.calm_at(), plan.faults.len());
+        plan.faults.retain(|f| {
+            !matches!(&f.what, What::Request(rule) if rule.api == Some(ApiKey::DescribeGroups as i16))
+        });
+        if plan.faults.len() < all {
+            seen = true;
+            // It does not move the end of the others.
+            assert_eq!(plan.calm_at(), calm, "{seed}");
+        }
+    }
+    assert!(seen);
+}
+
 #[test]
 fn a_broker_assigned_group_replays_a_lost_join_answer() {
     use kafka_protocol::messages::ApiKey;
@@ -240,9 +261,16 @@ fn everything_holds_whatever_happens() {
     }
 }
 
-/// Preserve the protocol and fault sequences of the original regressions.
+/// Preserve the protocol and fault sequences of the original regressions. They are from before descriptions of groups
+/// could be refused, which shifts what happens when.
 fn classic(seed: u64) -> Plan {
-    Plan::with_protocols(seed, false, false)
+    use kafka_protocol::messages::ApiKey;
+    use kafka_sim::faults::What;
+    let mut plan = Plan::with_protocols(seed, false, false);
+    plan.faults.retain(|f| {
+        !matches!(&f.what, What::Request(rule) if rule.api == Some(ApiKey::DescribeGroups as i16))
+    });
+    plan
 }
 
 /// The broker wrote the first attempt but refused a retry during commit.

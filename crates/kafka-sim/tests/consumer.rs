@@ -923,6 +923,149 @@ fn a_static_member_comes_back() {
     });
 }
 
+fn stops_in_a_handoff(id: &str) -> ConsumerConfig {
+    ConsumerConfig {
+        group_instance_id: Some(id.into()),
+        partition_assignment_strategy: vec![Strategy::CooperativeSticky],
+        ..group("g")
+    }
+}
+
+/// Reads until partitions are taken away, and stops before it joins again. The others go on in the meantime.
+async fn stop_after_revocation(mut leaving: Consumer, others: &mut [&mut Consumer]) {
+    let until_revoked =
+        async { while !matches!(leaving.event().await.unwrap(), Event::Revoked(_)) {} };
+    let meanwhile = futures::future::join_all(
+        others
+            .iter_mut()
+            .map(|other| events(other, Duration::from_secs(60))),
+    );
+    tokio::select! {
+        () = until_revoked => {}
+        _ = meanwhile => panic!("nothing is taken away"),
+    }
+}
+
+/// K-27: a static member restarts between the two rebalances of a cooperative handoff. Java leaves the partition that it
+/// has given up without an owner.
+#[test]
+fn a_leader_that_comes_back_in_a_handoff_strands_nothing() {
+    run(async |world| {
+        let some = Duration::from_secs(10);
+        let mut leader = world.consumer(stops_in_a_handoff("one")).await;
+        leader.subscribe(["t"]).unwrap();
+        events(&mut leader, some).await;
+        assert_eq!(leader.assignment().len(), 2);
+        let mut other = world.consumer(stops_in_a_handoff("two")).await;
+        other.subscribe(["t"]).unwrap();
+        stop_after_revocation(leader, &mut [&mut other]).await;
+        events(&mut other, some).await;
+        assert!(other.assignment().is_empty());
+
+        let mut leader = world.consumer(stops_in_a_handoff("one")).await;
+        leader.subscribe(["t"]).unwrap();
+        tokio::join!(events(&mut leader, some), events(&mut other, some));
+        let owned = &leader.assignment() | &other.assignment();
+        assert_eq!(owned.len(), 2, "{owned:?}");
+        assert_eq!(other.assignment().len(), 1);
+    });
+}
+
+#[test]
+fn a_follower_that_comes_back_in_a_handoff_strands_nothing() {
+    run(async |world| {
+        let some = Duration::from_secs(10);
+        // The leader reads another topic, so that only the follower has something to give up.
+        let mut leader = world.consumer(stops_in_a_handoff("one")).await;
+        leader.subscribe(["u"]).unwrap();
+        events(&mut leader, some).await;
+        let mut follower = world.consumer(stops_in_a_handoff("two")).await;
+        follower.subscribe(["t"]).unwrap();
+        tokio::join!(events(&mut leader, some), events(&mut follower, some));
+        assert_eq!(follower.assignment().len(), 2);
+        let mut newcomer = world.consumer(stops_in_a_handoff("three")).await;
+        newcomer.subscribe(["t"]).unwrap();
+        stop_after_revocation(follower, &mut [&mut leader, &mut newcomer]).await;
+        tokio::join!(events(&mut leader, some), events(&mut newcomer, some));
+        assert!(newcomer.assignment().is_empty());
+
+        let mut follower = world.consumer(stops_in_a_handoff("two")).await;
+        follower.subscribe(["t"]).unwrap();
+        tokio::join!(
+            events(&mut leader, some),
+            events(&mut follower, some),
+            events(&mut newcomer, some)
+        );
+        let owned = &follower.assignment() | &newcomer.assignment();
+        assert_eq!(owned.len(), 2, "{owned:?}");
+        assert_eq!(leader.assignment().len(), 2);
+    });
+}
+
+/// What the member that comes back is told when it describes its group: after an error that passes it asks again, and
+/// without permission it stays as Java is.
+#[test]
+fn a_member_that_comes_back_is_refused_the_description_of_its_group() {
+    use kafka_protocol::error::ResponseError;
+    use kafka_protocol::messages::ApiKey;
+    use kafka_sim::faults::{Fault, Faults, Faulty, Happens, Rule, What, Which};
+
+    for (error, finds) in [
+        (ResponseError::NotCoordinator, true),
+        (ResponseError::CoordinatorLoadInProgress, true),
+        (ResponseError::GroupAuthorizationFailed, false),
+    ] {
+        run(async |world| {
+            let some = Duration::from_secs(10);
+            let mut leader = world.consumer(stops_in_a_handoff("one")).await;
+            leader.subscribe(["t"]).unwrap();
+            events(&mut leader, some).await;
+            let mut other = world.consumer(stops_in_a_handoff("two")).await;
+            other.subscribe(["t"]).unwrap();
+            stop_after_revocation(leader, &mut [&mut other]).await;
+            events(&mut other, some).await;
+
+            let fault = Fault {
+                at: 0,
+                what: What::Request(Rule {
+                    client: None,
+                    api: Some(ApiKey::DescribeGroups as i16),
+                    which: Which::Nth(1),
+                    happens: Happens::Refuse(error.code()),
+                }),
+            };
+            let wire = Wire {
+                sim: world.sim.clone(),
+                host: Arc::new(Host::new("leader".into())),
+                cluster: world.cluster.clone(),
+            };
+            let faults = Arc::new(Faults::new(0, &[fault], |_| {}, |_, _| {}));
+            let network = Faulty {
+                inner: Arc::new(wire),
+                faults: faults.clone(),
+                client: 0,
+                buffer: 4096,
+                clock: 0,
+            };
+            let client = Client::new(ClientConfig {
+                network: Arc::new(network),
+                ..ClientConfig::new(&Cluster::address())
+            })
+            .unwrap();
+            let mut leader = Consumer::new(client, stops_in_a_handoff("one")).unwrap();
+            leader.subscribe(["t"]).unwrap();
+            // `events` fails on an error, so the application hears nothing of this.
+            tokio::join!(events(&mut leader, some), events(&mut other, some));
+            assert_eq!(
+                faults.happened.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            assert_eq!(leader.assignment().len(), 1);
+            assert_eq!(other.assignment().len(), usize::from(finds), "{error:?}");
+        });
+    }
+}
+
 /// Java: KafkaConsumerTest.testCloseShouldBeIdempotent, AsyncKafkaConsumerTest.testCloseAwaitPendingAsyncCommitComplete
 #[test]
 fn what_counts_as_processed_at_the_end() {

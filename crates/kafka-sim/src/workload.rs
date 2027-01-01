@@ -317,6 +317,12 @@ impl Plan {
             true => Vec::new(),
             false => random_faults(r, clients.len() as u32, length, consumer_protocol),
         };
+        let is_static = |c: &Client| matches!(&c.role, Role::Consumer(c) if c.is_static && c.group.is_some() && !c.consumer_protocol);
+        if !faults.is_empty() && clients.iter().any(is_static) {
+            // Not later than the rest is over: whatever else goes wrong keeps its time.
+            let calm = faults.iter().map(Fault::end).max().unwrap_or(0);
+            faults.extend(refused_description(seed, calm));
+        }
         faults.sort_by_key(|f| f.at);
         Plan {
             seed,
@@ -504,6 +510,26 @@ fn random_steps(r: &mut Rng, topics: &[i32], length: u32, transactional: bool) -
     steps
 }
 
+/// A static member that comes back asks about its group (K-27), and the coordinator may not be ready. This has its own
+/// dice, so that a seed keeps the rest of its plan. A rule for a numbered request holds from the start; `calm` only
+/// says that it does not hold the others up. A permanent refusal leaves the member as Java is, which strands
+/// partitions; only a targeted test does that.
+fn refused_description(seed: u64, calm: u32) -> Option<Fault> {
+    let r = &mut Rng::with_seed(seed.rotate_left(32) ^ 0x27);
+    let codes = possible(ApiKey::DescribeGroups, Kind::Passing);
+    let code = codes[r.usize(..codes.len())].code();
+    let rule = Rule {
+        client: None,
+        api: Some(ApiKey::DescribeGroups as i16),
+        which: Which::Nth(1 + r.u32(..3)),
+        happens: Happens::Refuse(code),
+    };
+    r.bool().then_some(Fault {
+        at: calm,
+        what: What::Request(rule),
+    })
+}
+
 /// Only some kinds of faults in each run, so that each of them gets its chance to do harm alone.
 fn random_faults(r: &mut Rng, clients: u32, length: u32, consumer_protocol: bool) -> Vec<Fault> {
     let apis: Vec<_> = APIS
@@ -669,7 +695,7 @@ impl fmt::Display for Plan {
         for fault in &self.faults {
             let what = match &fault.what {
                 What::Request(r) => {
-                    let api = r.api.and_then(|a| APIS.iter().find(|k| **k as i16 == a));
+                    let api = r.api.and_then(|a| ApiKey::try_from(a).ok());
                     let who = r
                         .client
                         .map_or("everybody".into(), |c| format!("client {c}"));

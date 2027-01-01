@@ -2,6 +2,11 @@
 
 ## Kafka client: Java 4.4.0 parity
 
+- [ ] **Report the static cooperative restart bug upstream.** The reproducer, a broker fix and the
+  ticket text are in [upstream/static-cooperative-restart](upstream/static-cooperative-restart.md). Add the
+  ticket number there once it is filed, and follow it: with a fixed broker the client's own
+  `DescribeGroups` check (K-27) only matters for older ones.
+
 Work in this order under [K-19 and K-27](spec/11-kafka-client.md). For each gap, capture the
 Java result and a failing Rust case first. Check both the application result and the wire requests.
 Keep correctness failures visible even when Java reproduces them. Record whether the difference
@@ -28,7 +33,8 @@ belongs to the client, the simulated broker or the generated application.
   including the custom Produce body. Report unsupported and intentionally capped versions separately.
 - [ ] **Replay the million-seed sweep.** Keep the frozen revision and the current client results
   separate. For every distinct failure, save a reproducer and a Java control. Prioritize ambiguous
-  appends across producer epoch changes, then interrupted cooperative handoffs. Check ownership,
+  appends across producer epoch changes, then the `GetsOn` seeds 312155, 441168 and 659778, where every
+  partition behind has an owner. Check ownership,
   ordering and liveness independently of Java agreement. See [reduced cases](spec/24-kafka-client-parts.md).
 
 ### Following batches

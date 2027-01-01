@@ -6,6 +6,7 @@ use kafka_protocol::error::ResponseError as E;
 use kafka_protocol::messages::add_partitions_to_txn_response::{
     AddPartitionsToTxnPartitionResult, AddPartitionsToTxnTopicResult,
 };
+use kafka_protocol::messages::describe_groups_response::DescribedGroup;
 use kafka_protocol::messages::offset_commit_response::{
     OffsetCommitResponsePartition, OffsetCommitResponseTopic,
 };
@@ -163,6 +164,16 @@ pub fn refuse(request: &RequestKind, code: i16) -> Option<ResponseKind> {
             .with_error_code(code)
             .into(),
         RequestKind::Heartbeat(_) => HeartbeatResponse::default().with_error_code(code).into(),
+        RequestKind::DescribeGroups(r) => {
+            let groups = r.groups.iter().map(|id| {
+                DescribedGroup::default()
+                    .with_group_id(id.clone())
+                    .with_error_code(code)
+            });
+            DescribeGroupsResponse::default()
+                .with_groups(groups.collect())
+                .into()
+        }
         RequestKind::LeaveGroup(_) => LeaveGroupResponse::default().with_error_code(code).into(),
         _ => return None,
     })
@@ -211,6 +222,7 @@ fn codes(answer: &mut ResponseKind) -> Vec<&mut i16> {
         ResponseKind::SyncGroup(r) => vec![&mut r.error_code],
         ResponseKind::ConsumerGroupHeartbeat(r) => vec![&mut r.error_code],
         ResponseKind::Heartbeat(r) => vec![&mut r.error_code],
+        ResponseKind::DescribeGroups(r) => r.groups.iter_mut().map(|g| &mut g.error_code).collect(),
         ResponseKind::LeaveGroup(r) => vec![&mut r.error_code],
         _ => Vec::new(),
     }
