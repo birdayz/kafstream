@@ -49,6 +49,12 @@ is no `wakeup`: whoever stops waiting drops the future, and nothing is lost by t
 `max.poll.interval.ms` counts as in Java. Waiting for a position does not consume assignment events or keep
 waking the driver while nothing about the position has changed.
 
+When a classic static member exceeds the poll interval, it resets local membership without a
+LeaveGroup request. Even if it rejoins in the same generation with the same partitions, it loses
+its old position. With manual commits, a partition with a committed offset starts again at that
+offset, not after the last record returned before expiry.
+Checked by `coordinator.rs::static_poll_expiry_rewinds_without_a_generation_change`.
+
 For committed offsets, use the negotiated OffsetFetch version, not the shape of the reply. In v1 the first
 partition error other than `UNKNOWN_TOPIC_OR_PARTITION` or `TOPIC_AUTHORIZATION_FAILED` is the group
 error. In v2–7 use the top-level error. A group error supplies no offsets. From v8 look up each requested
@@ -549,5 +555,22 @@ of `64d0c5b`, among them all seeds under *Stable groups with
 missing partitions*, *Interrupted cooperative transfers*, *Mixed cooperative group*, *Static leader
 restart* and the three stranded watchdog cases. The other eight fail with and without it. In 328968,
 358844, 595384 and 808770 the generated application stops reading for good after its `LeaveGroup` is
-refused. 168722 is the application replay loop above. In 312155, 441168 and 659778 every partition
-behind has an owner, and the cause is not yet known. The Java results above still hold for Java.
+refused. 168722 is the application replay loop above. 312155 is the poll expiry case below.
+In 441168 and 659778 every partition behind has an owner,
+and the cause is not yet known. The Java results above still hold for Java.
+
+**Poll expiry with no intervening commit (312155).** On replay at `2adb06a`, group-1's static
+client 3 owns t0/0. It has no automatic or per-record commits; the generated application commits
+on idle polls. A processing pause can last 15,000 ms against a 10,246 ms poll interval
+and a 10,246 ms session timeout. After
+committing 56 it keeps reading, but loses its position before catching up. There are 467 poll
+expirations and 467 releases followed by reassignment in generation 2. Each new reader starts at
+56; the highest record offset reached is 190. The unchanged history fails GetsOn at 56 of 299.
+This is a generated application that does not make durable progress, not an unowned partition.
+Do not treat re-delivery as progress or carry uncommitted positions across membership loss.
+
+A two-member classic group on a Kafka 4.4.0 broker with the Java 4.4.0 client reproduced the
+rewind, not the full generated history. The static member paused for 15 seconds with the same
+poll and session timeouts as above. It reported loss and rejoined with a new member ID before
+broker eviction. Both peers stayed in generation 2. With no stored offset and earliest reset it
+went from position 2 to reading offset 0; with 5 stored it went from position 7 to reading 5.

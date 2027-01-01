@@ -87,7 +87,7 @@ belongs to the client, the simulated broker or the generated application.
   including the custom Produce body. Report unsupported and intentionally capped versions separately.
 - [ ] **Replay the million-seed sweep.** Keep the frozen revision and the current client results
   separate. For every distinct failure, save a reproducer and a Java control. Prioritize ambiguous
-  appends across producer epoch changes, then the `GetsOn` seeds 312155, 441168 and 659778, where every
+  appends across producer epoch changes, then the `GetsOn` seeds 441168 and 659778, where every
   partition behind has an owner. Check ownership,
   ordering and liveness independently of Java agreement. See [reduced cases](spec/24-kafka-client-parts.md).
 
