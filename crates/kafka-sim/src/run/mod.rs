@@ -640,6 +640,12 @@ struct Call<'a> {
     result: Option<End>,
 }
 
+impl Call<'_> {
+    fn finish(mut self, result: End) {
+        self.result = Some(result);
+    }
+}
+
 impl Drop for Call<'_> {
     fn drop(&mut self) {
         let result = self.result.take().unwrap_or(End::Cancelled);
@@ -664,6 +670,16 @@ impl Me {
         self.rng.lock().expect("no panics here").u32(..below)
     }
 
+    fn start_call(&self, name: String) -> Call<'_> {
+        let call = Call {
+            me: self,
+            id: self.w.history.number(),
+            result: None,
+        };
+        self.add(What::Called(call.id, name));
+        call
+    }
+
     /// `None` if it was cancelled.
     async fn call<T>(
         &self,
@@ -671,14 +687,9 @@ impl Me {
         cancel: Option<u32>,
         f: impl Future<Output = Result<T>>,
     ) -> Option<Result<T>> {
-        let mut call = Call {
-            me: self,
-            id: self.w.history.number(),
-            result: None,
-        };
-        self.add(What::Called(call.id, name));
+        let call = self.start_call(name);
         let result = polled(f, cancel).await;
-        call.result = Some(outcome(&result));
+        call.finish(outcome(&result));
         result
     }
 
