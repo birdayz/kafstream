@@ -934,6 +934,43 @@ async fn a_throttle_counts_without_a_reader() {
     }
 }
 
+/// OffsetDelete v0 puts its top-level error before the throttle duration.
+#[tokio::test(start_paused = true)]
+async fn offset_delete_throttle_follows_the_error_code() {
+    use kafka_protocol::messages::{OffsetDeleteRequest, OffsetDeleteResponse};
+
+    let net = Net::new();
+    let client = net.client(|_| {});
+    client.update_metadata(&[]).await.unwrap();
+    let conn = client.conn(0, Lane::Control).await.unwrap();
+    for code in [0, ResponseError::NotCoordinator.code()] {
+        for ms in [0, 100, -1] {
+            net.script(move |r| {
+                let answer = OffsetDeleteResponse::default()
+                    .with_error_code(code)
+                    .with_throttle_time_ms(ms);
+                (r.api == ApiKey::OffsetDelete).then(|| r.answer(&answer))
+            });
+            let reply = conn.start(&OffsetDeleteRequest::default(), 0, SEC).unwrap();
+            if code == 0 {
+                assert_eq!(reply.recv().await.unwrap().throttle_time_ms, ms);
+            } else {
+                drop(reply);
+                settle().await;
+            }
+            net.script(|_| None);
+            assert_eq!(conn.throttled_until().is_some(), ms > 0, "{code} {ms}");
+            let begin = Instant::now();
+            conn.start(&produce(), 9, SEC)
+                .unwrap()
+                .recv()
+                .await
+                .unwrap();
+            assert_eq!(begin.elapsed(), ms.max(0) as u32 * MS);
+        }
+    }
+}
+
 /// Java: NetworkClientTest.testConnectionTimeoutAfterThrottling
 #[tokio::test(start_paused = true)]
 async fn throttling_does_not_count_for_timeouts() {

@@ -243,7 +243,8 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::DescribeLogDirs
         | ApiKey::CreatePartitions
         | ApiKey::DeleteGroups => 1,
-        ApiKey::ElectLeaders
+        ApiKey::OffsetDelete
+        | ApiKey::ElectLeaders
         | ApiKey::IncrementalAlterConfigs
         | ApiKey::AlterPartitionReassignments
         | ApiKey::ListPartitionReassignments
@@ -251,8 +252,7 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::AlterUserScramCredentials
         | ApiKey::DescribeTopicPartitions
         | ApiKey::UnregisterBroker => 0,
-        // It is not at the beginning for `Produce` and `ApiVersions`, so whoever reads them does this. `OffsetDelete` has an
-        // error code first. The others do not ask for it.
+        // The readers of `Produce` and `ApiVersions` handle their own throttle fields.
         _ => return Duration::ZERO,
     };
     if version < since {
@@ -260,6 +260,10 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
     }
     let mut rest = frame.clone();
     if ResponseHeader::decode(&mut rest, api.response_header_version(version)).is_err() {
+        return Duration::ZERO;
+    }
+    // OffsetDelete starts with the top-level error, even on success.
+    if api == ApiKey::OffsetDelete && rest.try_get_i16().is_err() {
         return Duration::ZERO;
     }
     let millis = rest.try_get_i32().unwrap_or(0);
