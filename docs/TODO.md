@@ -2,17 +2,9 @@
 
 ## Kafka client: Java 4.4.0 parity
 
-- [ ] **Report the static cooperative restart bug upstream.** The reproducer, a broker fix and the
-  ticket text are in [upstream/static-cooperative-restart](upstream/static-cooperative-restart.md). Add the
-  ticket number there once it is filed, and follow it: with a fixed broker the client's own
-  `DescribeGroups` check (K-27) only matters for older ones.
-
-Work in this order under [K-19 and K-27](spec/11-kafka-client.md). For each gap, capture the
-Java result and a failing Rust case first. Check both the application result and the wire requests.
-Keep correctness failures visible even when Java reproduces them. Record whether the difference
-belongs to the client, the simulated broker or the generated application.
-
-### Next
+- [ ] **Maybe report the static cooperative restart bug upstream.** The client already avoids the stranded
+  partition (K-27). The patch and the ticket text are in
+  [upstream/static-cooperative-restart](upstream/static-cooperative-restart.md).
 
 - [ ] **Commit ordering (KIP-848).** Hold the last async commit, complete a nonempty sync request
   first and check that the caller still waits within its original deadline. Fail the async commit:

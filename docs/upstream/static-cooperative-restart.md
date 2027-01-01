@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| Upstream ticket | **none yet** (searched the KAFKA project on 2026-12-31) |
+| Upstream ticket | not filed yet, maybe later (searched the KAFKA project on 2026-12-31) |
 | Affected | Apache Kafka 4.4.0 and trunk at `2882ab66f0`, classic group protocol |
 | Needs | `group.instance.id` and a cooperative assignor |
-| Upstream fix | proposed below, not submitted |
+| Upstream fix | kept here as a patch, not submitted yet |
 | Our client | works around it, see K-27 in [11 Kafka client](../spec/11-kafka-client.md) |
 
 ## What happens
@@ -82,6 +82,9 @@ that went missing for other reasons, and still works if the member restarts twic
 It does not help a group in which only Java members restart.
 
 ## Ticket text
+
+Filing it needs an ASF Jira account, which can be requested at
+<https://selfserve.apache.org/jira-account.html>.
 
 **Summary:** Static member restart between cooperative rebalances leaves partitions unassigned in a
 Stable classic group
