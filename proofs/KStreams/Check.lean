@@ -739,5 +739,7 @@ info: 'KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch' 
 #guard_msgs in #print axioms SimWait.wake_in_order
 /-- info: 'KStreams.SimWait.no_missed_change' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms SimWait.no_missed_change
+/-- info: 'KStreams.SimWait.return_preserves_other_waits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms SimWait.return_preserves_other_waits
 
 end KStreams

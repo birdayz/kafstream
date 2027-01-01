@@ -19,4 +19,13 @@ theorem no_missed_change (listen check change poll : Nat)
     change ≤ check ∨ listen < poll := by
   omega
 
+-- The watchdog tracks application waits by call ID, not by client or partition.
+def returned (waiting : List Nat) (call : Nat) := waiting.filter (· != call)
+
+theorem return_preserves_other_waits (waiting : List Nat) (call other : Nat) :
+    call ∉ returned waiting call ∧
+    (other ≠ call → (other ∈ returned waiting call ↔ other ∈ waiting)) := by
+  simp [returned]
+  grind
+
 end KStreams.SimWait
