@@ -259,6 +259,8 @@ Redpanda 26.3.2 and the S3 server ran on separate cores of the same host, withou
 
 ## Documentation
 
+[Comparison with Kafka Streams and Flink](docs/comparison.md) · [Roadmap](docs/TODO.md#stream-processing-roadmap)
+
 - [API](docs/spec/02-api.md) · [Processors](docs/spec/02-api.md#processors) · [State](docs/spec/04-state.md) · [Windows](docs/spec/06-windows.md) · [Joins](docs/spec/07-joins.md) · [Outputs](docs/spec/08-outputs.md)
 - [Operations](docs/spec/09-operations.md) · [Telemetry](docs/spec/20-telemetry.md) · [Checkpoint protocol](docs/spec/03-checkpoints.md) · [Write-ahead log](docs/spec/16-wal.md)
 - [Specification](docs/spec/README.md) · [Lean proofs](proofs/README.md) · [Deterministic simulation](docs/spec/13-simulation.md)

@@ -105,7 +105,11 @@ their own time, and come in that order. Steps behind them have a time that waits
 Proven by `Join.lean::alone_once`.
 Checked by `joins.rs::pairs_are_what_the_rules_say`, `sim.rs::output_is_correct_after_any_faults`.
 
-## Not planned yet
+## Roadmap
 
-- Joins by a key inside of the value ("foreign keys"). `key_by` and a join do the same for streams.
-- Tables that every instance has completely. Useful for small tables, and the state would not be per task.
+The [roadmap](../TODO.md#stream-processing-roadmap) includes two more ways to join data:
+
+- A foreign-key table join would update every matching order when a customer changes. `key_by` followed
+  by a stream–table join only looks up the customer when an order arrives (J-4).
+- A replicated table would let every task look up any key in a small reference table without first
+  repartitioning the stream.
