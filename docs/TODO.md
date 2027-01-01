@@ -72,13 +72,12 @@ belongs to the client, the simulated broker or the generated application.
 
 - [x] **Commit ordering (KIP-848).** The sync result waits for the last async completion, not its
   success. The empty async exception and the shared deadline match Java 4.4.0 (K-24).
-- [ ] **Assignment during metadata resolution (seed 276189).** The client received partition 2,
-  but the drain check saw an empty assignment just before its topic ID resolved. Reproduce the
-  same-epoch partial acknowledgement with the Java membership manager. In a separate two-member
-  wire probe, the grant kept epoch 2 on 4.1.1 but advanced from 2 to 3 on 4.4.0. Compare broker
-  assignment intervals before attributing the difference to the client. Distinguish a grant being
-  resolved from a lost reply using public observations. Keep the lost-grant case (7659), the
-  no-fault failure and the original workload as controls. See [D-31](spec/13-simulation.md).
+- [x] **Warm assignment (seed 276189).** The returning consumer now reads the initial shared
+  metadata snapshot (K-24). The unchanged no-fault seed passes; 7659 still detects lost grants.
+- [ ] **Cold assignment during resolution.** An empty public assignment and unchanged member
+  epoch alone cannot distinguish an unresolved grant from a lost reply. In a two-member wire
+  probe, the grant kept epoch 2 on 4.1.1 but advanced from 2 to 3 on 4.4.0. Compare broker
+  assignment intervals separately. See [D-31](spec/13-simulation.md).
 - [ ] **Wire version audit.** Compare Java's stable API ranges, broker `ApiVersions`, Rust codec
   ranges and the version selected by each client call. `ListOffsets` now negotiates through v11
   (K-25). The general producer negotiates `TxnOffsetCommit` v6 with topic IDs. Audit `BatchProducer`

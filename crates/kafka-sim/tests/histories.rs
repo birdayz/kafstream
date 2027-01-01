@@ -235,6 +235,24 @@ fn a_partial_assignment_keeps_its_grant_epoch() {
 }
 
 #[test]
+fn a_returning_member_uses_the_cached_topic_id() {
+    use kafka_sim::history::{Tp, What};
+    let outcome = twice(&Plan::new(276189));
+    assert!(outcome.violations.is_empty(), "{:?}", outcome.violations);
+    let mut member = outcome.events.iter().filter(|e| e.client == 3);
+    assert!(member.any(
+        |e| matches!(&e.what, What::Assigned { generation: 4, parts, .. } if parts.is_empty())
+    ));
+    // Drain finishes before the next event poll. Leave observes the public assignment
+    // even though the application did not consume the queued callback.
+    let released = member.find_map(|e| match &e.what {
+        What::Released { parts, .. } => Some(parts),
+        _ => None,
+    });
+    assert_eq!(released.map(Vec::as_slice), Some([Tp(0, 2)].as_slice()));
+}
+
+#[test]
 fn a_delayed_grant_is_recovered_by_the_application() {
     use kafka_sim::history::{Tp, What};
     let outcome = twice(&Plan::new(7659));

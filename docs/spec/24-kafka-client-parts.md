@@ -181,6 +181,19 @@ Checked by `modern.rs::saying_goodbye`, `modern.rs::dynamic_remain_observes_the_
 `modern.rs::close_precedes_a_due_heartbeat`, `modern.rs::leaving_during_join`,
 `modern.rs::the_broker_matches_a_pattern` and `modern.rs::poll_expiry_keeps_the_subscription`.
 
+A new consumer reads the shared metadata snapshot for its initial subscription, even if it
+subscribes before its driver starts. A cached topic ID needs no separate name lookup for a
+broker assignment. A different ID for the same name still requires resolution.
+Proven by `ConsumerGroup.lean::initial_snapshot_resolves_cached_grants`.
+Checked by `assignment.rs::a_warm_subscription_precedes_the_driver` and
+`histories.rs::a_returning_member_uses_the_cached_topic_id`.
+
+In a Java 4.4.0 membership-manager control with scripted heartbeat replies, an empty assignment
+at epoch 2 followed by a grant of partition 2 at the same epoch produced an explicit empty
+acknowledgement while the ID was unknown. After metadata resolution and application processing,
+the member acknowledged partition 2 at epoch 2. A warm cache skipped the partial acknowledgement;
+without a grant, metadata alone did not assign anything. This tests the client, not broker timing.
+
 With broker assignment, as in Java 4.1.1, the consumer can acknowledge a partial assignment and resolve
 more of the same target before that heartbeat returns. After a disconnect it repeats its full state once,
 then returns to incremental heartbeats. A reply with no assignment does not change the target.
