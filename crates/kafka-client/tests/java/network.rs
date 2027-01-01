@@ -979,6 +979,60 @@ async fn a_throttled_connection_holds_requests_back() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn produce_throttles_before_the_caller_reads() {
+    use kafka_protocol::messages::produce_response::{
+        PartitionProduceResponse, TopicProduceResponse,
+    };
+
+    let net = Net::new();
+    let client = net.client(|_| {});
+    client.update_metadata(&[]).await.unwrap();
+    let conn = client.conn(0, Lane::Control).await.unwrap();
+    for version in 3..=13 {
+        net.script(move |r| {
+            let part = PartitionProduceResponse::default().with_base_offset(37);
+            let topic = TopicProduceResponse::default().with_partition_responses(vec![part]);
+            let mut answer = throttled(100 * MS).with_responses(vec![topic]);
+            if version >= 9 {
+                answer
+                    .unknown_tagged_fields
+                    .insert(42, Bytes::from_static(b"extra"));
+            }
+            (r.api == ApiKey::Produce).then(|| r.answer(&answer))
+        });
+        let first = conn.start(&produce(), version, SEC).unwrap();
+        settle().await;
+        net.script(|_| None);
+        let begin = Instant::now();
+        assert_eq!(conn.throttled_until().is_some(), version >= 6, "v{version}");
+        let first = if version == 6 {
+            drop(first);
+            None
+        } else {
+            Some(first)
+        };
+        conn.start(&produce(), version, SEC)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        if let Some(first) = first {
+            let answer = first.recv().await.unwrap();
+            assert_eq!(answer.responses[0].partition_responses[0].base_offset, 37);
+            assert_eq!(conn.throttled_until(), None);
+        }
+        assert_eq!(
+            begin.elapsed(),
+            if version >= 6 {
+                100 * MS
+            } else {
+                Duration::ZERO
+            }
+        );
+    }
+}
+
 /// The same for an answer that says so at its beginning, also if nobody reads it.
 #[tokio::test(start_paused = true)]
 async fn a_throttle_counts_without_a_reader() {
