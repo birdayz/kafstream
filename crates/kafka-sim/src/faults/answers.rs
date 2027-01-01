@@ -61,9 +61,24 @@ impl Frame {
         Ok(out.freeze())
     }
 
-    pub fn answer(&self, mut frame: Bytes) -> Result<ResponseKind> {
+    pub fn answer(&self, frame: Bytes) -> Result<ResponseKind> {
+        self.versioned_answer(frame).map(|(_, answer)| answer)
+    }
+
+    /// Keep the actual body version when a fault rewrites an answer. ApiVersions
+    /// always has header v0, but an unsupported probe can also have a v0 body.
+    pub(super) fn versioned_answer(&self, mut frame: Bytes) -> Result<(i16, ResponseKind)> {
         ResponseHeader::decode(&mut frame, self.api.response_header_version(self.version))?;
-        ResponseKind::decode(self.api, &mut frame, self.version)
+        if self.api == ApiKey::ApiVersions && self.version > 0 {
+            match ResponseKind::decode(self.api, &mut frame.clone(), self.version) {
+                Ok(answer) => return Ok((self.version, answer)),
+                Err(_) => return Ok((0, ResponseKind::decode(self.api, &mut frame, 0)?)),
+            }
+        }
+        Ok((
+            self.version,
+            ResponseKind::decode(self.api, &mut frame, self.version)?,
+        ))
     }
 
     pub fn encode_answer(&self, body: &ResponseKind) -> Result<Bytes> {
