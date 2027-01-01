@@ -807,9 +807,10 @@ impl BatchProducer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch)
             .with_committed(commit);
-        let newest = if self.v2 { 5 } else { 3 };
+        // Only v5 returns the next identity. Never switch modes on a coordinator retry.
+        let versions = if self.v2 { 5..=5 } else { 0..=4 };
         let resp = self
-            .ask(None, "EndTxn", &req, 0..=newest, |_, r| r.error_code)
+            .ask(None, "EndTxn", &req, versions, |_, r| r.error_code)
             .await?;
         self.in_txn.clear();
         self.txn_open = false;

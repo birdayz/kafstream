@@ -6,6 +6,7 @@
 mod admin;
 mod assignment;
 mod assignor;
+mod batch_end;
 mod batch_init;
 mod batch_offsets;
 mod network;

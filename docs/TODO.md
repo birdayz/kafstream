@@ -82,12 +82,14 @@ belongs to the client, the simulated broker or the generated application.
   ranges and the version selected by each client call. `ListOffsets` now negotiates through v11
   (K-25). The general producer negotiates `TxnOffsetCommit` v6 with topic IDs. `BatchProducer`
   uses v4 or earlier for V1 and v6 with topic IDs or v5 with names for V2. Its `InitProducerId`
-  uses stable versions up to v5.
+  uses stable versions up to v5. Both producers use EndTxn through v4 for V1 and require v5
+  for V2, including after a coordinator change.
   Explicit Admin feature queries negotiate v0–5. Setup can retry through v5 but still starts
   with v4. Switching to v5 first adds a round trip on the simulated 4.1.1 broker. In that run
   client seed 94 failed with `Produce: InvalidProducerEpoch` after a delayed request aborted
   the transaction at 3.252 s. The busy broker throttle now passes with a v5-first probe after
-  preserving v0 replies in the fault link (D-19). Resolve both pacing cases and the lost
+  preserving v0 replies in the fault link (D-19). Both pacing cases pass after the broker
+  verification retry (D-29). Resolve the lost
   regression triggers in seeds 56, 7659 and 388125 without weakening the checks.
   Send the known cluster and node together and handle REBOOTSTRAP_REQUIRED (KIP-1242).
   Check old and new brokers, flexible headers,
