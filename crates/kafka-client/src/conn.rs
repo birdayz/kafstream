@@ -1,5 +1,6 @@
 //! One connection to a broker, with many requests at a time.
 
+use std::any::TypeId;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IoSlice};
 use std::marker::PhantomData;
@@ -378,6 +379,13 @@ impl<T: Decodable + HeaderVersion + 'static> Reply<T> {
         let mut frame = self.rx.await.map_err(|_| Error::Closed)??;
         ResponseHeader::decode(&mut frame, T::header_version(self.version))
             .map_err(Error::protocol)?;
+        // KIP-511: a broker can answer an ApiVersions request with a v0 body.
+        // Retry decoding, not the request. Only setup negotiates another version.
+        if self.version > 0 && TypeId::of::<T>() == TypeId::of::<ApiVersionsResponse>() {
+            return T::decode(&mut frame.clone(), self.version)
+                .or_else(|_| T::decode(&mut frame, 0))
+                .map_err(Error::protocol);
+        }
         T::decode(&mut frame, self.version).map_err(Error::protocol)
     }
 }
@@ -478,15 +486,7 @@ impl Conn {
                 req.client_software_version = StrBytes::from_static_str(env!("CARGO_PKG_VERSION"));
             }
             let reply = self.start(&req, version, self.request_timeout)?;
-            let mut frame = reply.rx.await.map_err(|_| Error::Closed)??;
-            // This one always has the oldest header, because the client does not know the version yet.
-            frame.advance(4);
-            // As in Java, try the requested version first, then the oldest (KIP-511).
-            let resp = match ApiVersionsResponse::decode(&mut frame.clone(), version) {
-                Err(_) if version > 0 => ApiVersionsResponse::decode(&mut frame, 0),
-                result => result,
-            }
-            .map_err(Error::protocol)?;
+            let resp = reply.recv().await?;
             if resp.error_code == ResponseError::UnsupportedVersion.code() && version > 0 {
                 let mut keys = resp.api_keys.iter();
                 let known = keys.find(|k| k.api_key == ApiVersionsRequest::KEY);

@@ -64,7 +64,10 @@ On a new connection, only a successful `ApiVersions` answer lets the client proc
 at the requested version, then at v0 if decoding failed. If neither works it is a protocol error.
 `UnsupportedVersion` above version zero asks again on that connection at the advertised maximum, or at
 zero if no version is given. Every other refusal, including `UnsupportedVersion` at zero, disconnects.
-The waiting request follows its ordinary retry and timeout rules. This does not change explicit Admin requests.
+The waiting request follows its ordinary retry and timeout rules. Direct and Admin ApiVersions
+calls use the same decoding fallback, but return the v0 result to the caller instead of repeating
+the setup negotiation. Other response types never try a v0 body after a decode error.
+Checked by `network.rs::explicit_api_versions_accepts_a_v0_reply`.
 
 From v2, a positive `ApiVersions` throttle starts on receipt, even for an explicit request
 whose caller drops the reply. A v0 fallback response has no throttle. As in Java 4.4.0,

@@ -656,6 +656,34 @@ async fn a_broker_that_does_not_know_our_way_to_ask_for_versions() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_api_versions_accepts_a_v0_reply() {
+    use kafka_client::admin::Admin;
+    use kafka_protocol::messages::ApiVersionsRequest;
+
+    let net = Net::new();
+    let client = net.client(|_| {});
+    client.update_metadata(&[]).await.unwrap();
+    let conn = client.conn(0, Lane::Control).await.unwrap();
+    let before = net.count(ApiKey::ApiVersions);
+    net.script(|r| {
+        (r.api == ApiKey::ApiVersions).then(|| r.answer_in(0, &unsupported_versions(Some(4))))
+    });
+    for version in 1..=5 {
+        let answer = conn
+            .start(&ApiVersionsRequest::default(), version, SEC)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        assert_eq!(answer.error_code, ResponseError::UnsupportedVersion.code());
+        assert_eq!(answer.api_keys[0].max_version, 4);
+    }
+    let error = Admin::new(client).describe_features().await.unwrap_err();
+    assert_eq!(error.code(), Some(ResponseError::UnsupportedVersion));
+    assert_eq!(net.count(ApiKey::ApiVersions), before + 6);
+}
+
+#[tokio::test(start_paused = true)]
 async fn api_versions_throttles_on_receipt() {
     use kafka_protocol::messages::ApiVersionsRequest;
 
