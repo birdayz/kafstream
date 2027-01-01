@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::{Bug, Machine, Room, World};
-use kstreams::{
+use kafstream::runtime::{Bug, Machine, Room, World};
+use kafstream::{
     App, Config, Context, Map, PartitionOf, Processor, Record, Result, State, Stores, TickContext,
     Topic, Topology, Tumbling,
 };
@@ -62,7 +62,7 @@ impl Processor for Idle {
     }
 }
 
-fn run(mode: Idle, partitions: i32) -> (Arc<Cluster>, kstreams::StatsSnapshot, i64) {
+fn run(mode: Idle, partitions: i32) -> (Arc<Cluster>, kafstream::StatsSnapshot, i64) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -80,7 +80,7 @@ fn run(mode: Idle, partitions: i32) -> (Arc<Cluster>, kstreams::StatsSnapshot, i
         };
         let t = Topology::new("app");
         if partitions > 1 {
-            t.on_error(kstreams::OnError::Skip);
+            t.on_error(kafstream::OnError::Skip);
         }
         t.stream(IN).process_with(mode).to(OUT);
         let mut config = Config::new(Cluster::address(), "unused");
@@ -114,7 +114,7 @@ fn run(mode: Idle, partitions: i32) -> (Arc<Cluster>, kstreams::StatsSnapshot, i
 #[test]
 fn a_foreign_key_stops_only_the_offending_partition() {
     let (cluster, snap, _) = run(Idle::Send, 2);
-    let own = kstreams::runtime::partition_for(b"report", 2) as i32;
+    let own = kafstream::runtime::partition_for(b"report", 2) as i32;
     assert!(snap.restarts >= 2);
     assert!(cluster.progress("app", "in", own).0.is_some());
     assert!(cluster.progress("app", "in", 1 - own).0.is_none());

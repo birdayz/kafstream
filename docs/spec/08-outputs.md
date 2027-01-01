@@ -24,7 +24,7 @@ Checked by `crash.rs::at_random_with_repartitioning`.
 
 ## Iceberg
 
-The sink is in the crate `kstreams-iceberg`, and uses nothing but the interface for sinks (O-30). The example
+The sink is in the crate `kafstream-iceberg`, and uses nothing but the interface for sinks (O-30). The example
 `orders run` writes to it directly. With `--iceberg` it writes every change, or with `--upsert` the current
 state. `--emit` only decides what goes to the output topic. `orders sink` is a separate application with its own
 durable state: it reads that topic, so it only gets the changes that are in it.
@@ -201,7 +201,7 @@ age and number. Snapshots with a tag or a branch stay.
 **O-20** (open) **Reading what is not in the table yet.** The numbers in the table say exactly which checkpoints
 it has. So a reader can add the committed rows after them: every row once, no gap. For a table with one row per
 key, the newest value from the state replaces the row. Open is who does it: engines like Trino and Spark cannot,
-so it would be part of `kstreams sql`, or an extension for DuckDB. The rows come from the checkpoints and must
+so it would be part of `kafstream sql`, or an extension for DuckDB. The rows come from the checkpoints and must
 not be deleted while somebody reads them.
 
 **O-15** (planned) Tables can be partitioned by columns or by time.
@@ -344,7 +344,7 @@ each value of a key. So the effect can still be the same as once, if the other s
   without the others.
 
 Without either, an item can arrive twice after a crash. Nothing can do better: if the answer gets lost, nobody
-knows whether it has happened. These sinks get a topic in front of them, which is created like that of `key_by`,
+knows whether it has happened. These sinks get a topic in front of them, which is created like that of `repartition`,
 so that a slow service holds up nobody. `.direct()` leaves it out.
 
 The ID is made of the application, the sink, the task, the checkpoint and the number of the item in it, and the

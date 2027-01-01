@@ -37,7 +37,7 @@ block or escape the single simulated thread.
 Not a finding: `tokio::time` and `tokio::spawn` on the current runtime, which run in simulated
 time as they are, and are what new code should use until V-10 is built; the one place that implements
 the real world; code that never runs in a
-simulation (`crates/kstreams-cli`, `crates/orders`, `build.rs`, benchmarks); time that is only
+simulation (`crates/kafstream-cli`, `crates/orders`, `build.rs`, benchmarks); time that is only
 measured for statistics and never decides anything; what was there before, such as SlateDB without
 a seed in `state.rs` and `KSTREAMS_CRASH` in `task.rs`.
 

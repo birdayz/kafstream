@@ -25,6 +25,6 @@ for port in 28081 28082; do
     [ $port = 28081 ] && echo "== Redpanda" || echo "== Confluent"
     SCHEMA_REGISTRY_URL=http://127.0.0.1:$port cargo test -q -p schema-registry --test registries -- --ignored || result=1
     SCHEMA_REGISTRY_URL=http://127.0.0.1:$port KAFKA_BROKERS=127.0.0.1:28092 \
-        cargo test -q -p kstreams --test registry_app -- --ignored || result=1
+        cargo test -q -p kafstream --test registry_app -- --ignored || result=1
 done
 exit $result

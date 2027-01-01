@@ -11,7 +11,7 @@ use iceberg::io::FileIOBuilder;
 use iceberg::spec::{FormatVersion, Schema};
 use iceberg::table::Table;
 use iceberg::{Runtime, TableIdent, TableRequirement, TableUpdate};
-use kstreams_iceberg::{Catalog, MemoryCatalog};
+use kafstream_iceberg::{Catalog, MemoryCatalog};
 
 use super::files::Files;
 use crate::kafka::BROKERS;

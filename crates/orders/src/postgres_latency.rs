@@ -110,7 +110,7 @@ pub async fn measure(url: &str, app: &str, table: &str, seconds: u64) -> Result<
 }
 
 async fn measure_rows(mut reader: Reader<'_>, seconds: u64) -> Result<()> {
-    let queries = kstreams::Histogram::default();
+    let queries = kafstream::Histogram::default();
     let mut samples = Vec::new();
     let poll = async {
         let mut timer = tokio::time::interval(Duration::from_millis(20));
@@ -168,9 +168,9 @@ fn quantile(samples: &[(i64, u64)], rows: u64, pct: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kstreams::testing::TestTask;
-    use kstreams::{ExactlyOnceSink, SinkRecord, SinkWriter, TaskId, Timestamp, Written};
-    use kstreams_postgres::Postgres;
+    use kafstream::testing::TestTask;
+    use kafstream::{ExactlyOnceSink, SinkRecord, SinkWriter, TaskId, Timestamp, Written};
+    use kafstream_postgres::Postgres;
     use testcontainers_modules::postgres::Postgres as Image;
     use testcontainers_modules::testcontainers::ImageExt;
     use testcontainers_modules::testcontainers::runners::AsyncRunner;

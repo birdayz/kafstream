@@ -38,7 +38,7 @@ Checked by `wire.rs::ids_before_a_value_are_found`, `wire.rs::anything_else_stay
 `schemas.rs::an_id_before_the_value_is_read_over`.
 
 **G-2** (done) **An ID stays with the value that it is about.** Headers of the input go to the output (A-11),
-but this one only if nobody has changed the value. After `key_by`, a record has no `__key_schema_id` any more.
+but this one only if nobody has changed the value. After `repartition`, a record has no `__key_schema_id` any more.
 Whoever writes `Vec<u8>` or `Bytes` says what they are, so there it stays.
 Checked by `schemas.rs::an_id_stays_with_the_value_that_it_is_about`,
 `sim.rs::an_id_that_stays_with_another_value_is_found`.
@@ -75,7 +75,7 @@ Checked by `client.rs::an_application_that_may_only_look_never_writes`.
 **G-7** (done) **Where the ID goes** is `SchemaId::Header` by default, for all topics with
 `SchemaRegistry::schema_id` and for one with `.to(topic).schema_id(..)`. `Prefix` is for old consumers and
 registries, `None` registers nothing. With a prefix, a header of the input is removed, because readers look at
-it first. A deletion has no ID. Topics that are only for the application itself, such as those of `key_by`, have
+it first. A deletion has no ID. Topics that are only for the application itself, such as those of `repartition`, have
 none either.
 Checked by `schemas.rs::a_record_has_one_id_and_keeps_its_other_headers`,
 `schemas.rs::what_cannot_be_registered_says_why`, `client.rs::an_old_registry_only_knows_numbers`.
@@ -123,7 +123,7 @@ somebody could have written another type there before. Its client for Java does 
 ## Avro
 
 ```rust
-#[derive(kstreams::Avro, apache_avro::AvroSchema, Serialize, Deserialize)]
+#[derive(kafstream::Avro, apache_avro::AvroSchema, Serialize, Deserialize)]
 struct Sale { shop: String, cents: i64, note: Option<String> }
 ```
 

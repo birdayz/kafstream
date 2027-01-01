@@ -15,6 +15,48 @@
 - [ ] Stop SlateDB workers after failed recovery ([H-7](#storage)).
 - [ ] Continue the [Java 4.4.0 parity queue](#kafka-client-java-440-parity).
 
+## Stream processing roadmap
+
+The [comparison with Kafka Streams and Flink](comparison.md) describes what works today. These are the
+next capabilities to design, in order. Each needs a specification before implementation.
+
+1. [ ] **Versioned state and temporal joins.** Look up the price in effect when a late order was
+   placed. Define how long to keep versions, how long to wait for late prices and what to do when history
+   is missing. Test out-of-order prices, deletions and recovery at the retention boundary ([J-6](spec/07-joins.md)).
+2. [ ] **Per-key timers in event time and processing time.** Reset a customer's deadline on activity and
+   cancel it on payment. Test a crash just before firing and recovery after the deadline in deterministic
+   simulation. Specify what replay can reproduce. [T-9 to T-12](spec/05-time.md) and [A-41](spec/02-api.md)
+   are shelved. Revisit T-13, which currently rules out real-clock alarms, before adding processing time.
+3. [ ] **Maintained foreign-key table joins.** A customer rename updates every matching order, keyed by
+   order ID. Test reassignment, deletion on either side and takeover halfway through a large fan-out.
+4. [ ] **Broadcast updates to replicated reference tables.** Make a rules table available to every task without
+   repartitioning the events. Specify when a new task can start, how stale a lookup can be and how to
+   handle updates, deletions and recovery during the initial load.
+5. [ ] **Explicit watermark strategies.** Specify how much disorder each source allows and when idle inputs
+   stop holding back time. Test a silent input that resumes late, a future timestamp and a slow writer
+   across a repartition, including after takeover. Compare with [T-1 to T-4](spec/05-time.md).
+6. [ ] **Backpressure and time progression.** Show which input or upstream writer holds back task time and
+   which downstream step blocks output. Extend the [task activity metrics](spec/20-telemetry.md) and verify
+   the diagnosis with a slow sink, a cold state read and an idle partition.
+
+### API and measurements
+
+- [x] Rename `key_by(name, key)` to `repartition(name, key)`. The topic name and `.partitions(n)`
+  behavior stay the same ([A-12](spec/02-api.md), [R-14](spec/09-operations.md)).
+- [ ] Run the [repartition benchmark](comparison.md#performance) on all three engines. Publish throughput,
+  committed latency and recovery time alongside correctness checks and resource costs.
+
+### Longer term
+
+- [ ] Compare ordered expiry per partition with independent per-key deadlines. Test a restart mid-drain
+  and equal deadlines. Require the same ordering from each engine within each test.
+- [ ] Detect event sequences such as three failed logins followed by a success within ten minutes.
+  Define overlapping matches, late events and timeouts for complex event processing (CEP).
+- [ ] Restore a consistent snapshot of a whole topology, migrate state between versions and redistribute
+  it when parallelism changes. [Live repartitioning](spec/14-repartitioning.md) remains shelved.
+- [ ] Coordinate multiple replayable sources beyond Kafka. Run a bounded backfill to declared end
+  positions and verify final windows, timers and output against a streaming run.
+
 ## Kafka client: Java 4.4.0 parity
 
 - [ ] **Maybe report the static cooperative restart bug upstream.** The client already avoids the stranded

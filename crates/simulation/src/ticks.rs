@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use kstreams::{
+use kafstream::{
     Context, Guarantee, Map, PartitionOf, Processor, Record, State, Stores, Stream, TickContext,
     Topic, Value,
 };
@@ -213,7 +213,7 @@ pub(crate) fn check_portions(cluster: &Cluster, period: i64) -> Result<()> {
             count += u64::from(record.is_some());
             previous = *now;
         }
-        let read = |r: kstreams::runtime::RawRecord<'_>| u64::read(r.value.unwrap()).unwrap();
+        let read = |r: kafstream::runtime::RawRecord<'_>| u64::read(r.value.unwrap()).unwrap();
         let got = cluster.records(IN_PORTIONS.name(), p, read)?;
         ensure!(
             got.iter().copied().eq(1..=got.len() as u64)

@@ -43,7 +43,7 @@ done
 $orders gen --topic $name-in --partitions 16 --records 6000000 --customers 20000 --rate 50000 >/dev/null 2>&1 &
 gen=$!
 sleep 3
-RUST_LOG=kstreams=info $orders run --topic $name-in --output $name-out --app $name --interval 2000 >"$log" 2>&1 &
+RUST_LOG=kafstream=info $orders run --topic $name-in --output $name-out --app $name --interval 2000 >"$log" 2>&1 &
 app=$!
 sleep 10
 for i in 1 2 3 1 2 3; do

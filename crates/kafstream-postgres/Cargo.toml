@@ -1,0 +1,25 @@
+[package]
+name = "kafstream-postgres"
+description = "Exactly-once Postgres sinks for kafstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+deadpool-postgres = "0.14"
+futures = "0.3"
+kafstream = { path = "../kafstream" }
+opentelemetry-semantic-conventions = "0.33"
+serde = "1"
+serde_json = "1"
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.14"
+
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+postgres-types = { version = "0.2", features = ["derive", "with-chrono-0_4"] }
+rcgen = "0.14"
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
+tokio = { version = "1", features = ["full"] }

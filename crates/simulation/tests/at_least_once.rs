@@ -8,8 +8,8 @@ use kafka_client::fetcher::FetchConfig;
 use kafka_client::producer::Producer;
 use kafka_client::records::BatchBuilder;
 use kafka_client::{Client, Security};
-use kstreams::runtime::{Bug, World};
-use kstreams::{App, Config, Guarantee, Session, Topic, Topology, Windowed};
+use kafstream::runtime::{Bug, World};
+use kafstream::{App, Config, Guarantee, Session, Topic, Topology, Windowed};
 use simulation::host::Health;
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};
@@ -148,13 +148,13 @@ async fn custom_fetch_still_skips_aborted_records() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn through_key_by_before_the_checkpoint() {
+async fn through_repartition_before_the_checkpoint() {
     let s = Setup::new();
     let t = Topology::new("app");
     let input = t.stream(IN);
     input
         .clone()
-        .key_by("move", |v| v.to_string())
+        .repartition("move", |v| v.to_string())
         .partitions(3)
         .to(OUT.with_key(|v| format!("new{v}")));
     input.clone().to(SURE).confirmed();
@@ -198,7 +198,7 @@ async fn through_key_by_before_the_checkpoint() {
 fn on_second_broker() -> String {
     (0..100)
         .map(|i| i.to_string())
-        .find(|k| kstreams::runtime::partition_for(k.as_bytes(), 2) == 1)
+        .find(|k| kafstream::runtime::partition_for(k.as_bytes(), 2) == 1)
         .unwrap()
 }
 
@@ -345,7 +345,7 @@ async fn paused(
 ) -> (
     Arc<Host>,
     Arc<Pause>,
-    tokio::task::JoinHandle<kstreams::Result<()>>,
+    tokio::task::JoinHandle<kafstream::Result<()>>,
 ) {
     let pause = Arc::<Pause>::default();
     let (host, app) = s.start(forward(Some(pause.clone())), Guarantee::AtLeastOnce);

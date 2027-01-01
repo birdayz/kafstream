@@ -2,7 +2,7 @@
 //! `busy APP TOPIC THREADS RECORDS READS ROUNDS` needs a fresh app name and the exact
 //! record count. READS is the number of Map lookups, ROUNDS adds work without more I/O.
 
-use kstreams::{
+use kafstream::{
     App, Config, Context, Map, Processor, Record, Result, State, Stores, Topic, Topology,
 };
 use std::time::{Duration, Instant};

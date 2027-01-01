@@ -1,6 +1,6 @@
 # Specification
 
-What kstreams-rs does, and why. **This comes before the code:** behaviour is written down here first, then
+What kafstream does, and why. **This comes before the code:** behaviour is written down here first, then
 built. If the code does something else than a rule says, one of them is wrong and gets fixed.
 
 | Document | What it specifies | State |
@@ -11,7 +11,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [04 State](04-state.md) | Stores, memory, changes between versions, reading from outside | partly |
 | [05 Time](05-time.md) | Event time, idle inputs, ticks, alarms | done, alarms shelved |
 | [06 Windows](06-windows.md) | Tumbling, hopping, session and calendar windows, tables in groups | done |
-| [07 Joins](07-joins.md) | Stream and table joins | done |
+| [07 Joins](07-joins.md) | Stream and table joins | done, historical lookup open |
 | [08 Outputs](08-outputs.md) | Topics, Iceberg tables, other systems | partly |
 | [09 Operations](09-operations.md) | Starting, scaling, the command line, the agent skill | partly |
 | [10 Performance](10-performance.md) | Budgets, how we measure, what comes next | partly |
@@ -20,7 +20,7 @@ built. If the code does something else than a rule says, one of them is wrong an
 | [14 Repartitioning](14-repartitioning.md) | Another number of partitions while the application runs | shelved, proven |
 | [15 Blocking](15-blocking.md) | One record that cannot go on holds up only its key | shelved, proven |
 | [16 Write-ahead log](16-wal.md) | Our own log of changes, one for all tasks of an instance | done |
-| [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `key_by` planned |
+| [17 Early results](17-early-results.md) | Results that can be read before the checkpoint, and are taken back if it does not come | done, through `repartition` planned |
 | [18 Schema registry](18-schema-registry.md) | How other tools find out what is in a topic: Confluent and Redpanda, protobuf, JSON and Avro | done |
 | [19 Elasticity](19-elasticity.md) | Uses the memory and CPU that the container has, and more if it gets more while it runs | done |
 | [21 At least once](21-at-least-once.md) | Results that do not wait for a checkpoint, and can come again after a crash | done, repairs planned |
@@ -36,21 +36,29 @@ built. If the code does something else than a rule says, one of them is wrong an
    runs in deterministic simulation. See [12](12-correctness.md).
 2. **Performance and developer experience**, side by side.
 
+## Scope
+
+The goal is to let Rust applications express the same stream processing workloads as Flink while keeping
+kafstream **S3-first and library-only**. The application runs the processors. Durable state lives in object
+storage. A deployment must not require persistent local disks, a separate processing cluster, a scheduler
+service or a kafstream daemon. See the [comparison with Kafka Streams and Flink](../comparison.md).
+
 ## Order of work
 
 Done: the application refuses to start if a source has another number of partitions than before (R-5), the time
 of a task (T-1 to T-8), ticks (T-14), windows (W-\*), tables in groups (W-14), own aggregations (A-28 to A-30),
-functions that run once (F-\*), one tokio runtime (H-\*), joins (J-\*), sending less often (A-31), sinks that
-write at least once (O-24), the number of partitions of a `key_by` (R-14), and [at least
+functions that run once (F-\*), one tokio runtime (H-\*), same-key joins, sending less often (A-31), sinks that
+write at least once (O-24), the number of partitions of a `repartition` (R-14), and [at least
 once](21-at-least-once.md) as another choice for Kafka output (L-1 to L-8).
 
-Next: tables that every task has as a whole, and fewer requests to object storage while nothing happens.
+See [open work](../TODO.md) for runtime fixes and the feature roadmap. Reducing object storage requests
+while the application is idle is also open.
 
-**Shelved** is everything that needs state or progress **per key** beyond what is built: parking a single key
+**Shelved:** parking a single key
 ([15](15-blocking.md)), another number of partitions while the application runs ([14](14-repartitioning.md)),
 the types that keep state movable for that (A-42 to A-44), alarms per key (T-9 to T-12), and batches and lookups
-(A-45 to A-50). *Why:* most applications do without, and it makes everything else harder to build. Until
-somebody needs it, a partition is the unit, as in Kafka Streams.
+(A-45 to A-50). A roadmap item does not change the status of these rules. The partition remains the unit
+of work, state and recovery (M-2).
 
 ## Rules
 

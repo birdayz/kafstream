@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use kstreams::runtime::{World, partition_for};
-use kstreams::{App, Config, OnError, Session, Stream, Topic, Topology, Tumbling, Windowed};
+use kafstream::runtime::{World, partition_for};
+use kafstream::{App, Config, OnError, Session, Stream, Topic, Topology, Tumbling, Windowed};
 use simulation::host::Health;
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Raw, Sim};

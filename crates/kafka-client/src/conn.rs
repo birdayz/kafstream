@@ -418,7 +418,7 @@ impl Conn {
         loop {
             let mut req = ApiVersionsRequest::default();
             if version >= 3 {
-                req.client_software_name = StrBytes::from_static_str("kstreams-rs");
+                req.client_software_name = StrBytes::from_static_str("kafstream");
                 req.client_software_version = StrBytes::from_static_str(env!("CARGO_PKG_VERSION"));
             }
             let reply = self.start(&req, version, self.request_timeout)?;

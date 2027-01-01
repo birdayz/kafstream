@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use kstreams::{
+use kafstream::{
     AtLeastOnceSink, Delivery, ExactlyOnceSink, Failed, SinkRecord, SinkTask, SinkWriter, TaskId,
     Written,
 };

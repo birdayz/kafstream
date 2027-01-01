@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-use kstreams::runtime::{Bug, World};
-use kstreams::{App, Config, Topic, Topology};
+use kafstream::runtime::{Bug, World};
+use kafstream::{App, Config, Topic, Topology};
 use simulation::network::Wire;
 use simulation::run::{Options, find_failure, run};
 use simulation::{Clocks, Cluster, Host, Sim};
@@ -268,7 +268,7 @@ fn an_empty_partition_commits_its_first_position_and_releases_all_readers() {
         let world = World::simulated(Arc::new(wire), sim.clock(), 1);
         let t = Topology::new("app");
         t.stream(IN)
-            .key_by("moved", |_| "key".to_string())
+            .repartition("moved", |_| "key".to_string())
             .count("counts");
         let app = App::new(t, Config::new(Cluster::address(), "unused"))
             .world(world)

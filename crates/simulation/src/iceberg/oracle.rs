@@ -150,7 +150,7 @@ impl Oracle {
                     let value = r
                         .value
                         .as_deref()
-                        .map(<u64 as kstreams::Value>::read)
+                        .map(<u64 as kafstream::Value>::read)
                         .transpose()?;
                     rows.push((key, value));
                 }

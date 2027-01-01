@@ -315,7 +315,7 @@ impl Admin {
             3..=4,
             |_, _| {
                 ApiVersionsRequest::default()
-                    .with_client_software_name(str_bytes("kstreams-rs"))
+                    .with_client_software_name(str_bytes("kafstream"))
                     .with_client_software_version(str_bytes(env!("CARGO_PKG_VERSION")))
             },
             |response| {

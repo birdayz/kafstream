@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kstreams::runtime::World;
-use kstreams::{
+use kafstream::runtime::World;
+use kafstream::{
     App, AtLeastOnceSink, Config, Delivery, ExactlyOnceSink, Failed, Result, SinkRecord, SinkTask,
     SinkWriter, Topic, Topology, Written,
 };
@@ -105,7 +105,7 @@ async fn a_full_outbox_pauses_only_until_the_sink_catches_up() {
     let app = app(&gate);
     let stats = app.stats();
     let run = tokio::spawn(app.run_until(std::future::pending()));
-    let until = |check: fn(&Destination, &kstreams::Stats) -> bool| {
+    let until = |check: fn(&Destination, &kafstream::Stats) -> bool| {
         let gate = gate.clone();
         let stats = stats.clone();
         async move {

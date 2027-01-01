@@ -115,7 +115,7 @@ not. What can be done about it depends on who writes the topic.
 
 **R-5** (done) If the number of partitions of a source has changed, and its sub-topology has stores, the
 application does not start. The error names the store and both numbers, and says what can be done: go back to
-the old number, give the store a new name to start with an empty one, or put a `key_by` before the state. The
+the old number, give the store a new name to start with an empty one, or put a `repartition` before the state. The
 number is remembered for each store that any version has had, also if a version in between did not have it.
 
 Without stores, more partitions just mean more tasks. The order of the records of a key is then lost for a
@@ -132,10 +132,10 @@ it.
 **R-13** (shelved) A topic that the application writes itself (A-12) can get another number of partitions while
 the application runs. How is in [14](14-repartitioning.md).
 
-**R-14** (done) **The topic of a `key_by` can get its own number of partitions when it is created:**
+**R-14** (done) **The topic of a `repartition` can get its own number of partitions when it is created:**
 
 ```rust
-orders.key_by("by-customer", |o| o.customer.clone()).partitions(32)
+orders.repartition("by-customer", |o| o.customer.clone()).partitions(32)
 ```
 
 Without it, the topic has as many as its source. So a small input topic would limit the number of tasks for
@@ -146,10 +146,10 @@ good.
   its own number. To change it later is shelved (R-13).
 - If the sub-topology has several sources, all need the same number (M-3). If they do not have it, the
   application does not start.
-- It has to come directly after `key_by`, or the application does not start.
+- It has to come directly after `repartition`, or the application does not start.
 
-Checked by `partitions.rs::the_topic_of_a_key_by_has_its_own_number`,
-`partitions.rs::an_existing_topic_stays_as_it_is`, `partitions.rs::partitions_only_after_key_by`,
+Checked by `partitions.rs::repartition_sets_the_partition_count_at_creation`,
+`partitions.rs::an_existing_topic_stays_as_it_is`, `partitions.rs::partitions_only_after_repartition`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 *What it costs:* each partition is a task, with a database and a transaction of its own, and an object per
@@ -157,9 +157,9 @@ checkpoint ([03](03-checkpoints.md)).
 
 ## Command line
 
-The `kstreams` command only reads, and can be used while the application runs. It needs access to the object
-storage. With Kafka (`--brokers`) it has everything that is committed (C-19), and knows the lag. Without, the
-state can be a minute old, and it says so.
+The `kafstream-cli` package builds the `kafstream` command. It only reads and can be used while the application
+runs. It needs access to the object storage. With Kafka (`--brokers`) it has everything that is committed (C-19),
+and knows the lag. Without, the state can be a minute old, and it says so.
 
 | Command | What it does | |
 |---|---|---|
@@ -182,13 +182,13 @@ first, or need `--yes`.
 
 ## Skill for coding agents
 
-**R-10** (planned) The repository has a skill, `skills/kstreams/SKILL.md`, which teaches agents to build
+**R-10** (planned) The repository has a skill, `skills/kafstream/SKILL.md`, which teaches agents to build
 applications with this library. It covers:
 
 - how to choose keys, stores, windows and joins, with a complete example for each
 - how to test with `TestDriver`, and that each topology gets such tests
-- how to run it locally, and how to look into it with the `kstreams` command
-- what goes wrong most often, and how to find out: missing `key_by`, late records, changed types
+- how to run it locally, and how to look into it with the `kafstream` command
+- what goes wrong most often, and how to find out: missing `repartition`, late records, changed types
 - what is not supported
 
 **R-11** (planned) All code in the skill is compiled and run by the tests of this repository, so it cannot get

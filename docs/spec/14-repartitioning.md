@@ -3,7 +3,7 @@
 **Shelved:** nobody is going to build this now (see [Order of work](README.md#order-of-work)). Until then, a
 topic keeps the number of partitions that it was created with.
 
-A topic between two parts of an application, as made by `key_by`, gets another number of partitions, and the
+A topic between two parts of an application, as made by `repartition`, gets another number of partitions, and the
 state behind it moves along. The application keeps running, and everything stays exactly-once.
 
 *Why it is possible:* the application writes this topic itself, and reads it itself. So there is an exact point
@@ -12,12 +12,12 @@ at which each writer changes to another topic. With a topic from outside there i
 ## What users see
 
 ```text
-$ kstreams repartition shop
+$ kafstream repartition shop
 TOPIC          PARTITIONS  STATE    STORES
 by-customer             8  41 GB    customers, visitor.seen
 by-country              8  12 MB    countries
 
-$ kstreams repartition shop by-customer 32
+$ kafstream repartition shop by-customer 32
 by-customer: 8 -> 32 partitions
   written by   orders (8 tasks)
   state        41 GB is copied, and the old one deleted at the end
@@ -31,14 +31,14 @@ Start? [y/N] y
   start new        20/32
 
 ^C
-Still going on. `kstreams repartition shop` shows how far it is.
+Still going on. `kafstream repartition shop` shows how far it is.
 ```
 
 The numbers are made up.
 
-**N-1** (shelved) `kstreams repartition APP TOPIC N` writes down the plan and shows the progress. The work is
+**N-1** (shelved) `kafstream repartition APP TOPIC N` writes down the plan and shows the progress. The work is
 done by the instances of the application. So the command can be stopped at any time, and started again to look.
-If no instance is running, it happens when one starts. `TOPIC` is the name that `key_by` has. Without it, the
+If no instance is running, it happens when one starts. `TOPIC` is the name that `repartition` has. Without it, the
 command lists what there is, or shows the plan that is being carried out.
 
 `--dry-run` only shows what would happen, `--yes` does not ask, `--no-wait` does not wait for the end, and

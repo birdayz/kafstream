@@ -7,12 +7,16 @@ before it. These principles decide in case of doubt:
 2. **Your types, everywhere.** No wrappers, no serializers as arguments, no `Any`.
 3. **What stays has a name and a type.** Topics and state outlive the process, so they are declared. Nothing
    else needs a name.
-4. **Expensive things are visible.** Only `key_by` moves records through Kafka. Only `clone` copies values.
+4. **Expensive things are visible.** `repartition` moves records through Kafka. Only `clone` copies values.
 5. **Mistakes show up early:** in the compiler if possible, then at the start with the place in the code, and
    only then at runtime.
 6. **Tests need nothing.** No Kafka, no containers, no sleeping.
 
+The Rust crate is `kafstream`. It re-exports the derive macros from `kafstream-derive`.
+
 ```rust
+use kafstream::{Topic, Topology};
+
 const ORDERS: Topic<(), Order> = Topic::new("orders");
 const TOTALS: Topic<CustomerId, Totals> = Topic::new("totals");
 
@@ -20,7 +24,7 @@ fn topology() -> Topology {
     let t = Topology::new("order-totals");
     t.stream(ORDERS)
         .filter(|o| o.paid)
-        .key_by("by-customer", |o| o.customer.clone())
+        .repartition("by-customer", |o| o.customer.clone())
         .aggregate("customers", |t: &mut Totals, o| {
             t.orders += 1;
             t.cents += o.cents;
@@ -40,7 +44,7 @@ Checked by `topic.rs`. The example there has to fail to compile.
 a `Store`, closures need no type annotations.
 Checked by `api.rs::typed_stores_need_no_annotations`.
 
-**A-3** (done) Two stores with the same name, or two `key_by`, are an error at the start. The message has file
+**A-3** (done) Duplicate store or `repartition` names are an error at startup. The message has file
 and line of both.
 Checked by `topology.rs::problems_are_reported_with_their_place`.
 
@@ -63,7 +67,7 @@ Checked by `key.rs::composite_keys_keep_their_order`.
 *Why:* so a scan by prefix finds everything of a customer, and windows can be stored by time.
 
 **A-7** (done) A record without a key cannot reach an operator with state. That is an error of the record
-(A-20), and the message suggests `key_by`.
+(A-20), and the message suggests `repartition`.
 Checked by `api.rs::state_needs_a_key`.
 
 ## Values
@@ -91,7 +95,7 @@ An operator changes only what the table says. Everything else of the record stay
 | `try_map` | `Fn(V) -> Result<W>` | one, or an error (A-20) | same | same |
 | `inspect` | `Fn(&V)` | the same record | same | same |
 | `merge` | another stream | all records of both | same | same |
-| `key_by(name)` | `Fn(&V) -> K2` | the same value | **new** | same |
+| `repartition(name)` | `Fn(&V) -> K2` | the same value | **new** | same |
 | `records` | | `Record<K, V>` as the value | same | same |
 | `values` | | the value of each `Record` | same | those of the `Record` |
 | `process(store)` | `Fn(&mut State<S>, Record<K, V>, &mut SyncContext<W>) -> Result<()>` | any number | same | same |
@@ -105,9 +109,10 @@ Checked by `topology.rs::merged_streams_share_their_state`, `Events.lean::exactl
 `api.rs::stateless_operators`, `api.rs::records_give_access_to_key_time_and_headers`,
 `api.rs::process_has_state_and_any_number_of_results`.
 
-**A-12** (done) `key_by` writes to the topic `<application>-<name>-repartition` and goes on in another
-sub-topology. The topic is created with as many partitions as the source.
-Checked by `api.rs::key_by_moves_records_to_a_new_key`, `crash.rs::at_random_with_repartitioning`.
+**A-12** (done) `repartition(name, key)` assigns each record the key returned by `key`, writes it to
+`<application>-<name>-repartition` and continues in another sub-topology. The name identifies the topic
+across restarts. By default the topic has as many partitions as the source ([R-14](09-operations.md)).
+Checked by `api.rs::repartition_moves_records_to_a_new_key`, `crash.rs::at_random_with_repartitioning`.
 
 **A-53** (done) **`to` can write another key than that of the stream**: `to(TOPIC.with_key(|v| ..))`. It is the
 same `to`, without a topic in between. The stream ends there, so no task needs all records of the new key. Two
@@ -545,12 +550,12 @@ Checked by `api.rs::an_error_does_not_undo_other_branches`, `processors.rs::late
 processed when `send` returns, even if a function yields and the test itself runs on a single Tokio thread
 (H-8). Time begins at a fixed point, and each record comes a millisecond after the last one, unless it brings
 its own time.
-Checked by `api.rs::key_by_moves_records_to_a_new_key`, `processors.rs::the_driver_can_wait_for_a_yield`.
+Checked by `api.rs::repartition_moves_records_to_a_new_key`, `processors.rs::the_driver_can_wait_for_a_yield`.
 
 **A-23** (done) `received(topic)` returns what is new since the last call. It takes a checkpoint first, so
 tables have written their changes. `state(store, key)` returns the state of a key.
 Checked by `api.rs::a_table_sends_once_per_checkpoint_or_every_change`,
-`api.rs::key_by_moves_records_to_a_new_key`.
+`api.rs::repartition_moves_records_to_a_new_key`.
 
 **A-24** (done) `advance(duration)` lets time pass without input. Set the starting clock with `TestDriver::at`
 and the allowed delay with `idle_after` (T-8).

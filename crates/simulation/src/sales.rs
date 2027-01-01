@@ -10,8 +10,8 @@ use apache_avro::types::Value as Avro;
 use apache_avro::writer::datum::GenericDatumWriter;
 use apache_avro::{AvroSchema, Schema, from_value};
 use fastrand::Rng;
-use kstreams::runtime::partition_for;
-use kstreams::{Headers, SchemaId, Topic, Topology, Value as _};
+use kafstream::runtime::partition_for;
+use kafstream::{Headers, SchemaId, Topic, Topology, Value as _};
 use schema_registry::wire::{self, VALUE_HEADER};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ const WITH_SCHEMA: [&str; 11] = [
     "pairs",
 ];
 
-#[derive(kstreams::Avro, AvroSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(kafstream::Avro, AvroSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 struct Sale {
     cents: i64,
     shop: String,
@@ -51,7 +51,7 @@ struct Sale {
     level: i32,
 }
 
-#[derive(kstreams::Avro, AvroSchema, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(kafstream::Avro, AvroSchema, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 struct Total {
     sales: i64,
     cents: i64,
@@ -103,7 +103,7 @@ impl Sales {
         sales.clone().map(|s| s.cents as u64).to(CENTS);
         sales.clone().aggregate("sales-totals", add).to(TOTALS);
         sales
-            .key_by("by-shop", |s| s.shop.clone())
+            .repartition("by-shop", |s| s.shop.clone())
             .aggregate("sales-shops", add)
             .to(SHOPS);
     }
@@ -326,7 +326,7 @@ impl Writers {
         Ok(())
     }
 
-    fn read<T: DeserializeOwned + kstreams::Value>(
+    fn read<T: DeserializeOwned + kafstream::Value>(
         &self,
         topic: Topic<String, T>,
         header: Option<&[u8]>,

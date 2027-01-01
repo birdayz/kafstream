@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use fastrand::Rng;
-use kstreams::runtime::RawRecord;
-use kstreams::{Json, Key, Record, Stream, Table, Timestamp, Topic, Topology, Value};
+use kafstream::runtime::RawRecord;
+use kafstream::{Json, Key, Record, Stream, Table, Timestamp, Topic, Topology, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::Cluster;
@@ -268,7 +268,7 @@ impl Joins {
     fn check_pairs(&self, cluster: &Cluster, inputs: usize, now: i64, p: i32) -> Result<()> {
         let mut late = cluster
             .records("dead", p, |r| {
-                let headers: kstreams::Headers = r.headers.into();
+                let headers: kafstream::Headers = r.headers.into();
                 let of = headers.text("kstreams.store") == Some("pairs");
                 of.then(|| item(&r)).transpose()
             })?
@@ -340,7 +340,7 @@ impl Joins {
     }
 }
 
-fn item(r: &kstreams::runtime::RawRecord<'_>) -> Result<(String, Item)> {
+fn item(r: &kafstream::runtime::RawRecord<'_>) -> Result<(String, Item)> {
     let value = <u64 as Value>::read(r.value.context("no value")?)?;
     let key = <String as Key>::read(r.key.context("no key")?)?;
     Ok((key, (time_of(r.timestamp, value), value)))

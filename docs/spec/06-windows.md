@@ -10,7 +10,7 @@ clicks
     .to(VIEWS);
 ```
 
-There is a complete example in `crates/kstreams/examples/page_views.rs`.
+There is a complete example in `crates/kafstream/examples/page_views.rs`.
 
 ## Kinds
 
@@ -82,7 +82,7 @@ Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result
 `windows.rs::windows_do_what_the_rules_say`, `sim.rs::output_is_correct_after_any_faults`.
 
 **W-6** (done) A record for a window that is older than that is **too late**. If none of its windows accepts it,
-it is dropped and counted. The count is visible in `StatsSnapshot::late` for an instance, and in `kstreams show`
+it is dropped and counted. The count is visible in `StatsSnapshot::late` for an instance, and in `kafstream show`
 for all tasks since the beginning. If the topology has dead letters, the record goes there, with the reason
 `late` and the name of the store in `kstreams.store`.
 
@@ -213,7 +213,7 @@ one less.
 
 - The task of a key remembers in the store `<name>.members` to which group the key belongs and which value it
   has added. If one of them changes, it sends the old one to be taken back and the new one to be added, through
-  a topic as with `key_by`. If the group stays the same, this is a single message, so nobody sees a result in
+  a topic as with `repartition`. If the group stays the same, this is a single message, so nobody sees a result in
   between.
 - The aggregation needs a `remove` that undoes `add` (`trait Reversible`), and the order must not matter.
   `testing::check_reversible` checks it, together with `check_any_order`. `count`, `sum` and `avg` have one.
@@ -227,7 +227,7 @@ While changes are on their way, a key that moves can be in neither of the two gr
 When all have arrived, each key counts exactly once.
 
 Windows have no `group_by`: they are deleted after some time, and that is not a change. The results of
-`closed()` are sent once and stay, so `key_by` and any aggregation do the same for them.
+`closed()` are sent once and stay, so `repartition` and any aggregation do the same for them.
 
 Proven by `Groups.lean::group_is_its_members`. `Groups.lean::skipping_is_wrong` shows why errors cannot be
 skipped.

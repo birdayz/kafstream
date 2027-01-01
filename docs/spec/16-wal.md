@@ -130,7 +130,7 @@ Measured on one machine, with 20 ms added to each read from object storage and 6
 | CPU for it | 24 us per order | 18 us |
 | Input to committed output at 50,000 per second, p50 | 573 ms | 606 ms |
 | As fast as possible, 16 tasks | 3.2 M/s, 1150 MiB | 3.4 M/s, 740 MiB |
-| The same with `key_by` | 2.6 M/s | 2.6 M/s |
+| The same with `repartition` | 2.6 M/s | 2.6 M/s |
 
 ## What gets worse
 

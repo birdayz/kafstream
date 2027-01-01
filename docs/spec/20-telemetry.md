@@ -5,7 +5,7 @@ system that understands it, such as Grafana, Datadog or Jaeger.
 
 ```rust
 fn main() -> Result<()> {
-    let _telemetry = kstreams_otel::init("orders")?;
+    let _telemetry = kafstream_otel::init("orders")?;
     // Run the application.
 }
 ```
@@ -17,8 +17,8 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
 **X-1** (done) **Everything goes through the official packages of OpenTelemetry.** The library only uses the
 API, and has no interface of its own for it. Without an SDK, the API does nothing. The application decides which
 SDK there is, where everything goes, and which propagator reads and writes the trace of a record in its headers.
-`kstreams-otel` sets all of that as the standard wants it. The application can add spans and metrics of its own
-with `kstreams::opentelemetry`.
+`kafstream-otel` sets all of that as the standard wants it. The application can add spans and metrics of its own
+with `kafstream::opentelemetry`.
 Checked by `export.rs::everything_gets_to_the_collector`.
 
 ## Traces
@@ -30,7 +30,7 @@ Checked by `export.rs::everything_gets_to_the_collector`.
 send orders                      whoever wrote the record
 └─ process orders                our first step
    ├─ check_fraud                a span of the application, in a function or a call of `map_async`
-   └─ send app-by-customer-repartition        a `key_by`
+   └─ send app-by-customer-repartition        a `repartition`
       └─ process app-by-customer-repartition  maybe on another instance
          ├─ send totals          until the checkpoint is committed, and others can read it
          │  └─ process totals    somebody who reads our output
@@ -119,7 +119,7 @@ Checked by `export.rs::everything_gets_to_the_collector` and `telemetry.rs::an_a
 | `kstreams.storage.request.duration` | histogram, per operation | requests to object storage. Those that failed have `error.type` |
 | `kstreams.storage.io` | counter, per direction | bytes to and from object storage |
 
-Most of them are read from [`Stats`](../../crates/kstreams/src/app.rs) when they are sent, so they cost nothing
+Most of them are read from [`Stats`](../../crates/kafstream/src/app.rs) when they are sent, so they cost nothing
 in between. They are those of an instance, and an application is the sum of its instances. The name of the
 application is in `kstreams.application`, an attribute of the instrumentation scope. So a process can have
 several applications.
@@ -177,9 +177,9 @@ Checked by `telemetry.rs::the_dashboard_knows`, for the names of the metrics.
 What is logged while a record is processed has the ID of its trace.
 Checked by `export.rs::everything_gets_to_the_collector`.
 
-## The crate kstreams-otel
+## The crate kafstream-otel
 
-**X-7** (done) `kstreams_otel::init(name)` installs an SDK that sends all three with OTLP. It has no settings of
+**X-7** (done) `kafstream_otel::init(name)` installs an SDK that sends all three with OTLP. It has no settings of
 its own, only the variables that all SDKs know. Without `OTEL_EXPORTER_OTLP_ENDPOINT`, nothing is sent, and the
 logs go to stderr as always. What it returns sends the rest when it is dropped. For an application that has its
 own `tracing` subscriber, there is `Telemetry::from_env(name)` with the layers `logs()` and `spans()`.

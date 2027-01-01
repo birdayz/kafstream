@@ -3070,7 +3070,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstreams"
+name = "kafstream"
 version = "0.0.0"
 dependencies = [
  "anyhow",
@@ -3085,7 +3085,7 @@ dependencies = [
  "futures",
  "jiff 1.1.1",
  "kafka-client",
- "kstreams-derive",
+ "kafstream-derive",
  "lz4_flex 0.13.2",
  "opentelemetry",
  "opentelemetry-semantic-conventions",
@@ -3106,7 +3106,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstreams-cli"
+name = "kafstream-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
@@ -3115,7 +3115,7 @@ dependencies = [
  "comfy-table",
  "futures",
  "kafka-client",
- "kstreams",
+ "kafstream",
  "libc",
  "prost-reflect",
  "rmp-serde",
@@ -3125,7 +3125,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstreams-derive"
+name = "kafstream-derive"
 version = "0.0.0"
 dependencies = [
  "proc-macro2",
@@ -3134,7 +3134,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstreams-iceberg"
+name = "kafstream-iceberg"
 version = "0.0.0"
 dependencies = [
  "anyhow",
@@ -3152,7 +3152,7 @@ dependencies = [
  "iceberg",
  "iceberg-catalog-rest",
  "iceberg-storage-opendal",
- "kstreams",
+ "kafstream",
  "opentelemetry-semantic-conventions",
  "parquet",
  "prost",
@@ -3167,12 +3167,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstreams-otel"
+name = "kafstream-otel"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "fastrand",
- "kstreams",
+ "kafstream",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
@@ -3186,14 +3186,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "kstreams-postgres"
+name = "kafstream-postgres"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
  "deadpool-postgres",
  "futures",
- "kstreams",
+ "kafstream",
  "opentelemetry-semantic-conventions",
  "postgres-types",
  "rcgen",
@@ -4116,10 +4116,10 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-storage-opendal",
  "kafka-client",
- "kstreams",
- "kstreams-iceberg",
- "kstreams-otel",
- "kstreams-postgres",
+ "kafstream",
+ "kafstream-iceberg",
+ "kafstream-otel",
+ "kafstream-postgres",
  "libc",
  "mimalloc",
  "prost",
@@ -5701,8 +5701,8 @@ dependencies = [
  "kafka-client",
  "kafka-protocol",
  "kafka-sim",
- "kstreams",
- "kstreams-iceberg",
+ "kafstream",
+ "kafstream-iceberg",
  "opentelemetry_sdk",
  "schema-registry",
  "schemars 1.2.3",

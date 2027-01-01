@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kafka_client::records::Headers;
-use kstreams::meter::{Latency, Metered};
-use kstreams::opentelemetry::trace::{SpanId, TraceContextExt};
-use kstreams::opentelemetry::{Context, global};
-use kstreams::runtime::{World, is_untraced, partition_for};
-use kstreams::{App, Config, Map, OnError, Processor, Record, Result, State, Stores};
-use kstreams::{Topic, Topology};
+use kafstream::meter::{Latency, Metered};
+use kafstream::opentelemetry::trace::{SpanId, TraceContextExt};
+use kafstream::opentelemetry::{Context, global};
+use kafstream::runtime::{World, is_untraced, partition_for};
+use kafstream::{App, Config, Map, OnError, Processor, Record, Result, State, Stores};
+use kafstream::{Topic, Topology};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -80,7 +80,7 @@ impl Processor for Steps {
         &self,
         seen: &mut Seen,
         r: Record<String, u64>,
-        cx: &mut kstreams::Context<'_, u64>,
+        cx: &mut kafstream::Context<'_, u64>,
     ) -> Result<()> {
         let last = seen.last.unwrap_or(0);
         let next = seen.entries.get(&last).await.copied().unwrap_or(0) + 1;
@@ -306,8 +306,8 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
 
         async fn on_tick(
             &self,
-            _: &mut kstreams::PartitionOf<Seen>,
-            _: &mut kstreams::TickContext<'_, String, u64>,
+            _: &mut kafstream::PartitionOf<Seen>,
+            _: &mut kafstream::TickContext<'_, String, u64>,
         ) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             Ok(())
@@ -317,7 +317,7 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
             &self,
             state: &mut Seen,
             r: Record<String, u64>,
-            cx: &mut kstreams::Context<'_, u64>,
+            cx: &mut kafstream::Context<'_, u64>,
         ) -> Result<()> {
             if r.value == 4 {
                 for _ in 0..200 {

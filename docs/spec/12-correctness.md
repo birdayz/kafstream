@@ -27,7 +27,7 @@ it. This keeps people from "simplifying" it, and shows that the model can fail a
 **V-4** (planned) There are no dead ends: from every state that can be reached, the work can be completed.
 
 **V-5** (planned) What proofs assume about other systems is listed below, and tested against the real ones. The
-first of these tests is `crates/kstreams/tests/assumptions.rs`, for V-A5.
+first of these tests is `crates/kafstream/tests/assumptions.rs`, for V-A5.
 
 *Why Lean and not TLA+:* TLC tries all histories of a small case, with two tasks and three records. Lean proves
 it for all cases, and the data is part of it: that a total is right, not only that a step has happened. One tool
@@ -74,7 +74,7 @@ proof.
 | Sinks with a number | O-16, O-21 to O-23 | Each checkpoint is in the database once and in order, whichever owners are still running | done |
 | Sinks that only take items | O-24 | Every item arrives, and its ID and version are the same each time; a system that uses one of them has the right rows | done |
 | Early results | O-41 to O-46 | With the markers, a reader has exactly what is committed and what is still open; without them, the last value of each key of a table is right after every commit | done |
-| Early through `key_by` | O-49 to O-52 | No checkpoint has input that is aborted later; nobody goes back further than to its own last checkpoint; no dead ends | missing |
+| Early through `repartition` | O-49 to O-52 | No checkpoint has input that is aborted later; nobody goes back further than to its own last checkpoint; no dead ends | missing |
 | Owners that were away | C-13, O-39 | An owner that works has for each checkpoint what was committed with it, also if it was away while others took over | done |
 | Write-ahead log | C-8 to C-10, C-14, C-17, C-19 | As C-1 to C-7; nothing is deleted or forgotten that somebody needs; readers see what is committed | done |
 | Preload while processing | S-5 | No old value overwrites a new one | missing |
@@ -222,7 +222,7 @@ of faults that still causes it.
 Otherwise something bypasses the world, and that is a bug too.
 Checked by `sim.rs::the_same_seed_does_the_same`.
 
-**V-24** (planned) Users can do this as well: `kstreams::simulation` runs *their* topology with faults, and
+**V-24** (planned) Users can do this as well: `kafstream::simulation` runs *their* topology with faults, and
 compares it with `TestDriver`.
 
 **V-25** (done) Reviews look at every change with the simulation in mind: could it see the change, could it

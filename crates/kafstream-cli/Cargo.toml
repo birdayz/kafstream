@@ -1,0 +1,26 @@
+[package]
+name = "kafstream-cli"
+description = "Looks into kafstream applications and their state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kafstream"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+comfy-table = "8"
+futures = "0.3"
+kafka-client = { path = "../kafka-client" }
+kafstream = { path = "../kafstream" }
+rmp-serde = "1"
+prost-reflect = { version = "0.16", features = ["serde"] }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+slatedb = { version = "0.18", default-features = false, features = ["aws"] }
+tokio = { version = "1", features = ["full"] }
