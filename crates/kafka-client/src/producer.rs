@@ -6,6 +6,7 @@
 //! caller continues from its last committed offsets.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -241,7 +242,7 @@ impl BatchProducer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch);
         let resp = self
-            .ask(None, "InitProducerId", &req, INIT_PRODUCER_MAX, |r| {
+            .ask(None, "InitProducerId", &req, 0..=INIT_PRODUCER_MAX, |r| {
                 r.error_code
             })
             .await?;
@@ -629,7 +630,8 @@ impl BatchProducer {
                 .map(|p| p.partition_error_code);
             codes.find(|c| *c != 0).unwrap_or(0)
         };
-        self.ask(None, "AddPartitionsToTxn", &req, 3, code).await?;
+        self.ask(None, "AddPartitionsToTxn", &req, 0..=3, code)
+            .await?;
         // Only now, because nobody may have waited for the answer.
         self.in_txn.extend(new);
         Ok(())
@@ -645,7 +647,7 @@ impl BatchProducer {
         group: Option<&str>,
         context: &'static str,
         req: &R,
-        max_version: i16,
+        versions: RangeInclusive<i16>,
         code: impl Fn(&R::Response) -> i16,
     ) -> Result<R::Response> {
         // If the caller stops waiting, the request may still be on its way as well.
@@ -656,7 +658,7 @@ impl BatchProducer {
             (None, None) => return Err(Error::protocol("not transactional")),
         };
         let (client, of) = (&self.client, (kind, key, self.lane.lane()));
-        let result = client.coordinator_request_once(of, context, req, max_version, code, &lost);
+        let result = client.coordinator_request_in(of, context, req, versions, code, &lost);
         let result = result.await;
         self.lost = lost.into_inner();
         result
@@ -701,7 +703,7 @@ impl BatchProducer {
             .with_producer_id(ProducerId(self.producer_id))
             .with_producer_epoch(self.epoch)
             .with_group_id(GroupId(str_bytes(group)));
-        self.ask(None, "AddOffsetsToTxn", &req, 3, |r| r.error_code)
+        self.ask(None, "AddOffsetsToTxn", &req, 0..=3, |r| r.error_code)
             .await?;
         Ok(())
     }
@@ -742,9 +744,9 @@ impl BatchProducer {
                 .map(|p| p.error_code);
             codes.find(|c| *c != 0).unwrap_or(0)
         };
-        // From version 5 on, it adds the group to the transaction.
-        let newest = if self.v2 { 5 } else { 3 };
-        self.ask(Some(group), "TxnOffsetCommit", &req, newest, code)
+        // V2 skipped AddOffsetsToTxn. Only v5 and newer enroll the group here.
+        let versions = if self.v2 { 5..=5 } else { 0..=3 };
+        self.ask(Some(group), "TxnOffsetCommit", &req, versions, code)
             .await?;
         Ok(())
     }
@@ -760,7 +762,7 @@ impl BatchProducer {
             .with_committed(commit);
         let newest = if self.v2 { 5 } else { 3 };
         let resp = self
-            .ask(None, "EndTxn", &req, newest, |r| r.error_code)
+            .ask(None, "EndTxn", &req, 0..=newest, |r| r.error_code)
             .await?;
         self.in_txn.clear();
         self.txn_open = false;

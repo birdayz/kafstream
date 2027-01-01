@@ -6,6 +6,7 @@
 mod admin;
 mod assignor;
 mod batch_init;
+mod batch_offsets;
 mod network;
 #[cfg(feature = "oidc")]
 mod oidc;

@@ -1,6 +1,7 @@
 //! Short forms for what this repository needs most.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -89,7 +90,7 @@ impl Client {
     /// The same for requests that must not have an effect later. Says in `lost` whether a copy may still be on its way.
     pub async fn coordinator_request_once<R: Request>(
         &self,
-        (kind, key, lane): (Coordinator, &str, Lane),
+        of: (Coordinator, &str, Lane),
         context: &'static str,
         req: &R,
         max_version: i16,
@@ -99,10 +100,31 @@ impl Client {
     where
         R::Response: 'static,
     {
+        self.coordinator_request_in(of, context, req, 0..=max_version, code, lost)
+            .await
+    }
+
+    /// Check the version range on the actual connection, including after a coordinator move.
+    pub(crate) async fn coordinator_request_in<R: Request>(
+        &self,
+        (kind, key, lane): (Coordinator, &str, Lane),
+        context: &'static str,
+        req: &R,
+        versions: RangeInclusive<i16>,
+        code: impl Fn(&R::Response) -> i16,
+        lost: &AtomicBool,
+    ) -> Result<R::Response>
+    where
+        R::Response: 'static,
+    {
         retry(|| async {
             let result = async {
                 let conn = self.conn_to(To::Coordinator(kind, key), lane).await?;
-                let resp = request(&conn, req, max_version).await?;
+                let version = conn.version_in::<R>(versions.clone())?;
+                let resp = conn
+                    .start(req, version, self.config().request_timeout)?
+                    .recv()
+                    .await?;
                 check(context, code(&resp))?;
                 Ok(resp)
             }
