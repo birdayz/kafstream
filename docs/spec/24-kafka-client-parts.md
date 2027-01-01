@@ -269,6 +269,13 @@ only against that mapping, not current metadata. An unknown ID cannot acknowledg
 `ILLEGAL_GENERATION`. As a recovery safeguard beyond Java, explicit abort drops queued V2 offset
 commits, including retries, so a deleted topic cannot keep EndTxn behind its old ID. Process any
 in-flight reply first, including fatal errors. This rule concerns the general producer, not `BatchProducer`.
+
+`BatchProducer` also requires TxnOffsetCommit v5 or later for V2: the group is added by that
+request alone. Check this on each coordinator connection, including after a retry. Reject a
+coordinator that only supports earlier versions without sending offsets or committing. Keep
+name-based v5 for now. V1 still adds the group separately and uses versions through v3.
+Proven by `KafkaVersions.lean::batch_offsets_enroll_group`.
+Checked by `batch_offsets.rs::batch_offsets_require_group_enrollment`.
 Version ceiling, admission and abort queue rules proven by `KafkaVersions.lean::ids_for_every_topic`,
 `KafkaVersions.lean::offsets_stay_in_transaction` and `KafkaVersions.lean::abort_skips_offset_retries`.
 Checked by `txn_offsets.rs::transaction_offsets_use_one_format`, `txn_offsets.rs::retry_uses_the_original_ids`,

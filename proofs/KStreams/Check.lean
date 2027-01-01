@@ -700,6 +700,8 @@ info: 'KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch' 
 #guard_msgs in #print axioms KafkaVersions.ids_for_every_topic
 /-- info: 'KStreams.KafkaVersions.init_producer_newest_stable' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.init_producer_newest_stable
+/-- info: 'KStreams.KafkaVersions.batch_offsets_enroll_group' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.batch_offsets_enroll_group
 /-- info: 'KStreams.KafkaVersions.abort_skips_offset_retries' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.abort_skips_offset_retries
 /-- info: 'KStreams.KafkaVersions.offsets_stay_in_transaction' depends on axioms: [propext, Classical.choice, Quot.sound] -/

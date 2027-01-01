@@ -81,6 +81,7 @@ proof.
 | Backfill | S-9 | The store ends up as if it had always been there | missing |
 | Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | Excludes renumbered nontransactional retries after ambiguous appends or lost replies (K-26) |
 | Broker version reply | D-19 | Invalid software fields in v3 and later give no features; v3 omits support ranges starting at zero but retains finalized levels | `KafkaVersions.lean` |
+| Batch offset enrollment | K-25 | A selected offset commit version enrolls the group or follows separate enrollment. | `KafkaVersions.lean` |
 | Batch producer initialization | K-25 | Choose the greatest common stable InitProducerId version or reject a disjoint range. | `KafkaVersions.lean` |
 | Transactional offsets | K-25 | Only a complete ID mapping enables v6. Waiting for metadata cannot move offsets to another transaction. | `KafkaVersions.lean` |
 | ListOffsets | K-25 | Every timestamp in the request and its isolation level fit the negotiated version. | `KafkaVersions.lean` |
