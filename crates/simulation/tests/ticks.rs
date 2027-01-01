@@ -190,6 +190,60 @@ impl Processor for Remind {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn drained_reminders_release_memory() {
+    const COUNT: u64 = 1024;
+    let sim = Sim::new(1);
+    sim.calm();
+    let cluster = simulation::cluster(sim.clone());
+    cluster.create_topic("in", 1);
+    cluster.create_topic("out", 1);
+    for n in 0..COUNT {
+        cluster.append("in", 0, 1, Some(b"ann"), Some(&n.to_be_bytes()));
+    }
+    let wire = Wire {
+        sim: sim.clone(),
+        host: Arc::new(Host::new("host".into())),
+        cluster: cluster.clone(),
+    };
+    let t = Topology::new("app");
+    t.stream(IN).process_with(Remind).to(OUT);
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.apply_every = 1;
+    config.idle_after = None;
+    let app = App::new(t, config)
+        .world(World::simulated(Arc::new(wire), sim.clock(), 1))
+        .object_store(Arc::new(InMemory::new()));
+    let stats = app.stats();
+    app.run_until(async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = stats.snapshot();
+        assert_eq!((before.input, before.output), (COUNT, 0));
+        // Advance time past the first tick. Measure while the task still owns its stores.
+        cluster.append(
+            "in",
+            0,
+            sim.now_ms(),
+            Some(b"ann"),
+            Some(&COUNT.to_be_bytes()),
+        );
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let after = stats.snapshot();
+        assert_eq!((after.loaded, after.restarts), (0, 0));
+        assert_eq!(after.output, COUNT + 1);
+        assert!(
+            after.state_bytes < before.state_bytes / 2,
+            "{before:?} -> {after:?}"
+        );
+    })
+    .await
+    .unwrap();
+    assert!(sim.failures().is_empty());
+    let sent = cluster.read("out", 0).unwrap().into_iter();
+    let numbers = sent.map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()));
+    assert!(numbers.eq(0..=COUNT));
+}
+
 /// The task gets one turn per second. There is a new time waiting on every turn.
 struct Full;
 

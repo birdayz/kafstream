@@ -40,8 +40,8 @@ last 10 seconds is not counted as a need of others. The stores only grow into me
 wherever the numbers come from. Proven by `Memory.lean::growing_is_safe`, `Memory.lean::arrives`.
 Checked by `memory.rs::finds_the_budget_and_stays_there`, `memory.rs::a_burst_does_not_get_over_the_limit`.
 
-**E-4** (done) **What was not used for the longest time goes first**, in whatever task or store it is. The
-samples of E-2 say when entries were used. From those of all tasks, the instance knows which age is enough to
+**E-4** (done) **To make room, drop the least recently used entries first**, across all tasks and stores.
+The samples of E-2 say when entries were used. From those of all tasks, the instance knows which age is enough to
 get below the budget, and each task drops what is older. An entry whose value is not in the database yet is
 never dropped. Proven by `Memory.lean::dropping_changes_nothing`.
 Checked by `memory.rs::the_oldest_of_all_tasks_go_first`, `store.rs::drops_only_what_the_database_has`,
@@ -49,6 +49,14 @@ Checked by `memory.rs::the_oldest_of_all_tasks_go_first`, `store.rs::drops_only_
 
 *Why one age for all:* a budget for each task would have to be divided again whenever a task comes or goes, and
 a busy task needs more than a quiet one.
+
+**E-15** (done) **Free the slots of drained keys in a partition map** (F-3) without waiting for memory pressure
+or the age limit. Between slices, start at the first key in the ordered index and free up to 4,096 slots per
+store. Stop at the end of the empty prefix or at the first live entry, uncheckpointed change or deletion that
+the database has not yet applied. Do nothing during the initial scan (S-5) or while keys are waiting to load.
+Reclaiming a deletion leaves the store's known ranges and completeness intact.
+Proven by `Memory.lean::reclaiming_deletions`. Checked by `store.rs::reclaims_only_applied_deletions`,
+`store.rs::reclaims_one_segment_at_a_time`, `ticks.rs::drained_reminders_release_memory`.
 
 **E-5** (done) **Loading at the start (S-4) stops when there is no more room.** The other entries are loaded
 when they are needed. A task that has just come may load its part of the budget even if others have used it up:

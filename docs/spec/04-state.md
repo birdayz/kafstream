@@ -10,8 +10,9 @@ Checked by `crash.rs::at_random`.
 known in advance, many at a time. For keys only known inside a function, wait when reading them (F-2 and F-3).
 Checked by `store.rs::loads_each_key_once_and_tracks_changes`.
 
-**S-3** (done) A task keeps as many entries in memory as there is room for ([19](19-elasticity.md)). Only
-entries whose value is in the database are dropped, those that were not used for the longest time first.
+**S-3** (done) A task keeps as many live entries in memory as there is room for ([19](19-elasticity.md)).
+Only entries that agree with the database can be dropped. To make room, drop the least recently used entries
+first (E-4). Free slots in a drained prefix even when there is room (E-15).
 Checked by `store.rs::drops_only_what_the_database_has`, `Task.lean::evicted_entries_come_back`.
 
 **S-4** (done) When a task starts, it loads its state with a scan, as far as there is room (E-5). Other entries

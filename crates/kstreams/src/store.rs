@@ -104,6 +104,12 @@ struct Entry<V> {
     used: AtomicU16,
 }
 
+impl<V> Entry<V> {
+    fn can_drop(&self, applied: u64) -> bool {
+        !self.dirty && !self.unapplied && self.epoch <= applied
+    }
+}
+
 /// One entry of many, to find out how old they are.
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
@@ -118,7 +124,7 @@ pub struct Sample {
 /// It only knows what is in memory. Whoever needs something else first says so, with [`want`](Self::want) for the keys of
 /// records, or waits for it in the middle of a function (`Cx::load`).
 ///
-/// Slots are valid until `drop_old` or `shrink`, between two slices. Values borrowed from a map have their own owners.
+/// Slots are valid until the end of the slice. Values borrowed from a map have their own owners.
 pub struct Cache<V> {
     hasher: Hasher,
     index: Index,
@@ -591,8 +597,8 @@ pub trait StateStore: Any + Send + Sync {
     /// From here on, changes come from this record.
     #[doc(hidden)]
     fn changes_come_from(&self, by: Option<&SpanContext>);
-    /// The time from here on.
-    fn at(&self, tick: u16);
+    /// Set the time and reclaim drained entries. `applied` is `None` during the initial scan (S-5).
+    fn before_slice(&self, tick: u16, applied: Option<u64>);
     /// How many bytes it has in memory, about.
     fn held(&self) -> u64;
     /// How much of it was changed since the last checkpoint.
@@ -673,8 +679,12 @@ impl<V: Value> StateStore for AtomicRefCell<Cache<V>> {
         self.borrow_mut().changes_come_from(by);
     }
 
-    fn at(&self, tick: u16) {
-        self.borrow_mut().now = tick;
+    fn before_slice(&self, tick: u16, applied: Option<u64>) {
+        let mut cache = self.borrow_mut();
+        cache.now = tick;
+        if let Some(applied) = applied {
+            cache.reclaim_drained(applied);
+        }
     }
 
     fn held(&self) -> u64 {
@@ -884,6 +894,29 @@ impl<V: Value> Cache<V> {
         self.unapplied.clear();
     }
 
+    /// The first remaining key is where the next slice resumes. No live entry leaves, so known ranges stay valid.
+    fn reclaim_drained(&mut self, applied: u64) {
+        if !self.wanted.is_empty() {
+            return;
+        }
+        for _ in 0..SEGMENT {
+            let Some(last) = self.drained.as_deref() else {
+                break;
+            };
+            let Some((key, &i)) = self.order.get().and_then(BTreeMap::first_key_value) else {
+                break;
+            };
+            if &key[..] > last {
+                break;
+            }
+            let e = &self.entries[i as usize];
+            if e.value.is_some() || !e.can_drop(applied) {
+                break;
+            }
+            self.remove(i);
+        }
+    }
+
     fn drop_old(
         &mut self,
         applied: u64,
@@ -908,7 +941,7 @@ impl<V: Value> Cache<V> {
                 // Otherwise it would look new again after another hour.
                 e.used.store(self.now.wrapping_sub(OLDEST), Relaxed);
             }
-            if not_used < age || e.dirty || e.unapplied || e.epoch > applied {
+            if not_used < age || !e.can_drop(applied) {
                 continue;
             }
             // Whoever does not exist is not missed.
@@ -1240,6 +1273,70 @@ mod tests {
         s.restore(slot, None, true);
         assert_eq!(s.get(slot), None);
         assert_eq!(changed(&mut s, 3), 1);
+    }
+
+    #[test]
+    fn reclaims_only_applied_deletions() {
+        let mut s = Cache::<u64>::new();
+        s.set_complete(false);
+        s.loaded_range(KeyRange {
+            from: Bytes::new(),
+            to: Some(Bytes::from_static(b"c")),
+        });
+        s.put(b"a", None);
+        s.put(b"b", None);
+        s.drained = Some(Bytes::from_static(b"a"));
+        assert_eq!(s.entries_of(&[], None).count(), 0);
+        s.reclaim_drained(0); // dirty
+        assert_eq!(changed(&mut s, 1), 2);
+        s.reclaim_drained(1); // still on the list of changes to apply
+        assert_eq!(unapplied(&mut s), 2);
+        s.reclaim_drained(0); // the write is in flight
+        assert_eq!(s.len(), 2);
+
+        // Even after the write succeeds, the scan can still bring back the old value.
+        let cache = AtomicRefCell::new(s);
+        cache.before_slice(1, None);
+        cache.preload(&[(b"a", &7u64.to_be_bytes())]).unwrap();
+        assert_eq!(cache.borrow().look(b"a"), Some(None));
+        let mut s = cache.borrow_mut();
+        let waiting = s.want(b"z");
+        s.reclaim_drained(1);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.take_wanted()[0].0, waiting);
+        s.loaded(waiting, None).unwrap();
+        s.reclaim_drained(1);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.position(b"a"), None);
+        assert_eq!(s.look(b"a"), Some(None)); // still a known range
+        assert_eq!(s.drained.as_deref(), Some(&b"a"[..]));
+        // A write into the prefix reuses the slot and must be visible again.
+        s.put(b"a", Some(9));
+        assert_eq!(s.entries.len(), 3);
+        assert_eq!(s.drained, None);
+        assert_eq!(s.entries_of(&[], None).next(), Some((&b"a"[..], &9)));
+    }
+
+    #[test]
+    fn reclaims_one_segment_at_a_time() {
+        let mut s = Cache::<u64>::new();
+        let end = SEGMENT as u64;
+        for i in 0..=end {
+            s.put(&i.to_be_bytes(), None);
+        }
+        s.put(&(end + 1).to_be_bytes(), Some(42));
+        s.drained = Some(Bytes::copy_from_slice(&end.to_be_bytes()));
+        assert_eq!(s.entries_of(&[], None).count(), 1);
+        changed(&mut s, 1);
+        unapplied(&mut s);
+        s.reclaim_drained(1);
+        assert_eq!(s.len(), 2);
+        s.shrink();
+        s.reclaim_drained(1);
+        assert_eq!(s.len(), 1);
+        assert!(s.complete);
+        assert_eq!(s.order.get().unwrap().len(), 1);
+        assert_eq!(s.find(&(end + 1).to_be_bytes()), Some(&42));
     }
 
     #[test]

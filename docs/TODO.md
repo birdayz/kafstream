@@ -1,5 +1,20 @@
 # Open work
 
+## Runtime stability
+
+- [x] Support sticky, weighted and custom task assignment ([#5](https://github.com/birdayz/kafstream/pull/5)).
+- [x] Skip the empty prefix when `Map::drain` resumes ([#6](https://github.com/birdayz/kafstream/pull/6)).
+- [x] Reclaim drained entries once the database has applied their deletions ([E-15](spec/19-elasticity.md)).
+- [x] Run a six-hour expiry soak on `59110c9` (Kafka 4.4.0, four partitions, local S3-compatible
+  storage). At 10,000 records/s, each task drained 150,000 keys per minute. A `read_committed`
+  reader verified all 216 million results in partition order, without gaps or duplicates. No task
+  restarted. Sampled lag stayed at or below 9,000 records and ended at zero. Object storage averaged
+  10.7 requests/s. The median per-partition, per-minute p99 from expiry to committed read was 1.17 s.
+  Median cached state was 174 MiB each hour. Median process RSS rose from 915 MiB in hour 3 to
+  952 MiB in hour 6, so the run did not establish a flat RSS trend.
+- [ ] Stop SlateDB workers after failed recovery ([H-7](#storage)).
+- [ ] Continue the [Java 4.4.0 parity queue](#kafka-client-java-440-parity).
+
 ## Kafka client: Java 4.4.0 parity
 
 - [ ] **Maybe report the static cooperative restart bug upstream.** The client already avoids the stranded

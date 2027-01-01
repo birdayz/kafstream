@@ -49,7 +49,8 @@ Checked by `range.rs::ranges_are_like_those_of_a_plain_map`, `processors.rs::ran
 When a tick drains a partition map from the start in portions (T-16), the next portion skips the empty prefix.
 The store remembers one key: the last one removed from the front, not the last one read ahead. Dropping other
 entries does not lose this information. A write into that prefix clears it. After a write through another handle,
-a drain must not extend the prefix from an old piece. Nothing has to survive a restart.
+a drain must not extend the prefix from an old piece. Once the database has applied the deletions, the store
+can free their slots (E-15). The prefix need not survive a restart.
 Proven by `Drain.lean::empty_prefix`. Checked by `range.rs::draining_in_portions_skips_earlier_deletions`,
 `processor.rs::a_drain_cannot_hide_a_later_put`.
 
