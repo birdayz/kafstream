@@ -110,7 +110,7 @@ pub struct Stream<'t, K, V> {
     pub(crate) flow: Flow,
     upstream: RefCell<Upstream<'t, V>>,
     pub(crate) direct: bool,
-    /// The topic that `repartition_by` writes, right after it.
+    /// The topic that `repartition` writes, right after it.
     moved: Option<usize>,
     end: Option<End<'t>>,
     key: PhantomData<fn() -> K>,
@@ -502,7 +502,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Changing the name starts a new, empty topic. Use [`partitions`](Self::partitions) to set the
     /// partition count at creation. To change only the output key, use [`Topic::with_key`] instead.
     #[track_caller]
-    pub fn repartition_by<K2: Key>(
+    pub fn repartition<K2: Key>(
         self,
         name: &str,
         key: impl Fn(&V) -> K2 + Send + Sync + 'static,
@@ -519,7 +519,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         topology.read(source).moved_by(sink)
     }
 
-    /// Sets the partition count when creating the topic. Call directly after [`repartition_by`](Self::repartition_by).
+    /// Sets the partition count when creating the topic. Call directly after [`repartition`](Self::repartition).
     /// By default the topic has as many partitions as the source.
     ///
     /// Each partition is a task, so this says how many can work at the same time. The number cannot be changed later: if
@@ -531,7 +531,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// # const COUNTS: Topic<String, u64> = Topic::new("counts");
     /// # let t = Topology::new("app");
     /// t.stream(VISITS)
-    ///     .repartition_by("by-page", |page| page.clone())
+    ///     .repartition("by-page", |page| page.clone())
     ///     .partitions(32)
     ///     .count("visits-per-page")
     ///     .to(COUNTS);
@@ -541,7 +541,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         let at = Location::caller();
         match (self.moved, i32::try_from(partitions)) {
             (None, _) => self.topology.problem(format!(
-                "partitions at {at} has to come directly after `repartition_by`"
+                "partitions at {at} has to come directly after `repartition`"
             )),
             (_, Err(_) | Ok(0)) => (self.topology).problem(format!(
                 "partitions at {at}: a topic cannot have {partitions} partitions"
@@ -1220,7 +1220,7 @@ impl<'a> Rest<'a> {
     pub fn require_key(&self) -> Result<()> {
         anyhow::ensure!(
             self.key.is_some(),
-            "the record has no key, so there is no state for it; use `repartition_by` first"
+            "the record has no key, so there is no state for it; use `repartition` first"
         );
         Ok(())
     }

@@ -41,7 +41,7 @@ next capabilities to design, in order. Each needs a specification before impleme
 
 ### API and measurements
 
-- [x] Rename `key_by(name, key)` to `repartition_by(name, key)`. The topic name and `.partitions(n)`
+- [x] Rename `key_by(name, key)` to `repartition(name, key)`. The topic name and `.partitions(n)`
   behavior stay the same ([A-12](spec/02-api.md), [R-14](spec/09-operations.md)).
 - [ ] Run the [repartition benchmark](comparison.md#performance) on all three engines. Publish throughput,
   committed latency and recovery time alongside correctness checks and resource costs.

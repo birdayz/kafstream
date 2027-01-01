@@ -299,7 +299,7 @@ impl Shape {
         }
         s = apply(s, &self.before, sim);
         if self.moves {
-            s = s.repartition_by("moved", |v| format!("m{}", v % 7));
+            s = s.repartition("moved", |v| format!("m{}", v % 7));
             if let Some(n) = self.partitions {
                 s = s.partitions(n);
             }

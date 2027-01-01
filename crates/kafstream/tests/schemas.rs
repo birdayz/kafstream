@@ -43,7 +43,7 @@ fn an_id_stays_with_the_value_that_it_is_about() {
         .map(|c| Click { page: c.page + "!" })
         .to(Topic::<String, Click>::new("changed"));
     clicks.clone().map(|c| c.page.into_bytes()).to(BYTES);
-    clicks.repartition_by("page", |c| c.page.clone()).to(OUT);
+    clicks.repartition("page", |c| c.page.clone()).to(OUT);
     let mut app = TestDriver::new(t);
     app.send_record(
         RAW,
@@ -211,7 +211,7 @@ fn avro_goes_through_all_kinds_of_steps() {
         .to(Topic::new("joined"));
     let sums =
         sales
-            .repartition_by("shop", |s| s.shop.clone())
+            .repartition("shop", |s| s.shop.clone())
             .aggregate("sums", |sum: &mut Sum, s| {
                 sum.cents += s.cents;
                 sum.last = s.note;

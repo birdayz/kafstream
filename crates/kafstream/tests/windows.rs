@@ -278,7 +278,7 @@ fn windows_of_windows_have_everything_when_they_close() {
                     n: r.value,
                 })
                 .without_window()
-                .repartition_by("letters", |v| v.letter.clone())
+                .repartition("letters", |v| v.letter.clone())
                 .map(|v| v.n),
             false => small.without_window(),
         };

@@ -33,7 +33,7 @@ An orders topic has four partitions. Adding instances cannot split those four in
 next stage can still aggregate by customer across 64 tasks.
 
 ```rust
-orders.repartition_by("by-customer", |order| order.customer.clone()).partitions(64)
+orders.repartition("by-customer", |order| order.customer.clone()).partitions(64)
 ```
 
 In a kafstream application named `shop`, the closure chooses the record key. The name `by-customer`
@@ -82,7 +82,7 @@ If a partition goes quiet, the engines can close the same window at different ti
 
 - [kafstream](spec/05-time.md) takes the minimum of the task's input times. Once an external partition
   catches up to an observed broker end, its time can advance to the clock sampled before the query minus
-  `idle_after` (30 seconds by default). Even a completely quiet task can advance. After `repartition_by`, progress
+  `idle_after` (30 seconds by default). Even a completely quiet task can advance. After `repartition`, progress
   instead depends on the minimum committed sent time of **all** upstream writers and on reading through
   the corresponding topic end.
 - [Kafka Streams][ks-processor] tracks the highest timestamp seen by the task. Operators can track their

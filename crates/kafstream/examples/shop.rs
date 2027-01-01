@@ -67,7 +67,7 @@ fn topology() -> Topology {
     let orders = t.stream(ORDERS);
     orders
         .clone()
-        .repartition_by("by-customer", |order| order.customer)
+        .repartition("by-customer", |order| order.customer)
         .join(&profiles, |order, profile| {
             format!("{} for {profile}", order.item)
         })

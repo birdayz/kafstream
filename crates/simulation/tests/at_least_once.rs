@@ -148,13 +148,13 @@ async fn custom_fetch_still_skips_aborted_records() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn through_repartition_by_before_the_checkpoint() {
+async fn through_repartition_before_the_checkpoint() {
     let s = Setup::new();
     let t = Topology::new("app");
     let input = t.stream(IN);
     input
         .clone()
-        .repartition_by("move", |v| v.to_string())
+        .repartition("move", |v| v.to_string())
         .partitions(3)
         .to(OUT.with_key(|v| format!("new{v}")));
     input.clone().to(SURE).confirmed();

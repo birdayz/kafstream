@@ -103,7 +103,7 @@ impl Sales {
         sales.clone().map(|s| s.cents as u64).to(CENTS);
         sales.clone().aggregate("sales-totals", add).to(TOTALS);
         sales
-            .repartition_by("by-shop", |s| s.shop.clone())
+            .repartition("by-shop", |s| s.shop.clone())
             .aggregate("sales-shops", add)
             .to(SHOPS);
     }

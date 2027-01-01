@@ -44,11 +44,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Upgrading from `kstreams`? Change the package names, Rust imports, CLI command and `RUST_LOG` filters
-from `kstreams` to `kafstream`. Replace `key_by` with `repartition_by` and keep the same arguments to
+from `kstreams` to `kafstream`. Replace `key_by` with `repartition` and keep the same arguments to
 reuse the existing topic. `KSTREAMS_STATE` and the `kstreams.*` metric names are unchanged.
 
 This topology reads JSON orders, groups paid orders by customer and writes each customer's total in cents.
-`repartition_by` sends orders through a repartition topic so all orders for a customer reach the same task.
+`repartition` sends orders through a repartition topic so all orders for a customer reach the same task.
 
 ```rust
 use kafstream::{Json, Topic, Topology, testing::TestDriver};
@@ -68,7 +68,7 @@ fn topology() -> Topology {
     let t = Topology::new("customer-totals");
     t.stream(ORDERS)
         .filter(|order| order.paid)
-        .repartition_by("by-customer", |order| order.customer.clone())
+        .repartition("by-customer", |order| order.customer.clone())
         .aggregate("customers", |total: &mut i64, order| *total += order.cents)
         .to(TOTALS);
     t
@@ -88,7 +88,7 @@ if consumers need every change.
 
 ## OpenTelemetry and Grafana
 
-kafstream uses the OpenTelemetry API directly. A sampled record keeps its trace across `repartition_by`,
+kafstream uses the OpenTelemetry API directly. A sampled record keeps its trace across `repartition`,
 even when the next task runs on another machine. Spans from your own code appear in the same trace.
 Use your own SDK or send metrics, logs and traces over OTLP/HTTP with `kafstream-otel`.
 
@@ -234,7 +234,7 @@ identifies exactly which parts of the log belong to that task.
 
 ![Three tasks share a write-ahead log in S3. Kafka's committed offsets tell a replacement instance which changes to replay on top of each task's SlateDB files.](docs/wal.svg)
 
-Use `read_committed` to consume exactly-once results. For lower latency across `repartition_by`,
+Use `read_committed` to consume exactly-once results. For lower latency across `repartition`,
 `config.guarantee = kafstream::Guarantee::AtLeastOnce` lets downstream tasks read before the checkpoint.
 After a crash, duplicates can leave downstream counts too high. See [delivery guarantees](docs/spec/21-at-least-once.md).
 

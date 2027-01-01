@@ -105,7 +105,7 @@ where
         let key = item.key;
         anyhow::ensure!(
             key.is_some(),
-            "the record has no key, so there is no state for it; use `repartition_by` first"
+            "the record has no key, so there is no state for it; use `repartition` first"
         );
         possible(item.timestamp)?;
         cx.state_key::<K>(key.unwrap_or_default())?

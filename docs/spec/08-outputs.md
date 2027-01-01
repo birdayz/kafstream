@@ -344,7 +344,7 @@ each value of a key. So the effect can still be the same as once, if the other s
   without the others.
 
 Without either, an item can arrive twice after a crash. Nothing can do better: if the answer gets lost, nobody
-knows whether it has happened. These sinks get a topic in front of them, which is created like that of `repartition_by`,
+knows whether it has happened. These sinks get a topic in front of them, which is created like that of `repartition`,
 so that a slow service holds up nobody. `.direct()` leaves it out.
 
 The ID is made of the application, the sink, the task, the checkpoint and the number of the item in it, and the

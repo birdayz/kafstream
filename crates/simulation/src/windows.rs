@@ -170,7 +170,7 @@ impl Windows {
                     Record::new(r.key().clone(), moved).at(r.timestamp)
                 })
                 .values()
-                .repartition_by("windows", |m: &Moved| m.key.clone())
+                .repartition("windows", |m: &Moved| m.key.clone())
                 .map(|m| m.items),
         };
         windows

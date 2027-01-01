@@ -152,7 +152,7 @@ async fn writers_can_have_other_schemas() {
         t.on_error(OnError::DeadLetters(name("dead")));
         let sales = t.stream(Topic::<String, Sale>::named(name("in")));
         sales
-            .repartition_by("shop", |s| s.shop.clone())
+            .repartition("shop", |s| s.shop.clone())
             .aggregate("sums", |sum: &mut Sum, s| {
                 sum.shop = s.shop;
                 sum.cents += s.cents;

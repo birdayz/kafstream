@@ -1,4 +1,4 @@
-//! How many partitions the topic of a `repartition_by` has (R-14).
+//! How many partitions the topic of a `repartition` has (R-14).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +36,7 @@ fn run(before: Option<i32>, wanted: Option<u32>) -> i32 {
         let t = Topology::new("app");
         let mut moved = t
             .stream(IN)
-            .repartition_by("moved", |v| format!("m{}", v % 10));
+            .repartition("moved", |v| format!("m{}", v % 10));
         if let Some(n) = wanted {
             moved = moved.partitions(n);
         }
@@ -74,7 +74,7 @@ fn run(before: Option<i32>, wanted: Option<u32>) -> i32 {
 }
 
 #[test]
-fn repartition_by_sets_the_partition_count_at_creation() {
+fn repartition_sets_the_partition_count_at_creation() {
     assert_eq!(run(None, None), 2);
     assert_eq!(run(None, Some(7)), 7);
     assert_eq!(run(None, Some(1)), 1);
@@ -86,7 +86,7 @@ fn an_existing_topic_stays_as_it_is() {
 }
 
 #[test]
-fn partitions_only_after_repartition_by() {
+fn partitions_only_after_repartition() {
     let error = |build: &dyn Fn(&Topology)| {
         let t = Topology::new("app");
         build(&t);
@@ -97,12 +97,7 @@ fn partitions_only_after_repartition_by() {
     let wrong = error(&|t| {
         t.stream(IN).partitions(3).to(OUT);
     });
-    assert!(wrong.contains("directly after `repartition_by`"), "{wrong}");
-    let wrong = error(&|t| {
-        t.stream(IN)
-            .repartition_by("a", |v| *v)
-            .partitions(0)
-            .ignore()
-    });
+    assert!(wrong.contains("directly after `repartition`"), "{wrong}");
+    let wrong = error(&|t| t.stream(IN).repartition("a", |v| *v).partitions(0).ignore());
     assert!(wrong.contains("0 partitions"), "{wrong}");
 }

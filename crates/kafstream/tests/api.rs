@@ -56,12 +56,12 @@ fn what_comes_before_a_clone_runs_once() {
 struct Letter(u32);
 
 #[test]
-fn repartition_by_moves_records_to_a_new_key() {
+fn repartition_moves_records_to_a_new_key() {
     const LETTERS: Topic<Letter, u64> = Topic::new("letters");
     const COUNTS: Store<Letter, u64> = Store::new("counts");
     let t = Topology::new("app");
     t.stream(WORDS)
-        .repartition_by("by-letter", |w| {
+        .repartition("by-letter", |w| {
             Letter(w.chars().next().unwrap_or('-').into())
         })
         .count(COUNTS)
@@ -149,7 +149,7 @@ fn headers_pass_through_and_keyless_topics_stay_keyless() {
     let t = Topology::new("app");
     t.stream(EVENTS).map(|e| e + "!").to(COPY);
     t.stream(EVENTS)
-        .repartition_by("first", |e| e[..1].to_string())
+        .repartition("first", |e| e[..1].to_string())
         .to(OUT);
     let mut app = TestDriver::new(t);
     app.send_record(EVENTS, Record::new((), "hello").header("trace", "7"));
@@ -240,7 +240,7 @@ fn bad_records_stop_the_task_by_default() {
 }
 
 #[test]
-#[should_panic(expected = "use `repartition_by` first")]
+#[should_panic(expected = "use `repartition` first")]
 fn state_needs_a_key() {
     const EVENTS: Topic<(), String> = Topic::new("events");
     let t = Topology::new("app");

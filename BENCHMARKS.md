@@ -218,7 +218,7 @@ is its default there: a write is confirmed when a majority has it in memory.
 
 Millions of orders per second, the median of 13 to 35 seconds while all instances were busy. One run each.
 
-| Instances | Once per checkpoint | Output for every order | With `repartition_by` | With `repartition_by`, one replica |
+| Instances | Once per checkpoint | Output for every order | With `repartition` | With `repartition`, one replica |
 |---|---|---|---|---|
 | 1 | 1.5 | 1.3 | 0.6 | |
 | 2 | 3.6 | 2.7 | 1.5 | |
@@ -227,13 +227,13 @@ Millions of orders per second, the median of 13 to 35 seconds while all instance
 | 15 | 37.0 | 21.6 | 8.1 | |
 | 20 | 47.2 | 22.8 | 8.4 | 18.9 |
 
-"One replica" is for what the application writes. The input still has three. The numbers with `repartition_by` are of the second step, by
+"One replica" is for what the application writes. The input still has three. The numbers with `repartition` are of the second step, by
 committed offsets.
 
 - **The application scales linearly from 5 to 20 instances** as long as the brokers keep up: 3.9 times as much with 4 times as
   many. Below 5 it is better than linear, because an instance alone has all 60 tasks, and their checkpoints cost about the same
   however much they process.
-- **What stops it is the disks of the brokers.** Each wrote about 770 MB/s with `repartition_by` and 10, 15 or 20 instances, as much as
+- **What stops it is the disks of the brokers.** Each wrote about 770 MB/s with `repartition` and 10, 15 or 20 instances, as much as
   when they only took in data. The CPUs of the instances were busy to 79%, 56% and 42%. With one replica, there is a third to
   write, and 20 instances did 18.9M/s instead of 8.4M/s. Output for every order went from 22.8M/s to 30.6M/s.
 - The server for the state was idle (8% CPU, less than 100 MB/s).
@@ -294,7 +294,7 @@ committed output. For a reader that knows nothing of transactions, the last valu
 Measured on 2026-12-26 with a version that has no transactions: the producer is idempotent, and offsets are committed on
 their own after the state is durable, so everything is at least once. Kafka 4.1.1 (JVM) and Redpanda 26.3.2, 4 CPUs each, no
 replication, without fsync. 50,000 orders/s, 32 partitions, output for every change, 60 ms added to each write to object
-storage. The machine had a load of 20 to 90, so differences below about 15% mean nothing. "With `repartition_by`" is a second step
+storage. The machine had a load of 20 to 90, so differences below about 15% mean nothing. "With `repartition`" is a second step
 behind a topic to which each of 32 tasks writes in all 32 partitions.
 
 Checkpoints every 250 ms, ranges of three runs:
@@ -303,22 +303,22 @@ Checkpoints every 250 ms, ranges of three runs:
 |---|---|---|
 | Kafka | 0.33 to 0.37 s, without transactions 0.16 to 0.17 s | 0.9 to 1.3, without 0.7 to 1.2 |
 | Redpanda | 0.30 to 0.32 s, without 0.13 to 0.15 s | 0.88 to 0.94, without 0.72 to 0.80 |
-| Kafka, with `repartition_by` | 1.0 to 1.1 s, without 0.52 to 0.57 s | 0.7 to 1.8, without 0.8 to 1.3 |
-| Redpanda, with `repartition_by` | 1.3 to 3.8 s, without 0.30 to 0.31 s | 1.3 to 1.7, without 1.1 to 1.2 |
+| Kafka, with `repartition` | 1.0 to 1.1 s, without 0.52 to 0.57 s | 0.7 to 1.8, without 0.8 to 1.3 |
+| Redpanda, with `repartition` | 1.3 to 3.8 s, without 0.30 to 0.31 s | 1.3 to 1.7, without 1.1 to 1.2 |
 
 The interval matters more than the number of records. One run each, cores of the broker with and without transactions:
 
-| Checkpoint every | Redpanda | Redpanda, `repartition_by` | Kafka | Kafka, `repartition_by` |
+| Checkpoint every | Redpanda | Redpanda, `repartition` | Kafka | Kafka, `repartition` |
 |---|---|---|---|---|
 | 100 ms | 0.97 / 0.77 | 2.01 / 1.16 | 1.74 / 1.00 | 1.76 / 1.28 |
 | 250 ms | 0.90 / 0.75 | 1.73 / 1.16 | 1.33 / 1.23 | 1.78 / 1.30 |
 | 1 s | 0.73 / 0.70 | 1.18 / 0.85 | 1.12 / 0.96 | 1.14 / 1.11 |
 
 As fast as possible, 10M orders, checkpoints of 250 ms, median of three runs: Redpanda needed 6.3 s instead of 5.4 s, and 8.9 s
-instead of 7.2 s with `repartition_by`. On Kafka there was no difference (8.7 and 9.0 s, 12.5 and 12.1 s).
+instead of 7.2 s with `repartition`. On Kafka there was no difference (8.7 and 9.0 s, 12.5 and 12.1 s).
 
-Three brokers of each with replication 3, on the same machine, were too much for it. Without `repartition_by`, Kafka needed 3.2 instead
-of 2.8 cores at 250 ms. With `repartition_by` and transactions, both fell behind by seconds, and tasks on Redpanda had to start again.
+Three brokers of each with replication 3, on the same machine, were too much for it. Without `repartition`, Kafka needed 3.2 instead
+of 2.8 cores at 250 ms. With `repartition` and transactions, both fell behind by seconds, and tasks on Redpanda had to start again.
 This has to be repeated on real machines. [More instances](#more-instances) has a part of it.
 
 ## Postgres append layout
@@ -378,10 +378,10 @@ or a CPU saving.
 spans sent to a collector on the same machine. All records have a `traceparent`, and the producer has marked some of them as
 sampled (`orders gen --sampled`).
 
-**As fast as possible**, 8 million records, CPU time per record. The second number is with a `repartition_by`, for each record before
+**As fast as possible**, 8 million records, CPU time per record. The second number is with a `repartition`, for each record before
 and after it:
 
-| | one step | with `repartition_by` |
+| | one step | with `repartition` |
 |---|---|---|
 | no trace header | 0.67 µs | 1.0 µs |
 | header, but nobody wants to see it | 1.25 µs | 1.8 µs |
@@ -393,14 +393,14 @@ is for the producer to avoid: the SDK can send about 120,000 spans per second, a
 
 **At a fixed rate, all records sampled.** CPU is what the process needs more than without tracing:
 
-| Records per second | one step: spans/s, CPU | with `repartition_by`: spans/s, CPU |
+| Records per second | one step: spans/s, CPU | with `repartition`: spans/s, CPU |
 |---|---|---|
 | 10,000 | 20,000, +0.1 | 40,000, +0.2 |
 | 20,000 | 38,000, +0.2 | 78,000, +0.5 |
 | 40,000 | 73,000, +0.4 | 153,000, +0.9 |
 
 No span was lost with `OTEL_BSP_MAX_QUEUE_SIZE=131072`. With our default of 16,384, the first losses are at 40,000 records per
-second with one step, and at 10,000 with a `repartition_by`: all records of a checkpoint arrive at once there. With 1% sampled, nothing
+second with one step, and at 10,000 with a `repartition`: all records of a checkpoint arrive at once there. With 1% sampled, nothing
 was lost at a fixed rate up to 80,000.
 
 ## Correctness

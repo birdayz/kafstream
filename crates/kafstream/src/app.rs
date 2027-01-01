@@ -47,7 +47,7 @@ pub enum Guarantee {
     /// Committed readers see each result once, at the checkpoint.
     #[default]
     ExactlyOnce,
-    /// Committed readers can see results before the checkpoint, including across `repartition_by`.
+    /// Committed readers can see results before the checkpoint, including across `repartition`.
     /// A crash or forced takeover can repeat them. Downstream counts can stay too high.
     /// `confirmed()`, table `group_by` and session tables remain transactional.
     /// A replay that writes different keys may leave old values in a table topic.

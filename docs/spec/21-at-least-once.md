@@ -1,7 +1,7 @@
 # 21 At least once
 
 **Exactly once is the default, and stays the first choice.** It costs time: a step only reads what the one
-before has committed. So each step behind a `repartition_by` adds up to one checkpoint interval, and with four of them
+before has committed. So each step behind a `repartition` adds up to one checkpoint interval, and with four of them
 and one second, a result takes some seconds.
 
 Who wants results sooner than that, and can live with some of them twice after a crash, sets this for the whole
@@ -22,17 +22,17 @@ needs a commit (L-4). The usual cost after that is some milliseconds per step.
 | A result behind 4 steps | after up to 4 checkpoint intervals | after some milliseconds |
 | After a crash | each result once | results since the last checkpoint come again |
 | Sums and counts right behind the input | right | right |
-| Sums and counts behind a `repartition_by` | right | can be too high after a crash, and stay so |
+| Sums and counts behind a `repartition` | right | can be too high after a crash, and stay so |
 | When an instance stops cleanly, also for a move | nothing comes twice | nothing comes twice |
 
 ## Rules
 
 **L-1** (done) **Results leave the transaction, and nothing else does.** Each task has a second, idempotent
 producer without transactions, and sends its results with it as soon as they exist: to the topics of `to`,
-`repartition_by` and `with_key`, and dead letters. Positions in the input, state and time are still committed together
+`repartition` and `with_key`, and dead letters. Positions in the input, state and time are still committed together
 by the transactional producer, once per checkpoint. So everything about state holds as before (C-1 to C-7), also
 that the state has each record of the input once.
-Checked by `at_least_once.rs::through_repartition_by_before_the_checkpoint`,
+Checked by `at_least_once.rs::through_repartition_before_the_checkpoint`,
 `at_least_once.rs::committed_readers_do_not_wait_for_the_checkpoint`.
 
 **L-2** (done) **Nothing gets lost.** A checkpoint is committed only when all results of its records have
@@ -95,9 +95,9 @@ transaction:
 
 These come up to one checkpoint interval later, as always. Sinks into other systems (O-1, O-24) still receive
 only committed checkpoints, with the same guarantees as before.
-Checked by `at_least_once.rs::through_repartition_by_before_the_checkpoint`, `sim.rs::output_is_correct_after_any_faults`.
+Checked by `at_least_once.rs::through_repartition_before_the_checkpoint`, `sim.rs::output_is_correct_after_any_faults`.
 
-**L-7** (done) **What needs the time of a task is not faster.** The time behind a `repartition_by` goes on when the
+**L-7** (done) **What needs the time of a task is not faster.** The time behind a `repartition` goes on when the
 tasks before it have committed (T-4). So the results of `closed()` and ticks still need up to one checkpoint
 interval per step.
 Checked by `time.rs::a_chain_waits_for_every_writer_even_with_idle_time_disabled`.
@@ -147,7 +147,7 @@ first draft had the group, and its proof was twice as long.
 *Always waiting for 6 seconds* would be simpler, but then each deployment would hold up all tasks.
 
 *A choice for each topic instead of the whole application:* L-6 shows that both can be mixed. It would be
-possible to have `repartition_by(..).exactly_once()` later. Nobody has asked for it yet.
+possible to have `repartition(..).exactly_once()` later. Nobody has asked for it yet.
 
 *Numbers in each record, so that readers can drop those that come again:* that is right only if the second try
 does exactly the same, in the same order. With several sources, calls and time, it does not have to.

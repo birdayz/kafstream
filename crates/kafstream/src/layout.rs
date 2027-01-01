@@ -104,7 +104,7 @@ impl AppInfo {
                 known == count,
                 "the state of the store {store:?} is divided into {count} partitions, but its source topics now \
                  have {known}. Most keys would be in another partition than their state. Go back to {count} \
-                 partitions, or give the store a new name to start with an empty one. With a `repartition_by` before the \
+                 partitions, or give the store a new name to start with an empty one. With a `repartition` before the \
                  state, its number of partitions does not depend on the source any more"
             );
         }
