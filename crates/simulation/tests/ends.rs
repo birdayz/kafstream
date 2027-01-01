@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::World;
-use kstreams::{App, Config, Topic, Topology};
+use kafstream::runtime::World;
+use kafstream::{App, Config, Topic, Topology};
 use simulation::host::Health;
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};

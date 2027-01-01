@@ -53,7 +53,7 @@ processed. The order between keys can then be another one than in the topic. It 
 there is more than one source (M-7).
 
 **B-8** (shelved) It must not go unnoticed. The number of parked keys and the age of the oldest one are in the
-statistics and in `kstreams show`. `kstreams parked APP` lists them with their errors, `kstreams parked APP KEY
+statistics and in `kafstream show`. `kafstream parked APP` lists them with their errors, `kafstream parked APP KEY
 --retry` tries one now, and `--drop` sends its first record to the dead letters, so that the others can go on.
 
 ## Open transactions

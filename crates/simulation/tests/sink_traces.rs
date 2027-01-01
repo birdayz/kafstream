@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use anyhow::ensure;
 use kafka_client::records::Headers;
-use kstreams::opentelemetry::trace::{SpanKind, Status};
-use kstreams::opentelemetry::{KeyValue, global};
-use kstreams::runtime::{World, partition_for};
-use kstreams::{
+use kafstream::opentelemetry::trace::{SpanKind, Status};
+use kafstream::opentelemetry::{KeyValue, global};
+use kafstream::runtime::{World, partition_for};
+use kafstream::{
     App, Config, ExactlyOnceSink, Result, SinkRecord, SinkTask, SinkWriter, TaskId, Topic,
     Topology, Written,
 };

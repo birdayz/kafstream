@@ -1,4 +1,4 @@
-//! A simulated world for kstreams applications: `docs/spec/13-simulation.md`.
+//! A simulated world for kafstream applications: `docs/spec/13-simulation.md`.
 
 pub mod app;
 pub mod clock;

@@ -103,7 +103,7 @@ ENV = """
     - { name: AWS_ACCESS_KEY_ID, value: kstreams }
     - { name: AWS_SECRET_ACCESS_KEY, value: kstreams-secret }
     - { name: AWS_REGION, value: us-east-1 }
-    - { name: RUST_LOG, value: "kstreams=info" }
+    - { name: RUST_LOG, value: "kafstream=info" }
 """
 
 

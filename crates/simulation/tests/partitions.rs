@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::{World, partition_for};
-use kstreams::{App, Config, Topic, Topology};
+use kafstream::runtime::{World, partition_for};
+use kafstream::{App, Config, Topic, Topology};
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;
@@ -88,7 +88,7 @@ fn partitions_only_after_key_by() {
     let error = |build: &dyn Fn(&Topology)| {
         let t = Topology::new("app");
         build(&t);
-        let start = std::panic::AssertUnwindSafe(|| kstreams::testing::TestDriver::new(t));
+        let start = std::panic::AssertUnwindSafe(|| kafstream::testing::TestDriver::new(t));
         let panic = std::panic::catch_unwind(start).err().expect("refused");
         *panic.downcast::<String>().unwrap()
     };

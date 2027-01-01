@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use kstreams::runtime::{Bug, Files, Machine, World, partition_for};
-use kstreams::{
+use kafstream::runtime::{Bug, Files, Machine, World, partition_for};
+use kafstream::{
     App, Assignment, Assignor, Codec, Compression, Config, Guarantee, SchemaRegistry, TaskAssignor,
     TaskId,
 };
@@ -31,7 +31,7 @@ use crate::registry::{Link, Registry};
 use crate::sales::{self, Writers};
 use crate::sink::{LooseSink, SimSink, Sinks};
 use crate::{Cluster, Host, Sim};
-pub use kstreams_iceberg::simulation::Bug as IcebergBug;
+pub use kafstream_iceberg::simulation::Bug as IcebergBug;
 
 /// All input has to be processed so long after the faults have ended.
 const PATIENCE: Duration = Duration::from_secs(1800);
@@ -325,13 +325,13 @@ impl Room {
 }
 
 impl Machine for Room {
-    fn memory(&self, held: u64) -> kstreams::runtime::Room {
+    fn memory(&self, held: u64) -> kafstream::runtime::Room {
         let mut now = self.now.lock().unwrap();
         let (at, lag) = (Instant::now(), now.lag);
         now.late.push((at, held));
         now.late.retain(|(then, _)| at - *then <= lag);
         let held = now.late.iter().map(|(_, h)| *h).max().unwrap_or(held);
-        kstreams::runtime::Room {
+        kafstream::runtime::Room {
             limit: now.limit,
             used: now.rest + held,
         }
@@ -767,12 +767,12 @@ fn is_possible(time: i64) -> bool {
 }
 
 /// For steps that need the time.
-pub(crate) fn is_usable(r: &kstreams::runtime::RawRecord<'_>) -> bool {
+pub(crate) fn is_usable(r: &kafstream::runtime::RawRecord<'_>) -> bool {
     is_readable(r) && is_possible(r.timestamp)
 }
 
 /// Whoever reads the input has to be able to use it.
-pub(crate) fn is_readable(r: &kstreams::runtime::RawRecord<'_>) -> bool {
+pub(crate) fn is_readable(r: &kafstream::runtime::RawRecord<'_>) -> bool {
     r.value.is_some_and(is_number)
 }
 
@@ -795,7 +795,7 @@ fn check_unreadable(cluster: &Cluster, shape: &Shape) -> Result<()> {
     let mut got = Vec::new();
     for p in 0..cluster.partitions("dead") {
         let all = cluster.records("dead", p, |r| {
-            let headers: kstreams::Headers = r.headers.into();
+            let headers: kafstream::Headers = r.headers.into();
             let text = |name| headers.text(name).unwrap_or_default().to_string();
             let topic = text("kstreams.topic");
             let broken = INPUTS.contains(&&topic[..]) && !is_readable(&r);

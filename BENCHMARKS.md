@@ -14,8 +14,8 @@ The application is `orders`: totals per customer, orders of about 200 bytes as p
 
 | | Records/s | CPU per record | Peak memory |
 |---|---|---|---|
-| kstreams-rs, output once per checkpoint (8 runs) | 1.7M to 2.8M | 1.4 to 2.4 us | 1.8 to 2.8 GB |
-| kstreams-rs, output for every change | 1.4M | 1.8 us | 1.8 GB |
+| kafstream, output once per checkpoint (8 runs) | 1.7M to 2.8M | 1.4 to 2.4 us | 1.8 to 2.8 GB |
+| kafstream, output for every change | 1.4M | 1.8 us | 1.8 GB |
 | Kafka Streams, no cache, output for every change | 0.29M | 14.5 us | 4.4 GB |
 | Kafka Streams, 1 GB cache | 0.24M | 15.6 us | 9.3 GB |
 
@@ -37,7 +37,7 @@ does 1.1M records per second:
 | Output for every change | 2.4M records/s, 1.65 us | 2.8M records/s, 1.34 us |
 | Once per checkpoint, only 20,000 customers | 0.58 us | 0.54 us |
 
-With 1 processing thread kstreams-rs does 0.42M records/s, with 8 threads 1.9M. More than 4 threads did not
+With 1 processing thread kafstream does 0.42M records/s, with 8 threads 1.9M. More than 4 threads did not
 help on this busy machine.
 
 ## Same CPU budget
@@ -410,7 +410,7 @@ them share the work, and does the same with a repartitioned topology. The last r
 and 9 clean stops. In the committed output, the order count of each customer has to go 1, 2, 3, ... without
 a gap or a repetition, for 3M orders per test.
 
-`crates/kstreams/src/protocol.rs` runs the steps of competing owners in random order against the real
+`crates/kafstream/src/protocol.rs` runs the steps of competing owners in random order against the real
 database. `proofs/` has the same steps as a model, and proofs for all possible orders.
 
 The new Iceberg sink has not yet been benchmarked. With two instances of one application writing to the same

@@ -12,7 +12,11 @@ before it. These principles decide in case of doubt:
    only then at runtime.
 6. **Tests need nothing.** No Kafka, no containers, no sleeping.
 
+The Rust crate is `kafstream`. It re-exports the derive macros from `kafstream-derive`.
+
 ```rust
+use kafstream::{Topic, Topology};
+
 const ORDERS: Topic<(), Order> = Topic::new("orders");
 const TOTALS: Topic<CustomerId, Totals> = Topic::new("totals");
 

@@ -10,7 +10,7 @@ clicks
     .to(VIEWS);
 ```
 
-There is a complete example in `crates/kstreams/examples/page_views.rs`.
+There is a complete example in `crates/kafstream/examples/page_views.rs`.
 
 ## Kinds
 
@@ -82,7 +82,7 @@ Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result
 `windows.rs::windows_do_what_the_rules_say`, `sim.rs::output_is_correct_after_any_faults`.
 
 **W-6** (done) A record for a window that is older than that is **too late**. If none of its windows accepts it,
-it is dropped and counted. The count is visible in `StatsSnapshot::late` for an instance, and in `kstreams show`
+it is dropped and counted. The count is visible in `StatsSnapshot::late` for an instance, and in `kafstream show`
 for all tasks since the beginning. If the topology has dead letters, the record goes there, with the reason
 `late` and the name of the store in `kstreams.store`.
 

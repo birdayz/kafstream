@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use iceberg::TableIdent;
-use kstreams::row::Mapped;
-use kstreams::{ExactlyOnceSink, Row, SinkRecord, SinkTask, SinkWriter, TaskId, Written};
-use kstreams_iceberg::simulation::{Bug, Event, Settings, external_snapshot};
-use kstreams_iceberg::{Catalog, Iceberg, IcebergSink, IcebergWriter};
+use kafstream::row::Mapped;
+use kafstream::{ExactlyOnceSink, Row, SinkRecord, SinkTask, SinkWriter, TaskId, Written};
+use kafstream_iceberg::simulation::{Bug, Event, Settings, external_snapshot};
+use kafstream_iceberg::{Catalog, Iceberg, IcebergSink, IcebergWriter};
 
 use crate::{Cluster, Host, Sim};
 use catalog::Server;

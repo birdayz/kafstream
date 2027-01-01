@@ -12,12 +12,12 @@ at which each writer changes to another topic. With a topic from outside there i
 ## What users see
 
 ```text
-$ kstreams repartition shop
+$ kafstream repartition shop
 TOPIC          PARTITIONS  STATE    STORES
 by-customer             8  41 GB    customers, visitor.seen
 by-country              8  12 MB    countries
 
-$ kstreams repartition shop by-customer 32
+$ kafstream repartition shop by-customer 32
 by-customer: 8 -> 32 partitions
   written by   orders (8 tasks)
   state        41 GB is copied, and the old one deleted at the end
@@ -31,12 +31,12 @@ Start? [y/N] y
   start new        20/32
 
 ^C
-Still going on. `kstreams repartition shop` shows how far it is.
+Still going on. `kafstream repartition shop` shows how far it is.
 ```
 
 The numbers are made up.
 
-**N-1** (shelved) `kstreams repartition APP TOPIC N` writes down the plan and shows the progress. The work is
+**N-1** (shelved) `kafstream repartition APP TOPIC N` writes down the plan and shows the progress. The work is
 done by the instances of the application. So the command can be stopped at any time, and started again to look.
 If no instance is running, it happens when one starts. `TOPIC` is the name that `key_by` has. Without it, the
 command lists what there is, or shows the plan that is being carried out.

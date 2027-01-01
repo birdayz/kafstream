@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-use kstreams::runtime::{Bug, World};
-use kstreams::{App, Config, Topic, Topology};
+use kafstream::runtime::{Bug, World};
+use kafstream::{App, Config, Topic, Topology};
 use simulation::network::Wire;
 use simulation::run::{Options, find_failure, run};
 use simulation::{Clocks, Cluster, Host, Sim};

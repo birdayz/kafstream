@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use kstreams::runtime::World;
-use kstreams::{App, Assignment, Assignor, Config, TaskAssignor, TaskId, Topic, Topology};
+use kafstream::runtime::World;
+use kafstream::{App, Assignment, Assignor, Config, TaskAssignor, TaskId, Topic, Topology};
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;

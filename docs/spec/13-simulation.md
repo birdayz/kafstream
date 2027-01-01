@@ -489,5 +489,5 @@ and streams whose records do not depend on their order.
 Checked by `sim.rs::output_is_correct_without_faults`.
 
 **D-11** (done) Known bugs for V-20 are in the code of the library, behind the feature `simulation` of the
-`kstreams` crate. Without the feature, they cannot be switched on.
+`kafstream` crate. Without the feature, they cannot be switched on.
 Checked by `sim.rs::dropping_entries_too_early_is_found`.

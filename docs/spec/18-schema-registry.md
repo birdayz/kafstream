@@ -123,7 +123,7 @@ somebody could have written another type there before. Its client for Java does 
 ## Avro
 
 ```rust
-#[derive(kstreams::Avro, apache_avro::AvroSchema, Serialize, Deserialize)]
+#[derive(kafstream::Avro, apache_avro::AvroSchema, Serialize, Deserialize)]
 struct Sale { shop: String, cents: i64, note: Option<String> }
 ```
 

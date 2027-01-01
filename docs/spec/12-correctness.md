@@ -27,7 +27,7 @@ it. This keeps people from "simplifying" it, and shows that the model can fail a
 **V-4** (planned) There are no dead ends: from every state that can be reached, the work can be completed.
 
 **V-5** (planned) What proofs assume about other systems is listed below, and tested against the real ones. The
-first of these tests is `crates/kstreams/tests/assumptions.rs`, for V-A5.
+first of these tests is `crates/kafstream/tests/assumptions.rs`, for V-A5.
 
 *Why Lean and not TLA+:* TLC tries all histories of a small case, with two tasks and three records. Lean proves
 it for all cases, and the data is part of it: that a total is right, not only that a step has happened. One tool
@@ -222,7 +222,7 @@ of faults that still causes it.
 Otherwise something bypasses the world, and that is a bug too.
 Checked by `sim.rs::the_same_seed_does_the_same`.
 
-**V-24** (planned) Users can do this as well: `kstreams::simulation` runs *their* topology with faults, and
+**V-24** (planned) Users can do this as well: `kafstream::simulation` runs *their* topology with faults, and
 compares it with `TestDriver`.
 
 **V-25** (done) Reviews look at every change with the simulation in mind: could it see the change, could it

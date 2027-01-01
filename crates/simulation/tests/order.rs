@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::{Bug, World, partition_for};
-use kstreams::{App, Config, Json, StatsSnapshot, Topic, Topology};
+use kafstream::runtime::{Bug, World, partition_for};
+use kafstream::{App, Config, Json, StatsSnapshot, Topic, Topology};
 use serde::{Deserialize, Serialize};
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};

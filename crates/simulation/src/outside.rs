@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Error, Result, bail, ensure};
 use kafka_client::{Client, Security};
-use kstreams::layout::{Layout, SubInfo};
-use kstreams::state::AppReader;
+use kafstream::layout::{Layout, SubInfo};
+use kafstream::state::AppReader;
 use slatedb::object_store::ObjectStore;
 
 use crate::network::Wire;

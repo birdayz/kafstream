@@ -16,12 +16,12 @@ use kafka_client::fetcher::{FetchConfig, Fetcher, IsolationLevel};
 use kafka_client::producer::Producer;
 use kafka_client::records::{BatchBuilder, Headers};
 use kafka_client::{Client, Security};
-use kstreams::layout::{Layout, open_store};
-use kstreams::meter::{Latency, Metered};
-use kstreams::runtime::{Machine, RawRecord, Room, World, partition_for};
-use kstreams::state::AppReader;
-use kstreams::{App, Codec, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
-use kstreams_otel::Telemetry;
+use kafstream::layout::{Layout, open_store};
+use kafstream::meter::{Latency, Metered};
+use kafstream::runtime::{Machine, RawRecord, Room, World, partition_for};
+use kafstream::state::AppReader;
+use kafstream::{App, Codec, Config, SchemaRegistry, StatsSnapshot, Topic, Topology};
+use kafstream_otel::Telemetry;
 use prost::Message;
 
 mod postgres_latency;
@@ -174,8 +174,8 @@ struct Iceberg {
 }
 
 impl Iceberg {
-    fn lake(&self) -> kstreams_iceberg::Iceberg {
-        kstreams_iceberg::Iceberg::new(&self.catalog, &self.warehouse)
+    fn lake(&self) -> kafstream_iceberg::Iceberg {
+        kafstream_iceberg::Iceberg::new(&self.catalog, &self.warehouse)
             .freshness(Duration::from_secs(self.iceberg_interval))
     }
 }
@@ -483,7 +483,7 @@ async fn topology(args: &Run) -> Result<Topology> {
         t.last_item.clone_from(&o.item);
     });
     if let Some(url) = &args.postgres {
-        let db = kstreams_postgres::Postgres::new(url, &args.app)?;
+        let db = kafstream_postgres::Postgres::new(url, &args.app)?;
         let sink = db.stream(&args.postgres_table).key("customer").await?;
         customers.changes().to_sink(&args.postgres_table, sink);
     }
@@ -508,7 +508,7 @@ async fn topology(args: &Run) -> Result<Topology> {
 
 #[tokio::test]
 async fn iceberg_does_not_depend_on_the_output_topic() -> Result<()> {
-    use kstreams::testing::TestDriver;
+    use kafstream::testing::TestDriver;
     for (emit, upsert) in [("checkpoint", false), ("every", true)] {
         let cli =
             Cli::try_parse_from(["orders", "run", "--emit", emit, "--iceberg", "test.orders"])?;
@@ -687,7 +687,7 @@ async fn run(brokers: &str, args: Run, threads: usize) -> Result<()> {
         "state              {} changes, {} keys written, {} preloaded, {} loaded",
         s.changed_keys, s.applied_keys, s.preloaded, s.loaded
     );
-    let q = |h: &kstreams::Histogram| {
+    let q = |h: &kafstream::Histogram| {
         format!(
             "p50 {:.0} ms, p99 {:.0} ms",
             h.quantile(0.5),
@@ -1084,7 +1084,7 @@ async fn iceberg_latency(app: &str, iceberg: Iceberg, seconds: u64) -> Result<()
         }
     }
     let median = poll_median(&mut polls)?;
-    let histogram = kstreams::Histogram::default();
+    let histogram = kafstream::Histogram::default();
     let mut count = 0;
     let scan = table
         .scan()
@@ -1174,7 +1174,7 @@ async fn latency(brokers: &str, topic: &str, seconds: u64, early: bool) -> Resul
         .partition_count(topic)
         .await?
         .context("no such topic")?;
-    let histogram = Arc::new(kstreams::Histogram::default());
+    let histogram = Arc::new(kafstream::Histogram::default());
     let mut readers = tokio::task::JoinSet::new();
     for p in 0..n {
         let end = client.list_offset(topic, p, LATEST, !early).await?;

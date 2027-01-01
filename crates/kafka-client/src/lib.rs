@@ -1,4 +1,4 @@
-//! Kafka client for kstreams-rs, built on the `kafka-protocol` message definitions.
+//! Kafka client for kafstream, built on the `kafka-protocol` message definitions.
 //!
 //! Reads message formats v0, v1 and v2. Writes v2.
 

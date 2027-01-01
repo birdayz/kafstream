@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use fastrand::Rng;
-use kstreams::testing::TestDriver;
-use kstreams::{
+use kafstream::testing::TestDriver;
+use kafstream::{
     Context, Guarantee, Map, OnError, Processor, Record, State, Stores, Stream, Topic, Topology,
 };
 
@@ -321,7 +321,7 @@ impl Shape {
         for (i, end) in self.ends.iter().enumerate() {
             const STORES: [&str; 3] = ["store-0", "store-1", "store-2"];
             let (s, out, store) = (s.clone(), In::named(self.output(i)), STORES[i]);
-            let deliver = |to: kstreams::Delivering<'_>| {
+            let deliver = |to: kafstream::Delivering<'_>| {
                 if self.loose.1 {
                     to.direct();
                 }
@@ -343,12 +343,12 @@ impl Shape {
                     to.confirmed();
                 }
             };
-            let every = |to: kstreams::Sending<'_>| {
+            let every = |to: kafstream::Sending<'_>| {
                 if let Some(ms) = self.every {
                     to.every(Duration::from_millis(ms));
                 }
             };
-            let table = |t: kstreams::Table<'_, String, u64>| {
+            let table = |t: kafstream::Table<'_, String, u64>| {
                 if self.sends_external(i)
                     && let Some(sink) = external(out.name(), true)
                 {
@@ -568,7 +568,7 @@ impl Shape {
 fn entry(r: Seen) -> Result<(String, u64)> {
     let key = String::from_utf8(r.key.unwrap_or_default())?;
     let value = r.value.unwrap_or_default();
-    Ok((key, <u64 as kstreams::Value>::read(&value)?))
+    Ok((key, <u64 as kafstream::Value>::read(&value)?))
 }
 
 /// The same records in any order. When repeats are allowed, only expected rows can have extra copies.

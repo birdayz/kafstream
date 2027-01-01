@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use bytes::BytesMut;
-use kstreams::runtime::{Machine, Room, World};
-use kstreams::{
+use kafstream::runtime::{Machine, Room, World};
+use kafstream::{
     App, Config, Context, Key, Map, Processor, Record, Result, State, StatsSnapshot, Stores,
     Timestamp, Topic, Topology, Windowed,
 };
@@ -198,7 +198,7 @@ fn null_and_empty_headers_stay_different() -> Result<()> {
     use kafka_client::compression::KafkaCompression;
     use kafka_client::records::{BatchBuilder, Stamp, batches};
     use kafka_protocol::records::RecordBatchDecoder;
-    use kstreams::testing::TestDriver;
+    use kafstream::testing::TestDriver;
 
     struct Forward;
     impl Processor for Forward {
@@ -218,7 +218,7 @@ fn null_and_empty_headers_stay_different() -> Result<()> {
         }
     }
     let mut batch = BatchBuilder::default();
-    let mut headers = kstreams::Headers::new();
+    let mut headers = kafstream::Headers::new();
     headers.append("empty", []);
     headers.append("flag", []);
     batch.push_with(0, None, None, headers.as_ref());
@@ -348,7 +348,7 @@ impl Processor for Much {
 
 #[tokio::test(start_paused = true)]
 async fn sending_waits_if_too_much_is_on_its_way() {
-    use kstreams::Guarantee;
+    use kafstream::Guarantee;
     for guarantee in [Guarantee::ExactlyOnce, Guarantee::AtLeastOnce] {
         let setup = Setup::new();
         setup.input(0..1);
@@ -398,7 +398,7 @@ async fn aliases_cannot_share_a_map() {
     let setup = Setup::new();
     let topology = || {
         let t = Topology::new("app");
-        t.on_error(kstreams::OnError::Skip);
+        t.on_error(kafstream::OnError::Skip);
         t.stream(Topic::<(), u64>::new("in"))
             .process_with(Increment)
             .to(Topic::new("out"));
@@ -507,7 +507,7 @@ async fn dedupe_rejects_an_alias() {
     let setup = Setup::new();
     let topology = || {
         let t = Topology::new("app");
-        t.on_error(kstreams::OnError::Skip);
+        t.on_error(kafstream::OnError::Skip);
         t.stream(Topic::<(), u64>::new("in"))
             .process_with(Delay(Default::default()))
             .dedupe_by("ids", Duration::from_secs(30), |v| u64::from(*v != 0))
@@ -583,13 +583,13 @@ async fn a_cancelled_change_cannot_be_skipped() {
     let setup = Setup::new();
     let topology = || {
         let t = Topology::new("app");
-        t.on_error(kstreams::OnError::Skip);
+        t.on_error(kafstream::OnError::Skip);
         t.stream(IN)
-            .window(kstreams::Hopping::new(
+            .window(kafstream::Hopping::new(
                 Duration::from_secs(2),
                 Duration::from_secs(1),
             ))
-            .aggregate_with("sum", kstreams::aggregate::sum(|v: &u64| *v))
+            .aggregate_with("sum", kafstream::aggregate::sum(|v: &u64| *v))
             .changes()
             .process_with(CancelOnce(AtomicUsize::new(0)))
             .process_as("wait", Wait)
@@ -651,13 +651,13 @@ async fn check_close(timeout: bool, fail_after_answer: bool) {
     let t = Topology::new("app");
     if fail_after_answer {
         setup.cluster.create_topic("dead", 1);
-        t.on_error(kstreams::OnError::dead_letters("dead"));
+        t.on_error(kafstream::OnError::dead_letters("dead"));
     } else {
-        t.on_error(kstreams::OnError::Skip);
+        t.on_error(kafstream::OnError::Skip);
     }
     let counts = t
         .stream(IN)
-        .window(kstreams::Hopping::new(
+        .window(kafstream::Hopping::new(
             Duration::from_secs(2),
             Duration::from_secs(1),
         ))
@@ -865,8 +865,8 @@ async fn retry_commits_before_the_next_tick_portion() {
         }
         async fn on_tick(
             &self,
-            state: &mut kstreams::PartitionOf<Count>,
-            cx: &mut kstreams::TickContext<'_, String, u64>,
+            state: &mut kafstream::PartitionOf<Count>,
+            cx: &mut kafstream::TickContext<'_, String, u64>,
         ) -> Result<()> {
             let n = state.n.get_or_insert_default();
             if *n == 0 {
@@ -1126,7 +1126,7 @@ async fn overlapping_sends_wait_too() {
     };
     setup.input(0..1);
     setup.run_app(topology(), |w| w).await;
-    let mut headers = kstreams::Headers::new();
+    let mut headers = kafstream::Headers::new();
     headers.append("trace", vec![1; 1024]);
     let mut batch = kafka_client::records::BatchBuilder::default();
     for i in 1..=41u64 {

@@ -1,6 +1,6 @@
 # Specification
 
-What kstreams-rs does, and why. **This comes before the code:** behaviour is written down here first, then
+What kafstream does, and why. **This comes before the code:** behaviour is written down here first, then
 built. If the code does something else than a rule says, one of them is wrong and gets fixed.
 
 | Document | What it specifies | State |

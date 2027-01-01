@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . dev/env.sh
-export RUST_LOG=warn,kstreams_iceberg=info
+export RUST_LOG=warn,kafstream_iceberg=info
 orders=target/release/orders
 T=two$(date +%s)
 $orders gen --topic $T --records 3000000 --customers 20000 --partitions 16 --rate 150000 &

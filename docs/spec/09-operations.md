@@ -157,9 +157,9 @@ checkpoint ([03](03-checkpoints.md)).
 
 ## Command line
 
-The `kstreams` command only reads, and can be used while the application runs. It needs access to the object
-storage. With Kafka (`--brokers`) it has everything that is committed (C-19), and knows the lag. Without, the
-state can be a minute old, and it says so.
+The `kafstream-cli` package builds the `kafstream` command. It only reads and can be used while the application
+runs. It needs access to the object storage. With Kafka (`--brokers`) it has everything that is committed (C-19),
+and knows the lag. Without, the state can be a minute old, and it says so.
 
 | Command | What it does | |
 |---|---|---|
@@ -182,12 +182,12 @@ first, or need `--yes`.
 
 ## Skill for coding agents
 
-**R-10** (planned) The repository has a skill, `skills/kstreams/SKILL.md`, which teaches agents to build
+**R-10** (planned) The repository has a skill, `skills/kafstream/SKILL.md`, which teaches agents to build
 applications with this library. It covers:
 
 - how to choose keys, stores, windows and joins, with a complete example for each
 - how to test with `TestDriver`, and that each topology gets such tests
-- how to run it locally, and how to look into it with the `kstreams` command
+- how to run it locally, and how to look into it with the `kafstream` command
 - what goes wrong most often, and how to find out: missing `key_by`, late records, changed types
 - what is not supported
 

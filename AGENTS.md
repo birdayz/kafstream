@@ -1,4 +1,4 @@
-# Working on kstreams-rs
+# Working on kafstream
 
 - **Correctness first.** Nothing trumps it, not even performance or developer experience, which come right after
   it and side by side.

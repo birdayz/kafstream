@@ -1,0 +1,46 @@
+[package]
+name = "kafstream"
+description = "Stream processing on Kafka with state in object storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Replaces the outside world, and can switch on known bugs. Only for crates/simulation.
+simulation = []
+
+[dependencies]
+anyhow = "1"
+atomic_refcell = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+apache-avro = "0.23"
+async-trait = "0.1"
+bytes = "1"
+fastrand = "2"
+foldhash = "0.2"
+foyer = "0.22"
+futures = "0.3"
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+kafka-client = { path = "../kafka-client" }
+kafstream-derive = { path = "../kafstream-derive" }
+lz4_flex = "0.13"
+opentelemetry = "0.33"
+opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
+schema-registry = { path = "../schema-registry" }
+rmp-serde = "1"
+schemars = "1"
+parking_lot = "0.12"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slatedb = { version = "0.18", default-features = false, features = ["aws", "lz4", "zstd"] }
+slatedb-common = "0.18"
+smallvec = { version = "1", features = ["union"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+zstd = "0.13"
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+apache-avro = { version = "0.23", features = ["derive"] }

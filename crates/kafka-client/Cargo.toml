@@ -1,6 +1,6 @@
 [package]
 name = "kafka-client"
-description = "Kafka client for kstreams-rs"
+description = "Kafka client for kafstream"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

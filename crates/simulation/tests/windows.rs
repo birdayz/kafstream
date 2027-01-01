@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kstreams::runtime::{World, partition_for};
-use kstreams::{App, Config, Key, StatsSnapshot, Topic, Topology, Tumbling, Windowed};
+use kafstream::runtime::{World, partition_for};
+use kafstream::{App, Config, Key, StatsSnapshot, Topic, Topology, Tumbling, Windowed};
 use simulation::network::Wire;
 use simulation::{Clocks, Cluster, Host, Sim};
 use slatedb::object_store::memory::InMemory;

@@ -29,25 +29,28 @@ and [PostgreSQL](docs/spec/08-outputs.md#postgres). Metrics, logs and traces use
 From the repository root, run either example with Rust and Cargo. Both use `TestDriver` and need no broker:
 
 ```sh
-cargo run -p kstreams --example shop        # Join orders, customers and payments
-cargo run -p kstreams --example page_views  # Count page views and group visits into sessions
+cargo run -p kafstream --example shop        # Join orders, customers and payments
+cargo run -p kafstream --example page_views  # Count page views and group visits into sessions
 ```
 
-Add the `kstreams` crate and its OpenTelemetry exporter to your application’s `Cargo.toml`:
+Add the `kafstream` crate and its OpenTelemetry exporter to your application’s `Cargo.toml`:
 
 ```toml
 [dependencies]
-kstreams = { git = "https://github.com/birdayz/kafstream" }
-kstreams-otel = { git = "https://github.com/birdayz/kafstream" }
+kafstream = { git = "https://github.com/birdayz/kafstream" }
+kafstream-otel = { git = "https://github.com/birdayz/kafstream" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
+
+Upgrading from `kstreams`? Change the package names, Rust imports, CLI command and `RUST_LOG` filters
+from `kstreams` to `kafstream`. Keep `KSTREAMS_STATE` and the existing `kstreams.*` metric names.
 
 This topology reads JSON orders, groups paid orders by customer and writes each customer's total in cents.
 `key_by` sends orders through a repartition topic so all orders for a customer reach the same task.
 
 ```rust
-use kstreams::{Json, Topic, Topology, testing::TestDriver};
+use kafstream::{Json, Topic, Topology, testing::TestDriver};
 use serde::{Deserialize, Serialize};
 
 #[derive(Json, Serialize, Deserialize)]
@@ -86,16 +89,16 @@ if consumers need every change.
 
 kafstream uses the OpenTelemetry API directly. A sampled record keeps its trace across `key_by`,
 even when the next task runs on another machine. Spans from your own code appear in the same trace.
-Use your own SDK or send metrics, logs and traces over OTLP/HTTP with `kstreams-otel`.
+Use your own SDK or send metrics, logs and traces over OTLP/HTTP with `kafstream-otel`.
 
 To run the same topology against Kafka, replace `main` with:
 
 ```rust,ignore
-use kstreams::{App, Config};
+use kafstream::{App, Config};
 
 #[tokio::main]
-async fn main() -> kstreams::Result<()> {
-    let _telemetry = kstreams_otel::init("customer-totals")?;
+async fn main() -> kafstream::Result<()> {
+    let _telemetry = kafstream_otel::init("customer-totals")?;
     let config = Config { trace_one_in: 1_000, ..Config::from_env()? };
     App::new(topology(), config).run().await
 }
@@ -121,7 +124,7 @@ From the repository root, start a fresh Docker Compose stack and generate 10,000
 ```sh
 docker compose up -d
 . dev/env.sh
-cargo build --locked --release -p orders -p kstreams-cli
+cargo build --locked --release -p orders -p kafstream-cli
 export PATH="$PWD/target/release:$PATH"
 
 orders gen --topic shop-orders --partitions 4 --records 1000000 --rate 10000
@@ -140,8 +143,8 @@ reaches zero, check the results in the first terminal:
 
 ```sh
 orders check --output shop-totals --records 1000000
-kstreams show order-totals
-kstreams get order-totals customers c00000042
+kafstream show order-totals
+kafstream get order-totals customers c00000042
 ```
 
 Stop the processor with `Ctrl+C`. To use your own Grafana, [import](dashboards/README.md)
@@ -169,7 +172,7 @@ fn main() -> std::io::Result<()> {
 The [orders build script](crates/orders/build.rs) uses `protox` instead of `protoc`.
 
 ```rust,ignore
-use kstreams::{Topic, Topology};
+use kafstream::{Topic, Topology};
 
 mod shop {
     include!(concat!(env!("OUT_DIR"), "/shop.v1.rs"));
@@ -199,10 +202,10 @@ kafstream supports Confluent Schema Registry and Redpanda Schema Registry. For t
 pass the descriptor set to the topology and configure the registry at startup:
 
 ```rust,ignore
-use kstreams::{App, Config, SchemaRegistry};
+use kafstream::{App, Config, SchemaRegistry};
 
 #[tokio::main]
-async fn main() -> kstreams::Result<()> {
+async fn main() -> kafstream::Result<()> {
     let descriptors = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
     let mut config = Config::from_env()?;
     config.schema_registry = Some(SchemaRegistry::new("http://localhost:8081").context("staging"));
@@ -216,10 +219,10 @@ At startup, kafstream registers the output value schema under `shop-totals-value
 By default, the `__value_schema_id` Kafka header carries the schema GUID and, for Protobuf, the message
 indexes. The payload stays plain Protobuf. Tools such as [kaf](https://github.com/birdayz/kaf) can resolve
 the schema, and existing Protobuf consumers can still decode the value. For consumers that expect a numeric
-ID in the payload, use `.to(TOTALS).schema_id(kstreams::SchemaId::Prefix)`.
+ID in the payload, use `.to(TOTALS).schema_id(kafstream::SchemaId::Prefix)`.
 
 For JSON Schema, also derive `schemars::JsonSchema` on JSON values. Avro values use
-`#[derive(kstreams::Avro, apache_avro::AvroSchema)]`. See [Schema Registry](docs/spec/18-schema-registry.md)
+`#[derive(kafstream::Avro, apache_avro::AvroSchema)]`. See [Schema Registry](docs/spec/18-schema-registry.md)
 for authentication, schema evolution and lookup-only mode.
 
 ## State and recovery
@@ -231,7 +234,7 @@ identifies exactly which parts of the log belong to that task.
 ![Three tasks share a write-ahead log in S3. Kafka's committed offsets tell a replacement instance which changes to replay on top of each task's SlateDB files.](docs/wal.svg)
 
 Use `read_committed` to consume exactly-once results. For lower latency across `key_by`,
-`config.guarantee = kstreams::Guarantee::AtLeastOnce` lets downstream tasks read before the checkpoint.
+`config.guarantee = kafstream::Guarantee::AtLeastOnce` lets downstream tasks read before the checkpoint.
 After a crash, duplicates can leave downstream counts too high. See [delivery guarantees](docs/spec/21-at-least-once.md).
 
 ## Performance

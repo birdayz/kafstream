@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use fastrand::Rng;
-use kstreams::{
+use kafstream::{
     Hopping, Json, Key, Record, Session, State, Stream, Timestamp, Topic, Tumbling, Value,
     WindowTable, Windowed,
 };
@@ -344,7 +344,7 @@ impl Windows {
         }
         // Each record is in its windows, or it was late.
         let mut late = cluster.records("dead", p, |r| {
-            let headers: kstreams::Headers = r.headers.into();
+            let headers: kafstream::Headers = r.headers.into();
             let is_late = headers.text("kstreams.error") == Some("late");
             let store = headers.text("kstreams.store").filter(|_| is_late);
             ensure!(store != Some("large"), "a closed window is late");
@@ -483,7 +483,7 @@ fn read<V: Value>(cluster: &Cluster, topic: Topic<Win, V>, p: i32) -> Result<Vec
 
 pub(crate) fn dead_but_not_late(cluster: &Cluster, p: i32) -> Result<Vec<Seen>> {
     let all = cluster.records("dead", p, |r| {
-        let headers: kstreams::Headers = r.headers.into();
+        let headers: kafstream::Headers = r.headers.into();
         let sales = headers.text("kstreams.topic") == Some(crate::sales::TOPIC);
         let late = headers.text("kstreams.error") == Some("late");
         (!sales && !late && is_readable(&r)).then(|| Seen {
