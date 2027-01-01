@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Stateful stream processing for Apache Kafka and Redpanda in Rust.</p>
+<p align="center">Stateful stream processing and a general-purpose Kafka client for Apache Kafka and Redpanda, in Rust.</p>
 
 <p align="center">
   <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg"></a>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#opentelemetry-and-grafana">OpenTelemetry</a> · <a href="#protobuf">Protobuf</a> · <a href="#schema-registry">Schema Registry</a> · <a href="#performance">Performance</a> · <a href="#documentation">Documentation</a>
+  <a href="#quick-start">Quick start</a> · <a href="#kafka-client">Kafka client</a> · <a href="#opentelemetry-and-grafana">OpenTelemetry</a> · <a href="#protobuf">Protobuf</a> · <a href="#schema-registry">Schema Registry</a> · <a href="#performance">Performance</a> · <a href="#documentation">Documentation</a>
 </p>
 
 kafstream is a Rust library that follows the Kafka Streams model of topologies, tasks and partitions.
@@ -23,6 +23,8 @@ without a persistent volume or a Kafka changelog topic.
 
 Kafka output is **exactly once by default**. You can also write to [Apache Iceberg](docs/spec/08-outputs.md#iceberg)
 and [PostgreSQL](docs/spec/08-outputs.md#postgres). Metrics, logs and traces use OpenTelemetry throughout.
+
+It is built on its own [Kafka client](#kafka-client), which you can use without the stream processing.
 
 ## Quick start
 
@@ -81,6 +83,65 @@ fn main() {
 
 A table combines updates to the same key. Use `.changes().to(TOTALS)` instead of `.to(TOTALS)`
 if consumers need every change.
+
+## Kafka client
+
+[`kafka-client`](crates/kafka-client) is a general-purpose client for Apache Kafka and Redpanda, written in
+Rust on Tokio. It is not a wrapper around librdkafka or Java, and it does not need the rest of kafstream.
+
+- **Producer:** idempotent and transactional, batching, Gzip, Snappy, LZ4 and Zstandard.
+- **Consumer:** consumer groups with the classic and the new protocol (KIP-848), cooperative rebalancing,
+  static membership, reading only committed records, seek and pause. Records borrow from the fetch buffer.
+- **Admin:** topics, configs, ACLs, quotas, consumer groups and their offsets, transactions and the cluster.
+- **Security:** TLS and SASL with PLAIN, SCRAM and OAUTHBEARER. Settings have the names that they have in Java.
+
+```toml
+[dependencies]
+kafka-client = { git = "https://github.com/birdayz/kafstream" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+With a broker at `localhost:9092`, create the `orders` topic or enable topic auto-creation. This example
+writes one record, then continuously reads `orders` as a member of the `billing` group:
+
+```rust,ignore
+use kafka_client::consumer::OffsetReset;
+use kafka_client::send::{Producer, ProducerConfig, Record};
+use kafka_client::{Client, Consumer, ConsumerConfig, Result};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = Client::connect("localhost:9092", "example").await?;
+
+    let producer = Producer::new(client.clone(), ProducerConfig::default())?;
+    let record = Record::new("orders").key("alice").value("tea");
+    producer.send(record).await?.await?;
+
+    let config = ConsumerConfig {
+        auto_offset_reset: OffsetReset::Earliest,
+        ..ConsumerConfig::group("billing")
+    };
+    let mut consumer = Consumer::new(client, config)?;
+    consumer.subscribe(["orders"])?;
+    loop {
+        let records = consumer.poll().await?;
+        for record in records.iter() {
+            let value = record?.value.unwrap_or_default();
+            println!("{}", String::from_utf8_lossy(value));
+        }
+        consumer.commit().await?;
+    }
+}
+```
+
+**Compatibility.** The Java client 4.4.0 is the reference: the goal is the same defaults, reactions to errors
+and partition assignments. Known differences are [written down](docs/spec/11-kafka-client.md). Tests run it next to
+the Java client and librdkafka on Apache Kafka and Redpanda, and in a
+[deterministic simulation](docs/spec/13-simulation.md) with injected faults.
+
+**Not there yet:** share groups (KIP-932) for consuming, client metrics and telemetry, and Kerberos. It is
+pre-release, and parts of the [Java test suite](dev/java-tests.py) are still to be ported. Its license also
+covers code from franz-go and Apache Kafka, see [`Cargo.toml`](crates/kafka-client/Cargo.toml).
 
 ## OpenTelemetry and Grafana
 
