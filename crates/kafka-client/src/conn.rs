@@ -1,6 +1,5 @@
 //! One connection to a broker, with many requests at a time.
 
-use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IoSlice};
 use std::marker::PhantomData;
@@ -220,6 +219,7 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
     };
     let since = match api {
         ApiKey::Fetch => 8,
+        ApiKey::Produce => 6,
         ApiKey::Metadata => 6,
         ApiKey::OffsetCommit | ApiKey::OffsetFetch => 4,
         ApiKey::ListOffsets | ApiKey::JoinGroup | ApiKey::CreateTopics => 3,
@@ -286,7 +286,6 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::StreamsGroupTopologyDescriptionUpdate
         | ApiKey::UnregisterController
         | ApiKey::UnregisterBroker => 0,
-        // The reader of `Produce` handles its own throttle field.
         _ => return Duration::ZERO,
     };
     if version < since {
@@ -300,10 +299,13 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
     if api == ApiKey::OffsetDelete && rest.try_get_i16().is_err() {
         return Duration::ZERO;
     }
-    // These responses put the duration after the result, before any tags. Decode
-    // these infrequent admin replies here too, since the caller may never read them.
+    // These responses put the duration after the result, before any tags.
+    // Read it here even if the caller never polls its reply.
     use kafka_protocol::messages as wire;
     let millis = match api {
+        ApiKey::Produce => {
+            ProduceResponse::decode(&mut rest, version).map_or(0, |r| r.throttle_time_ms)
+        }
         // A v0 fallback has no throttle, so a failed decode needs no retry here.
         ApiKey::ApiVersions => {
             ApiVersionsResponse::decode(&mut rest, version).map_or(0, |r| r.throttle_time_ms)
@@ -365,7 +367,6 @@ impl Drop for Conn {
 pub struct Reply<T> {
     _task: Arc<ConnectionTask>,
     rx: oneshot::Receiver<Result<Bytes>>,
-    shared: Arc<Shared>,
     version: i16,
     _response: PhantomData<fn() -> T>,
 }
@@ -377,15 +378,7 @@ impl<T: Decodable + HeaderVersion + 'static> Reply<T> {
         let mut frame = self.rx.await.map_err(|_| Error::Closed)??;
         ResponseHeader::decode(&mut frame, T::header_version(self.version))
             .map_err(Error::protocol)?;
-        let resp = T::decode(&mut frame, self.version).map_err(Error::protocol)?;
-        if let Some(produced) = (&resp as &dyn Any).downcast_ref::<ProduceResponse>()
-            && self.version >= 6
-        {
-            let millis = produced.throttle_time_ms.max(0) as u64;
-            let mut state = self.shared.state.lock();
-            state.throttle(Duration::from_millis(millis));
-        }
-        Ok(resp)
+        T::decode(&mut frame, self.version).map_err(Error::protocol)
     }
 }
 
@@ -710,7 +703,6 @@ impl Conn {
         Ok(Reply {
             _task: self.task.clone(),
             rx,
-            shared: self.shared.clone(),
             version,
             _response: PhantomData,
         })

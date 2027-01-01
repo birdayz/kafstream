@@ -276,6 +276,12 @@ the existing connection throttle even if the caller drops the reply. Do not lowe
 for older APIs that override this default.
 Checked by `conn.rs::modern_response_throttles` and `network.rs::a_throttle_counts_without_a_reader`.
 
+For Produce from v6, the throttle follows the partition results. The delay starts when the
+connection receives the response, even if nobody reads the reply. A late reader does not
+restart it. Older versions do not impose an additional client delay.
+Checked by `network.rs::produce_throttles_before_the_caller_reads` and
+`network.rs::a_throttled_connection_holds_requests_back`.
+
 Create, describe, renew and expire delegation token responses from v1 place the throttle
 after the result fields and before any tagged fields. Decode it on arrival, not when the
 caller reads the reply. A dropped reply still delays the next request on this connection.
