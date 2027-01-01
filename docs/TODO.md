@@ -70,11 +70,8 @@ belongs to the client, the simulated broker or the generated application.
 
 ### Next
 
-- [ ] **Commit ordering (KIP-848).** Hold the last async commit, complete a nonempty sync request
-  first and check that the caller still waits within its original deadline. Fail the async commit:
-  its callback gets the error, not the sync caller. Port `AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncButDoesNotFail`
-  and strengthen the two existing completion tests. Also check the Java 4.4.0 control: an explicit
-  empty async commit followed by empty sync can complete while an older reply is withheld.
+- [x] **Commit ordering (KIP-848).** The sync result waits for the last async completion, not its
+  success. The empty async exception and the shared deadline match Java 4.4.0 (K-24).
 - [ ] **Assignment during metadata resolution (seed 276189).** The client received partition 2,
   but the drain check saw an empty assignment just before its topic ID resolved. Reproduce the
   same-epoch partial acknowledgement with the Java membership manager. In a separate two-member

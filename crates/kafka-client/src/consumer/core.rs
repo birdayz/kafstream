@@ -431,6 +431,14 @@ impl Core {
             answer_commit(by, Err(error.into()));
             return id;
         }
+        if offsets.is_empty()
+            && self.is_modern()
+            && matches!(by, Committer::Async(_) | Committer::Sync(_))
+        {
+            // The application waits for its last async result, not for the whole queue.
+            answer_commit(by, Ok(()));
+            return id;
+        }
         let commit = Commit {
             offsets,
             by,

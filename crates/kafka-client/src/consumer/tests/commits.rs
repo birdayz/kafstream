@@ -290,8 +290,6 @@ fn errors_of_a_commit_that_stay_are_for_the_application() {
 
 /// Java: ConsumerCoordinatorTest.testAsyncCommitCallbacksInvokedPriorToSyncCommitCompletion
 /// Java: ConsumerCoordinatorTest.testEnsureCompletingAsyncCommitsWhenSyncCommitWithoutOffsets
-/// Java: AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncCompletionWithEmptyOffsets
-/// Java: AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncCompletionWithNonEmptyOffsets
 #[test]
 fn commits_end_in_their_order() {
     let mut rig = alone(config());

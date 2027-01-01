@@ -71,6 +71,17 @@ Proven by `OffsetLookup.lean::timeout_depends_on_request` and `OffsetLookup.lean
 Checked by `commits.rs::positions_are_asked_for_again`, `modern.rs::questions_for_offsets_and_their_errors`,
 `modern.rs::one_failed_commit_even_with_many_partition_errors` and `commits.rs::unexpected_commit_errors_are_final`.
 
+Under KIP-848, submit a synchronous commit before waiting for the last application async commit.
+Even an empty sync call or an early sync reply waits. The two waits share one API deadline. Return
+only the sync result; an async failure belongs to its own future. Dropping that future does not
+remove the wait, nor does timing out the sync call. As in Java 4.4.0, an explicitly empty async
+commit replaces the last one with an already completed operation, even with an older reply outstanding.
+Empty offsets need no OffsetCommit request. This does not change classic commits or automatic commits.
+Proven by `OffsetLookup.lean::sync_waits_for_async`, `OffsetLookup.lean::async_error_is_separate`
+and `OffsetLookup.lean::one_commit_deadline`.
+Checked by `modern.rs::sync_waits_for_the_last_async_commit`, `modern.rs::empty_async_replaces_the_wait`
+and `modern.rs::sync_has_one_deadline`.
+
 Under KIP-848 a `committed` lookup for exactly the partitions of a pending or in-flight position
 lookup shares that attempt, even after the caller stopped waiting for the position. Only one application
 call can be active. A new call does not attach to an abandoned application request. A terminal reply reaches

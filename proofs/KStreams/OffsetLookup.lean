@@ -141,4 +141,27 @@ theorem shared_only_for_same_set (keys other : List Nat) (value : Option Nat) :
 theorem retry_keeps_one_owner (keys : List Nat) :
     deliver keys keys .retry = (.retry, .deadline) := by simp [deliver]
 
+-- KIP-848: submitting an async commit replaces the previous future. Only its
+-- readiness matters. The synchronous operation may already have a result.
+inductive CommitResult where
+  | success
+  | failure
+  | timeout
+
+def syncResult (lastAsync sync : Option CommitResult) (expired : Bool) : Option CommitResult :=
+  match lastAsync, sync with
+  | some _, some answer => some answer
+  | _, _ => if expired then some .timeout else none
+
+theorem sync_waits_for_async (answer : Option CommitResult) :
+    syncResult none answer false = none := rfl
+
+theorem async_error_is_separate (answer : CommitResult) (expired : Bool) :
+    syncResult (some .failure) (some answer) expired = some answer := rfl
+
+theorem one_commit_deadline (answer : Option CommitResult) :
+    syncResult none answer true = some .timeout ∧
+    syncResult answer none true = some .timeout := by
+  cases answer <;> exact ⟨rfl, rfl⟩
+
 end KStreams.OffsetLookup

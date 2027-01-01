@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::FutureExt;
 use kafka_protocol::error::ResponseError;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -172,7 +173,7 @@ impl Default for CloseOptions {
 }
 
 /// A commit that is on its way. It does not have to be waited for.
-pub struct Commit(oneshot::Receiver<Result<()>>);
+pub struct Commit(futures::future::Shared<oneshot::Receiver<Result<()>>>);
 
 impl Future for Commit {
     type Output = Result<()>;
@@ -214,6 +215,7 @@ pub struct Consumer {
     request_timeout: Duration,
     isolation: IsolationLevel,
     closed: bool,
+    last_async: Option<Commit>,
 }
 
 /// The application waits, so it is there.
@@ -293,6 +295,7 @@ impl Consumer {
             )?)),
             client: client.clone(),
             closed: false,
+            last_async: None,
         };
         tokio::spawn(driver::run(client, consumer.shared.clone()));
         Ok(consumer)
@@ -533,12 +536,24 @@ impl Consumer {
     }
 
     /// Commits these offsets. Each is that of the *next* record that somebody should read.
+    /// With the consumer group protocol, waits for the last async commit but not for its caller
+    /// to read the result. An error from that commit goes only to its own future.
     pub async fn commit_offsets(
         &mut self,
         offsets: BTreeMap<TopicPartition, OffsetAndMetadata>,
     ) -> Result<()> {
-        let commit = self.start_commit(offsets, Committer::Sync)?;
-        self.in_time("a commit", commit).await
+        // Submit first: the coordinator can receive both requests before either reply arrives.
+        let (rx, _) = self.start_commit(offsets, Committer::Sync)?;
+        let wait = async {
+            if let Some(last) = &mut self.last_async {
+                let _ = last.await;
+                self.last_async = None;
+            }
+            rx.await.unwrap_or(Err(Error::Closed))
+        };
+        tokio::time::timeout(self.api_timeout, wait)
+            .await
+            .unwrap_or(Err(Error::Timeout("a commit")))
     }
 
     /// Like [`commit`](Self::commit), but goes on at once and does not try again: a later commit will have more anyway.
@@ -551,19 +566,24 @@ impl Consumer {
         &mut self,
         offsets: BTreeMap<TopicPartition, OffsetAndMetadata>,
     ) -> Result<Commit> {
-        self.start_commit(offsets, Committer::Async)
+        let (rx, modern) = self.start_commit(offsets, Committer::Async)?;
+        let result = rx.shared();
+        if modern {
+            self.last_async = Some(Commit(result.clone()));
+        }
+        Ok(Commit(result))
     }
 
     fn start_commit(
         &self,
         offsets: BTreeMap<TopicPartition, OffsetAndMetadata>,
         by: fn(oneshot::Sender<Result<()>>) -> Committer,
-    ) -> Result<Commit> {
+    ) -> Result<(oneshot::Receiver<Result<()>>, bool)> {
         let (tx, rx) = oneshot::channel();
         self.change(|core, now| {
             core.group_id()?;
             core.commit(offsets, by(tx), now);
-            Ok(Commit(rx))
+            Ok((rx, core.is_modern()))
         })
     }
 

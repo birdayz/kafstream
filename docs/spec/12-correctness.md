@@ -89,6 +89,7 @@ proof.
 | Classic join | K-24 | A leader finishes assignment before heartbeating; a reset waits only for an outstanding JoinGroup or SyncGroup reply | `ConsumerTimers.lean` |
 | Consumer close | K-24 | Dynamic remain waits for the pending heartbeat only until close expires. A static default leave uses epoch −2. | `ConsumerTimers.lean` |
 | Consumer heartbeat | K-24 | An unchanged interval runs from send, a new one from reply; joining and acknowledging bypass both timers but never a pending heartbeat | `ConsumerTimers.lean` |
+| Consumer commit ordering | K-24 | The last async completion gates the sync result without supplying its error or extending its deadline. | `OffsetLookup.lean` |
 | Shared OffsetFetch | K-24 | Only the same partition set shares an attempt. A retry leaves the duplicate to its deadline. | `OffsetLookup.lean` |
 | Consumer offset retries | K-24 | A broker timeout invalidates the coordinator on commit but not on fetch. Partition errors count once per failed request. | `OffsetLookup.lean` |
 | Consumer group timers | K-24 | An overdue interval survives an in-flight commit, and losing the coordinator does not bypass the lookup backoff | `ConsumerTimers.lean` |

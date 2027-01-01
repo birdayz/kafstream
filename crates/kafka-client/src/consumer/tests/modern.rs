@@ -1490,6 +1490,142 @@ fn commits_wait_for_a_coordinator() {
     assert!(rig.sent.is_empty());
 }
 
+// Take the requests directly from the core so we can deliver the second reply first.
+fn committing() -> Consumer {
+    let client = Client::new(crate::ClientConfig::new("127.0.0.1:9092")).unwrap();
+    let consumer = Consumer::new(client, modern(false)).unwrap();
+    consumer.shared.core.lock().coordinator = crate::consumer::core::Coordinator::Known {
+        rediscover_at: None,
+    };
+    consumer
+}
+
+fn commit_job(shared: &Shared, expected: i64) -> u64 {
+    let jobs = shared.core.lock().jobs(|_| None);
+    let [
+        Job {
+            id,
+            order: Order::Commit(request),
+        },
+    ] = jobs.as_slice()
+    else {
+        panic!("expected one OffsetCommit, got {jobs:?}");
+    };
+    assert_eq!(request.topics[0].partitions[0].committed_offset, expected);
+    *id
+}
+
+fn finish_commit(shared: &Shared, id: u64, error: Option<ResponseError>) {
+    let response = Answer::Commit(commit_response(&t1p(), error));
+    shared.core.lock().answer(id, Instant::now(), Ok(response));
+}
+
+/// Java: AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncCompletionWithEmptyOffsets
+/// Java: AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncCompletionWithNonEmptyOffsets
+/// Java: AsyncKafkaConsumerTest.testCommitSyncAwaitsCommitAsyncButDoesNotFail
+#[tokio::test(start_paused = true)]
+async fn sync_waits_for_the_last_async_commit() {
+    use futures::{pin_mut, poll};
+    for empty in [true, false] {
+        for error in [None, Some(ResponseError::TopicAuthorizationFailed)] {
+            let mut consumer = committing();
+            let shared = consumer.shared.clone();
+            let first = consumer.commit_offsets_async(offset(t1p(), 1)).unwrap();
+            let older = commit_job(&shared, 1);
+            let offsets = if empty {
+                Offsets::new()
+            } else {
+                offset(t1p(), 2)
+            };
+            let sync = consumer.commit_offsets(offsets);
+            pin_mut!(sync);
+            assert!(poll!(&mut sync).is_pending());
+            if !empty {
+                finish_commit(&shared, commit_job(&shared, 2), None);
+            }
+            assert!(shared.core.lock().jobs(|_| None).is_empty());
+            assert!(poll!(&mut sync).is_pending());
+            finish_commit(&shared, older, error);
+            sync.await.unwrap();
+            match error {
+                None => first.await.unwrap(),
+                Some(_) => assert!(matches!(
+                    first.await,
+                    Err(Error::Consumer(ConsumerError::TopicAuthorization(_)))
+                )),
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_async_replaces_the_wait() {
+    use futures::FutureExt;
+    let mut consumer = committing();
+    let first = consumer.commit_offsets_async(offset(t1p(), 1)).unwrap();
+    let older = commit_job(&consumer.shared, 1);
+    let result = consumer.commit_offsets(Offsets::new()).await;
+    assert!(matches!(result, Err(Error::Timeout(_))));
+    assert!(
+        consumer
+            .commit_offsets(Offsets::new())
+            .now_or_never()
+            .is_none()
+    );
+    consumer
+        .commit_offsets_async(Offsets::new())
+        .unwrap()
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    consumer
+        .commit_offsets(Offsets::new())
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert!(consumer.shared.core.lock().jobs(|_| None).is_empty());
+    finish_commit(&consumer.shared, older, None);
+    first.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_async_future_does_not_release_sync() {
+    use futures::{pin_mut, poll};
+    let mut consumer = committing();
+    let shared = consumer.shared.clone();
+    let timeout = consumer.api_timeout;
+    drop(consumer.commit_offsets_async(offset(t1p(), 1)).unwrap());
+    let older = commit_job(&shared, 1);
+    let start = Instant::now();
+    let sync = consumer.commit_offsets(offset(t1p(), 2));
+    pin_mut!(sync);
+    assert!(poll!(&mut sync).is_pending());
+    finish_commit(&shared, commit_job(&shared, 2), None);
+    assert!(matches!(sync.await, Err(Error::Timeout(_))));
+    assert_eq!(start.elapsed(), timeout);
+    finish_commit(&shared, older, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_has_one_deadline() {
+    use futures::{pin_mut, poll};
+    let mut consumer = committing();
+    let shared = consumer.shared.clone();
+    let timeout = consumer.api_timeout;
+    drop(consumer.commit_offsets_async(offset(t1p(), 1)).unwrap());
+    let older = commit_job(&shared, 1);
+    let start = Instant::now();
+    let sync = consumer.commit_offsets(offset(t1p(), 2));
+    pin_mut!(sync);
+    assert!(poll!(&mut sync).is_pending());
+    let newer = commit_job(&shared, 2);
+    tokio::time::advance(timeout / 2).await;
+    finish_commit(&shared, older, None);
+    assert!(matches!(sync.await, Err(Error::Timeout(_))));
+    assert_eq!(start.elapsed(), timeout);
+    finish_commit(&shared, newer, None);
+}
+
 /// Java: CommitRequestManagerTest.testOffsetCommitSingleFailedAttemptPerRequestWhenPartitionErrors
 #[test]
 fn one_failed_commit_even_with_many_partition_errors() {

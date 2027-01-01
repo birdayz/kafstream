@@ -438,6 +438,12 @@ namespace KStreams
 #guard_msgs in #print axioms OffsetLookup.shared_only_for_same_set
 /-- info: 'KStreams.OffsetLookup.retry_keeps_one_owner' depends on axioms: [propext] -/
 #guard_msgs in #print axioms OffsetLookup.retry_keeps_one_owner
+/-- info: 'KStreams.OffsetLookup.sync_waits_for_async' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.sync_waits_for_async
+/-- info: 'KStreams.OffsetLookup.async_error_is_separate' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.async_error_is_separate
+/-- info: 'KStreams.OffsetLookup.one_commit_deadline' depends on axioms: [propext] -/
+#guard_msgs in #print axioms OffsetLookup.one_commit_deadline
 /-- info: 'KStreams.OffsetLookup.v1_preserves_group_error' depends on axioms: [propext] -/
 #guard_msgs in #print axioms OffsetLookup.v1_preserves_group_error
 
