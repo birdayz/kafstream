@@ -228,6 +228,7 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::DescribeGroups
         | ApiKey::ListGroups
         | ApiKey::DeleteTopics
+        | ApiKey::OffsetForLeaderEpoch
         | ApiKey::DescribeConfigs => 2,
         ApiKey::DeleteRecords
         | ApiKey::InitProducerId
@@ -251,6 +252,23 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::DescribeUserScramCredentials
         | ApiKey::AlterUserScramCredentials
         | ApiKey::DescribeTopicPartitions
+        | ApiKey::ConsumerGroupHeartbeat
+        | ApiKey::ConsumerGroupDescribe
+        | ApiKey::DescribeClientQuotas
+        | ApiKey::AlterClientQuotas
+        | ApiKey::UpdateFeatures
+        | ApiKey::DescribeCluster
+        | ApiKey::DescribeProducers
+        | ApiKey::DescribeTransactions
+        | ApiKey::ListTransactions
+        | ApiKey::ListConfigResources
+        | ApiKey::ShareGroupDescribe
+        | ApiKey::StreamsGroupDescribe
+        | ApiKey::DescribeShareGroupOffsets
+        | ApiKey::AlterShareGroupOffsets
+        | ApiKey::DeleteShareGroupOffsets
+        | ApiKey::AddRaftVoter
+        | ApiKey::RemoveRaftVoter
         | ApiKey::UnregisterBroker => 0,
         // The readers of `Produce` and `ApiVersions` handle their own throttle fields.
         _ => return Duration::ZERO,
@@ -1108,6 +1126,55 @@ mod tests {
         drop(reply);
         let eof = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0])).await;
         assert_eq!(eof.unwrap().unwrap(), 0);
+    }
+
+    #[test]
+    fn modern_response_throttles() {
+        use kafka_protocol::messages as wire;
+        use kafka_protocol::protocol::Message;
+
+        // The entire supported range carries a leading throttle for these APIs.
+        macro_rules! check {
+            ($request:ident) => {{
+                type R = wire::$request;
+                type Answer = <R as Request>::Response;
+                for version in R::VERSIONS.min..=R::VERSIONS.max {
+                    let mut frame = BytesMut::new();
+                    ResponseHeader::default()
+                        .with_correlation_id(7)
+                        .encode(&mut frame, Answer::header_version(version))
+                        .unwrap();
+                    Answer::default()
+                        .with_throttle_time_ms(100)
+                        .encode(&mut frame, version)
+                        .unwrap();
+                    assert_eq!(
+                        throttle_time(R::KEY, version, &frame.freeze()),
+                        Duration::from_millis(100),
+                        "{} v{version}",
+                        stringify!($request)
+                    );
+                }
+            }};
+        }
+        check!(OffsetForLeaderEpochRequest);
+        check!(ConsumerGroupHeartbeatRequest);
+        check!(ConsumerGroupDescribeRequest);
+        check!(DescribeClientQuotasRequest);
+        check!(AlterClientQuotasRequest);
+        check!(UpdateFeaturesRequest);
+        check!(DescribeClusterRequest);
+        check!(DescribeProducersRequest);
+        check!(DescribeTransactionsRequest);
+        check!(ListTransactionsRequest);
+        check!(ListConfigResourcesRequest);
+        check!(ShareGroupDescribeRequest);
+        check!(StreamsGroupDescribeRequest);
+        check!(DescribeShareGroupOffsetsRequest);
+        check!(AlterShareGroupOffsetsRequest);
+        check!(DeleteShareGroupOffsetsRequest);
+        check!(AddRaftVoterRequest);
+        check!(RemoveRaftVoterRequest);
     }
 
     fn versions(all: &[(i16, i16, i16)]) -> Versions {
