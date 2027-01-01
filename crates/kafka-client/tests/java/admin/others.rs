@@ -815,6 +815,34 @@ async fn the_cluster_is_described_also_by_old_brokers() {
     mock.done();
 }
 
+#[tokio::test(start_paused = true)]
+async fn admin_feature_versions() {
+    for max in [5, 4, 3, 2, 1, 0, 6] {
+        let mock = Mock::new();
+        mock.versions::<ApiVersionsRequest>(0, max);
+        let admin = mock.admin();
+        // Finish the connection's own probe before scripting the Admin call.
+        admin.list_topics().await.unwrap();
+        mock.act::<ApiVersionsRequest>(move |_, version, request| {
+            assert_eq!(version, max.min(5));
+            assert_eq!(request.client_software_name.is_empty(), version < 3);
+            assert_eq!(request.client_software_version.is_empty(), version < 3);
+            assert_eq!(request.cluster_id, None);
+            assert_eq!(request.node_id, -1);
+            let mut answer = kafka_protocol::messages::ApiVersionsResponse::default();
+            if version >= 3 {
+                answer.finalized_features_epoch = 7;
+            }
+            super::mock::Action::Reply(answer)
+        });
+        let features = admin.describe_features().await.unwrap();
+        assert_eq!(features.finalized_epoch, (max >= 3).then_some(7));
+        assert!(features.finalized.is_empty());
+        assert!(features.supported.is_empty());
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testDescribeFeaturesSuccess, KafkaAdminClientTest.testDescribeFeaturesFailure
 #[tokio::test(start_paused = true)]
 async fn features_are_what_a_broker_says_when_asked_for_its_versions() {
