@@ -263,6 +263,12 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+For OffsetDelete v0 the response body starts with a two-byte error code, then a four-byte
+signed throttle duration in milliseconds. Apply a positive duration to the connection even
+on an error or if the caller dropped its reply. Zero and negative durations do not delay
+the next request. The error code is not part of the duration.
+Checked by `network.rs::offset_delete_throttle_follows_the_error_code`.
+
 For idempotent and transactional initialization and epoch renewal, BatchProducer negotiates
 InitProducerId up to v5, the last stable version in Kafka 4.4.0. This limit is independent of
 transaction.version. Do not opt into the unstable two-phase commit protocol (v6).
