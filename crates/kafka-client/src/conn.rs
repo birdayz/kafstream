@@ -243,6 +243,10 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::AlterReplicaLogDirs
         | ApiKey::DescribeLogDirs
         | ApiKey::CreatePartitions
+        | ApiKey::CreateDelegationToken
+        | ApiKey::DescribeDelegationToken
+        | ApiKey::RenewDelegationToken
+        | ApiKey::ExpireDelegationToken
         | ApiKey::DeleteGroups => 1,
         ApiKey::OffsetDelete
         | ApiKey::ElectLeaders
@@ -293,7 +297,28 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
     if api == ApiKey::OffsetDelete && rest.try_get_i16().is_err() {
         return Duration::ZERO;
     }
-    let millis = rest.try_get_i32().unwrap_or(0);
+    // Token responses put the duration after the result, before any tags. Decode
+    // these infrequent admin replies here too, since the caller may never read them.
+    use kafka_protocol::messages as wire;
+    let millis = match api {
+        ApiKey::CreateDelegationToken => {
+            wire::CreateDelegationTokenResponse::decode(&mut rest, version)
+                .map_or(0, |r| r.throttle_time_ms)
+        }
+        ApiKey::DescribeDelegationToken => {
+            wire::DescribeDelegationTokenResponse::decode(&mut rest, version)
+                .map_or(0, |r| r.throttle_time_ms)
+        }
+        ApiKey::RenewDelegationToken => {
+            wire::RenewDelegationTokenResponse::decode(&mut rest, version)
+                .map_or(0, |r| r.throttle_time_ms)
+        }
+        ApiKey::ExpireDelegationToken => {
+            wire::ExpireDelegationTokenResponse::decode(&mut rest, version)
+                .map_or(0, |r| r.throttle_time_ms)
+        }
+        _ => rest.try_get_i32().unwrap_or(0),
+    };
     Duration::from_millis(millis.max(0) as u64)
 }
 
