@@ -124,12 +124,25 @@ impl Search {
     }
 }
 
-/// Before version 2, a broker does not know what is committed. From 11 on, there are times that we do not know.
-fn versions(isolation: IsolationLevel) -> std::ops::RangeInclusive<i16> {
-    match isolation {
-        IsolationLevel::ReadUncommitted => 1..=10,
-        IsolationLevel::ReadCommitted => 2..=10,
-    }
+pub(crate) const LATEST_VERSION: i16 = 11;
+
+/// One ListOffsets version must cover every partition sent to this leader.
+pub(crate) fn versions(
+    read_committed: bool,
+    timestamps: impl IntoIterator<Item = i64>,
+) -> std::ops::RangeInclusive<i16> {
+    let isolation = if read_committed { 2 } else { 1 };
+    let minimum = timestamps
+        .into_iter()
+        .map(|t| match t {
+            -6 => 11, // Earliest pending upload.
+            -5 => 9,  // Latest tiered.
+            -4 => 8,  // Earliest local.
+            -3 => 7,  // Maximum timestamp.
+            _ => 1,
+        })
+        .fold(isolation, i16::max);
+    minimum..=LATEST_VERSION
 }
 
 fn request(
@@ -290,7 +303,9 @@ impl Client {
         isolation: IsolationLevel,
     ) -> Result<ListOffsetsResponse> {
         let conn = self.conn(broker, Lane::Control).await?;
-        let version = conn.version_in::<ListOffsetsRequest>(versions(isolation))?;
+        let times = asked.iter().map(|(_, spec, _)| spec.timestamp());
+        let allowed = versions(isolation == IsolationLevel::ReadCommitted, times);
+        let version = conn.version_in::<ListOffsetsRequest>(allowed)?;
         let timeout = self.config().request_timeout;
         let request = request(asked, isolation, version, timeout);
         conn.start(&request, version, timeout)?.recv().await
@@ -437,7 +452,9 @@ mod tests {
     /// Java: ListOffsetsRequestTest.testListOffsetsRequestOldestVersion
     #[test]
     fn old_brokers_do_not_know_what_is_committed() {
-        assert_eq!(*versions(IsolationLevel::ReadUncommitted).start(), 1);
-        assert_eq!(*versions(IsolationLevel::ReadCommitted).start(), 2);
+        assert_eq!(*versions(false, [-1]).start(), 1);
+        assert_eq!(*versions(true, [-1]).start(), 2);
+        assert_eq!(versions(true, [-1, -6, -5, 0]), 11..=11);
+        assert_eq!(versions(false, [-3, -4, -5, -2]), 9..=11);
     }
 }

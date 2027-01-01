@@ -238,6 +238,15 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+ListOffsets negotiates up to v11 (Kafka 4.4.0) for Admin, consumers and direct client calls.
+The minimum is v1, v2 for `read_committed`, and at least the highest minimum of the requested
+timestamps at that leader: v7 for maximum timestamp (-3), v8 for earliest local (-4), v9 for latest
+tiered (-5), v11 for earliest pending upload (-6). Never send a special timestamp on an older
+version. With tiered storage disabled, Admin preserves the broker's successful unknown offset (-1).
+Proven by `KafkaVersions.lean::list_offsets_fits`.
+Checked by `offsets.rs::tiered_storage_needs_a_broker_that_knows_it`,
+`offsets.rs::list_offsets_negotiates_the_latest_common_version` `offsets.rs::isolation_needs_version_two` and `offsets.rs::pending_upload_without_tiered_storage`.
+
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of
 producers, consumers and admin calls, and faults at any point. The seed selects V1 or V2 for the whole cluster
 and classic or broker assignment for each subscribed consumer group. Heartbeat faults include the broker-assigned

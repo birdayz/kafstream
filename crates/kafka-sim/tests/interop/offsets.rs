@@ -79,6 +79,46 @@ async fn offsets(broker: Broker) {
     }
 }
 
+/// Kafka 4.4.0 returns the same unknown offset to Java Admin on a local-only topic.
+#[tokio::test]
+async fn pending_upload_without_tiered_storage() {
+    use kafka_client::admin::{Admin, OffsetSpec};
+    use kafka_client::send::{Producer, ProducerConfig, Record};
+
+    let broker = Broker::apache().await;
+    let topic = "local-only";
+    broker.create_topic(topic, 1, &[]).await;
+    let client = broker.client("pending-upload").await;
+    let producer = Producer::new(client.clone(), ProducerConfig::default()).unwrap();
+    let sent = producer
+        .send(Record::new(topic).value("one"))
+        .await
+        .unwrap();
+    sent.await.unwrap();
+    let partition = (topic.to_owned(), 0);
+    let admin = Admin::new(client.clone());
+    for (spec, expected) in [
+        (OffsetSpec::Latest, 1),
+        (OffsetSpec::EarliestPendingUpload, -1),
+    ] {
+        let result = admin
+            .list_offsets([(partition.clone(), spec)])
+            .await
+            .unwrap();
+        let listed = result[&partition].as_ref().unwrap();
+        assert_eq!(listed.offset, expected);
+        if expected == -1 {
+            assert_eq!((listed.timestamp, listed.leader_epoch), (-1, None));
+        }
+    }
+    let mut consumer = Consumer::new(client, ConsumerConfig::default()).unwrap();
+    let ends = consumer
+        .end_offsets(std::slice::from_ref(&partition))
+        .await
+        .unwrap();
+    assert_eq!(ends[&partition], 1);
+}
+
 #[tokio::test]
 async fn offsets_on_apache_kafka() {
     offsets(Broker::apache().await).await;

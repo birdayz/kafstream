@@ -163,8 +163,7 @@ impl Client {
         };
         let call = || {
             let call = self.call(To::Leader(topic, partition), req);
-            // From 11 on, there are times that we do not know.
-            call.versions(1..=10)
+            call.versions(crate::offsets::versions(read_committed, [timestamp]))
                 .check(move |resp| first(resp).map(drop))
                 .once()
                 .send()
@@ -211,8 +210,14 @@ impl Client {
                     .with_isolation_level(0)
                     .with_timeout_ms(REQUEST_TIMEOUT.as_millis() as i32)
                     .with_topics(topics);
-                let result =
-                    async { request(&*self.conn(leader, Lane::Control).await?, &req, 10).await };
+                let result = async {
+                    request(
+                        &*self.conn(leader, Lane::Control).await?,
+                        &req,
+                        crate::offsets::LATEST_VERSION,
+                    )
+                    .await
+                };
                 let resp = result.await.inspect_err(|_| {
                     for topic in pending.keys() {
                         self.forget_leaders(topic);

@@ -692,6 +692,9 @@ info: 'KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch' 
 /-- info: 'KStreams.KafkaVersions.verification_precedes_ack_validation' does not depend on any axioms -/
 #guard_msgs in #print axioms KafkaVersions.verification_precedes_ack_validation
 
+/-- info: 'KStreams.KafkaVersions.list_offsets_fits' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.list_offsets_fits
+
 /-- info: 'CoordinatorBatchParity.deletedOffsetsCannotBePublished' depends on axioms: [propext] -/
 #guard_msgs in #print axioms CoordinatorBatchParity.deletedOffsetsCannotBePublished
 

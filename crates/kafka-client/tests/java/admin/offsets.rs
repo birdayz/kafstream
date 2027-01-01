@@ -226,13 +226,65 @@ async fn what_an_old_broker_cannot_say_fails_alone() {
     mock.done();
 }
 
-/// Java: KafkaAdminClientTest.testListOffsetsEarliestLocalSpecMinVersion,
-/// Java: KafkaAdminClientTest.testListOffsetsLatestTierSpecSpecMinVersion
+#[tokio::test(start_paused = true)]
+async fn list_offsets_negotiates_the_latest_common_version() {
+    use kafka_client::{Consumer, ConsumerConfig};
+    for max in [10, 11, 12] {
+        let mock = with_leaders(&[1]);
+        mock.versions::<ListOffsetsRequest>(1, max);
+        for _ in 0..4 {
+            mock.act::<ListOffsetsRequest>(move |_, version, request| {
+                assert_eq!(version, max.min(11));
+                assert_eq!(asked(&request), [(0, -1)]);
+                assert!(request.timeout_ms > 0);
+                super::mock::Action::Reply(offsets(&[(0, 1, 0)]))
+            });
+        }
+        let results = mock.admin().list_offsets(latest(&[0])).await.unwrap();
+        assert_eq!(results[&tp("a", 0)].as_ref().unwrap().offset, 1);
+        let client = mock.client();
+        assert_eq!(client.list_offset("a", 0, -1, false).await.unwrap(), 1);
+        let ends = client.end_offsets(&[("a", 0)]).await.unwrap();
+        assert_eq!(ends[&tp("a", 0)], 1);
+        let mut consumer = Consumer::new(client, ConsumerConfig::default()).unwrap();
+        let ends = consumer.end_offsets(&[tp("a", 0)]).await.unwrap();
+        assert_eq!(ends[&tp("a", 0)], 1);
+        assert_eq!(mock.seen::<ListOffsetsRequest>().len(), 4);
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn isolation_needs_version_two() {
+    let mock = with_leaders(&[1]);
+    mock.versions::<ListOffsetsRequest>(1, 1);
+    let client = mock.client();
+    let result = client.list_offset("a", 0, -1, true).await;
+    assert!(
+        matches!(result, Err(kafka_client::Error::UnsupportedVersion(_))),
+        "{result:?}"
+    );
+    assert!(mock.seen::<ListOffsetsRequest>().is_empty());
+    mock.on::<ListOffsetsRequest>(|_, request| {
+        assert_eq!(request.isolation_level, 0);
+        let mut reply = offsets(&[(0, 1, 0)]);
+        reply.topics[0].partitions[0].leader_epoch = -1;
+        reply
+    });
+    assert_eq!(client.list_offset("a", 0, -1, false).await.unwrap(), 1);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsEarliestLocalSpecMinVersion,
+/// Java: KafkaAdminClientTopicTest.testListOffsetsLatestTierSpecSpecMinVersion
+/// Java: KafkaAdminClientTopicTest.testListOffsetsEarliestPendingUploadSpecSpecMinVersion
 #[tokio::test(start_paused = true)]
 async fn tiered_storage_needs_a_broker_that_knows_it() {
     for (spec, oldest, wire) in [
         (OffsetSpec::EarliestLocal, 8, -4),
         (OffsetSpec::LatestTiered, 9, -5),
+        (OffsetSpec::EarliestPendingUpload, 11, -6),
+        (OffsetSpec::Timestamp(-6), 11, -6),
     ] {
         let mock = with_leaders(&[1]);
         mock.versions::<ListOffsetsRequest>(1, oldest - 1);
@@ -245,10 +297,10 @@ async fn tiered_storage_needs_a_broker_that_knows_it() {
         mock.act::<ListOffsetsRequest>(move |_, version, request| {
             assert_eq!(version, oldest);
             assert_eq!(asked(&request), [(0, wire)]);
-            super::mock::Action::Reply(offsets(&[(0, 1, 0)]))
+            super::mock::Action::Reply(offsets(&[(0, -1, 0)]))
         });
         let results = mock.admin().list_offsets([(tp("a", 0), spec)]).await;
-        assert!(results.unwrap()[&tp("a", 0)].is_ok());
+        assert_eq!(results.unwrap()[&tp("a", 0)].as_ref().unwrap().offset, -1);
         mock.done();
     }
 }

@@ -30,6 +30,8 @@ pub enum OffsetSpec {
     EarliestLocal,
     /// The last that is in the tiered storage. Kafka 3.5.
     LatestTiered,
+    /// First offset pending upload to remote storage, or -1 without tiered storage. Kafka 4.4.
+    EarliestPendingUpload,
     /// The first with this timestamp or a later one, in milliseconds.
     Timestamp(i64),
 }
@@ -42,6 +44,7 @@ impl OffsetSpec {
             OffsetSpec::MaxTimestamp => -3,
             OffsetSpec::EarliestLocal => -4,
             OffsetSpec::LatestTiered => -5,
+            OffsetSpec::EarliestPendingUpload => -6,
             OffsetSpec::Timestamp(t) => t,
         }
     }
@@ -92,20 +95,10 @@ impl Api for ListOffsets {
         keys: &[TopicPartition],
         timeout: Duration,
     ) -> Result<Sent<TopicPartition, ListOffsetsResponse>> {
-        let asks = |spec: i64| keys.iter().any(|k| self.specs[k] == spec);
-        // The first version that can say what is asked for.
-        let oldest = if asks(-5) {
-            9
-        } else if asks(-4) {
-            8
-        } else if asks(-3) {
-            7
-        } else if self.isolation == IsolationLevel::ReadCommitted {
-            2
-        } else {
-            1
-        };
-        let (_, answer) = start(conn, oldest..=10, timeout, |version| {
+        let times = keys.iter().map(|k| self.specs[k]);
+        let allowed =
+            crate::offsets::versions(self.isolation == IsolationLevel::ReadCommitted, times);
+        let (_, answer) = start(conn, allowed, timeout, |version| {
             let of_keys = keys.iter().map(|k| (k, self.specs[k]));
             let topics = by_topic(of_keys).into_iter().map(|(topic, partitions)| {
                 let partitions = partitions.into_iter().map(|(p, spec)| {

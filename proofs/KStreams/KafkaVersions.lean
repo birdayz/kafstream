@@ -297,4 +297,22 @@ def appendDecision (needsVerification verified validAcks : Bool) : ProduceRefusa
 theorem verification_precedes_ack_validation (validAcks : Bool) :
     appendDecision true false validAcks = .verification := rfl
 
+-- ListOffsets has one version for all partitions at this leader.
+def timestampFloor (t : Int) : Nat :=
+  if t = -6 then 11 else if t = -5 then 9 else if t = -4 then 8 else if t = -3 then 7 else 1
+
+def listOffsetsFloor (isolation : Nat) : List Int → Nat
+  | [] => isolation
+  | t :: ts => max (timestampFloor t) (listOffsetsFloor isolation ts)
+
+theorem list_offsets_fits (isolation version : Nat) (ts : List Int)
+    (ok : listOffsetsFloor isolation ts ≤ version) :
+    isolation ≤ version ∧ ∀ t ∈ ts, timestampFloor t ≤ version := by
+  induction ts with
+  | nil => exact ⟨ok, by simp⟩
+  | cons t ts ih =>
+    have bounds := Nat.max_le.mp ok
+    have rest := ih bounds.2
+    exact ⟨rest.1, by simpa using And.intro bounds.1 rest.2⟩
+
 end KStreams.KafkaVersions
