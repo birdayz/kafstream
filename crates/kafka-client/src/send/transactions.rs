@@ -98,6 +98,8 @@ pub(super) enum Request {
         by: Identity,
         group: GroupMetadata,
         offsets: Offsets,
+        /// Fixed at submission, including across coordinator changes and retries.
+        ids: BTreeMap<Arc<str>, uuid::Uuid>,
         /// With version 2 of transactions, this also adds the group to the transaction.
         v2: bool,
     },
@@ -310,7 +312,12 @@ impl Transactions {
         }
     }
 
-    pub fn send_offsets(&mut self, offsets: Offsets, group: GroupMetadata) -> Result<Promise> {
+    pub fn send_offsets(
+        &mut self,
+        offsets: Offsets,
+        group: GroupMetadata,
+        metadata: &crate::metadata::Metadata,
+    ) -> Result<Promise> {
         self.check_transactional()?;
         self.check_no_transition("send_offsets")?;
         self.fail_if_broken()?;
@@ -324,7 +331,7 @@ impl Transactions {
         let by = self.identity;
         if self.v2 {
             self.started = true;
-            let request = self.commit_offsets(group, offsets);
+            let request = self.commit_offsets(group, offsets, Some(metadata));
             return Ok(self.enqueue(request));
         }
         Ok(self.enqueue(Request::AddOffsets { by, group, offsets }))
@@ -578,12 +585,23 @@ impl Transactions {
         self.enqueue(Request::AddPartitions { by, partitions });
     }
 
-    fn commit_offsets(&mut self, group: GroupMetadata, offsets: Offsets) -> Request {
+    fn commit_offsets(
+        &mut self,
+        group: GroupMetadata,
+        offsets: Offsets,
+        metadata: Option<&crate::metadata::Metadata>,
+    ) -> Request {
         self.offsets.extend(offsets);
+        let ids = self
+            .offsets
+            .keys()
+            .filter_map(|(name, _)| Some((name.clone(), metadata?.topic_id(name)?)))
+            .collect();
         Request::CommitOffsets {
             by: self.identity,
             group,
             offsets: self.offsets.clone(),
+            ids,
             v2: self.v2,
         }
     }
@@ -852,7 +870,7 @@ impl Transactions {
             (Request::AddOffsets { group, offsets, .. }, Answer::Code(_), None) => {
                 self.started = true;
                 // The result is there after the next request.
-                call.request = self.commit_offsets(group, offsets);
+                call.request = self.commit_offsets(group, offsets, None);
                 call.is_retry = false;
                 self.push(call);
             }
@@ -989,6 +1007,8 @@ impl Transactions {
                     | E::FencedInstanceId
                     | E::TransactionAbortable
                     | E::UnknownMemberId
+                    | E::GroupIdNotFound
+                    | E::StaleMemberEpoch
                     | E::IllegalGeneration,
                 ) => {
                     self.offsets.clear();

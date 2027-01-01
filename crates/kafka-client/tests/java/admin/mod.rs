@@ -1,7 +1,7 @@
 //! The admin client. Java: `KafkaAdminClientTest` and the tests of its handlers, with [`mock::Mock`] for `MockClient`.
 
 mod groups;
-mod mock;
+pub(super) mod mock;
 mod offsets;
 mod others;
 mod rest;

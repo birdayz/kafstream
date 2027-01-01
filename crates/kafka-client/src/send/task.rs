@@ -37,7 +37,12 @@ use crate::{Error, Result};
 pub(super) enum Command {
     Initialize(oneshot::Sender<Result<Promise>>),
     Begin(oneshot::Sender<Result<()>>),
-    SendOffsets(Offsets, GroupMetadata, oneshot::Sender<Result<Promise>>),
+    SendOffsets(
+        u64,
+        Offsets,
+        GroupMetadata,
+        oneshot::Sender<Result<Promise>>,
+    ),
     Commit(oneshot::Sender<Result<Promise>>),
     Abort(oneshot::Sender<Result<Promise>>),
     /// Everything that is not written yet.
@@ -73,6 +78,17 @@ impl Following {
         }
         self.used.insert(topic.clone(), now);
         self.show();
+    }
+
+    /// Register all offset topics before publishing the new interest once.
+    pub fn using_offsets(&mut self, topics: &BTreeSet<&Arc<str>>, now: Instant) {
+        let before = self.used.len();
+        for &topic in topics {
+            self.used.insert(topic.clone(), now);
+        }
+        if self.used.len() != before {
+            self.show();
+        }
     }
 
     /// Forgets those that nobody has used for so long (`metadata.max.idle.ms`).
@@ -311,8 +327,8 @@ impl Task {
         match command {
             Some(Command::Initialize(to)) => drop(to.send(s.initialize())),
             Some(Command::Begin(to)) => drop(to.send(s.begin())),
-            Some(Command::SendOffsets(offsets, group, to)) => {
-                drop(to.send(s.send_offsets(offsets, group)))
+            Some(Command::SendOffsets(transaction, offsets, group, to)) => {
+                drop(to.send(s.send_offsets(transaction, offsets, group, &self.client.metadata())))
             }
             Some(Command::Commit(to)) => drop(to.send(s.commit())),
             Some(Command::Abort(to)) => drop(to.send(s.abort())),
@@ -577,9 +593,20 @@ impl Asking {
                 by,
                 group,
                 offsets,
+                ids,
                 v2,
             } => {
-                let versions = if *v2 { 5..=5 } else { 0..=4 };
+                let names: BTreeMap<_, _> =
+                    ids.iter().map(|(name, id)| (*id, name.clone())).collect();
+                let versions = if !v2 {
+                    0..=4
+                } else if names.len() == ids.len()
+                    && offsets.keys().all(|(name, _)| ids.contains_key(name))
+                {
+                    5..=6
+                } else {
+                    5..=5
+                };
                 let version = conn.version_in::<TxnOffsetCommitRequest>(versions)?;
                 let has_member = !group.member_id.is_empty()
                     || group.generation_id >= 0
@@ -597,9 +624,12 @@ impl Asking {
                     (p, partition)
                 }));
                 let topics = topics.into_iter().map(|(topic, partitions)| {
-                    TxnOffsetCommitRequestTopic::default()
-                        .with_name(topic_name(topic))
-                        .with_partitions(partitions)
+                    let t = TxnOffsetCommitRequestTopic::default().with_partitions(partitions);
+                    if version >= 6 {
+                        t.with_topic_id(ids[topic])
+                    } else {
+                        t.with_name(topic_name(topic))
+                    }
                 });
                 let mut request = TxnOffsetCommitRequest::default()
                     .with_transactional_id(id)
@@ -614,11 +644,21 @@ impl Asking {
                     request.group_instance_id = instance;
                 }
                 let r = conn.start(&request, version, timeout)?.recv().await?;
-                let codes = r.topics.iter().flat_map(|t| {
-                    let topic: Arc<str> = t.name.as_str().into();
-                    let all = t.partitions.iter();
-                    all.map(move |p| ((topic.clone(), p.partition_index), p.error_code))
-                });
+                let codes = r
+                    .topics
+                    .iter()
+                    .filter_map(|t| {
+                        let name: Arc<str> = if version >= 6 {
+                            names.get(&t.topic_id)?.clone()
+                        } else {
+                            t.name.as_str().into()
+                        };
+                        Some((name, t))
+                    })
+                    .flat_map(|(topic, t)| {
+                        let all = t.partitions.iter();
+                        all.map(move |p| ((topic.clone(), p.partition_index), p.error_code))
+                    });
                 Answer::Partitions(codes.collect())
             }
             Request::End { by, commit, v2 } => {

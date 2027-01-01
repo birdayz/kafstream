@@ -221,5 +221,9 @@ fn a_mistake_of_the_producer_itself_is_fatal() {
     assert!(is_state_error(w.sender.commit()));
     assert!(is_state_error(w.txn().add_partition(&tp(0))));
     assert!(is_state_error(w.sender.initialize()));
-    assert!(is_state_error(w.txn().send_offsets(Offsets::new(), group)));
+    assert!(is_state_error(w.txn().send_offsets(
+        Offsets::new(),
+        group,
+        &Default::default()
+    )));
 }

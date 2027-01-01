@@ -119,6 +119,50 @@ async fn pending_upload_without_tiered_storage() {
     assert_eq!(ends[&partition], 1);
 }
 
+/// Same cold and warm topic lookups as the Kafka 4.4.0 Java producer control.
+#[tokio::test]
+async fn transactional_offsets_on_apache_kafka() {
+    use kafka_client::send::{GroupMetadata, Producer, ProducerConfig, TransactionOffset};
+
+    let broker = Broker::apache().await;
+    let topic = "input";
+    broker.create_topic(topic, 1, &[]).await;
+    for (offset, group) in [(1, "cold"), (2, "warm")] {
+        let client = broker.client(group).await;
+        let producer = Producer::new(client.clone(), ProducerConfig::transactional(group)).unwrap();
+        producer.init_transactions().await.unwrap();
+        if group == "warm" {
+            assert_eq!(producer.partitions(topic).await.unwrap(), 1);
+        } else {
+            assert!(client.metadata().topic_id(topic).is_none());
+        }
+        producer.begin().await.unwrap();
+        let metadata = format!("payload-{group}");
+        let value = TransactionOffset {
+            offset,
+            leader_epoch: Some(0),
+            metadata: metadata.clone(),
+        };
+        producer
+            .send_offsets([((topic, 0), value)], &GroupMetadata::new(group))
+            .await
+            .unwrap();
+        producer.commit().await.unwrap();
+        let mut reader =
+            Consumer::new(broker.client("check").await, ConsumerConfig::group(group)).unwrap();
+        let key = (topic.to_owned(), 0);
+        let offsets = reader.committed(std::slice::from_ref(&key)).await.unwrap();
+        assert_eq!(
+            offsets[&key],
+            Some(OffsetAndMetadata {
+                offset,
+                leader_epoch: Some(0),
+                metadata
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn offsets_on_apache_kafka() {
     offsets(Broker::apache().await).await;

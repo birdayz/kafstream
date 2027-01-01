@@ -96,7 +96,9 @@ fn offsets(partitions: &[TopicPartition]) -> Offsets {
 
 fn send_offsets(w: &mut World, partitions: &[TopicPartition]) -> Promise {
     let group = GroupMetadata::new(GROUP);
-    w.txn().send_offsets(offsets(partitions), group).unwrap()
+    w.txn()
+        .send_offsets(offsets(partitions), group, &Default::default())
+        .unwrap()
 }
 
 /// Adds a partition to the transaction before there are records for it.
@@ -167,7 +169,9 @@ fn assert_fenced(w: &mut World) {
         w.sender.begin().err(),
         w.sender.commit().err(),
         w.sender.abort().err(),
-        w.txn().send_offsets(Offsets::new(), group).err(),
+        w.txn()
+            .send_offsets(Offsets::new(), group, &Default::default())
+            .err(),
     ];
     for e in all {
         let e = e.expect("the producer is fenced");

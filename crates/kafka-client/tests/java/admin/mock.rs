@@ -40,6 +40,7 @@ type Script = Box<dyn FnMut(i32, i16, Bytes) -> Action<Bytes> + Send>;
 pub struct State {
     pub brokers: BTreeSet<i32>,
     pub controller: i32,
+    pub transaction_v2: bool,
     /// The leader of each partition.
     pub topics: BTreeMap<String, Vec<i32>>,
     /// Of groups and transactional IDs, broker 0 if not named.
@@ -97,7 +98,18 @@ impl State {
                     .with_max_version(max),
             )
         });
-        ApiVersionsResponse::default().with_api_keys(keys.collect())
+        let response = ApiVersionsResponse::default().with_api_keys(keys.collect());
+        if !self.transaction_v2 {
+            return response;
+        }
+        use kafka_protocol::messages::api_versions_response::FinalizedFeatureKey;
+        let feature = FinalizedFeatureKey::default()
+            .with_name(str_bytes("transaction.version"))
+            .with_min_version_level(2)
+            .with_max_version_level(2);
+        response
+            .with_finalized_features_epoch(1)
+            .with_finalized_features(vec![feature])
     }
 
     pub fn metadata(&self, request: &MetadataRequest) -> MetadataResponse {
@@ -308,6 +320,7 @@ impl Mock {
         Mock(Arc::new(Mutex::new(State {
             brokers: BTreeSet::from([0, 1, 2]),
             controller: 0,
+            transaction_v2: false,
             topics: BTreeMap::new(),
             coordinators: BTreeMap::new(),
             versions: BTreeMap::new(),

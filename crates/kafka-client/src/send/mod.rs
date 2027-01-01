@@ -396,8 +396,16 @@ impl Producer {
         what: &str,
         command: impl FnOnce(oneshot::Sender<Result<Promise>>) -> Command,
     ) -> Result<()> {
+        self.ask_from(Instant::now(), what, command).await
+    }
+
+    async fn ask_from(
+        &self,
+        start: Instant,
+        what: &str,
+        command: impl FnOnce(oneshot::Sender<Result<Promise>>) -> Command,
+    ) -> Result<()> {
         let max_block = self.0.queues.config.max_block;
-        let start = Instant::now();
         let result = self.ask(command).await??;
         match tokio::time::timeout_at(later(start, max_block), result.wait()).await {
             Ok(result) => result,
@@ -421,7 +429,8 @@ impl Producer {
     }
 
     /// Commits these offsets as part of the transaction, for partitions that a consumer of this group has read. They are
-    /// those of the next record to read.
+    /// those of the next record to read. Looking up uncached topics and waiting for the commit
+    /// share one `max.block.ms` deadline.
     pub async fn send_offsets<T: Into<Arc<str>>>(
         &self,
         offsets: impl IntoIterator<Item = ((T, i32), TransactionOffset)>,
@@ -434,17 +443,50 @@ impl Producer {
             .into_iter()
             .map(|((topic, p), o)| ((topic.into(), p), o));
         let (offsets, group): (transactions::Offsets, _) = (offsets.collect(), group.clone());
+        if self.0.queues.config.transactional_id.is_none() {
+            return Err(Error::State("this producer has no transactional.id".into()));
+        }
         if offsets.is_empty() {
-            if self.0.queues.config.transactional_id.is_none() {
-                return Err(Error::State("this producer has no transactional.id".into()));
-            }
             if self.0.queues.memory.is_closed() {
                 return Err(closed());
             }
             return Ok(());
         }
-        let command = |to| Command::SendOffsets(offsets, group, to);
-        self.ask_and_wait("send_offsets", command).await
+        let start = Instant::now();
+        let transaction = self.0.queues.gate.pass()?;
+        let client = &self.0.client;
+        let topics: std::collections::BTreeSet<_> =
+            offsets.keys().map(|(topic, _)| topic).collect();
+        let known = client.metadata();
+        let missing: Vec<_> = topics
+            .iter()
+            .filter(|name| !known.topics.contains_key(**name))
+            .map(|name| name.as_ref())
+            .collect();
+        self.0.following.lock().using_offsets(&topics, start);
+        if !missing.is_empty() {
+            let deadline = later(start, self.0.queues.config.max_block);
+            let refresh = async {
+                for attempt in 0.. {
+                    match client.update_metadata(&missing).await {
+                        Err(e) if e.is_retriable() => {
+                            tokio::time::sleep(client.retry_backoff(attempt)).await
+                        }
+                        result => return result,
+                    }
+                }
+                unreachable!()
+            };
+            tokio::select! {
+                biased;
+                _ = self.0.finished.wait() => return Err(closed()),
+                update = tokio::time::timeout_at(deadline, refresh) => {
+                    update.map_err(|_| Error::Expired("waiting for offset topic metadata".into()))??;
+                }
+            }
+        }
+        let command = |to| Command::SendOffsets(transaction, offsets, group, to);
+        self.ask_from(start, "send_offsets", command).await
     }
 
     /// Writes everything that belongs to the transaction, and commits it. If a record has failed, this fails as well, and

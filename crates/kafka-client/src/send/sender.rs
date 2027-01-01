@@ -203,8 +203,17 @@ impl Sender {
         self.call(Transactions::abort)
     }
 
-    pub fn send_offsets(&mut self, offsets: Offsets, group: GroupMetadata) -> Result<Promise> {
-        self.call(|txn| txn.send_offsets(offsets, group))
+    pub fn send_offsets(
+        &mut self,
+        transaction: u64,
+        offsets: Offsets,
+        group: GroupMetadata,
+        metadata: &crate::metadata::Metadata,
+    ) -> Result<Promise> {
+        if transaction != self.transaction {
+            return Err(super::transaction_ended());
+        }
+        self.call(|txn| txn.send_offsets(offsets, group, metadata))
     }
 
     /// A record was not even added, because of this error.

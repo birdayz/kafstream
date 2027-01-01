@@ -311,7 +311,7 @@ pub(super) struct Gate {
 
 impl Gate {
     #[inline]
-    fn pass(&self) -> Result<u64> {
+    pub(super) fn pass(&self) -> Result<u64> {
         match self.open.load(Acquire) {
             0 => Err(self.why()),
             n => Ok(n),

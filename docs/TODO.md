@@ -81,7 +81,8 @@ belongs to the client, the simulated broker or the generated application.
   no-fault failure and the original workload as controls. See [D-31](spec/13-simulation.md).
 - [ ] **Wire version audit.** Compare Java's stable API ranges, broker `ApiVersions`, Rust codec
   ranges and the version selected by each client call. `ListOffsets` now negotiates through v11
-  (K-25). Next: `TxnOffsetCommit` v6 with topic IDs and `InitProducerId` (v6 is unstable in 4.4.0). Check old and new brokers, flexible headers,
+  (K-25). The general producer negotiates `TxnOffsetCommit` v6 with topic IDs. Audit `BatchProducer`
+  separately for `TxnOffsetCommit` and `InitProducerId` (the latter’s v6 is unstable in 4.4.0). Check old and new brokers, flexible headers,
   tagged fields and null versus empty collections. Compare frames with Java in both directions,
   including the custom Produce body. Report unsupported and intentionally capped versions separately.
 - [ ] **Replay the million-seed sweep.** Keep the frozen revision and the current client results

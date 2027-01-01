@@ -696,6 +696,10 @@ info: 'KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch' 
 
 /-- info: 'KStreams.KafkaVersions.list_offsets_fits' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.list_offsets_fits
+/-- info: 'KStreams.KafkaVersions.ids_for_every_topic' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.ids_for_every_topic
+/-- info: 'KStreams.KafkaVersions.offsets_stay_in_transaction' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.offsets_stay_in_transaction
 
 /-- info: 'CoordinatorBatchParity.deletedOffsetsCannotBePublished' depends on axioms: [propext] -/
 #guard_msgs in #print axioms CoordinatorBatchParity.deletedOffsetsCannotBePublished

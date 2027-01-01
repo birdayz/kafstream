@@ -315,4 +315,21 @@ theorem list_offsets_fits (isolation version : Nat) (ts : List Int)
     have rest := ih bounds.2
     exact ⟨rest.1, by simpa using And.intro bounds.1 rest.2⟩
 
+-- Topic IDs of each distinct name at submission. Zero means missing.
+def txnOffsetMax (v2 : Bool) (ids : List Nat) : Nat :=
+  if !v2 then 4 else if 0 ∈ ids then 5 else 6
+
+theorem ids_for_every_topic (v2 : Bool) (ids : List Nat) :
+    txnOffsetMax v2 ids = 6 ↔ v2 = true ∧ 0 ∉ ids := by
+  cases v2 <;> by_cases missing : 0 ∈ ids <;> simp [txnOffsetMax, missing]
+
+-- A successful begin advances the producer-local transaction number.
+def acceptOffsets (started current : Nat) (openGate : Bool) : Bool :=
+  openGate && started == current
+
+theorem offsets_stay_in_transaction (started current : Nat) (openGate : Bool)
+    (accepted : acceptOffsets started current openGate = true) :
+    openGate = true ∧ started = current := by
+  simpa [acceptOffsets] using accepted
+
 end KStreams.KafkaVersions

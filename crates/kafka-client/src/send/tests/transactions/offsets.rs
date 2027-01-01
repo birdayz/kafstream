@@ -15,7 +15,10 @@ fn member() -> GroupMetadata {
 fn with_offsets(partitions: &[TopicPartition]) -> (World, Promise) {
     let mut w = initialized(false);
     w.sender.begin().unwrap();
-    let result = w.txn().send_offsets(offsets(partitions), member()).unwrap();
+    let result = w
+        .txn()
+        .send_offsets(offsets(partitions), member(), &Default::default())
+        .unwrap();
     w.prepare_add_offsets(None);
     w.run_until(|w| w.calls.is_empty());
     assert!(
@@ -30,6 +33,7 @@ fn with_offsets(partitions: &[TopicPartition]) -> (World, Promise) {
 /// Java: TransactionManagerTest.testFencedInstanceIdInTxnOffsetCommitByGroupMetadata,
 /// Java: TransactionManagerTest.testUnknownMemberIdInTxnOffsetCommitByGroupMetadata,
 /// Java: TransactionManagerTest.testIllegalGenerationInTxnOffsetCommitByGroupMetadata,
+/// Java: TransactionManagerTest.testGroupMetadataMismatchErrorInTxnOffsetCommit,
 /// Java: TransactionManagerTest.testGroupAuthorizationFailureInTxnOffsetCommit,
 /// Java: TransactionManagerTest.testTransactionalIdAuthorizationFailureInTxnOffsetCommit,
 /// Java: TransactionManagerTest.testTransactionAbortableExceptionInTxnOffsetCommit,
@@ -48,6 +52,8 @@ fn an_error_of_an_offset_is_abortable_or_fatal() {
         (E::FencedInstanceId, false),
         (E::UnknownMemberId, false),
         (E::IllegalGeneration, false),
+        (E::GroupIdNotFound, false),
+        (E::StaleMemberEpoch, false),
         (E::GroupAuthorizationFailed, false),
         (E::TransactionAbortable, false),
     ] {
@@ -63,6 +69,7 @@ fn an_error_of_an_offset_is_abortable_or_fatal() {
                 by: PRODUCER,
                 group: member(),
                 offsets: offsets(&partitions),
+                ids: Default::default(),
                 v2: false,
             };
             assert_eq!(w.asked.last(), Some(&expected));

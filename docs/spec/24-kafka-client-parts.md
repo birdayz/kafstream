@@ -248,6 +248,23 @@ Checked by `offsets.rs::tiered_storage_needs_a_broker_that_knows_it`,
 `offsets.rs::list_offsets_negotiates_the_latest_common_version`, `offsets.rs::isolation_needs_version_two`,
 `offsets.rs::special_timestamps_need_support_on_direct_calls` and `offsets.rs::pending_upload_without_tiered_storage`.
 
+`send::Producer::send_offsets` shares `max.block.ms` between looking up missing topic metadata
+and waiting for the offset commit. An empty set needs neither. A producer clone that waits for
+metadata must not send its offsets in a subsequent transaction. Use the shared client cache for warm
+topics. After a metadata response, a missing ID is a reason to use names, not to wait for another response.
+
+For transaction V2, use TxnOffsetCommit v6 when the group coordinator supports it and every topic
+has a nonzero ID. Otherwise use v5 with names for the entire request. Keep the existing v5 floor for V2:
+unlike Java's request builder we do not fall back to a version that needs a separate AddOffsetsToTxn.
+V1 uses names through v4. Keep the topic mapping of the original request on retries. Resolve v6 replies
+only against that mapping, not current metadata. An unknown ID cannot acknowledge a partition.
+`UNKNOWN_TOPIC_ID` retries; `GROUP_ID_NOT_FOUND` and `STALE_MEMBER_EPOCH` require an abort like
+`ILLEGAL_GENERATION`. This rule concerns the general producer, not `BatchProducer`.
+Proven by `KafkaVersions.lean::ids_for_every_topic` and `KafkaVersions.lean::offsets_stay_in_transaction`.
+Checked by `txn_offsets.rs::transaction_offsets_use_one_format`, `txn_offsets.rs::retry_uses_the_original_ids`,
+`txn_offsets.rs::metadata_cannot_cross_transactions`, `txn_offsets.rs::metadata_and_commit_share_one_deadline`,
+`offsets.rs::transactional_offsets_on_apache_kafka` and `offsets.rs::an_error_of_an_offset_is_abortable_or_fatal`.
+
 **K-26** (building) **Random histories are checked, not only examples.** A seed makes up a cluster, a workload of
 producers, consumers and admin calls, and faults at any point. The seed selects V1 or V2 for the whole cluster
 and classic or broker assignment for each subscribed consumer group. Heartbeat faults include the broker-assigned
