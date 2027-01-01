@@ -86,7 +86,8 @@ proof.
 | Batch producer initialization | K-25 | Choose the greatest common stable InitProducerId version or reject a disjoint range. | `KafkaVersions.lean` |
 | Transactional offsets | K-25 | Only a complete ID mapping enables v6. Waiting for metadata cannot move offsets to another transaction. | `KafkaVersions.lean` |
 | ListOffsets | K-25 | Every timestamp in the request and its isolation level fit the negotiated version. | `KafkaVersions.lean` |
-| Connection setup | K-14 | A refusal never makes a connection ready; only UnsupportedVersion above v0 retries, and an unencodable retry sends nothing | `KafkaVersions.lean` |
+| Admin feature queries | K-25 | Choose the newest common version through v5. Before v3 no features are visible. | `KafkaVersions.lean` |
+| Connection setup | K-14 | A refusal never makes a connection ready. Only UnsupportedVersion above v0 retries, within v0–5. A probe retry can proceed while ordinary writes wait for both throttle deadlines. | `KafkaVersions.lean` |
 | Producer write deadlines | K-28 | No write at or after the batch deadline or after sealing; sealing requires all acknowledgements | `Resend.lean` |
 | Application call history | K-26 | A single return removes its call ID and preserves other open waits. Process death is separate. | `SimWait.lean` |
 | Producer shutdown | K-26 | The retry loop wakes at its deadline and stops. Final ends follow sender shutdown or host death, then broker settlement. | `ProducerShutdown.lean` |
