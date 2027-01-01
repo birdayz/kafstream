@@ -286,7 +286,12 @@ metadata must not send its offsets in a subsequent transaction. Use the shared c
 topics. After a metadata response, a missing ID is a reason to use names, not to wait for another response.
 
 For transaction V2, use TxnOffsetCommit v6 when the group coordinator supports it and every topic
-has a distinct nonzero ID. Otherwise use v5 with names for the entire request. Keep the existing v5 floor for V2:
+has a distinct nonzero ID. Otherwise use v5 with names for the entire request. In a direct Java
+4.4.0 `MetadataSnapshot` control, two names with the same ID throw `IllegalStateException`
+while building the reverse map, before an offset request can be built. Rust keeps both names
+and uses v5 for these offsets rather than resolving replies through an ambiguous ID.
+Checked for both producers by `txn_offsets.rs::multi_topic_offsets_require_distinct_ids`.
+Keep the existing v5 floor for V2:
 unlike Java's request builder we do not fall back to a version that needs a separate AddOffsetsToTxn.
 V1 uses names through v4. Keep the topic mapping of the original request on retries. Resolve v6 replies
 only against that mapping, not current metadata. An unknown ID cannot acknowledge a partition.

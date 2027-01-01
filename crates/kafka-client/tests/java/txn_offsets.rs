@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::admin::mock::{Action, Mock, topic_id};
 
-async fn setup(v2: bool, max: i16) -> (Mock, Client, Producer) {
+fn coordinator(v2: bool, max: i16) -> Mock {
     let mock = Mock::new();
     mock.state().transaction_v2 = v2;
     mock.state().topics.insert("input".into(), vec![0, 0]);
@@ -25,6 +25,11 @@ async fn setup(v2: bool, max: i16) -> (Mock, Client, Producer) {
             .with_producer_id(ProducerId(17))
             .with_producer_epoch(0)
     });
+    mock
+}
+
+async fn setup(v2: bool, max: i16) -> (Mock, Client, Producer) {
+    let mock = coordinator(v2, max);
     let client = mock.client();
     let config = ProducerConfig {
         max_block: Duration::from_secs(3),
@@ -107,6 +112,92 @@ async fn transaction_offsets_use_one_format() {
             .await
             .unwrap();
         assert_eq!(mock.lookups(), 1);
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn multi_topic_offsets_require_distinct_ids() {
+    use kafka_client::producer::{BatchProducer, OffsetCommit};
+
+    for (batch, collision) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mock = coordinator(true, 6);
+        mock.state().topics.insert("other".into(), vec![0]);
+        let client = mock.client();
+        if collision {
+            let state = mock.clone();
+            mock.on::<MetadataRequest>(move |_, request| {
+                let mut reply = state.state().metadata(&request);
+                for topic in &mut reply.topics {
+                    topic.topic_id = topic_id("input");
+                }
+                reply
+            });
+        }
+        let names = ["input", "other"];
+        let metadata = client.update_metadata(&names).await.unwrap();
+        assert_eq!(metadata.topic_id("input"), Some(topic_id("input")));
+        assert_eq!(
+            metadata.topic_id("other"),
+            Some(topic_id(if collision { "input" } else { "other" }))
+        );
+        mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
+            assert_eq!(version, if collision { 5 } else { 6 });
+            assert_eq!(request.topics.len(), 2);
+            for (topic, name) in request.topics.iter().zip(names) {
+                if collision {
+                    assert_eq!(topic.name.as_str(), name);
+                    assert!(topic.topic_id.is_nil());
+                } else {
+                    assert_eq!(topic.topic_id, topic_id(name));
+                    assert!(topic.name.0.is_empty());
+                }
+                assert_eq!(topic.partitions.len(), 1);
+                assert_eq!(topic.partitions[0].partition_index, 0);
+                assert_eq!(
+                    topic.partitions[0].committed_offset,
+                    if name == "input" { 37 } else { 42 }
+                );
+            }
+            let mut reply = response(request, None);
+            reply.topics.reverse();
+            Action::Reply(reply)
+        });
+        if batch {
+            let mut producer = BatchProducer::transactional(
+                client,
+                "tx",
+                Duration::from_secs(60),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            let offsets = names.map(|topic| OffsetCommit {
+                topic,
+                partition: 0,
+                offset: if topic == "input" { 37 } else { 42 },
+                metadata: "",
+            });
+            producer.stage_offsets("group", &offsets).await.unwrap();
+        } else {
+            let producer = Producer::new(client, ProducerConfig::transactional("tx")).unwrap();
+            producer.init_transactions().await.unwrap();
+            producer.begin().await.unwrap();
+            let offsets = [
+                (("input", 0), offset()),
+                (
+                    ("other", 0),
+                    TransactionOffset {
+                        offset: 42,
+                        ..offset()
+                    },
+                ),
+            ];
+            producer
+                .send_offsets(offsets, &GroupMetadata::new("group"))
+                .await
+                .unwrap();
+        }
         mock.done();
     }
 }
