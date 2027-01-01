@@ -276,6 +276,8 @@ fn throttle_time(api: i16, version: i16, frame: &Bytes) -> Duration {
         | ApiKey::GetTelemetrySubscriptions
         | ApiKey::PushTelemetry
         | ApiKey::UpdateRaftVoter
+        | ApiKey::StreamsGroupTopologyDescriptionUpdate
+        | ApiKey::UnregisterController
         | ApiKey::UnregisterBroker => 0,
         // The readers of `Produce` and `ApiVersions` handle their own throttle fields.
         _ => return Duration::ZERO,
@@ -1189,6 +1191,8 @@ mod tests {
         check!(GetTelemetrySubscriptionsRequest);
         check!(PushTelemetryRequest);
         check!(UpdateRaftVoterRequest);
+        check!(StreamsGroupTopologyDescriptionUpdateRequest);
+        check!(UnregisterControllerRequest);
     }
 
     fn versions(all: &[(i16, i16, i16)]) -> Versions {
