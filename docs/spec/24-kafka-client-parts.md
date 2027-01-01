@@ -297,12 +297,18 @@ in-flight reply first, including fatal errors. This rule concerns the general pr
 
 `BatchProducer` also requires TxnOffsetCommit v5 or later for V2: the group is added by that
 request alone. Check this on each coordinator connection, including after a retry. Reject a
-coordinator that only supports earlier versions without sending offsets or committing. Keep
-name-based v5 for now. V1 adds the group separately and uses the highest common version
+coordinator that only supports earlier versions without sending offsets or committing. For V2, use the same v6 selection rule as the general producer. Look up uncached input topics
+once before submission using the batch client’s normal metadata retry policy. Keep both names
+and IDs from that snapshot across retries, encoding only the negotiated format. A v6 success
+must cover every requested (ID, partition) pair. Retry an incomplete acknowledgement within
+the normal coordinator retry budget. Unlike the general producer, the batch API has exclusive
+access to the transaction and no shared `max.block.ms` setting.
+V1 adds the group separately and uses the highest common version
 through v4 with topic names, as in both V1 builders in Java 4.4.0. Version 4 allows the broker
 to report `TRANSACTION_ABORTABLE`. Return that error to the caller without sending a commit.
 Proven by `KafkaVersions.lean::batch_offsets_enroll_group`.
-Checked by `batch_offsets.rs::batch_offsets_require_group_enrollment`.
+Checked by `batch_offsets.rs::batch_offsets_require_group_enrollment`,
+`batch_offsets.rs::batch_offset_topic_ids` and `offsets.rs::transactional_offsets_on_apache_kafka`.
 Version ceiling, admission and abort queue rules proven by `KafkaVersions.lean::ids_for_every_topic`,
 `KafkaVersions.lean::offsets_stay_in_transaction` and `KafkaVersions.lean::abort_skips_offset_retries`.
 Checked by `txn_offsets.rs::transaction_offsets_use_one_format`, `txn_offsets.rs::retry_uses_the_original_ids`,

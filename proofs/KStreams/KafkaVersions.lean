@@ -357,15 +357,16 @@ theorem init_producer_newest_stable (lo hi : Nat) :
     omega
 
 -- V1 sends AddOffsetsToTxn first. V2 must enroll the group in TxnOffsetCommit.
-def batchOffsetVersion (v2 : Bool) (lo hi : Nat) : Option Nat :=
+def batchOffsetVersion (v2 : Bool) (ids : List Nat) (lo hi : Nat) : Option Nat :=
   let floor := if v2 then 5 else 0
-  let ceiling := if v2 then 5 else 4
+  let ceiling := txnOffsetMax v2 ids
   if max lo floor ≤ min hi ceiling then some (min hi ceiling) else none
 
-theorem batch_offsets_enroll_group (v2 : Bool) (lo hi version : Nat)
-    (sent : batchOffsetVersion v2 lo hi = some version) :
+theorem batch_offsets_enroll_group (v2 : Bool) (ids : List Nat) (lo hi version : Nat)
+    (sent : batchOffsetVersion v2 ids lo hi = some version) :
     lo ≤ version ∧ version ≤ hi ∧
-      ((v2 = false ∧ version = min hi 4) ∨ (v2 = true ∧ version = 5)) := by
-  cases v2 <;> simp [batchOffsetVersion] at sent ⊢ <;> omega
+      version = min hi (txnOffsetMax v2 ids) ∧
+      ((v2 = false ∧ version ≤ 4) ∨ (v2 = true ∧ version ≥ 5)) := by
+  cases v2 <;> simp [batchOffsetVersion, txnOffsetMax] at sent ⊢ <;> omega
 
 end KStreams.KafkaVersions

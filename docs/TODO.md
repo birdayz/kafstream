@@ -80,8 +80,9 @@ belongs to the client, the simulated broker or the generated application.
   assignment intervals separately. See [D-31](spec/13-simulation.md).
 - [ ] **Wire version audit.** Compare Java's stable API ranges, broker `ApiVersions`, Rust codec
   ranges and the version selected by each client call. `ListOffsets` now negotiates through v11
-  (K-25). The general producer negotiates `TxnOffsetCommit` v6 with topic IDs. Audit `BatchProducer`
-  separately for `TxnOffsetCommit`. Its `InitProducerId` now uses stable versions up to v5.
+  (K-25). The general producer negotiates `TxnOffsetCommit` v6 with topic IDs. `BatchProducer`
+  uses v4 or earlier for V1 and v6 with topic IDs or v5 with names for V2. Its `InitProducerId`
+  uses stable versions up to v5.
   Check old and new brokers, flexible headers,
   tagged fields and null versus empty collections. Compare frames with Java in both directions,
   including the custom Produce body. Report unsupported and intentionally capped versions separately.

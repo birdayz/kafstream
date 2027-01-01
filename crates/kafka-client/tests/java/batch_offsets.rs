@@ -9,10 +9,12 @@ use kafka_protocol::messages::txn_offset_commit_response::{
 };
 use kafka_protocol::messages::{
     AddOffsetsToTxnRequest, AddOffsetsToTxnResponse, EndTxnRequest, InitProducerIdRequest,
-    InitProducerIdResponse, ProducerId, TxnOffsetCommitRequest, TxnOffsetCommitResponse,
+    InitProducerIdResponse, MetadataRequest, ProducerId, TxnOffsetCommitRequest,
+    TxnOffsetCommitResponse,
 };
 
-use super::admin::mock::{Action, Mock};
+use super::admin::mock::{Action, Mock, topic_id};
+use super::txn_offsets::response;
 
 #[tokio::test(start_paused = true)]
 async fn batch_offsets_require_group_enrollment() {
@@ -96,6 +98,93 @@ async fn batch_offsets_require_group_enrollment() {
                 producer.stage_offsets("group", &offsets).await.unwrap();
             }
         }
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_offset_topic_ids() {
+    for (max, missing, expected) in [(6, false, 6), (5, false, 5), (6, true, 5)] {
+        let mock = Mock::new();
+        mock.state().transaction_v2 = true;
+        mock.state().topics.insert("input".into(), vec![0, 0]);
+        mock.versions::<TxnOffsetCommitRequest>(0, max);
+        mock.on::<InitProducerIdRequest>(|_, _| {
+            InitProducerIdResponse::default()
+                .with_producer_id(ProducerId(17))
+                .with_producer_epoch(0)
+        });
+        let client = mock.client();
+        let mut producer = BatchProducer::transactional(
+            client.clone(),
+            "tx",
+            Duration::from_secs(60),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let mut offsets = vec![OffsetCommit {
+            topic: "input",
+            partition: 0,
+            offset: 37,
+            metadata: "payload",
+        }];
+        offsets.push(OffsetCommit {
+            topic: if missing { "missing" } else { "input" },
+            partition: 1,
+            offset: 38,
+            metadata: "",
+        });
+        let (tx, mut first) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        if expected == 6 {
+            mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
+                assert_eq!(version, 6);
+                assert_eq!(request.topics[0].topic_id, topic_id("input"));
+                tx.take().unwrap().send(()).unwrap();
+                Action::Reply(response(request, Some(ResponseError::UnknownTopicId)))
+            });
+            for wrong_id in [true, false] {
+                mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
+                    assert_eq!(version, 6);
+                    let mut reply = response(request, None);
+                    if wrong_id {
+                        reply.topics[0].topic_id = uuid::Uuid::from_u128(42);
+                    } else {
+                        reply.topics[0].partitions.pop();
+                    }
+                    Action::Reply(reply)
+                });
+            }
+        }
+        mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
+            assert_eq!(version, expected);
+            assert_eq!(request.topics.len(), if missing { 2 } else { 1 });
+            for (topic, name) in request.topics.iter().zip(["input", "missing"]) {
+                if version == 6 {
+                    assert_eq!(topic.topic_id, topic_id(name));
+                    assert!(topic.name.0.is_empty());
+                } else {
+                    assert_eq!(topic.name.as_str(), name);
+                    assert!(topic.topic_id.is_nil());
+                }
+            }
+            Action::Reply(response(request, None))
+        });
+        let sent = producer.stage_offsets("group", &offsets);
+        tokio::pin!(sent);
+        if expected == 6 {
+            tokio::select! { biased; r = &mut first => r.unwrap(), r = &mut sent => panic!("early {r:?}") }
+            let state = mock.clone();
+            mock.on::<MetadataRequest>(move |_, request| {
+                let mut reply = state.state().metadata(&request);
+                reply.topics[0].topic_id = uuid::Uuid::from_u128(42);
+                reply
+            });
+            let changed = client.update_metadata(&["input"]).await.unwrap();
+            assert_eq!(changed.topic_id("input"), Some(uuid::Uuid::from_u128(42)));
+        }
+        sent.await.unwrap();
         mock.done();
     }
 }
