@@ -475,11 +475,10 @@ impl<'a> Reading<'a> {
             return;
         }
         let committed: Vec<_> = offsets.iter().map(|(of, at)| (tp(of), at.offset)).collect();
-        let call = self.me.w.history.number();
-        self.me.add(What::Called(call, "commit replay".into()));
+        let call = self.me.start_call("commit replay".into());
         let result = self.consumer.commit_offsets(offsets).await;
         let traced = Some(result.clone());
-        self.me.add(What::Returned(call, commit_outcome(&traced)));
+        call.finish(commit_outcome(&traced));
         match result {
             Ok(()) => self
                 .me
@@ -526,10 +525,9 @@ impl<'a> Reading<'a> {
             return;
         }
         let cancel = me.chance(self.plan.cancels).then(|| me.number(6));
-        let call = me.w.history.number();
-        me.add(What::Called(call, "commit".into()));
+        let call = me.start_call("commit".into());
         let result = polled(self.consumer.commit(), cancel).await;
-        me.add(What::Returned(call, commit_outcome(&result)));
+        call.finish(commit_outcome(&result));
         if let Some(Err(e)) = &result {
             self.recover_membership(e);
         }
@@ -667,15 +665,14 @@ impl<'a> Reading<'a> {
             me.w.cluster
                 .watcher::<offsets::OffsetAttempts>()
                 .map(|watcher| watcher.expect(format!("results-{}", me.name), &group, &offsets));
-        let call = me.w.history.number();
-        me.add(What::Called(call, "send offsets".into()));
+        let call = me.start_call("send offsets".into());
         let result = producer.send_offsets(all, &group).await;
         let answer = match (attempt, &result) {
             (Some(attempt), Err(e)) => attempt.outcome(e),
             _ => outcome(&Some(result.clone())),
         };
         let rejected = matches!(answer, Outcome::Later(_));
-        me.add(What::Returned(call, answer));
+        call.finish(answer);
         if rejected {
             return Err(Error::Consumer(ConsumerError::CommitFailed(
                 "the coordinator advanced the group generation or member epoch",

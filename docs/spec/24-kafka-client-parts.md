@@ -336,12 +336,17 @@ Proven by `ProducerOrder.lean::known_copies_do_not_change_first_appearances` and
 Checked by `check.rs::a_retried_batch_keeps_the_order_of_its_records`,
 `check.rs::reordered_first_appearances_are_found`, and `check.rs::reordered_acknowledged_offsets_are_found`.
 
-A simulated application call tracked by `Me::call` records one return when its future finishes
-or is dropped. Dropping the caller before a result records cancellation, including when a worker
-loses its partition. This ends the wait, not the broker operation. It says nothing about whether
-an append or commit took effect. A still pending call remains open at the watchdog snapshot.
-Proven for call removal by `SimWait.lean::return_preserves_other_waits`.
-Checked by `histories.rs::a_dropped_worker_call_is_cancelled`.
+Each `Called` in the simulated application, including commits, replay commits and transactional
+offset sends, records one return when the caller finishes or drops the wait. Dropping it before
+a result records cancellation. This ends the wait, not the broker operation. It says nothing
+about whether an append or commit took effect. A pending call stays open at the watchdog snapshot.
+Partition loss and process kills can increase the cancellation count. Calls dropped by the kill
+can record cancellation before `Died` clears remaining waits for that client. `GetsOn` times all
+returns, including cancellations: a drop more than 150 seconds into a fault-free wait after calm
+can expose a violation.
+Proven for a single return by `SimWait.lean::return_preserves_other_waits`.
+Checked by `histories.rs::a_dropped_worker_call_is_cancelled` and
+`histories.rs::a_dropped_consumer_call_is_cancelled`.
 
 A final end offset is not a snapshot of a quiet coordinator. After the input writers exit and again
 when the group workers exit, wait for the sender tasks of surviving processes **before** checking
