@@ -155,22 +155,23 @@ async fn retry_uses_the_original_ids() {
 #[tokio::test(start_paused = true)]
 async fn close_interrupts_offset_lookup() {
     let (mock, _client, producer) = setup(true, 6).await;
-    let (tx, mut asked) = tokio::sync::oneshot::channel();
+    let (tx, asked) = tokio::sync::oneshot::channel();
     let mut tx = Some(tx);
     mock.act::<MetadataRequest>(move |_, _, _| {
         tx.take().unwrap().send(()).unwrap();
         Action::Silent
     });
-    let group = GroupMetadata::new("group");
+    // Close must wake the parked caller, not just make its next poll fail.
+    let waiting = producer.clone();
     let start = tokio::time::Instant::now();
-    let call = producer.send_offsets([(("input", 0), offset())], &group);
-    tokio::pin!(call);
-    tokio::select! {
-        r = &mut asked => r.unwrap(),
-        r = &mut call => panic!("completed before metadata: {r:?}"),
-    }
+    let call = tokio::spawn(async move {
+        waiting
+            .send_offsets([(("input", 0), offset())], &GroupMetadata::new("group"))
+            .await
+    });
+    asked.await.unwrap();
     producer.close(Duration::ZERO).await;
-    let result = call.await;
+    let result = call.await.unwrap();
     assert!(
         matches!(result, Err(Error::State(ref message)) if message.contains("closed")),
         "{result:?}"
