@@ -153,6 +153,35 @@ async fn retry_uses_the_original_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn close_interrupts_offset_lookup() {
+    let (mock, _client, producer) = setup(true, 6).await;
+    let (tx, asked) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    mock.act::<MetadataRequest>(move |_, _, _| {
+        tx.take().unwrap().send(()).unwrap();
+        Action::Silent
+    });
+    // Close must wake the parked caller, not just make its next poll fail.
+    let waiting = producer.clone();
+    let start = tokio::time::Instant::now();
+    let call = tokio::spawn(async move {
+        waiting
+            .send_offsets([(("input", 0), offset())], &GroupMetadata::new("group"))
+            .await
+    });
+    asked.await.unwrap();
+    producer.close(Duration::ZERO).await;
+    let result = call.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::State(ref message)) if message.contains("closed")),
+        "{result:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(mock.seen::<TxnOffsetCommitRequest>().is_empty());
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn metadata_lookup_expires() {
     let (mock, _, producer) = setup(true, 6).await;
     mock.silent::<MetadataRequest>();
