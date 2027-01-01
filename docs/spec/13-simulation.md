@@ -87,7 +87,11 @@ ranges and the message versions the simulation handles. In particular, it does n
 schemas removed from the protocol codec. One table is used both to advertise and to accept versions.
 An unsupported request closes just its connection, without applying it. An unsupported `ApiVersions`
 request instead gets `UNSUPPORTED_VERSION` encoded as v0; since Kafka 2.4 (KIP-511) this includes the
-range for `ApiVersions` itself. The same connection can then retry.
+range for `ApiVersions` itself. The same connection can then retry. When changing this answer,
+the fault link decodes the requested version first and falls back to v0 on a decode error. It
+keeps the decoded version on the wire. A throttle fault on a v0 reply still mutes the link,
+but cannot add a throttle field or break the connection.
+Checked by `tests.rs::a_throttled_version_refusal_keeps_its_v0_body`.
 
 For supported Apache Kafka `ApiVersions` requests before v3 there are no software fields. From v3 on,
 both the client software name and version must start and end with an ASCII letter or digit. Only ASCII

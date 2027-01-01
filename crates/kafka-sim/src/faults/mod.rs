@@ -394,7 +394,7 @@ impl Link {
         };
         let back = async {
             while let Some(next) = rx.recv().await {
-                let (head, happens) = match next {
+                let (mut head, happens) = match next {
                     Next::Ours(answer, due) => {
                         tokio::time::sleep_until(due).await;
                         write_frame(&mut answers, &answer).await?;
@@ -405,7 +405,9 @@ impl Link {
                 };
                 let mut frame = read_frame(&mut from_broker).await?;
                 let mut change = |f: &dyn Fn(&mut kafka_protocol::messages::ResponseKind)| {
-                    let mut answer = head.answer(frame.clone()).map_err(wrong)?;
+                    let (version, mut answer) =
+                        head.versioned_answer(frame.clone()).map_err(wrong)?;
+                    head.version = version;
                     f(&mut answer);
                     frame = head.encode_answer(&answer).map_err(wrong)?;
                     Ok::<_, io::Error>(())
