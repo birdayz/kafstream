@@ -444,6 +444,102 @@ fn described(results: Vec<DescribeConfigsResult>) -> DescribeConfigsResponse {
     DescribeConfigsResponse::default().with_results(results)
 }
 
+fn empty_config(kind: i8, name: &str) -> DescribeConfigsResult {
+    DescribeConfigsResult::default()
+        .with_resource_type(kind)
+        .with_resource_name(str_bytes(name))
+}
+
+/// Java: KafkaAdminClientConfigTest.testDescribeConfigsPartialResponse,
+/// Java: KafkaAdminClientConfigTest.testDescribeConfigsUnrequested
+#[tokio::test(start_paused = true)]
+async fn empty_topic_configs_are_not_missing_results() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let topic = ConfigResource::topic("topic");
+    let other = ConfigResource::topic("topic2");
+    mock.on::<DescribeConfigsRequest>(|_, request| {
+        let keys: Vec<_> = request
+            .resources
+            .iter()
+            .map(|r| (r.resource_type, r.resource_name.as_str()))
+            .collect();
+        assert_eq!(keys, [(2, "topic"), (2, "topic2")]);
+        described(vec![empty_config(2, "topic")])
+    });
+    let results = admin
+        .describe_configs([topic.clone(), other.clone()])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results[&topic].as_ref().unwrap().is_empty());
+    assert_eq!(
+        outcomes(&results)[&other],
+        Some(ResponseError::UnknownServerError)
+    );
+
+    mock.on::<DescribeConfigsRequest>(|_, request| {
+        assert_eq!(request.resources.len(), 1);
+        assert_eq!(request.resources[0].resource_type, 2);
+        assert_eq!(request.resources[0].resource_name.as_str(), "topic");
+        described(vec![
+            empty_config(2, "topic"),
+            empty_config(2, "unrequested"),
+        ])
+    });
+    let results = admin.describe_configs([topic.clone()]).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[&topic].as_ref().unwrap().is_empty());
+    mock.done();
+}
+
+/// Java: KafkaAdminClientConfigTest.testDescribeClientMetricsConfigs,
+/// Java: KafkaAdminClientConfigTest.testDescribeConsumerGroupConfigs
+#[tokio::test(start_paused = true)]
+async fn each_subscription_and_group_has_its_own_empty_config() {
+    for (kind, names, keys) in [
+        (
+            16,
+            ["sub1", "sub2"],
+            [
+                ConfigResource::client_metrics("sub1"),
+                ConfigResource::client_metrics("sub2"),
+            ],
+        ),
+        (
+            32,
+            ["group1", "group2"],
+            [
+                ConfigResource::group("group1"),
+                ConfigResource::group("group2"),
+            ],
+        ),
+    ] {
+        let mock = Mock::new();
+        mock.on::<DescribeConfigsRequest>(move |_, request| {
+            let sent: Vec<_> = request
+                .resources
+                .iter()
+                .map(|r| (r.resource_type, r.resource_name.as_str()))
+                .collect();
+            assert_eq!(sent, names.map(|name| (kind, name)));
+            described(
+                names
+                    .into_iter()
+                    .rev()
+                    .map(|name| empty_config(kind, name))
+                    .collect(),
+            )
+        });
+        let results = mock.admin().describe_configs(keys.clone()).await.unwrap();
+        assert_eq!(results.len(), 2);
+        for key in keys {
+            assert!(results[&key].as_ref().unwrap().is_empty());
+        }
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testDescribeBrokerConfigs, KafkaAdminClientTest.testDescribeBrokerAndLogConfigs,
 /// Java: KafkaAdminClientTest.testDescribeConfigsPartialResponse, KafkaAdminClientTest.testDescribeConfigsUnrequested,
 /// Java: KafkaAdminClientTest.testDescribeConsumerGroupConfigs, KafkaAdminClientTest.testDescribeClientMetricsConfigs
