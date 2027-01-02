@@ -50,6 +50,74 @@ fn latest(partitions: &[i32]) -> Vec<((String, i32), OffsetSpec)> {
         .collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn departed_leader_is_forgotten_before_the_lookup_answers() {
+    // Let broker-only refreshes proceed in either order with the stalled topic lookup.
+    fn stall_lookup(mock: Mock, reached: tokio::sync::oneshot::Sender<()>) {
+        use super::mock::Action;
+        use kafka_protocol::messages::MetadataRequest;
+        let mut reached = Some(reached);
+        mock.clone().act::<MetadataRequest>(move |_, _, request| {
+            let reached = reached.take().unwrap();
+            if request
+                .topics
+                .as_ref()
+                .is_some_and(|topics| !topics.is_empty())
+            {
+                reached.send(()).unwrap();
+                return Action::Reply(Default::default());
+            }
+            stall_lookup(mock.clone(), reached);
+            Action::Reply(mock.state().metadata(&request))
+        });
+    }
+
+    let mock = with_leaders(&[1]);
+    let client = mock.client();
+    let admin =
+        kafka_client::admin::Admin::new(client.clone()).with_timeout(Duration::from_secs(1));
+    mock.on::<ListOffsetsRequest>(|_, _| offsets(&[(0, 100, 0)]));
+    let first = admin.list_offsets(latest(&[0])).await.unwrap();
+    assert_eq!(first[&tp("a", 0)].as_ref().unwrap().offset, 100);
+    mock.state().brokers.remove(&1);
+    assert!(
+        !client
+            .update_metadata(&[])
+            .await
+            .unwrap()
+            .brokers
+            .contains_key(&1)
+    );
+    let (reached, lookup) = tokio::sync::oneshot::channel();
+    stall_lookup(mock.clone(), reached);
+    tokio::select! {
+        biased;
+        sent = lookup => sent.unwrap(),
+        result = admin.list_offsets(latest(&[0])) => panic!("expected a pending lookup: {result:?}"),
+    }
+    mock.done();
+
+    // Broker 1 returns, but it no longer leads the partition. No successful lookup
+    // has overwritten the old cache entry yet.
+    mock.state().brokers.insert(1);
+    mock.state().topics.insert("a".into(), vec![0]);
+    assert!(
+        client
+            .update_metadata(&[])
+            .await
+            .unwrap()
+            .brokers
+            .contains_key(&1)
+    );
+    mock.on::<ListOffsetsRequest>(|broker, _| {
+        assert_eq!(broker, 0);
+        offsets(&[(0, 200, 0)])
+    });
+    let recovered = admin.list_offsets(latest(&[0])).await.unwrap();
+    assert_eq!(recovered[&tp("a", 0)].as_ref().unwrap().offset, 200);
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTopicTest.testListOffsetsRetriesLookupWhenCachedLeaderLeavesCluster
 #[tokio::test(start_paused = true)]
 async fn departed_cached_leader() {

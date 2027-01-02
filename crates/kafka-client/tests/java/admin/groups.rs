@@ -115,7 +115,6 @@ fn deleted(groups: &[(&str, i16)]) -> DeleteGroupsResponse {
     DeleteGroupsResponse::default().with_results(results.collect())
 }
 
-/// Java: DeleteGroupsHandlerTest.testBuildRequest, DeleteGroupsHandlerTest.testSuccessfulHandleResponse,
 #[tokio::test(start_paused = true)]
 async fn departed_group_coordinator() {
     let mock = Mock::new();
@@ -137,6 +136,7 @@ async fn departed_group_coordinator() {
     mock.done();
 }
 
+/// Java: DeleteGroupsHandlerTest.testBuildRequest, DeleteGroupsHandlerTest.testSuccessfulHandleResponse,
 /// Java: KafkaAdminClientTest.testDeleteMultipleConsumerGroupsWithOlderBroker,
 /// Java: KafkaAdminClientTest.testDeleteConsumerGroupsWithOlderBroker,
 /// Java: KafkaAdminClientTest.testDeleteStreamsGroupsWithOlderBroker,
