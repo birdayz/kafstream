@@ -53,6 +53,51 @@ fn broker(id: i32) -> Scope {
 
 const COORDINATORS: Scope = Scope::Coordinators(0);
 
+/// Java: PartitionLeaderStrategyIntegrationTest.testRetryLookupForStaleCachedLeader
+#[test]
+fn departed_cached_leader() {
+    let (mut d, now) = driver(&[("a", Route::Leader(("a".into(), 0)))]);
+    d.known(|_| Some(1));
+    let due = d.poll();
+    assert_eq!(scopes(&due), [broker(1)]);
+    assert_eq!(due[0].keys, ["a"]);
+    d.retry_lookup(&due[0].keys, now);
+    d.failed(
+        &broker(1),
+        &due[0].keys,
+        error(ResponseError::LeaderNotAvailable),
+        now,
+    );
+    assert!(!d.is_done());
+    let next = d.poll();
+    assert_eq!(scopes(&next), [Scope::Leaders]);
+    assert_eq!(next[0].keys, ["a"]);
+    assert_eq!(next[0].not_before, now);
+    d.found(&Scope::Leaders, &["a"], vec![("a", Ok(0))], now);
+    let retry = d.poll();
+    assert_eq!(scopes(&retry), [broker(0)]);
+    assert_eq!(retry[0].not_before, now + BACKOFF);
+}
+
+/// Java: AdminApiDriverTest.testRetryLookupIsNoOpForFixedBrokerStrategy
+#[test]
+fn departed_fixed_broker() {
+    let (mut d, now) = driver(&[("a", Route::Broker(1))]);
+    let due = d.poll();
+    assert_eq!(scopes(&due), [broker(1)]);
+    d.retry_lookup(&due[0].keys, now);
+    assert_eq!(d.pending["a"].node, Some(Node::Broker(1)));
+    d.failed(
+        &broker(1),
+        &due[0].keys,
+        error(ResponseError::LeaderNotAvailable),
+        now,
+    );
+    let retry = d.poll();
+    assert_eq!(scopes(&retry), [broker(1)]);
+    assert_eq!(retry[0].not_before, now + BACKOFF);
+}
+
 /// Java: AdminApiDriverTest.testCoalescedLookup
 #[test]
 fn keys_of_a_lookup_go_out_together() {

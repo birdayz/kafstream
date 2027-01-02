@@ -292,9 +292,14 @@ Checked by `others.rs::unknown_element_prevents_all_deletions`.
 For every Admin call, when a broker connection attempt fails because the address is unknown,
 request metadata through the normal refresh backoff. Repeat on each such attempt, as Java
 4.4.0's ConstantNodeIdProvider does for fixed targets. This applies both to explicit broker
-routes and to leaders and coordinators already resolved to broker IDs. Refreshing addresses
-does not change those IDs or reset the call deadline.
-Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
+routes and to leaders and coordinators already resolved to broker IDs. A fixed broker
+stays mapped. As in Java's AdminApiDriver, send affected leader and coordinator keys
+back to lookup on a missing address, dropping stale Admin leader entries. Lookup may
+start immediately; fulfillment still observes retry backoff and the original deadline.
+A broker response with the same error code is not an address failure.
+Proven by `KafkaVersions.lean::departed_broker_routes` for route selection.
+Checked by `others.rs::log_dirs_on_new_broker`, `others.rs::feature_target_new_broker`,
+`offsets.rs::departed_cached_leader` and `groups.rs::departed_group_coordinator`.
 
 Admin `alter_replica_log_dirs` groups requested moves by broker, path and topic. Apply
 partition results only to the responding broker's requested replicas. Ignore extra results;

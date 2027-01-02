@@ -116,6 +116,27 @@ fn deleted(groups: &[(&str, i16)]) -> DeleteGroupsResponse {
 }
 
 /// Java: DeleteGroupsHandlerTest.testBuildRequest, DeleteGroupsHandlerTest.testSuccessfulHandleResponse,
+#[tokio::test(start_paused = true)]
+async fn departed_group_coordinator() {
+    let mock = Mock::new();
+    mock.on::<FindCoordinatorRequest>(|_, request| {
+        let found = Coordinator::default()
+            .with_key(request.coordinator_keys[0].clone())
+            .with_node_id(BrokerId(99));
+        FindCoordinatorResponse::default().with_coordinators(vec![found])
+    });
+    mock.on::<DeleteGroupsRequest>(|broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(request.groups_names, [id("a")]);
+        deleted(&[("a", 0)])
+    });
+    let admin = mock.admin().with_timeout(Duration::from_secs(5));
+    let results = admin.delete_groups(["a"]).await.unwrap();
+    results["a"].as_ref().unwrap();
+    assert_eq!(mock.seen::<FindCoordinatorRequest>().len(), 2);
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDeleteMultipleConsumerGroupsWithOlderBroker,
 /// Java: KafkaAdminClientTest.testDeleteConsumerGroupsWithOlderBroker,
 /// Java: KafkaAdminClientTest.testDeleteStreamsGroupsWithOlderBroker,

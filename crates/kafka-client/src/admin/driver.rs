@@ -241,6 +241,18 @@ impl<K: Ord + Clone, V> Driver<K, V> {
         self.batched = false;
     }
 
+    /// Re-resolve dynamic routes without redirecting fixed broker requests.
+    pub fn retry_lookup(&mut self, keys: &[K], now: Instant) {
+        for key in keys {
+            if let Some(p) = self.pending.get_mut(key)
+                && matches!(p.route, Route::Leader(_) | Route::Coordinator(..))
+            {
+                p.node = None;
+                p.look_after = now;
+            }
+        }
+    }
+
     /// The answer to a request for `keys`.
     pub fn replied(&mut self, scope: &Scope, keys: &[K], reply: Reply<K, V>, now: Instant) {
         self.busy.remove(scope);
@@ -252,14 +264,7 @@ impl<K: Ord + Clone, V> Driver<K, V> {
                 p.later = Some(error);
             }
         }
-        for key in &reply.unmap {
-            if let Some(p) = self.pending.get_mut(key)
-                && matches!(p.route, Route::Leader(_) | Route::Coordinator(..))
-            {
-                p.node = None;
-                p.look_after = now;
-            }
-        }
+        self.retry_lookup(&reply.unmap, now);
         for key in keys {
             if reply.more && !reply.unmap.contains(key) {
                 if let Some(p) = self.pending.get_mut(key) {
@@ -277,15 +282,10 @@ impl<K: Ord + Clone, V> Driver<K, V> {
         // The connection is gone, so the leader or coordinator may be as well.
         let lost = error.is_disconnect();
         let lookup = !matches!(scope, Scope::Node(_));
+        if lost && !lookup {
+            self.retry_lookup(keys, now);
+        }
         for key in keys {
-            if lost
-                && !lookup
-                && let Some(p) = self.pending.get_mut(key)
-                && matches!(p.route, Route::Leader(_) | Route::Coordinator(..))
-            {
-                p.node = None;
-                p.look_after = now;
-            }
             if lost || error.is_retriable() {
                 self.again(key, Some(error.clone()), now, Duration::ZERO);
                 if lookup && let Some(p) = self.pending.get_mut(key) {

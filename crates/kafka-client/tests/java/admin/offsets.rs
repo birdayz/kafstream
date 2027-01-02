@@ -50,6 +50,40 @@ fn latest(partitions: &[i32]) -> Vec<((String, i32), OffsetSpec)> {
         .collect()
 }
 
+/// Java: KafkaAdminClientTopicTest.testListOffsetsRetriesLookupWhenCachedLeaderLeavesCluster
+#[tokio::test(start_paused = true)]
+async fn departed_cached_leader() {
+    let mock = with_leaders(&[1]);
+    let client = mock.client();
+    let admin =
+        kafka_client::admin::Admin::new(client.clone()).with_timeout(Duration::from_secs(5));
+    for (broker, offset) in [(1, 100), (0, 200), (0, 201)] {
+        mock.on::<ListOffsetsRequest>(move |node, request| {
+            assert_eq!(node, broker);
+            assert_eq!(asked(&request), [(0, -1)]);
+            offsets(&[(0, offset, 0)])
+        });
+    }
+    let fetch = async || {
+        let results = admin.list_offsets(latest(&[0])).await.unwrap();
+        results[&tp("a", 0)].as_ref().unwrap().offset
+    };
+    assert_eq!(fetch().await, 100);
+    assert_eq!(mock.lookups(), 1);
+    {
+        let mut state = mock.state();
+        state.brokers.remove(&1);
+        state.topics.insert("a".into(), vec![0]);
+    }
+    let refreshed = client.update_metadata(&[]).await.unwrap();
+    assert!(!refreshed.brokers.contains_key(&1));
+    assert_eq!(fetch().await, 200);
+    assert_eq!(fetch().await, 201);
+    assert_eq!(mock.lookups(), 2);
+    assert_eq!(mock.seen::<ListOffsetsRequest>(), [1, 0, 0]);
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testListOffsets, ListOffsetsHandlerTest.testBuildRequestSimple,
 /// Java: ListOffsetsHandlerTest.testHandleSuccessfulResponse
 #[tokio::test(start_paused = true)]

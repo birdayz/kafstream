@@ -219,6 +219,8 @@ impl Admin {
                         && e.code() == Some(ResponseError::LeaderNotAvailable)
                     {
                         self.client.request_metadata(&[]);
+                        self.forget_leaders(&driver, &due.keys);
+                        driver.retry_lookup(&due.keys, now);
                     }
                     self.client.failed(destination(&due.scope), &e);
                     driver.failed(&due.scope, &due.keys, e, now);
