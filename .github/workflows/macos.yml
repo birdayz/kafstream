@@ -1,0 +1,73 @@
+name: macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '4'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Use stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -vV
+          # Test compatibility, not throughput. Skip the workspace's optimization of dependencies.
+          echo '[profile.dev.package."*"]' >> .cargo/config.toml
+          echo 'opt-level = 0' >> .cargo/config.toml
+      - name: Kafka client, including TLS, OIDC, compression and loopback TCP
+        run: |
+          cargo test --locked -p kafka-client --features oidc
+          cargo test --locked -p kafka-client --features oidc --examples
+      - name: Kafstream, including doctests and both Protobuf runtimes
+        run: |
+          cargo test --locked -p kafstream
+          cargo test --locked -p kafstream --examples
+      - name: State recovery in simulated Kafka and object storage
+        run: cargo test --locked -p simulation --test functions
+      - name: Check the generated Prost and Buffa example
+        run: cargo check --locked -p orders --features buffa-bench --example read_orders
+      - name: Check default library builds outside the workspace configuration
+        working-directory: ${{ runner.temp }}
+        run: |
+          # Cargo discovers .cargo/config.toml from the current directory, not the manifest.
+          cargo check --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p kafka-client --lib
+          cargo new --quiet --vcs none consumer
+          cd consumer
+          cp "$GITHUB_WORKSPACE/Cargo.lock" .
+          cat >> Cargo.toml <<EOF
+          kafka-client = { path = "$GITHUB_WORKSPACE/crates/kafka-client" }
+          kafstream = { path = "$GITHUB_WORKSPACE/crates/kafstream" }
+          EOF
+          cat > src/main.rs <<'EOF'
+          use kafstream::{Topic, Topology};
+          fn main() {
+              let _config = kafka_client::ClientConfig::new("localhost:9092");
+              let t = Topology::new("lengths");
+              t.stream(Topic::<String, String>::new("words"))
+                  .map(|s| s.len() as u64)
+                  .to(Topic::<String, u64>::new("lengths"));
+          }
+          EOF
+          cargo check --offline

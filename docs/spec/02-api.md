@@ -13,6 +13,10 @@ before it. These principles decide in case of doubt:
    only then at runtime.
 6. **Tests need nothing.** No Kafka, no containers, no sleeping.
 
+macOS is a development platform for both `kafka-client` and `kafstream`. On Apple Silicon and Intel,
+CI runs the library tests and examples natively and checks that applications can use the libraries
+without the simulation's compiler flags. Neither a running broker nor Docker is required.
+
 The Rust crate is `kafstream`. It re-exports the derive macros from `kafstream-derive`.
 
 ```rust
