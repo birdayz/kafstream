@@ -599,7 +599,8 @@ impl Admin {
 
     /// Removes a controller registration, not its vote in the metadata quorum.
     pub async fn unregister_controller(&self, id: i32) -> Result<()> {
-        self.one(
+        self.one_with_limit(
+            self.unregister_retries,
             Route::Any,
             0..=0,
             |_, _| UnregisterControllerRequest::default().with_controller_id(id),
@@ -616,7 +617,8 @@ impl Admin {
 
     /// Removes a broker that does not run from the metadata of the cluster.
     pub async fn unregister_broker(&self, id: i32) -> Result<()> {
-        self.one(
+        self.one_with_limit(
+            self.unregister_retries,
             Route::Any,
             0..=0,
             |_, _| UnregisterBrokerRequest::default().with_broker_id(BrokerId(id)),

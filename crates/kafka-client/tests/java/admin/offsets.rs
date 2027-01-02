@@ -573,7 +573,9 @@ async fn partition_retry_limit() {
                 (789, -1, Some(987))
             );
         } else {
-            assert!(first.as_ref().unwrap_err().is_timeout());
+            let error = first.as_ref().unwrap_err();
+            assert!(matches!(error, kafka_client::Error::Timeout(_)));
+            assert_eq!(error.code(), None);
         }
         let result = results[&tp("a", 1)].as_ref().unwrap();
         assert_eq!(
@@ -597,6 +599,21 @@ async fn lookup_does_not_reset_a_brokers_retry_count() {
     assert!(results[&tp("a", 0)].as_ref().unwrap_err().is_timeout());
     assert_eq!(mock.seen::<ListOffsetsRequest>(), [1, 1]);
     assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_leader_exhausts_lookup() {
+    // Broker 4 has no address. A new lookup would exceed the lookup budget.
+    let mock = with_leaders(&[4]);
+    let admin = mock.admin().with_partition_retries(0);
+    let results = admin.list_offsets(latest(&[0])).await.unwrap();
+    let error = results[&tp("a", 0)].as_ref().unwrap_err();
+    assert!(error.is_timeout());
+    assert!(!error.is_disconnect());
+    assert_eq!(error.code(), Some(ResponseError::LeaderNotAvailable));
+    assert_eq!(mock.lookups(), 1);
+    assert!(mock.seen::<ListOffsetsRequest>().is_empty());
     mock.done();
 }
 
