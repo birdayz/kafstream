@@ -15,7 +15,7 @@ use kafka_protocol::messages::{
     AddRaftVoterRequest, AlterReplicaLogDirsRequest, ApiVersionsRequest, BrokerId,
     DescribeClusterRequest, DescribeLogDirsRequest, DescribeLogDirsResponse, DescribeQuorumRequest,
     DescribeQuorumResponse, MetadataRequest, MetadataResponse, RemoveRaftVoterRequest,
-    UnregisterBrokerRequest, UpdateFeaturesRequest,
+    UnregisterBrokerRequest, UnregisterControllerRequest, UpdateFeaturesRequest,
 };
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -590,6 +590,23 @@ impl Admin {
                 DescribeQuorumRequest::default().with_topics(vec![topic])
             },
             |response| Ok(Ok(quorum(response)?)),
+        )
+        .await
+    }
+
+    /// Removes a controller registration, not its vote in the metadata quorum.
+    pub async fn unregister_controller(&self, id: i32) -> Result<()> {
+        self.one(
+            Route::Any,
+            0..=0,
+            |_, _| UnregisterControllerRequest::default().with_controller_id(id),
+            |response| {
+                let message = response.error_message.as_ref();
+                match check("UnregisterController", response.error_code, message) {
+                    Err(e) if e.code() == Some(ResponseError::RequestTimedOut) => Err(e),
+                    result => Ok(result),
+                }
+            },
         )
         .await
     }

@@ -56,7 +56,8 @@ use kafka_protocol::messages::{
     DescribeQuorumResponse, DescribeTransactionsRequest, DescribeTransactionsResponse,
     IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, InitProducerIdRequest,
     InitProducerIdResponse, ListTransactionsRequest, ListTransactionsResponse, ProducerId,
-    TransactionalId, UnregisterBrokerRequest, UnregisterBrokerResponse, UpdateFeaturesRequest,
+    TransactionalId, UnregisterBrokerRequest, UnregisterBrokerResponse,
+    UnregisterControllerRequest, UnregisterControllerResponse, UpdateFeaturesRequest,
     UpdateFeaturesResponse, WriteTxnMarkersRequest, WriteTxnMarkersResponse,
 };
 
@@ -1569,6 +1570,68 @@ async fn the_quorum_of_the_controllers_is_described() {
     mock.on::<DescribeQuorumRequest>(move |_, _| quorum(code(denied), 0));
     let error = admin.describe_metadata_quorum().await.unwrap_err();
     assert_eq!(error.code(), Some(denied));
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTest.testUnregisterControllerSuccess, KafkaAdminClientTest.testUnregisterControllerFailure,
+/// Java: KafkaAdminClientTest.testUnregisterControllerTimeoutAndSuccessRetry,
+/// Java: KafkaAdminClientTest.testUnregisterControllerTimeoutAndFailureRetry
+#[tokio::test(start_paused = true)]
+async fn unregister_controller_responses() {
+    use ResponseError::{RequestTimedOut, UnknownServerError};
+    for (timeouts, terminal) in [
+        (0, None),
+        (0, Some(UnknownServerError)),
+        (1, None),
+        (1, Some(UnknownServerError)),
+        (2, Some(NOT_CONTROLLER)),
+    ] {
+        let mock = Mock::new();
+        for error in std::iter::repeat_n(Some(RequestTimedOut), timeouts).chain([terminal]) {
+            mock.on::<UnregisterControllerRequest>(move |_, request| {
+                assert_eq!(request.controller_id, 42);
+                UnregisterControllerResponse::default()
+                    .with_error_code(error.map_or(0, code))
+                    .with_error_message(error.map(|_| str_bytes("controller failure")))
+            });
+        }
+        let result = mock.admin().unregister_controller(42).await;
+        if let Some(expected) = terminal {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), Some(expected));
+            assert!(error.to_string().contains("controller failure"), "{error}");
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(
+            mock.seen::<UnregisterControllerRequest>().len(),
+            timeouts + 1
+        );
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTest.testUnregisterControllerTimeoutMaxWait
+#[tokio::test(start_paused = true)]
+async fn unregister_controller_limits() {
+    let mock = Mock::new();
+    mock.silent::<UnregisterControllerRequest>();
+    let admin = mock.admin().with_timeout(Duration::from_millis(10));
+    assert!(
+        admin
+            .unregister_controller(1)
+            .await
+            .unwrap_err()
+            .is_timeout()
+    );
+    assert_eq!(mock.seen::<UnregisterControllerRequest>().len(), 1);
+    mock.done();
+
+    let mock = Mock::new();
+    mock.without::<UnregisterControllerRequest>();
+    let error = mock.admin().unregister_controller(1).await.unwrap_err();
+    assert!(matches!(error, Error::UnsupportedVersion(_)), "{error}");
+    assert!(mock.seen::<UnregisterControllerRequest>().is_empty());
     mock.done();
 }
 
