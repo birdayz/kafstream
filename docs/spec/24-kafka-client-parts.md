@@ -377,6 +377,12 @@ with UnknownServerError. Preserve these results and successes while retrying onl
 quota failures, using the original key kind.
 Checked by `topics.rs::delete_topic_results` and `topics.rs::delete_topic_quota_retries`.
 
+CreatePartitions sends the requested total count per topic, with either null assignments
+or an ordered list of replicas for each added partition. Match results by name and
+retain the broker's error detail. Quota retries preserve the requested total and
+exclude topics that have already succeeded or failed permanently.
+Checked by `topics.rs::partition_assignments_and_errors` and `topics.rs::partition_quota_retries`.
+
 For CreateTopics, DeleteTopics by name or ID and CreatePartitions, return
 `Error::ThrottlingQuotaExceeded` with the broker message and throttle time in ms.
 With quota retries disabled report the signed wire value unchanged. If the call
@@ -388,8 +394,8 @@ Proven by `KafkaVersions.lean::quota_time_remaining` for a representable differe
 Checked by `topics.rs::a_quota_can_be_an_error_right_away`,
 `topics.rs::a_quota_that_never_has_room_is_the_error_at_the_end`,
 `topics.rs::quota_time_from_latest_reply`, `topics.rs::quota_time_by_id`,
-`topics.rs::deleting_waits_for_quotas_as_creating_does`
-and `topics.rs::partitions_are_added_and_quotas_are_waited_for`.
+`topics.rs::deleting_waits_for_quotas_as_creating_does`, `topics.rs::delete_topic_quota_retries`,
+`topics.rs::partition_quota_retries` and `topics.rs::partitions_are_added_and_quotas_are_waited_for`.
 
 Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
 independently of the initial connection probe. A successful response before v3 has no feature
