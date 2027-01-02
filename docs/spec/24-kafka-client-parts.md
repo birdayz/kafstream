@@ -360,6 +360,13 @@ record. The name-only control deliberately encodes a zero ID at v13; it tests th
 which version to send to a broker.
 Checked by `produce_body.rs::java_produce_builders`.
 
+For the record producer too, V2 transactions require Produce v12 or later on every connection.
+Java 4.4.0's builder allows older versions, but those cannot add the partition implicitly and
+V2 sends no separate AddPartitionsToTxn. Fail delivery with UnsupportedVersion before writing
+on an incompatible connection, even on retry. This does not undo a previous attempt.
+The V2 lower bound follows from `KafkaVersions.lean::batch_produce_preserves_mode`.
+Checked by `batch_produce.rs::record_v2_requires_implicit_enrollment`.
+
 `BatchProducer` negotiates Produce on each send, including retries. V1 transactions use v3–11
 because they enlist partitions separately. Idempotent writes outside a transaction use v3–13.
 V2 uses v12–13: unlike Java’s builder, reject a downgrade that cannot enlist the partition.

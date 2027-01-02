@@ -170,6 +170,55 @@ async fn zstd_requires_produce_v7() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn record_v2_requires_implicit_enrollment() {
+    use kafka_client::send::{Producer, ProducerConfig, Record};
+
+    for (max, retry) in [(12, false), (13, false), (11, false), (12, true)] {
+        let mock = Mock::new();
+        mock.state().transaction_v2 = true;
+        mock.state().topics.insert("t".into(), vec![0]);
+        mock.versions::<ProduceRequest>(3, max);
+        mock.on::<InitProducerIdRequest>(|_, _| {
+            InitProducerIdResponse::default()
+                .with_producer_id(ProducerId(17))
+                .with_producer_epoch(2)
+        });
+        let p = Producer::new(mock.client(), ProducerConfig::transactional("tx")).unwrap();
+        p.init_transactions().await.unwrap();
+        p.begin().await.unwrap();
+        if max >= 12 {
+            let changed = mock.clone();
+            mock.act::<ProduceRequest>(move |_, version, req| {
+                assert_eq!(version, max);
+                assert_eq!(req.transactional_id.as_ref().unwrap().0.as_str(), "tx");
+                if retry {
+                    changed.versions::<ProduceRequest>(3, 11);
+                    Action::Disconnect
+                } else {
+                    Action::Reply(success(req))
+                }
+            });
+        }
+        let result = p
+            .send(Record::new("t").partition(0).timestamp(10).value("a"))
+            .await
+            .unwrap()
+            .await;
+        if max < 12 || retry {
+            assert!(
+                matches!(result, Err(Error::UnsupportedVersion(_))),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+        assert!(mock.seen::<AddPartitionsToTxnRequest>().is_empty());
+        assert_eq!(mock.seen::<ProduceRequest>().len(), usize::from(max >= 12));
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn batch_produce_versions() {
     for (tx, max, ids, expected) in [
         (None, 13, ["a", "b"], Some(13)),

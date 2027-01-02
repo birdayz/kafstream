@@ -421,22 +421,27 @@ impl Task {
             let mut topics = topics.iter();
             topics.all(|t| metadata.topic_id(t).is_some())
         };
-        let v1 = (self.sender.txn.as_ref()).is_some_and(|t| t.is_transactional() && !t.v2);
+        let txn = self.sender.txn.as_ref().filter(|t| t.is_transactional());
+        let oldest = if txn.is_some_and(|t| t.v2) {
+            // V2 relies on Produce to add the partition, including on retries.
+            12
+        } else {
+            config.compression.oldest_produce()
+        };
         let newest = match () {
             // From the next one on, a batch adds its partition to the transaction.
-            () if v1 => 11,
+            () if txn.is_some_and(|t| !t.v2) => 11,
             () if has_ids(self.sender.topics(request)) => ProduceRequest::VERSIONS.max,
             () => ProduceRequest::VERSIONS.max.min(12),
         };
-        let version =
-            match conn.version_in::<ProduceRequest>(config.compression.oldest_produce()..=newest) {
-                Ok(version) => version,
-                Err(e) => {
-                    self.replies
-                        .push(async move { (id, Reply::Unsupported(e)) }.boxed());
-                    return;
-                }
-            };
+        let version = match conn.version_in::<ProduceRequest>(oldest..=newest) {
+            Ok(version) => version,
+            Err(e) => {
+                self.replies
+                    .push(async move { (id, Reply::Unsupported(e)) }.boxed());
+                return;
+            }
+        };
         let topic_id = |t: &str| metadata.topic_id(t).unwrap_or_default();
         let body = self.sender.body(request, version, topic_id);
         let timeout = self.queues.request_timeout;
