@@ -67,6 +67,49 @@ pub(super) fn response(
     TxnOffsetCommitResponse::default().with_topics(topics.collect())
 }
 
+/// Java: EndTxnRequestTest.testEndTxnRequestWithParameterizedTransactionsV2
+#[tokio::test(start_paused = true)]
+async fn end_txn_uses_the_transaction_protocol() {
+    use kafka_protocol::messages::{EndTxnRequest, EndTxnResponse};
+
+    for v2 in [false, true] {
+        let mock = Mock::new();
+        mock.state().transaction_v2 = v2;
+        mock.state().topics.insert("input".into(), vec![0]);
+        mock.versions::<EndTxnRequest>(0, 5);
+        mock.on::<InitProducerIdRequest>(|_, _| {
+            InitProducerIdResponse::default()
+                .with_producer_id(ProducerId(1))
+                .with_producer_epoch(0)
+        });
+        let producer =
+            Producer::new(mock.client(), ProducerConfig::transactional("txn_id")).unwrap();
+        producer.init_transactions().await.unwrap();
+        producer.begin().await.unwrap();
+        if !v2 {
+            mock.on::<AddOffsetsToTxnRequest>(|_, _| AddOffsetsToTxnResponse::default());
+        }
+        mock.on::<TxnOffsetCommitRequest>(|_, req| response(req, None));
+        producer
+            .send_offsets([(("input", 0), offset())], &GroupMetadata::new("group"))
+            .await
+            .unwrap();
+        mock.act::<EndTxnRequest>(move |_, version, request| {
+            assert_eq!(version, if v2 { 5 } else { 4 });
+            assert!(request.committed);
+            assert_eq!(request.transactional_id.0.as_str(), "txn_id");
+            assert_eq!((request.producer_id.0, request.producer_epoch), (1, 0));
+            Action::Reply(
+                EndTxnResponse::default()
+                    .with_producer_id(ProducerId(1))
+                    .with_producer_epoch(1),
+            )
+        });
+        producer.commit().await.unwrap();
+        mock.done();
+    }
+}
+
 /// Java: KafkaProducerTest.testSendOffsetsToTransactionNegotiatesV6WhenMetadataKnowsTopicId
 /// Java: KafkaProducerTest.testSendOffsetsToTransactionTriggersMetadataRefreshThenNegotiatesV6
 /// Java: TransactionManagerTest.testTxnOffsetCommitNegotiatesV6WhenAllTopicIdsAreAvailable

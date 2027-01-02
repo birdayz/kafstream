@@ -369,7 +369,11 @@ v5: unlike Java’s builder, never downgrade to a reply without the next produce
 If the required range is unavailable, fail before sending on that connection and retain the current
 identity. This does not resolve a lost decision on a previous connection.
 Proven by `KafkaVersions.lean::end_txn_preserves_mode`.
-Checked by `batch_end.rs::end_txn_preserves_mode_on_each_connection`.
+At the raw wire level, a commit preserves the transaction ID, producer ID and epoch in v0–5.
+A NOT_COORDINATOR reply carries one error and its throttle time even at v0, but the client
+only applies that throttle from v1. The error reply in v5 has no successor identity (-1, -1).
+Checked by `batch_end.rs::end_txn_preserves_mode_on_each_connection`,
+`txn_offsets.rs::end_txn_uses_the_transaction_protocol` and `network.rs::end_txn_commit_error`.
 
 `BatchProducer` also requires TxnOffsetCommit v5 or later for V2: the group is added by that
 request alone. Check this on each coordinator connection, including after a retry. Reject a
