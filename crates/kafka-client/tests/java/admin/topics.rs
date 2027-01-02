@@ -1285,6 +1285,41 @@ async fn list_reassignments_after_controller_move() {
     mock.done();
 }
 
+#[tokio::test(start_paused = true)]
+async fn reassignment_replica_order() {
+    let mock = Mock::new();
+    mock.on::<ListPartitionReassignmentsRequest>(|_, request| {
+        let groups = request.topics.unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, topic("a"));
+        assert_eq!(groups[0].partition_indexes, [0, 3]);
+        assert_eq!(groups[1].name, topic("b"));
+        assert_eq!(groups[1].partition_indexes, [1]);
+        let ongoing = OngoingPartitionReassignment::default()
+            .with_partition_index(3)
+            .with_replicas([5, 1, 4, 3, 6, 2].map(BrokerId).into())
+            .with_adding_replicas([5, 4, 6].map(BrokerId).into())
+            .with_removing_replicas([1, 3, 2].map(BrokerId).into());
+        let a = OngoingTopicReassignment::default()
+            .with_name(topic("a"))
+            .with_partitions(vec![ongoing]);
+        ListPartitionReassignmentsResponse::default().with_topics(vec![a])
+    });
+    let selected = vec![tp("a", 0), tp("b", 1), tp("a", 3)];
+    let results = mock
+        .admin()
+        .list_partition_reassignments(Some(selected))
+        .await
+        .unwrap();
+    let expected = PartitionReassignment {
+        replicas: vec![5, 1, 4, 3, 6, 2],
+        adding_replicas: vec![5, 4, 6],
+        removing_replicas: vec![1, 3, 2],
+    };
+    assert_eq!(results, BTreeMap::from([(tp("a", 3), expected)]));
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testListPartitionReassignments
 #[tokio::test(start_paused = true)]
 async fn reassignments_are_listed() {
