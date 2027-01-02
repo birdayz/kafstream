@@ -194,6 +194,94 @@ async fn listed_offset_epochs() {
     }
 }
 
+/// Java: KafkaAdminClientTopicTest.testListOffsetsRetriableErrors
+#[tokio::test(start_paused = true)]
+async fn only_the_failed_offset_is_requested_again() {
+    let mock = Mock::new();
+    mock.state().topics.insert("foo".into(), vec![0, 0]);
+    mock.state().topics.insert("bar".into(), vec![1]);
+    for _ in 0..3 {
+        mock.on::<ListOffsetsRequest>(|broker, request| {
+            assert_eq!(request.topics.len(), 1);
+            let replies = match (broker, asked(&request).as_slice()) {
+                (0, [(0, -1), (1, -1)]) => {
+                    let mut first = listed_topic("foo", 123, -1, 321);
+                    first.partitions[0].error_code = code(ResponseError::LeaderNotAvailable);
+                    let mut second = listed_topic("foo", 987, -1, 789);
+                    second.partitions[0].partition_index = 1;
+                    vec![first, second]
+                }
+                (1, [(0, -1)]) => vec![listed_topic("bar", 456, -1, 654)],
+                (0, [(0, -1)]) => vec![listed_topic("foo", 345, -1, 543)],
+                other => panic!("unexpected broker and partitions: {other:?}"),
+            };
+            ListOffsetsResponse::default().with_topics(replies)
+        });
+    }
+    let cases = [
+        (tp("foo", 0), 345, 543),
+        (tp("foo", 1), 987, 789),
+        (tp("bar", 0), 456, 654),
+    ];
+    let requested = cases
+        .iter()
+        .map(|(key, ..)| (key.clone(), OffsetSpec::Latest));
+    let results = mock.admin().list_offsets(requested).await.unwrap();
+    assert_eq!(results.len(), 3);
+    for (key, offset, epoch) in cases {
+        let result = results[&key].as_ref().unwrap();
+        assert_eq!(
+            (result.offset, result.timestamp, result.leader_epoch),
+            (offset, -1, Some(epoch))
+        );
+    }
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsNonRetriableErrors
+#[tokio::test(start_paused = true)]
+async fn denied_offset_is_not_retried() {
+    let mock = Mock::new();
+    mock.state().topics.insert("foo".into(), vec![0]);
+    let denied = ResponseError::TopicAuthorizationFailed;
+    mock.on::<ListOffsetsRequest>(move |_, _| {
+        let mut reply = listed_topic("foo", -1, -1, -1);
+        reply.partitions[0].error_code = code(denied);
+        ListOffsetsResponse::default().with_topics(vec![reply])
+    });
+    let key = tp("foo", 0);
+    let requested = [(key.clone(), OffsetSpec::Latest)];
+    let results = mock.admin().list_offsets(requested).await.unwrap();
+    assert_eq!(outcomes(&results)[&key], Some(denied));
+    assert_eq!(mock.seen::<ListOffsetsRequest>(), [0]);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsPartialResponse
+#[tokio::test(start_paused = true)]
+async fn missing_offset_does_not_discard_its_neighbor() {
+    let mock = Mock::new();
+    mock.state().topics.insert("foo".into(), vec![0, 0]);
+    mock.on::<ListOffsetsRequest>(|_, _| {
+        ListOffsetsResponse::default().with_topics(vec![listed_topic("foo", 123, -2, 456)])
+    });
+    let requested = [0, 1].map(|p| (tp("foo", p), OffsetSpec::Latest));
+    let results = mock.admin().list_offsets(requested).await.unwrap();
+    let result = results[&tp("foo", 0)].as_ref().unwrap();
+    assert_eq!(
+        (result.offset, result.timestamp, result.leader_epoch),
+        (123, -2, Some(456))
+    );
+    assert_eq!(
+        outcomes(&results)[&tp("foo", 1)],
+        Some(ResponseError::UnknownServerError)
+    );
+    let all: Result<Vec<_>, _> = results.into_values().collect();
+    assert!(all.is_err());
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTopicTest.testListOffsets
 #[tokio::test(start_paused = true)]
 async fn listed_offsets_by_topic() {
