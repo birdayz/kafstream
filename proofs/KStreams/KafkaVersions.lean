@@ -448,6 +448,14 @@ theorem legacy_offsets_require_unknown_member (version : Nat) (generation : Int)
   have old : ¬ version ≥ 3 := by omega
   cases member <;> cases instanceId <;> simp [canEncodeMember, old]
 
+def volumeBytes (version : Nat) (count : Int) : Option Int :=
+  let decoded := if version ≥ 4 then count else -1
+  if decoded = -1 then none else some decoded
+
+theorem volume_bytes_present (version : Nat) (count value : Int) :
+    volumeBytes version count = some value ↔ 4 ≤ version ∧ count ≠ -1 ∧ value = count := by
+  by_cases modern : 4 ≤ version <;> simp [volumeBytes, modern, eq_comm]
+
 def logDirVersion (lo hi : Nat) : Option Nat :=
   if max lo 1 ≤ min hi 5 then some (min hi 5) else none
 
