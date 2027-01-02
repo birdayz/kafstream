@@ -517,6 +517,22 @@ theorem cordon_visible (lo hi v : Nat) (flag : Bool) (sent : logDirVersion lo hi
   split at sent <;> simp at sent
   cases flag <;> simp <;> omega
 
+-- One count per returned topic. Only valid requested keys reach the broker.
+def reassignmentResults (sent : List Nat) (counts : List Nat) (explicitError : Bool)
+    (matched : Nat → Bool) : List (Nat × Bool) :=
+  let reject := !explicitError && counts.sum != sent.length
+  sent.map fun key => (key, !reject && matched key)
+
+theorem reassignment_success_count (sent counts : List Nat) (matched : Nat → Bool) (key : Nat)
+    (success : (key, true) ∈ reassignmentResults sent counts false matched) :
+    counts.sum = sent.length ∧ key ∈ sent ∧ matched key = true := by
+  by_cases same : counts.sum = sent.length
+  · obtain ⟨a, ha, heq⟩ := List.mem_map.mp success
+    simp [same] at heq
+    obtain ⟨rfl, h⟩ := heq
+    exact ⟨same, ha, h⟩
+  · simp [reassignmentResults, same] at success
+
 def quotaRemaining (throttle elapsed : Int) : Int :=
   max 0 (((throttle - elapsed + 2147483648) % 4294967296) - 2147483648)
 

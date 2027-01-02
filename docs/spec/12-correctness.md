@@ -94,6 +94,7 @@ proof.
 | Log directory volume sizes | K-25 | From v4, only −1 denotes an absent byte count. | `KafkaVersions.lean` |
 | Admin broker departure | K-25 | Missing addresses return resolved routes to lookup but never redirect a fixed target. | `KafkaVersions.lean` |
 | Admin log directories | K-25 | Cordon status is visible exactly when set and v5 is common. | `KafkaVersions.lean` |
+| AlterPartitionReassignments | K-25 | With no explicit errors, a success requires matching returned and sent partition counts. | `KafkaVersions.lean` |
 | Topic mutation quota | K-25 | For a representable difference, timeout reports the unelapsed part of the latest throttle, zero once elapsed. | `KafkaVersions.lean` |
 | Broker and controller unregistration | K-25 | The first non-timeout within the response budget is final, even on the last allowed attempt; exhausting it with timeouts yields no final response. | `KafkaVersions.lean` |
 | Admin feature queries | K-25 | Choose the newest common version through v5 and preserve an explicit broker across retries. Before v3 no features are visible. | `KafkaVersions.lean` |

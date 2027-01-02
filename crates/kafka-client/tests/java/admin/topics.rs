@@ -1043,6 +1043,134 @@ fn reassigned(name: &str, partitions: &[(i32, i16)]) -> ReassignableTopicRespons
         .with_partitions(partitions.collect())
 }
 
+fn moves() -> [(kafka_client::TopicPartition, Option<Vec<i32>>); 2] {
+    [(tp("a", 0), None), (tp("b", 0), Some(vec![1, 2, 3]))]
+}
+
+#[tokio::test(start_paused = true)]
+async fn reassignment_reply_counts() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    for (count, word) in [(1, "less"), (3, "many"), (0, "less")] {
+        mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| {
+            let topics = ["a", "b", "extra"]
+                .into_iter()
+                .take(count)
+                .map(|name| reassigned(name, &[(0, 0)]));
+            AlterPartitionReassignmentsResponse::default().with_responses(topics.collect())
+        });
+        let results = admin.alter_partition_reassignments(moves()).await.unwrap();
+        for (key, _) in moves() {
+            let error = results[&key].as_ref().unwrap_err();
+            assert_eq!(error.code(), Some(ResponseError::UnknownServerError));
+            let expected =
+                format!("The server returned too {word} results.Expected 2 but received {count}");
+            assert!(matches!(error, Error::Broker {message: Some(m), ..} if **m == expected));
+        }
+    }
+    let invalid = ResponseError::InvalidReplicaAssignment;
+    mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| {
+        AlterPartitionReassignmentsResponse::default()
+            .with_responses(vec![reassigned("a", &[(0, code(invalid))])])
+    });
+    let results = outcomes(&admin.alter_partition_reassignments(moves()).await.unwrap());
+    assert_eq!(results[&tp("a", 0)], Some(invalid));
+    assert_eq!(
+        results[&tp("b", 0)],
+        Some(ResponseError::UnknownServerError)
+    );
+    mock.on::<AlterPartitionReassignmentsRequest>(|_, _| {
+        AlterPartitionReassignmentsResponse::default()
+            .with_error_code(code(ResponseError::ClusterAuthorizationFailed))
+    });
+    let results = outcomes(&admin.alter_partition_reassignments(moves()).await.unwrap());
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .values()
+            .all(|e| *e == Some(ResponseError::ClusterAuthorizationFailed))
+    );
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testAlterPartitionReassignments
+#[tokio::test(start_paused = true)]
+async fn reassignment_controller_results() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let reply = |error| {
+        AlterPartitionReassignmentsResponse::default().with_responses(vec![
+            reassigned("a", &[(0, error)]),
+            reassigned("b", &[(0, 0)]),
+        ])
+    };
+    for broker in [0, 1] {
+        let state = mock.clone();
+        mock.on::<AlterPartitionReassignmentsRequest>(move |node, request| {
+            assert_eq!(node, broker);
+            let [a, b] = request.topics.as_slice() else {
+                panic!("expected two topics")
+            };
+            assert_eq!(a.name, topic("a"));
+            assert_eq!(a.partitions[0].replicas, None);
+            assert_eq!(b.name, topic("b"));
+            assert_eq!(
+                b.partitions[0].replicas.as_deref(),
+                Some([BrokerId(1), BrokerId(2), BrokerId(3)].as_slice())
+            );
+            if broker == 0 {
+                state.state().controller = 1;
+                reply(0).with_error_code(code(ResponseError::NotController))
+            } else {
+                reply(0)
+            }
+        });
+    }
+    let results = admin.alter_partition_reassignments(moves()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.values().all(Result::is_ok));
+    let invalid = ResponseError::InvalidReplicaAssignment;
+    mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| reply(code(invalid)));
+    let results = outcomes(&admin.alter_partition_reassignments(moves()).await.unwrap());
+    assert_eq!(results[&tp("a", 0)], Some(invalid));
+    assert_eq!(results[&tp("b", 0)], None);
+
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| {
+        reply(0)
+            .with_error_code(code(denied))
+            .with_error_message(Some(str_bytes("custom denial")))
+    });
+    let results = admin.alter_partition_reassignments(moves()).await.unwrap();
+    for (key, _) in moves() {
+        let error = results[&key].as_ref().unwrap_err();
+        assert_eq!(error.code(), Some(denied));
+        assert!(matches!(error, Error::Broker {message: Some(m), ..} if &**m == "custom denial"));
+    }
+    mock.on::<AlterPartitionReassignmentsRequest>(|_, request| {
+        assert_eq!(request.topics.len(), 1);
+        assert_eq!(request.topics[0].name, topic("a"));
+        AlterPartitionReassignmentsResponse::default()
+            .with_responses(vec![reassigned("a", &[(0, 0)])])
+    });
+    let mixed = [tp("", 0), tp("abc", -1), tp("a", 0)].map(|key| (key, Some(vec![1, 2, 3])));
+    let results = outcomes(&admin.alter_partition_reassignments(mixed).await.unwrap());
+    assert_eq!(
+        results[&tp("", 0)],
+        Some(ResponseError::InvalidTopicException)
+    );
+    assert_eq!(
+        results[&tp("abc", -1)],
+        Some(ResponseError::InvalidTopicException)
+    );
+    assert_eq!(results[&tp("a", 0)], None);
+    mock.on::<AlterPartitionReassignmentsRequest>(move |_, _| reply(0));
+    let results = admin.alter_partition_reassignments(moves()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.values().all(Result::is_ok));
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testAlterPartitionReassignments
 #[tokio::test(start_paused = true)]
 async fn reassignments_have_a_result_for_each_partition() {

@@ -690,6 +690,35 @@ impl Admin {
                 {
                     return Err(e.clone());
                 }
+                // Check the raw count before publishing successes. Unlike Java,
+                // preserve an explicit top-level error even on an empty reply.
+                let expected = keys.len();
+                let received: usize = response.responses.iter().map(|t| t.partitions.len()).sum();
+                if received != expected
+                    && top.is_ok()
+                    && response
+                        .responses
+                        .iter()
+                        .flat_map(|t| &t.partitions)
+                        .all(|p| p.error_code == 0)
+                {
+                    let word = if received > expected { "many" } else { "less" };
+                    let error = refused(
+                        context,
+                        ResponseError::UnknownServerError,
+                        format!(
+                            "The server returned too {word} results.Expected {expected} but received {received}"
+                        ),
+                    );
+                    return Ok(Reply {
+                        done: keys
+                            .iter()
+                            .cloned()
+                            .map(|k| (k, Err(error.clone())))
+                            .collect(),
+                        ..Default::default()
+                    });
+                }
                 let mut open: BTreeSet<&TopicPartition> = keys.iter().collect();
                 let mut done = Vec::new();
                 for t in &response.responses {

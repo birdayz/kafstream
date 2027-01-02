@@ -358,6 +358,19 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+AlterPartitionReassignments counts the partition entries across all returned topics,
+including extra entries, against the distinct valid keys sent. If the top level and
+every partition report success but the counts differ, fail every sent key with
+UnknownServerError, including keys present in the reply. Keep locally invalid keys
+separate. Retry NOT_CONTROLLER on the refreshed controller. Preserve explicit errors
+rather than masking them with a count failure: a top-level failure applies to all
+sent keys, otherwise retain per-key errors and successes. Rust still resolves missing
+keys locally even in malformed mixed replies where Java can leave futures pending,
+and keeps an explicit top-level error on an empty reply where Java's count check
+would lose it. Count validation does not replace key matching.
+Proven by `KafkaVersions.lean::reassignment_success_count`.
+Checked by `topics.rs::reassignment_reply_counts` and `topics.rs::reassignment_controller_results`.
+
 CreateTopics, DeleteTopics and DescribeTopics reject empty names locally. If no valid
 names remain, send neither the operation nor a discovery request. Rust string inputs
 exclude Java's null case. The shared Admin empty-name check returns InvalidTopicException

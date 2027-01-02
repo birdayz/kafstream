@@ -487,6 +487,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.cordon_visible' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.cordon_visible
 
+/-- info: 'KStreams.KafkaVersions.reassignment_success_count' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.reassignment_success_count
+
 /-- info: 'KStreams.KafkaVersions.quota_time_remaining' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.quota_time_remaining
 
