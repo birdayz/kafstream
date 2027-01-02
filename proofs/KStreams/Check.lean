@@ -802,4 +802,13 @@ info: 'KStreams.KafkaVersions.legacy_offsets_require_unknown_member' depends on 
 /-- info: 'KStreams.Protobuf.replayPreserves' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Protobuf.replayPreserves
 
+/-- info: 'KStreams.Protobuf.borrowedProjection' does not depend on any axioms -/
+#guard_msgs in #print axioms Protobuf.borrowedProjection
+/-- info: 'KStreams.Protobuf.resumePreserves' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Protobuf.resumePreserves
+/-- info: 'KStreams.Protobuf.badInput' depends on axioms: [propext] -/
+#guard_msgs in #print axioms Protobuf.badInput
+/-- info: 'KStreams.Protobuf.lostPayload' does not depend on any axioms -/
+#guard_msgs in #print axioms Protobuf.lostPayload
+
 end KStreams

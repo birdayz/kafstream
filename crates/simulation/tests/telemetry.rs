@@ -72,14 +72,14 @@ struct Seen {
 
 impl Processor for Steps {
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
     type State = Seen;
 
     async fn process(
         &self,
         seen: &mut Seen,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         cx: &mut kafstream::Context<'_, u64>,
     ) -> Result<()> {
         let last = seen.last.unwrap_or(0);
@@ -296,7 +296,7 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
     struct Pause;
     impl Processor for Pause {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Seen;
 
@@ -316,7 +316,7 @@ async fn processor_waits(meters: &SdkMeterProvider, measured: &InMemoryMetricExp
         async fn process(
             &self,
             state: &mut Seen,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut kafstream::Context<'_, u64>,
         ) -> Result<()> {
             if r.value == 4 {

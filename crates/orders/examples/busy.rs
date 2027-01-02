@@ -23,14 +23,14 @@ struct Work {
 
 impl Processor for Work {
     type Key = String;
-    type In = Vec<u8>;
+    type In<'a> = Vec<u8>;
     type Out = u64;
     type State = History;
 
     async fn process(
         &self,
         s: &mut History,
-        r: Record<String, Vec<u8>>,
+        r: Record<String, Self::In<'_>>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         let count = s.count.get_or_insert_default();
@@ -72,7 +72,7 @@ fn main() {
         .unwrap();
     rt.block_on(async move {
         let t = Topology::new(&id);
-        t.stream(Topic::named(topic))
+        t.stream(Topic::<String, Vec<u8>>::named(topic))
             .process_with(Work { reads, rounds })
             .to(Topic::named(format!("{id}-out")));
         let config = Config {

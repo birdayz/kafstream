@@ -232,7 +232,7 @@ impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     {
         let changes = self.changes.clone();
         changes.clone_with(A::clone);
-        Stream::new(self.topology, self.flow.clone(), move |next| {
+        Stream::<K, A>::new(self.topology, self.flow.clone(), move |next| {
             changes.add(next)
         })
     }
@@ -381,7 +381,7 @@ impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     }
 }
 
-impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static, R: crate::ReadMode<V>> Stream<'t, K, V, R> {
     /// Gives each record the value that the table has for its key. Records without one are dropped, see
     /// [`left_join`](Self::left_join).
     ///
@@ -414,7 +414,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     pub fn join<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
-        f: impl Fn(V, &T) -> W + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>, &T) -> W + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
         self.look_up(table, move |value, t| Some(f(value, t?)))
     }
@@ -423,7 +423,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     pub fn left_join<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
-        f: impl Fn(V, Option<&T>) -> W + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>, Option<&T>) -> W + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
         self.look_up(table, move |value, t| Some(f(value, t)))
     }
@@ -431,7 +431,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     fn look_up<T: Send + 'static, W: Send + 'static>(
         self,
         table: &Table<'t, K, T>,
-        f: impl Fn(V, Option<&T>) -> Option<W> + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>, Option<&T>) -> Option<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
         let (topology, flow) = self.parts();
         topology.same_task(flow.source(), table.flow.source());

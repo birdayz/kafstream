@@ -154,9 +154,9 @@ pub use split::Split;
 pub use state::SinkStorage;
 pub use stream::{Context, IntoTopic, State, Stream, SyncContext};
 pub use table::Table;
-pub use topic::{Keyed, Store, Topic};
+pub use topic::{Input, Keyed, OwnedTopic, Store, Topic};
 pub use topology::{OnError, Topology};
-pub use value::{Buffa, Value, ValueSchema};
+pub use value::{Buffa, ReadMode, Value, ValueSchema};
 pub use window::{
     Calendar, Hopping, Session, Tumbling, Window, WindowTable, Windowed, WindowedStream,
 };

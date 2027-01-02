@@ -32,13 +32,13 @@ enum Idle {
 impl Processor for Idle {
     type State = Shared;
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
 
     async fn process(
         &self,
         _: &mut Shared,
-        _: Record<String, u64>,
+        _: Record<String, Self::In<'_>>,
         _: &mut Context<'_, u64>,
     ) -> Result<()> {
         unreachable!()
@@ -160,13 +160,13 @@ struct Reminders {
 impl Processor for Remind {
     type State = Reminders;
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
 
     async fn process(
         &self,
         state: &mut Reminders,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         _: &mut Context<'_, u64>,
     ) -> Result<()> {
         state.due.put(&r.value, r.key().clone());

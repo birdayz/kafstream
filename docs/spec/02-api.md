@@ -72,11 +72,11 @@ Checked by `api.rs::state_needs_a_key`.
 
 ## Values
 
-**A-8** (done) Values are protobuf messages of `prost`, types with `#[derive(Json)]` or `#[derive(Avro)]`
+**A-8** (done) Values are named protobuf messages of `prost` or `buffa`, types with `#[derive(Json)]` or `#[derive(Avro)]`
 (G-16), strings, bytes, numbers and `bool`. Other formats implement `Value`.
 Checked by `value.rs::formats`.
 
-**Prototype: inferred Protobuf codecs.** For ordinary streams, topic tables and non-windowed
+**Inferred Protobuf codecs.** For ordinary streams, topic tables and non-windowed
 `aggregate` and `reduce`, generated Prost and Buffa messages are peers. A topology can use both
 without owning the generated types. `Topic<K, V>`, `Store<K, V>`, `Stream` and `Table` do not name a
 codec. Each serialization boundary infers the marker in `Value<C>` from the concrete value type.
@@ -87,10 +87,35 @@ serialization order or unknown-field retention. Checked by `protobuf.rs::mixed_c
 `protobuf.rs::join_across_codecs`, `protobuf.rs::reduce_and_read_with_the_other_runtime`,
 `protobuf.rs::same_schema_and_framing` and `store.rs::protobuf_checkpoints_cross_runtimes`.
 
-The default marker preserves existing `Value` implementations and bounds, including Prost. Generic
-helpers accepting either runtime use `V: Value<C>, C: 'static` instead. This experiment does not
-migrate windows, custom processors, external sinks or their reflection APIs. Explicit method type
-arguments on generalized methods need an additional inferred `_`.
+Checked by `borrowed.rs::project_and_aggregate_views`, `borrowed.rs::owned_reader_moves_the_string`,
+`borrowed.rs::synchronous_process_keeps_only_the_total`, `borrowed.rs::suspended_processor_then_deferred_branch`
+`borrowed.rs::borrowed_repartition_resumes_over_original_bytes` and
+`borrowed.rs::invalid_utf8_in_an_unused_field_goes_to_dead_letters`.
+
+The default marker preserves `Value` implementations and bounds, including Prost. A stream also
+has an inferred read mode. `Topology::stream` selects it from the value codec. A Buffa input reads
+as its generated eager view, borrowing directly from the unframed record; Prost and existing
+`Value` implementations still read as owned values. `Topic::owned()` requests the owning reader
+for a source, including messages generated without view support. The choice never changes the
+schema. There is one DSL. An explicitly typed `Stream<'t, K, V>` denotes an owned stream; the
+fourth type parameter is inferred on sources. Explicit method type arguments may need extra `_`s.
+
+`filter`, `inspect`, `timestamp_by`, projections, stream-table joins, `aggregate` and synchronous
+`process` can inspect borrowed fields. A projection or processor output must outlive the record;
+state owns its contents. `Processor::In<'a>` is the family of input types for any record lifetime.
+A queued processor retains the original payload, not a pointer into a temporary view. On resumption
+it can reconstruct the view over those same bytes. This borrow may span a wait within that call,
+not escape into state, output or another call. Owned input moves as before. Dropping queued work
+must release its input, and resuming it must not repeat preceding user callbacks. Fan-out may
+queue a later branch under the same rules. Bad inputs follow the existing record error policy;
+never use lazy validation or treat a decoding failure as a tombstone. Registry framing is removed
+once, not again on internal or resumed reads.
+
+Operators that retain the whole value (such as `reduce`, `records`, `map_async` and windows)
+may materialize an owned message. `repartition` keeps the codec on the new source. Tables keep
+owned state. This does not change window state codecs, derived processor store codecs, connector
+reflection or external sink support. The orders benchmark compares old and current Prost, owned
+Buffa and borrowed Buffa on the same input with the same owned output.
 
 For a compatible schema, assume each writer emits a representation of the logical value and each
 reader accepts every such representation. Then changing the writer or reader independently for each
@@ -107,6 +132,9 @@ Checked by `value.rs::formats`.
 No test: looked at by hand.
 
 ## Streams
+
+In the callback signatures below, `V` means the input of this step. On a borrowing stream that is
+the record-scoped view, except for `records` and `Topic::with_key`, which use the owned type.
 
 An operator changes only what the table says. Everything else of the record stays.
 
@@ -204,14 +232,14 @@ struct NewPages {
 
 impl Processor for NewPages {
     type Key = User;
-    type In = Page;
+    type In<'a> = Page;
     type Out = u64;
     type State = Visitor;
 
     async fn process(
         &self,
         visitor: &mut Visitor,
-        visit: Record<User, Page>,
+        visit: Record<User, Self::In<'_>>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         if visitor.seen.get(&visit.value).await.is_none() {

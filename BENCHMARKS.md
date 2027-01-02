@@ -422,14 +422,39 @@ correct row per customer after 3M orders. While the application was stopped, Duc
 tasks rebuilt their indexes. After another 1M orders, iceberg-rust and DuckDB both read the correct totals
 for all 200,000 customers.
 
-## Protobuf prototype: changing the input reader
+## Protobuf input readers
+
+`orders` filters on payment status and aggregates by customer, copying the last item into Prost
+`Totals`. The borrowed reader can leave the other strings, including the long note, in the input
+buffer. This is the complete stream through Kafka, state and output, not the projection loop below.
+
+CPU ns per input record from `dev/bench.sh`, eight rounds on the **same** 4M orders, 100k
+customers, 16 partitions, one-second checkpoints, four workers pinned to CPUs 4–7. Release builds
+on a Ryzen 9 3900X, rustc 1.99.1, Prost 0.14.6 and Buffa 0.9.2, local Redpanda and S3 on tmpfs.
+
+| Reader | Release build of `-p orders` | Samples (ns) | Median |
+|---|---|---|---:|
+| Original Prost | `6e18c4d`, default | 917, 909, 900, 999, 977, 956, 865, 862 | 913 |
+| Prost | default | 905, 1244, 1091, 778, 758, 994, 904, 822 | 904.5 |
+| Buffa owned | `--features buffa-owned` | 901, 832, 1013, 887, 1041, 890, 884, 846 | 888.5 |
+| Buffa view | `--features buffa-bench` | 859, 850, 785, 793, 943, 884, 723, 791 | 821.5 |
+
+Use the generation and verification commands below. The old binary checked the counts and amounts
+of each reader's warmup. Timed runs started with empty state. Number the rows 1–4 and run in order
+1243, 2314, 3421, 4132, 2314, 1243, 4132, 3421 so each binary runs twice in each position. All 32
+runs processed 4M records, wrote 100k keys and had no task restarts. On this workload the view used
+10.0% less median CPU than original Prost and 7.5% less than Buffa owned. It beat the original in
+each round. The two Prost medians differ by less than 1%, small compared with the run-to-run spread.
+These are separate runs from the earlier experiment below; compare within each table, not across them.
+
+## Earlier owned-only prototype
 
 The same 4M paid orders, 100k customers, 16 partitions, four workers on CPUs 4–7 of a Ryzen 9
 3900X. The producer, keyed aggregation, checkpoint format and output use the original schema;
 only the input reader changes. Totals remain Prost. Local Redpanda and S3 on tmpfs. Release
 builds, rustc 1.99.1, Prost 0.14.6 and Buffa 0.9.2. The old binary is `6e18c4d`, the inferred
-Prost binary `ce0e5a0`. For Buffa, build `cargo build --locked --release -p orders --features
-buffa-bench`. Only this benchmark feature generates a second set of types from `shop.proto`.
+Prost binary `ce0e5a0`. The owned Buffa binary used `--features buffa-bench` at `c72a112`, before the default
+changed to views. On the current branch use `--features buffa-owned` instead.
 
 Generate once with `orders gen --topic orders --partitions 16 --records 4000000 --customers 100000`.
 For each binary, run `orders run --topic orders --output OUT --app APP --until-end` with fresh
@@ -464,4 +489,4 @@ extractor could use the view before handing an owned result to the stream. It mu
 framing and preserve the malformed-record policy. A view borrowing the input cannot be retained in
 state or across asynchronous work. Generating views is optional; don't require them for ordinary
 messages. Lazy views defer nested validation, which changes when errors surface and offers little for
-this flat schema. Neither read optimization is enabled in the engine here.
+this flat schema. The engine now uses eager views on Buffa streams; it does not use lazy views.

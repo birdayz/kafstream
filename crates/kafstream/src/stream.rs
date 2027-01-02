@@ -19,7 +19,7 @@ use crate::table::{Table, View};
 use crate::telemetry;
 use crate::topology::Topology;
 use crate::{ExactlyOnceSink, SinkRecord};
-use crate::{Key, Record, Result, Store, Timestamp, Topic, Value, Windowed};
+use crate::{Key, ReadMode, Record, Result, Store, Timestamp, Topic, Value, Windowed};
 
 /// Where the records of a stream come from.
 ///
@@ -105,10 +105,10 @@ impl Flow {
 /// words.map(|w| w.len() as u64).to(LENGTHS);
 /// ```
 #[must_use = "streams do nothing until they end in a topic (`to`), a table (`aggregate`) or `for_each`"]
-pub struct Stream<'t, K, V> {
+pub struct Stream<'t, K, V, R: ReadMode<V> = ()> {
     topology: &'t Topology,
     pub(crate) flow: Flow,
-    upstream: RefCell<Upstream<'t, V>>,
+    upstream: RefCell<Upstream<'t, V, R>>,
     pub(crate) direct: bool,
     /// The topic that `repartition` writes, right after it.
     moved: Option<usize>,
@@ -157,25 +157,28 @@ impl Drop for End<'_> {
     }
 }
 
-enum Upstream<'t, V> {
+enum Upstream<'t, V, R: ReadMode<V>> {
     /// Takes the consumer of this stream.
-    One(Box<dyn FnOnce(Consumer<V>) + 't>),
+    One(Box<dyn FnOnce(Consumer<V, R>) + 't>),
     /// The stream was cloned, so there are several consumers.
-    Many(Arc<Tee<V>>),
+    Many(Arc<Tee<V, R>>),
     /// Only while it is being replaced.
     Taken,
 }
 
-impl<K, V: Clone + Send + 'static> Clone for Stream<'_, K, V> {
+impl<K, V: Send + 'static, R: ReadMode<V, Held: Send + 'static>> Clone for Stream<'_, K, V, R>
+where
+    for<'a> R::Read<'a>: Clone,
+{
     #[track_caller]
     fn clone(&self) -> Self {
         let mut upstream = self.upstream.borrow_mut();
         let tee = match std::mem::replace(&mut *upstream, Upstream::Taken) {
             Upstream::Many(tee) => tee,
             Upstream::One(attach) => {
-                let tee = self.topology.tee(V::clone);
+                let tee = self.topology.stream_tee::<V, R>();
                 let all = tee.clone();
-                attach(Arc::new(move |cx, item| all.push(cx, item)));
+                attach(Arc::new(move |cx, item| all.branch(cx, item)));
                 tee
             }
             Upstream::Taken => unreachable!("only while this function runs"),
@@ -193,12 +196,12 @@ impl<K, V: Clone + Send + 'static> Clone for Stream<'_, K, V> {
     }
 }
 
-impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static, R: ReadMode<V>> Stream<'t, K, V, R> {
     #[track_caller]
     pub(crate) fn new(
         topology: &'t Topology,
         flow: Flow,
-        attach: impl FnOnce(Consumer<V>) + 't,
+        attach: impl FnOnce(Consumer<V, R>) + 't,
     ) -> Self {
         let end = End::new(topology, Location::caller(), None);
         Self::with_end(topology, flow, Some(end), attach)
@@ -208,7 +211,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         topology: &'t Topology,
         flow: Flow,
         end: Option<End<'t>>,
-        attach: impl FnOnce(Consumer<V>) + 't,
+        attach: impl FnOnce(Consumer<V, R>) + 't,
     ) -> Self {
         Stream {
             topology,
@@ -246,7 +249,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         }
     }
 
-    pub(crate) fn attach(mut self, consumer: Consumer<V>) {
+    pub(crate) fn attach(mut self, consumer: Consumer<V, R>) {
         self.ends_here();
         match self.upstream.into_inner() {
             Upstream::One(attach) => attach(consumer),
@@ -257,12 +260,24 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
 
     /// A step that turns the consumer of its output into a consumer of its input.
     pub(crate) fn then<W: Send + 'static>(
-        mut self,
-        step: impl FnOnce(Consumer<W>) -> Consumer<V> + 't,
+        self,
+        step: impl FnOnce(Consumer<W>) -> Consumer<V, R> + 't,
     ) -> Stream<'t, K, W> {
+        self.then_read::<W, ()>(step)
+    }
+
+    fn then_read<W: Send + 'static, M: ReadMode<W>>(
+        mut self,
+        step: impl FnOnce(Consumer<W, M>) -> Consumer<V, R> + 't,
+    ) -> Stream<'t, K, W, M> {
         let (topology, flow) = self.parts();
         let end = self.end.take();
         Stream::with_end(topology, flow, end, move |next| self.attach(step(next)))
+    }
+
+    /// Own the whole input, e.g. to keep it beyond the callback. Already owned values move.
+    pub fn into_owned(self) -> Stream<'t, K, V> {
+        self.then(|next| Arc::new(move |cx, item| next(cx, item.materialize::<V, R>()?)))
     }
 
     /// Ends the stream here, on purpose. Without it, a stream that goes nowhere is an error when the application
@@ -277,7 +292,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     #[track_caller]
     pub fn timestamp_by<C: 'static>(
         self,
-        f: impl Fn(&V) -> Timestamp + Send + Sync + 'static,
+        f: impl for<'a> Fn(&R::Read<'a>) -> Timestamp + Send + Sync + 'static,
     ) -> Self
     where
         V: Value<C>,
@@ -290,14 +305,14 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                 "timestamp_by at {at} must come directly after stream"
             ));
         }
-        self.then(move |next| {
+        self.then_read::<V, R>(move |next| {
             let f = Arc::new(f);
             let read = f.clone();
             topology.timestamp_by(
                 source,
                 at,
                 Arc::new(move |origins, r| {
-                    let v = origins.read::<V, C>(r.value?, r, false).ok()?;
+                    let v = origins.read::<V, C, R>(r.value?, r, false).ok()?;
                     Some(read(&v).as_millis())
                 }),
             );
@@ -309,8 +324,8 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     }
 
     /// Keeps the records for which `f` returns true.
-    pub fn filter(self, f: impl Fn(&V) -> bool + Send + Sync + 'static) -> Self {
-        self.then(move |next| {
+    pub fn filter(self, f: impl for<'a> Fn(&R::Read<'a>) -> bool + Send + Sync + 'static) -> Self {
+        self.then_read::<V, R>(move |next| {
             Arc::new(move |cx, item| match f(&item.value) {
                 true => next(cx, item),
                 false => Ok(()),
@@ -321,7 +336,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Changes the value. The key stays the same, so this never moves records.
     pub fn map<W: Send + 'static>(
         self,
-        f: impl Fn(V) -> W + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>) -> W + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
         self.then(move |next| Arc::new(move |cx, item| next(cx, item.map(&f))))
     }
@@ -387,6 +402,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
             let shared = Arc::new((with, f));
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
+                let value = R::materialize(value)?;
                 let (limits, shared, next) = (cx.call_limits(), shared.clone(), next.clone());
                 let work = Box::pin(async move {
                     let call = move || (shared.1)(shared.0.clone(), value.clone());
@@ -404,7 +420,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Changes the value, and drops the record if there is no new one.
     pub fn filter_map<W: Send + 'static>(
         self,
-        f: impl Fn(V) -> Option<W> + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>) -> Option<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
         self.flat_map(f)
     }
@@ -412,7 +428,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Turns each record into any number of records with the same key.
     pub fn flat_map<I: IntoIterator<Item: Send + 'static>>(
         self,
-        f: impl Fn(V) -> I + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>) -> I + Send + Sync + 'static,
     ) -> Stream<'t, K, I::Item> {
         self.then(move |next| {
             Arc::new(move |cx, item| {
@@ -435,7 +451,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// ```
     pub fn try_map<W: Send + 'static>(
         self,
-        f: impl Fn(V) -> Result<W> + Send + Sync + 'static,
+        f: impl for<'a> Fn(R::Read<'a>) -> Result<W> + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
         self.then(move |next| {
             Arc::new(move |cx, item| {
@@ -446,8 +462,8 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     }
 
     /// Looks at each value, for logs and metrics.
-    pub fn inspect(self, f: impl Fn(&V) + Send + Sync + 'static) -> Self {
-        self.then(move |next| {
+    pub fn inspect(self, f: impl for<'a> Fn(&R::Read<'a>) + Send + Sync + 'static) -> Self {
+        self.then_read::<V, R>(move |next| {
             Arc::new(move |cx, item| {
                 f(&item.value);
                 next(cx, item)
@@ -493,7 +509,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         self.then(move |next| {
             Arc::new(move |cx, item| {
                 let (value, rest) = item.split();
-                let record = rest.record(value)?;
+                let record = rest.record(R::materialize(value)?)?;
                 next(cx, rest.with(record))
             })
         })
@@ -508,18 +524,18 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     pub fn repartition<K2: Key, C: 'static>(
         self,
         name: &str,
-        key: impl Fn(&V) -> K2 + Send + Sync + 'static,
-    ) -> Stream<'t, K2, V>
+        key: impl for<'a> Fn(&R::Read<'a>) -> K2 + Send + Sync + 'static,
+    ) -> Stream<'t, K2, V, R>
     where
         V: Value<C>,
     {
         let topology = self.topology;
         let (sink, source) = topology.repartition::<K2>(name, &self.flow, Location::caller());
         self.attach(Arc::new(move |cx, item| {
-            cx.send_to(sink, &key(&item.value), item);
-            Ok(())
+            let key = key(&item.value);
+            cx.send_to::<V, C, R>(sink, &key, item)
         }));
-        topology.read(source).moved_by(sink)
+        topology.read::<K2, V, C, R>(source).moved_by(sink)
     }
 
     /// Sets the partition count when creating the topic. Call directly after [`repartition`](Self::repartition).
@@ -592,7 +608,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
             self.topology
                 .external_sink(self.flow.source(), name, false, sink, Location::caller());
         self.attach(Arc::new(move |cx, item| {
-            cx.send_external(sink, item);
+            cx.send_external(sink, item.materialize::<V, R>()?);
             Ok(())
         }));
     }
@@ -601,7 +617,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     ///
     /// Unlike the results in topics and tables, this can happen more than once per record: again after a
     /// crash, for everything since the last checkpoint.
-    pub fn for_each(self, f: impl Fn(V) + Send + Sync + 'static) {
+    pub fn for_each(self, f: impl for<'a> Fn(R::Read<'a>) + Send + Sync + 'static) {
         self.attach(Arc::new(move |_, item| {
             f(item.value);
             Ok(())
@@ -636,7 +652,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     pub fn aggregate<A: Value<C> + Default, C: 'static>(
         self,
         store: impl Into<Store<K, A>>,
-        update: impl Fn(&mut A, V) + Send + Sync + 'static,
+        update: impl for<'a> Fn(&mut A, R::Read<'a>) + Send + Sync + 'static,
     ) -> Table<'t, K, A> {
         self.update(store.into(), Location::caller(), move |state, value| {
             update(state.get_or_insert_default(), value);
@@ -669,25 +685,31 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     where
         V: Value<C>,
     {
-        self.update(store.into(), Location::caller(), move |state, value| {
-            *state = Some(match state.take() {
-                None => value,
-                Some(old) => combine(old, value),
-            });
-        })
+        self.into_owned()
+            .update(store.into(), Location::caller(), move |state, value| {
+                *state = Some(match state.take() {
+                    None => value,
+                    Some(old) => combine(old, value),
+                });
+            })
     }
 
     fn update<A: Value<C>, C: 'static>(
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
-        update: impl Fn(&mut Option<A>, V) + Send + Sync + 'static,
+        update: impl for<'a> Fn(&mut Option<A>, R::Read<'a>) + Send + Sync + 'static,
     ) -> Table<'t, K, A> {
-        let add = move |state: &mut Option<A>, value| {
-            update(state, value);
-            Ok(())
-        };
-        self.fold(store, at, add, |a, f| f(a), |a, tee| tee.copy(a))
+        self.fold(
+            store,
+            at,
+            move |state, value| {
+                update(state, value);
+                Ok(())
+            },
+            |a, f| f(a),
+            |a, tee| tee.copy(a),
+        )
     }
 
     /// `show` and `own` make the result from the state: one to look at, or one to keep.
@@ -695,7 +717,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
-        add: impl Fn(&mut Option<A>, V) -> Result<()> + Send + Sync + 'static,
+        add: impl for<'a> Fn(&mut Option<A>, R::Read<'a>) -> Result<()> + Send + Sync + 'static,
         show: impl Fn(&A, &mut dyn FnMut(&O)) + Send + Sync + 'static,
         own: impl Fn(&A, &Tee<O>) -> O + Send + Sync + 'static,
     ) -> Table<'t, K, O> {
@@ -746,7 +768,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     ) -> Table<'t, K, G::Out> {
         let g = Arc::new(aggregate);
         let (show, own) = (g.clone(), g.clone());
-        self.fold(
+        self.into_owned().fold(
             store.into(),
             Location::caller(),
             move |state, value| add_or_begin(state, |state| g.add(state, value)),
@@ -780,7 +802,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         V: Clone + Send,
         W::Merges: 'static,
     {
-        crate::WindowedStream::new(self, window, Location::caller())
+        crate::WindowedStream::new(self.into_owned(), window, Location::caller())
     }
 
     /// For everything else: a function with one value of state per key, which can send any number of
@@ -809,7 +831,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     pub fn process<S: Value, W: Send + 'static>(
         self,
         store: impl Into<Store<K, S>>,
-        f: impl Fn(&mut State<S>, Record<K, V>, &mut SyncContext<'_, W>) -> Result<()>
+        f: impl for<'a> Fn(&mut State<S>, Record<K, R::Read<'a>>, &mut SyncContext<'_, W>) -> Result<()>
         + Send
         + Sync
         + 'static,
@@ -852,13 +874,14 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     }
 }
 
-impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static, R: ReadMode<V>> Stream<'t, K, V, R> {
     /// A step with state of any shape. See [`Processor`](crate::Processor) for an example.
     #[track_caller]
     pub fn process_with<P>(self, processor: P) -> Stream<'t, K, P::Out>
     where
-        P: Processor<Key = K, In = V>,
-        V: Send,
+        P: for<'a> Processor<Key = K, In<'a> = R::Read<'a>>,
+        R::Held: Send + 'static,
+        for<'a> R::Read<'a>: Send,
     {
         self.processor(None, processor, Location::caller())
     }
@@ -868,8 +891,9 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     #[track_caller]
     pub fn process_as<P>(self, name: &str, processor: P) -> Stream<'t, K, P::Out>
     where
-        P: Processor<Key = K, In = V>,
-        V: Send,
+        P: for<'a> Processor<Key = K, In<'a> = R::Read<'a>>,
+        R::Held: Send + 'static,
+        for<'a> R::Read<'a>: Send,
     {
         self.processor(Some(name), processor, Location::caller())
     }
@@ -881,8 +905,9 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         at: &'static Location<'static>,
     ) -> Stream<'t, K, P::Out>
     where
-        P: Processor<Key = K, In = V>,
-        V: Send,
+        P: for<'a> Processor<Key = K, In<'a> = R::Read<'a>>,
+        R::Held: Send + 'static,
+        for<'a> R::Read<'a>: Send,
     {
         let stores = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
         let (topology, source) = (self.topology, self.flow.source());
@@ -908,7 +933,12 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
             });
             Arc::new(move |cx, item| {
                 let (value, kept) = item.keep(cx.raw_record());
-                cx.later(ProcessingLater::<P> { step, kept, value });
+                cx.later(ProcessingLater::<P, V, R> {
+                    step,
+                    kept,
+                    value: R::hold(value),
+                    marker: PhantomData,
+                });
                 Ok(())
             })
         })
@@ -920,7 +950,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     where
         V: Split,
     {
-        V::split(Splitter::new(self, Location::caller()))
+        V::split(Splitter::new(self.into_owned(), Location::caller()))
     }
 }
 
@@ -951,7 +981,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, Windowed<K>, V> {
         let topology = self.topology;
         let flow = self.flow.with_other_keys(topology);
         let (scope, end) = (flow.scopes[0], self.end.take());
-        Stream::with_end(topology, flow, end, move |next: Consumer<V>| {
+        Stream::<K, V>::with_end(topology, flow, end, move |next| {
             self.attach(waiting(WithoutWindow { scope, next }))
         })
     }
@@ -987,9 +1017,9 @@ struct Processing<P: Processor> {
 }
 
 impl<P: Processor> Processing<P> {
-    async fn run(&self, cx: &mut Cx<'_>, rest: Rest<'_>, value: P::In) -> Result<()> {
+    async fn run(&self, cx: &mut Cx<'_>, rest: Rest<'_>, value: P::In<'_>) -> Result<()> {
         rest.require_key()?;
-        let record = rest.record::<P::Key, P::In>(value)?;
+        let record = rest.record::<P::Key, _>(value)?;
         if self.keyed_map {
             cx.check_key(rest.key.unwrap_or_default(), record.key())?;
         }
@@ -1027,25 +1057,33 @@ impl<P: Processor> Processing<P> {
     }
 }
 
-struct ProcessingLater<P: Processor> {
+struct ProcessingLater<P, V, R: ReadMode<V>> {
     step: usize,
     kept: Kept,
-    value: P::In,
+    value: R::Held,
+    marker: PhantomData<fn() -> (P, V)>,
 }
 
-impl<P: Processor> Later for ProcessingLater<P> {
+impl<P, V: 'static, R: ReadMode<V, Held: Send + 'static>> Later for ProcessingLater<P, V, R>
+where
+    P: for<'a> Processor<In<'a> = R::Read<'a>>,
+    for<'a> R::Read<'a>: Send,
+{
     fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
         Box::pin(async move {
-            let ProcessingLater { step, kept, value } = *self;
+            let ProcessingLater {
+                step, kept, value, ..
+            } = *self;
             let step = cx.processor::<Processing<P>>(step);
-            let rest = kept.rest(cx.raw_record());
+            let item = kept.resume::<V, R>(cx.raw_record(), value)?;
+            let (value, rest) = item.split();
             step.run(cx, rest, value).await
         })
     }
 }
 
 /// Where a [`Processor`] sends.
-struct Sending<'a, 'c, W> {
+struct Sending<'a, 'c, W: 'a> {
     cx: &'a mut Cx<'c>,
     rest: Rest<'a>,
     next: &'a Consumer<W>,
@@ -1054,7 +1092,7 @@ struct Sending<'a, 'c, W> {
     sent: Option<Result<()>>,
 }
 
-impl<W> SendOn<W> for Sending<'_, '_, W> {
+impl<'a, W: 'a> SendOn<W> for Sending<'a, '_, W> {
     fn send(&mut self, value: W) -> bool {
         if !matches!(self.sent, Some(Ok(()))) {
             return false;
@@ -1244,16 +1282,15 @@ impl<'a> Rest<'a> {
 )]
 pub trait IntoTopic<K, V, C = ()> {
     #[doc(hidden)]
-    fn end(self, stream: Stream<'_, K, V>) -> crate::ToTopic<'_>;
+    fn end<R: ReadMode<V>>(self, stream: Stream<'_, K, V, R>) -> crate::ToTopic<'_>;
 }
 
 impl<K: Key, V: Value<C>, C: 'static> IntoTopic<K, V, C> for Topic<K, V> {
-    fn end(self, stream: Stream<'_, K, V>) -> crate::ToTopic<'_> {
+    fn end<R: ReadMode<V>>(self, stream: Stream<'_, K, V, R>) -> crate::ToTopic<'_> {
         let topology = stream.topology;
         let sink = topology.sink::<K, V, C>(self.name(), &stream.flow);
         stream.attach(Arc::new(move |cx, item| {
-            cx.send(sink, item);
-            Ok(())
+            cx.send_read::<V, C, R>(sink, item)
         }));
         crate::ToTopic::new(topology, sink)
     }
@@ -1263,14 +1300,14 @@ impl<K: Key, K2: Key, V: Value<C>, F, C: 'static> IntoTopic<K, V, C> for crate::
 where
     F: Fn(&V) -> K2 + Send + Sync + 'static,
 {
-    fn end(self, stream: Stream<'_, K, V>) -> crate::ToTopic<'_> {
+    fn end<R: ReadMode<V>>(self, stream: Stream<'_, K, V, R>) -> crate::ToTopic<'_> {
         let crate::Keyed { topic, key } = self;
         let topology = stream.topology;
         let sink = topology.sink::<K2, V, C>(topic.name(), &stream.flow);
         topology.sink_other_keys(sink);
         stream.attach(Arc::new(move |cx, item| {
-            cx.send_to(sink, &key(&item.value), item);
-            Ok(())
+            let item = item.materialize::<V, R>()?;
+            cx.send_to::<V, C, ()>(sink, &key(&item.value), item)
         }));
         crate::ToTopic::new(topology, sink)
     }

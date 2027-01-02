@@ -50,7 +50,7 @@ impl Setup {
 
     async fn run<P>(&self, processor: P, change: impl FnOnce(World) -> World) -> StatsSnapshot
     where
-        P: Processor<Key = String, In = u64, Out = u64>,
+        P: for<'a> Processor<Key = String, In<'a> = u64, Out = u64>,
     {
         let t = Topology::new("app");
         t.stream(IN).process_with(processor).to(OUT);
@@ -112,14 +112,14 @@ struct Links {
 
 impl Processor for Follow {
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
     type State = Links;
 
     async fn process(
         &self,
         links: &mut Links,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         self.calls.fetch_add(1, Relaxed);
@@ -203,14 +203,14 @@ fn null_and_empty_headers_stay_different() -> Result<()> {
     struct Forward;
     impl Processor for Forward {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             cx.send(r.value).await;
@@ -259,14 +259,14 @@ async fn windows_of_the_same_key_do_not_overlap() {
     struct Count;
     impl Processor for Count {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             state: &mut Nothing,
-            _: Record<String, u64>,
+            _: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             let n = state.n.get_or_insert_default();
@@ -318,14 +318,14 @@ async fn windows_of_the_same_key_do_not_overlap() {
 
 impl Processor for Much {
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
     type State = Nothing;
 
     async fn process(
         &self,
         _: &mut Nothing,
-        _: Record<String, u64>,
+        _: Record<String, Self::In<'_>>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         for n in 0..10_000 {
@@ -378,14 +378,14 @@ async fn aliases_cannot_share_a_map() {
     struct Increment;
     impl Processor for Increment {
         type Key = ();
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Links;
 
         async fn process(
             &self,
             state: &mut Links,
-            _: Record<(), u64>,
+            _: Record<(), Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             let n = state.next.get(&0).await.copied().unwrap_or_default();
@@ -433,14 +433,14 @@ async fn confirmed_batches_wait_even_on_failure() {
     struct FailOnce(Arc<Cluster>, AtomicUsize);
     impl Processor for FailOnce {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            _: Record<String, u64>,
+            _: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             for i in 0..2000 {
@@ -479,14 +479,14 @@ async fn dedupe_rejects_an_alias() {
     struct Delay(tokio::sync::Notify);
     impl Processor for Delay {
         type Key = ();
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             state: &mut Nothing,
-            r: Record<(), u64>,
+            r: Record<(), Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             if r.value == 0 {
@@ -542,14 +542,14 @@ async fn a_cancelled_change_cannot_be_skipped() {
     struct CancelOnce(AtomicUsize);
     impl Processor for CancelOnce {
         type Key = Windowed<String>;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<Self::Key, u64>,
+            r: Record<Self::Key, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             if r.value == 1 {
@@ -565,14 +565,14 @@ async fn a_cancelled_change_cannot_be_skipped() {
     struct Wait;
     impl Processor for Wait {
         type Key = Windowed<String>;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<Self::Key, u64>,
+            r: Record<Self::Key, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             tokio::task::yield_now().await;
@@ -633,14 +633,14 @@ async fn check_close(timeout: bool, fail_after_answer: bool) {
     struct Fail;
     impl Processor for Fail {
         type Key = Windowed<String>;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<Self::Key, u64>,
+            r: Record<Self::Key, Self::In<'_>>,
             _: &mut Context<'_, u64>,
         ) -> Result<()> {
             anyhow::ensure!(r.value == 1, "correction");
@@ -734,14 +734,14 @@ async fn confirmed_pressure_stops_the_next_slice() {
     struct Fill(Arc<AtomicUsize>);
     impl Processor for Fill {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = String;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, String>,
         ) -> Result<()> {
             self.0.fetch_add(1, Relaxed);
@@ -800,14 +800,14 @@ async fn retry_commits_a_prefix_of_confirmed_output() {
     struct Fan;
     impl Processor for Fan {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             for i in 0..120 {
@@ -848,14 +848,14 @@ async fn retry_commits_before_the_next_tick_portion() {
     struct Two;
     impl Processor for Two {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Count;
 
         async fn process(
             &self,
             _: &mut Count,
-            _: Record<String, u64>,
+            _: Record<String, Self::In<'_>>,
             _: &mut Context<'_, u64>,
         ) -> Result<()> {
             Ok(())
@@ -904,14 +904,14 @@ async fn retry_after_expiring_the_first_slice() {
     struct Slow;
     impl Processor for Slow {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Nothing;
 
         async fn process(
             &self,
             _: &mut Nothing,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             if r.value == 0 {
@@ -948,14 +948,14 @@ async fn one_slow_key_keeps_slices_small() {
     struct Slow;
     impl Processor for Slow {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Links;
 
         async fn process(
             &self,
             state: &mut Links,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             _: &mut Context<'_, u64>,
         ) -> Result<()> {
             if r.value == 0 {
@@ -1000,14 +1000,14 @@ async fn a_full_lane_waits_for_the_earlier_key() {
     }
     impl Processor for Two {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = String;
         type State = Links;
 
         async fn process(
             &self,
             state: &mut Links,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, String>,
         ) -> Result<()> {
             match r.value {
@@ -1077,14 +1077,14 @@ async fn overlapping_sends_wait_too() {
     struct Fan(Arc<Cluster>);
     impl Processor for Fan {
         type Key = String;
-        type In = u64;
+        type In<'a> = u64;
         type Out = String;
         type State = Links;
 
         async fn process(
             &self,
             state: &mut Links,
-            r: Record<String, u64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, String>,
         ) -> Result<()> {
             if r.value == 0 {

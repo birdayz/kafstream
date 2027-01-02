@@ -47,14 +47,14 @@ async fn the_driver_can_wait_for_a_yield() {
     struct Yield;
     impl Processor for Yield {
         type Key = User;
-        type In = u64;
+        type In<'a> = u64;
         type Out = u64;
         type State = Cart;
 
         async fn process(
             &self,
             _: &mut Cart,
-            r: Record<User, u64>,
+            r: Record<User, Self::In<'_>>,
             cx: &mut Context<'_, u64>,
         ) -> Result<()> {
             tokio::select! {
@@ -81,14 +81,14 @@ struct Carts {
 
 impl Processor for Carts {
     type Key = User;
-    type In = Event;
+    type In<'a> = Event;
     type Out = Out;
     type State = Cart;
 
     async fn process(
         &self,
         cart: &mut Cart,
-        event: Record<User, Event>,
+        event: Record<User, Self::In<'_>>,
         cx: &mut Context<'_, Out>,
     ) -> Result<()> {
         let user = event.key().0.clone();
@@ -225,13 +225,13 @@ fn ranges_of_a_map() {
     struct Ranges;
     impl Processor for Ranges {
         type Key = String;
-        type In = i64;
+        type In<'a> = i64;
         type Out = String;
         type State = Log;
         async fn process(
             &self,
             log: &mut Log,
-            r: Record<String, i64>,
+            r: Record<String, Self::In<'_>>,
             cx: &mut Context<'_, String>,
         ) -> Result<()> {
             log.lines.put(&r.value, format!("{}", r.value));
@@ -285,14 +285,14 @@ struct Difference;
 
 impl Processor for Difference {
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
     type State = Last;
 
     async fn process(
         &self,
         last: &mut Last,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         cx.send(r.value - last.value.unwrap_or(0)).await;

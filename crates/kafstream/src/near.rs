@@ -195,7 +195,7 @@ impl<'t, K: Key, V: Value, W: Value> Near<'t, K, V, W> {
         topology.tick(topology.tick_order(), flow.source(), pairs.clone().tick());
         left.attach(waiting(first));
         right.attach(waiting(second));
-        Stream::with_end(topology, results, end, move |next| pairs.results.add(next))
+        Stream::<K, R>::with_end(topology, results, end, move |next| pairs.results.add(next))
     }
 }
 

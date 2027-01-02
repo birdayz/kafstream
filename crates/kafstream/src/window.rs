@@ -804,7 +804,7 @@ impl<'t, K: Key, O: Send + 'static> WindowTable<'t, K, O> {
     {
         self.changes.clone_with(O::clone);
         let changes = self.changes.clone();
-        Stream::new(self.topology, self.changed.clone(), move |next| {
+        Stream::<Windowed<K>, O>::new(self.topology, self.changed.clone(), move |next| {
             changes.add(next)
         })
     }
@@ -858,7 +858,7 @@ impl<'t, K: Key, O: Send + 'static> WindowTable<'t, K, O> {
         self.after.store(after, Relaxed);
         self.closed.clone_with(O::clone);
         let closed = self.closed.clone();
-        Stream::new(self.topology, self.closing.clone(), move |next| {
+        Stream::<Windowed<K>, O>::new(self.topology, self.closing.clone(), move |next| {
             closed.add(next)
         })
     }

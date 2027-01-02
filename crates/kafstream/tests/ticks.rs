@@ -40,13 +40,13 @@ struct Flush(Duration);
 impl Processor for Flush {
     type State = Batch;
     type Key = String;
-    type In = i64;
+    type In<'a> = i64;
     type Out = i64;
 
     async fn process(
         &self,
         batch: &mut Batch,
-        r: Record<String, i64>,
+        r: Record<String, Self::In<'_>>,
         _: &mut Context<'_, i64>,
     ) -> Result<()> {
         *batch.own.get_or_insert_default() += r.value;
@@ -180,13 +180,13 @@ struct Later {
 impl Processor for Portions {
     type State = Later;
     type Key = String;
-    type In = i64;
+    type In<'a> = i64;
     type Out = i64;
 
     async fn process(
         &self,
         later: &mut Later,
-        r: Record<String, i64>,
+        r: Record<String, Self::In<'_>>,
         _: &mut Context<'_, i64>,
     ) -> Result<()> {
         later.due.put(&r.value, r.key().clone());

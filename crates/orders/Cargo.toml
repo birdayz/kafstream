@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+buffa-owned = ["buffa-bench"]
 buffa-bench = ["dep:buffa", "dep:buffa-codegen"]
 
 [dependencies]
