@@ -14,9 +14,9 @@ use kafka_protocol::messages::{
 
 use super::admin::mock::{Action, Mock, topic_id};
 
-async fn setup(tx: Option<bool>, max: i16, ids: [&'static str; 2]) -> (Mock, BatchProducer) {
+async fn broker(v2: bool, max: i16, ids: [&'static str; 2]) -> (Mock, kafka_client::Client) {
     let mock = Mock::new();
-    mock.state().transaction_v2 = tx == Some(true);
+    mock.state().transaction_v2 = v2;
     mock.versions::<ProduceRequest>(3, max);
     for name in ["a", "b"] {
         mock.state().topics.insert(name.into(), vec![0]);
@@ -40,6 +40,11 @@ async fn setup(tx: Option<bool>, max: i16, ids: [&'static str; 2]) -> (Mock, Bat
             .with_producer_id(ProducerId(17))
             .with_producer_epoch(2)
     });
+    (mock, client)
+}
+
+async fn setup(tx: Option<bool>, max: i16, ids: [&'static str; 2]) -> (Mock, BatchProducer) {
+    let (mock, client) = broker(tx == Some(true), max, ids).await;
     let producer = if tx.is_some() {
         if tx == Some(false) {
             mock.on::<AddPartitionsToTxnRequest>(|_, _| AddPartitionsToTxnResponse::default());
@@ -166,6 +171,46 @@ async fn zstd_requires_produce_v7() {
             assert_eq!(mock.seen::<ProduceRequest>().len(), usize::from(supported));
             mock.done();
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn record_produce_needs_distinct_ids() {
+    use kafka_client::send::{Producer, ProducerConfig, Record};
+
+    for (ids, expected) in [(["a", "b"], 13), (["a", ""], 12), (["a", "a"], 12)] {
+        let (mock, client) = broker(true, 13, ids).await;
+        let p = Producer::new(client, ProducerConfig::transactional("tx")).unwrap();
+        p.init_transactions().await.unwrap();
+        p.begin().await.unwrap();
+        mock.act::<ProduceRequest>(move |_, version, req| {
+            assert_eq!(version, expected);
+            assert_eq!(req.topic_data.len(), 2);
+            for (topic, name) in req.topic_data.iter().zip(["a", "b"]) {
+                if version == 13 {
+                    assert_eq!(topic.topic_id, topic_id(name));
+                } else {
+                    assert_eq!(topic.name.as_str(), name);
+                }
+            }
+            let mut reply = success(req);
+            // Replies are reversed. Give each topic a different offset.
+            reply.responses[0].partition_responses[0].base_offset = 42;
+            reply.responses[1].partition_responses[0].base_offset = 17;
+            Action::Reply(reply)
+        });
+        let a = p
+            .send(Record::new("a").partition(0).value("a"))
+            .await
+            .unwrap();
+        let b = p
+            .send(Record::new("b").partition(0).value("b"))
+            .await
+            .unwrap();
+        p.flush().await;
+        assert_eq!(a.await.unwrap().offset, Some(17));
+        assert_eq!(b.await.unwrap().offset, Some(42));
+        mock.done();
     }
 }
 

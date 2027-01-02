@@ -411,15 +411,23 @@ impl Task {
 
     fn send(&mut self, request: Produce, now: Instant) {
         let id = request.id;
-        for topic in self.sender.topics(request) {
-            self.using(&topic, now);
+        let topics = self.sender.topics(request);
+        for topic in &topics {
+            self.using(topic, now);
         }
         let config = &self.queues.config;
         let conn = &self.conns[&request.broker];
         let metadata = self.metadata.borrow().clone();
-        let has_ids = |topics: Vec<Arc<str>>| {
-            let mut topics = topics.iter();
-            topics.all(|t| metadata.topic_id(t).is_some())
+        let has_ids = || {
+            if let [topic] = topics.as_slice() {
+                return metadata.topic_id(topic).is_some();
+            }
+            let mut names = BTreeMap::new();
+            topics.iter().all(|topic| {
+                metadata
+                    .topic_id(topic)
+                    .is_some_and(|id| names.insert(id, topic).is_none_or(|old| old == topic))
+            })
         };
         let txn = self.sender.txn.as_ref().filter(|t| t.is_transactional());
         let oldest = if txn.is_some_and(|t| t.v2) {
@@ -431,7 +439,7 @@ impl Task {
         let newest = match () {
             // From the next one on, a batch adds its partition to the transaction.
             () if txn.is_some_and(|t| !t.v2) => 11,
-            () if has_ids(self.sender.topics(request)) => ProduceRequest::VERSIONS.max,
+            () if has_ids() => ProduceRequest::VERSIONS.max,
             () => ProduceRequest::VERSIONS.max.min(12),
         };
         let version = match conn.version_in::<ProduceRequest>(oldest..=newest) {

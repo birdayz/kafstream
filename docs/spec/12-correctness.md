@@ -82,7 +82,7 @@ proof.
 | Producer retries | K-8 | No record twice, none out of order, none in the next transaction; no dead ends | Excludes renumbered nontransactional retries after ambiguous appends or lost replies (K-26) |
 | Broker version reply | D-19 | Invalid software fields in v3 and later give no features; v3 omits support ranges starting at zero but retains finalized levels | `KafkaVersions.lean` |
 | Consumer startup | K-24 | Projecting the initial cache onto subscribed topics preserves each matching topic ID. | `ConsumerGroup.lean` |
-| Batch Produce and record V2 floor | K-25 | Zstd requires v7 or later, V1 stops at v11, V2 requires implicit enrollment, and v13 requires unambiguous topic IDs. | `KafkaVersions.lean` |
+| Batch and record Produce | K-25 | Zstd requires v7 or later, V1 stops at v11, V2 requires implicit enrollment, and v13 requires unambiguous topic IDs. | `KafkaVersions.lean` |
 | Transaction completion | K-25 | EndTxn preserves the transaction protocol on every connection. | `KafkaVersions.lean` |
 | Batch offset enrollment | K-25 | A selected offset commit version enrolls the group or follows separate enrollment. | `KafkaVersions.lean` |
 | Batch producer initialization | K-25 | Choose the greatest common stable InitProducerId version or reject a disjoint range. | `KafkaVersions.lean` |
