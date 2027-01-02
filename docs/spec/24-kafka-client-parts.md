@@ -392,6 +392,19 @@ transaction.version. Do not opt into the unstable two-phase commit protocol (v6)
 Proven by `KafkaVersions.lean::init_producer_newest_stable`.
 Checked by `batch_init.rs::batch_init_uses_the_newest_stable_version`.
 
+`Admin::with_partition_retries(n)` applies Kafka 4.4.0's AdminApiDriver request
+budget to ListOffsets and DeleteRecords. Within one call allow one initial attempt
+and n retries independently for the leader lookup and each destination broker.
+Count dispatches before connection or version negotiation, not individual keys.
+Revisiting a scope does not reset its count. At exhaustion time out only that
+scope's pending keys before another dispatch; retain successes and the original
+call deadline. Without an explicit limit Rust keeps its deadline-only behavior
+(Java defaults to 2³¹−1 retries). This is not a general Admin configuration parser
+or a retry limit for other operations. Connection-level retries internal to a
+Java Call need not correspond one-to-one to Rust dispatches.
+Proven by `KafkaVersions.lean::partition_retry_budget`.
+Checked by `offsets.rs::partition_retry_limit` and `topics.rs::delete_retry_scopes`.
+
 For Admin ListOffsets partition replies only LEADER_NOT_AVAILABLE (5) and
 NOT_LEADER_OR_FOLLOWER (6) invalidate the leader mapping. Retry other retriable
 partition errors on the same broker, even for UNKNOWN_TOPIC_OR_PARTITION. This

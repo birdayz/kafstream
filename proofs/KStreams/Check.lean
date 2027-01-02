@@ -472,6 +472,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.departed_broker_routes' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.departed_broker_routes
 
+/-- info: 'KStreams.KafkaVersions.partition_retry_budget' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms KafkaVersions.partition_retry_budget
+
 /-- info: 'KStreams.KafkaVersions.listed_retry_keeps_broker' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.listed_retry_keeps_broker
 

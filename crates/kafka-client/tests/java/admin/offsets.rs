@@ -552,6 +552,83 @@ async fn a_topic_that_is_not_there_fails_without_waiting() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testListOffsetsHandlesFulfillmentTimeouts
+#[tokio::test(start_paused = true)]
+async fn partition_retry_limit() {
+    for succeeds in [false, true] {
+        let mock = with_leaders(&[0, 0]);
+        for attempt in 0..3 {
+            mock.on::<ListOffsetsRequest>(move |_, request| {
+                if attempt == 0 {
+                    assert_eq!(asked(&request), [(0, -1), (1, -1)]);
+                } else {
+                    assert_eq!(asked(&request), [(0, -1)]);
+                }
+                let first = if succeeds && attempt == 2 {
+                    listed_topic("a", 789, -1, 987)
+                } else {
+                    let mut failed = listed_topic("a", -1, -1, -1);
+                    failed.partitions[0].error_code = code(ResponseError::RequestTimedOut);
+                    failed
+                };
+                let mut second = listed_topic("a", 345, -1, 543);
+                second.partitions[0].partition_index = 1;
+                ListOffsetsResponse::default().with_topics(vec![first, second])
+            });
+        }
+        let admin = mock.admin().with_partition_retries(2);
+        let start = tokio::time::Instant::now();
+        let results = admin.list_offsets(latest(&[0, 1])).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let first = &results[&tp("a", 0)];
+        if succeeds {
+            let result = first.as_ref().unwrap();
+            assert_eq!(
+                (result.offset, result.timestamp, result.leader_epoch),
+                (789, -1, Some(987))
+            );
+        } else {
+            assert!(first.as_ref().unwrap_err().is_timeout());
+        }
+        let result = results[&tp("a", 1)].as_ref().unwrap();
+        assert_eq!(
+            (result.offset, result.timestamp, result.leader_epoch),
+            (345, -1, Some(543))
+        );
+        assert_eq!(mock.seen::<ListOffsetsRequest>(), [0, 0, 0]);
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookup_does_not_reset_a_brokers_retry_count() {
+    let mock = with_leaders(&[1]);
+    mock.on::<ListOffsetsRequest>(|_, _| offsets(&[(0, -1, code(ResponseError::RequestTimedOut))]));
+    mock.on::<ListOffsetsRequest>(|_, _| {
+        offsets(&[(0, -1, code(ResponseError::NotLeaderOrFollower))])
+    });
+    let admin = mock.admin().with_partition_retries(1);
+    let results = admin.list_offsets(latest(&[0])).await.unwrap();
+    assert!(results[&tp("a", 0)].as_ref().unwrap_err().is_timeout());
+    assert_eq!(mock.seen::<ListOffsetsRequest>(), [1, 1]);
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_retries_prevents_a_second_lookup() {
+    let mock = with_leaders(&[1]);
+    let client = mock.client();
+    client.update_metadata(&[]).await.unwrap();
+    lookup_errors(&mock, code(ResponseError::LeaderNotAvailable), 0);
+    let admin = kafka_client::admin::Admin::new(client).with_partition_retries(0);
+    let results = admin.list_offsets(latest(&[0])).await.unwrap();
+    assert!(results[&tp("a", 0)].as_ref().unwrap_err().is_timeout());
+    assert_eq!(mock.lookups(), 0);
+    assert!(mock.seen::<ListOffsetsRequest>().is_empty());
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testListOffsetsHandlesFulfillmentTimeouts
 #[tokio::test(start_paused = true)]
 async fn a_request_without_an_answer_is_sent_to_the_leader_of_now() {

@@ -219,7 +219,9 @@ impl Admin {
             specs,
             isolation: options.isolation_level,
         };
-        let mut results = self.run(call, keys).await;
+        let mut results = self
+            .run_with_limit(call, keys, self.partition_retries)
+            .await;
         results.extend(invalid.into_iter().map(|(k, e)| (k, Err(e))));
         Ok(results)
     }
@@ -266,7 +268,9 @@ impl Admin {
                 ))
             },
         );
-        let mut results = self.run(call, keys).await;
+        let mut results = self
+            .run_with_limit(call, keys, self.partition_retries)
+            .await;
         results.extend(invalid.into_iter().map(|(k, e)| (k, Err(e))));
         Ok(results)
     }

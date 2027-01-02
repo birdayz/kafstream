@@ -337,6 +337,20 @@ def appendDecision (needsVerification verified validAcks : Bool) : ProduceRefusa
 theorem verification_precedes_ack_validation (validAcks : Bool) :
     appendDecision true false validAcks = .verification := rfl
 
+-- A dispatch consumes one attempt, independent of the number of keys in the batch.
+def admitPartition (used : Nat → Nat) (scope retries : Nat) : Option (Nat → Nat) :=
+  if used scope ≤ retries then
+    some (fun s => if s = scope then used s + 1 else used s)
+  else none
+
+theorem partition_retry_budget (used : Nat → Nat) (scope retries : Nat) :
+    (admitPartition used scope retries = none ↔ retries < used scope) ∧
+    ∀ next, admitPartition used scope retries = some next →
+      next scope = used scope + 1 ∧ next scope ≤ retries + 1 ∧
+      ∀ s, s ≠ scope → next s = used s := by
+  unfold admitPartition
+  split <;> simp_all
+
 -- Broker mapping after a retriable ListOffsets partition reply.
 def listedRetry (broker : Nat) (code : Int) : Option Nat :=
   if code = 5 ∨ code = 6 then none else some broker
