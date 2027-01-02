@@ -305,6 +305,13 @@ value for each change. Match error codes and messages by resource, not reply ord
 a later successful call has its own results. Checked by
 `others.rs::incremental_config_errors_belong_to_their_resources`.
 
+DescribeClientQuotas filter components compare by entity type and match: named,
+default and any are distinct. Send the filter to the broker; do not filter the
+response again locally. Keep all components of each returned entity as its key,
+even when several users share a client ID. Checked by
+`others.rs::quota_filter_components_distinguish_default_from_any` and
+`others.rs::quota_results_keep_the_complete_entity`.
+
 DescribeUserScramCredentials v0 sends an empty compact array for all users
 (omitted or empty selection), not null. Both select all users, but Kafka 4.4.0's
 request builder serializes the former as `01 00`. Preserve explicit names in order;
