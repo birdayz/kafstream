@@ -1780,6 +1780,61 @@ async fn directory_moves_by_broker() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn directory_move_grouping() {
+    let mock = Mock::new();
+    mock.on::<AlterReplicaLogDirsRequest>(|broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(request.dirs.len(), 2);
+        let first = &request.dirs[0];
+        assert_eq!(first.path.as_str(), "/one");
+        assert_eq!(first.topics.len(), 2);
+        assert_eq!(first.topics[0].name, topic("a"));
+        assert_eq!(first.topics[0].partitions, [0, 1]);
+        assert_eq!(first.topics[1].name, topic("b"));
+        assert_eq!(first.topics[1].partitions, [0]);
+        let second = &request.dirs[1];
+        assert_eq!(second.path.as_str(), "/two");
+        assert_eq!(second.topics.len(), 1);
+        assert_eq!(second.topics[0].name, topic("a"));
+        assert_eq!(second.topics[0].partitions, [2]);
+        let mut response = move_response(&[2, 1, 0], 0);
+        let mut other = move_response(&[0], code(ResponseError::LogDirNotFound));
+        other.results[0].topic_name = topic("b");
+        response.results.extend(other.results);
+        response
+    });
+    let moves = [
+        ("a", 2, "/two"),
+        ("b", 0, "/one"),
+        ("a", 1, "/one"),
+        ("a", 0, "/one"),
+    ];
+    let moves = moves.map(|(name, partition, path)| {
+        (
+            Replica {
+                topic: name.into(),
+                partition,
+                broker: 0,
+            },
+            path.to_owned(),
+        )
+    });
+    let results = mock.admin().alter_replica_log_dirs(moves).await.unwrap();
+    assert_eq!(results.len(), 4);
+    for (replica, result) in results {
+        if replica.topic == "b" {
+            assert_eq!(
+                result.unwrap_err().code(),
+                Some(ResponseError::LogDirNotFound)
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsUnrequested,
 /// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsPartialResponse
 #[tokio::test(start_paused = true)]

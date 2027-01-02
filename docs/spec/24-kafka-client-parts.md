@@ -300,7 +300,8 @@ Admin `alter_replica_log_dirs` groups requested moves by broker, path and topic.
 partition results only to the responding broker's requested replicas. Ignore extra results;
 for an omitted replica report the local missing-result error (`UnknownServerError` in
 Rust, a generic ApiException in Java). A broker timeout leaves other results intact.
-Checked by `others.rs::directory_moves_by_broker` and `others.rs::directory_move_partitions`.
+Checked by `others.rs::directory_moves_by_broker`, `others.rs::directory_move_partitions`
+and `others.rs::directory_move_grouping`.
 
 Admin directory results are independent per broker. A silent broker timing out does not
 remove another broker's directories. `describe_log_dirs` retains an offline directory
