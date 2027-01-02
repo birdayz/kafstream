@@ -263,6 +263,11 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+CreateAcls and DeleteAcls require v1 or later even for literal patterns. Kafka 4.4.0
+rejects v0 at the API boundary, not just for prefixed patterns. Report UnsupportedVersion
+without sending a mutation to a v0-only broker.
+Checked by `others.rs::acl_mutations_reject_v0`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
