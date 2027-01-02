@@ -527,6 +527,16 @@ theorem unregister_first_final (timeouts : Nat) (code : Int) (rest : List Int) (
   | zero => simp [unregisterResult, final]
   | succ n ih => simp [List.replicate_succ, unregisterResult, ih]
 
+theorem unregister_bounded_final (timeouts retries : Nat) (code : Int) (rest : List Int)
+    (allowed : timeouts ≤ retries) (final : code ≠ 7) :
+    unregisterResult ((List.replicate timeouts 7 ++ code :: rest).take (retries + 1)) = some code := by
+  induction timeouts generalizing retries with
+  | zero => simp [unregisterResult, final]
+  | succ n ih =>
+    cases retries with
+    | zero => exact absurd allowed (Nat.not_succ_le_zero n)
+    | succ r => simpa [List.replicate_succ, unregisterResult] using ih r (Nat.le_of_succ_le_succ allowed)
+
 theorem unregister_retry_limit (retries : Nat) (rest : List Int) :
     unregisterResult ((List.replicate (retries + 1) 7 ++ rest).take (retries + 1)) = none := by
   induction retries with
