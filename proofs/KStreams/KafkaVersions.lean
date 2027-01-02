@@ -527,4 +527,10 @@ theorem unregister_first_final (timeouts : Nat) (code : Int) (rest : List Int) (
   | zero => simp [unregisterResult, final]
   | succ n ih => simp [List.replicate_succ, unregisterResult, ih]
 
+theorem unregister_retry_limit (retries : Nat) (rest : List Int) :
+    unregisterResult ((List.replicate (retries + 1) 7 ++ rest).take (retries + 1)) = none := by
+  induction retries with
+  | zero => simp [unregisterResult]
+  | succ n ih => simpa [List.replicate_succ, unregisterResult] using ih
+
 end KStreams.KafkaVersions

@@ -73,6 +73,7 @@ pub struct Admin {
     /// Instead of `default.api.timeout.ms`.
     timeout: Option<Duration>,
     partition_retries: Option<u32>,
+    unregister_retries: Option<u32>,
     /// As in Java, the leaders that the last calls have found.
     leaders: Arc<Mutex<BTreeMap<TopicPartition, i32>>>,
 }
@@ -83,6 +84,7 @@ impl Admin {
             client,
             timeout: None,
             partition_retries: None,
+            unregister_retries: None,
             leaders: Arc::default(),
         }
     }
@@ -100,6 +102,15 @@ impl Admin {
     pub fn with_partition_retries(&self, retries: u32) -> Self {
         Admin {
             partition_retries: Some(retries),
+            ..self.clone()
+        }
+    }
+
+    /// Limit retries after the first attempt for broker and controller unregistration.
+    /// Without this setting the call deadline alone bounds retries.
+    pub fn with_unregister_retries(&self, retries: u32) -> Self {
+        Admin {
+            unregister_retries: Some(retries),
             ..self.clone()
         }
     }

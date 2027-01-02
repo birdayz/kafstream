@@ -331,6 +331,23 @@ impl Admin {
         &self,
         route: Route,
         versions: RangeInclusive<i16>,
+        build: impl FnMut(i16, Duration) -> R + Send,
+        parse: impl FnMut(R::Response) -> Result<Result<V>> + Send,
+    ) -> Result<V>
+    where
+        V: Send + 'static,
+        R: Request,
+        R::Response: Decodable + HeaderVersion + Send + 'static,
+    {
+        self.one_with_limit(None, route, versions, build, parse)
+            .await
+    }
+
+    pub(super) async fn one_with_limit<V, R>(
+        &self,
+        retries: Option<u32>,
+        route: Route,
+        versions: RangeInclusive<i16>,
         mut build: impl FnMut(i16, Duration) -> R + Send,
         mut parse: impl FnMut(R::Response) -> Result<Result<V>> + Send,
     ) -> Result<V>
@@ -350,7 +367,7 @@ impl Admin {
                 })
             },
         );
-        single(self.run(call, [()]).await)
+        single(self.run_with_limit(call, [()], retries).await)
     }
 }
 

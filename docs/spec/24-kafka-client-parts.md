@@ -334,9 +334,17 @@ On broker connections, Admin `unregister_controller(id)` sends UnregisterControl
 through any broker with the original controller ID on each attempt. Without v0 it fails
 locally. As in Java 4.4.0, only REQUEST_TIMED_OUT among response codes permits a retry;
 success and all other responses are final, including NOT_CONTROLLER. The ordinary Admin
-deadline bounds retries and silence; there is no configurable Java retry count here.
-This removes a registration, not a quorum voter.
-Proven by `KafkaVersions.lean::unregister_first_final` for response sequences.
+deadline bounds retries and silence. This removes a registration, not a quorum voter.
+
+For both UnregisterBroker and UnregisterController, `Admin::with_unregister_retries(n)`
+allows the initial attempt and n retries per call. Only REQUEST_TIMED_OUT among
+response codes is retried. As in Java 4.4.0, exhaustion gives a timeout retaining
+its cause. Count attempts at dispatch as for the partition budget below. Use the
+same give-up rule at either budget or deadline: prefer a deferred final error,
+then a timeout carrying the last recorded failure, then a plain timeout if the
+driver has no cause. Without this option unregistration remains deadline-only.
+Proven by `KafkaVersions.lean::unregister_first_final` and `KafkaVersions.lean::unregister_retry_limit`.
+Checked by `others.rs::unregister_retry_limits`.
 Checked by `others.rs::unregister_controller_responses` and `others.rs::unregister_controller_limits`.
 
 Admin `describe_features_on(broker)` corresponds to Java 4.4.0's DescribeFeaturesOptions.nodeId
