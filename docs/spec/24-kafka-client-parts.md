@@ -358,6 +358,16 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+For DescribeTopics by name using DescribeTopicPartitions, request outstanding names in
+sorted order. On contiguous pages retain the partial topic, resuming at its collected
+partition count. Append subsequent partitions and drop completed topics from the next
+request. A topic authorization error does not discard successful siblings. Expose topic
+operations only when requested, even if the broker supplied them unconditionally.
+Checked by `topics.rs::first_topic_spans_pages`,
+`topics.rs::a_description_that_needs_several_responses_is_put_together`,
+`topics.rs::topic_operations_are_optional` and
+`topics.rs::a_topic_can_fail_alone_and_say_who_may_do_what`.
+
 Admin CreateTopics sends explicit replica assignments to the controller with partition
 count and replication factor set to −1. On NOT_CONTROLLER refresh the controller and
 resend the assignments. After a disconnect observe retry backoff before resending.

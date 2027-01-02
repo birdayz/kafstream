@@ -727,6 +727,72 @@ fn asked(request: &DescribeTopicPartitionsRequest) -> (Vec<&str>, Option<(&str, 
     (topics, cursor)
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicsWithDescribeTopicPartitionsApiBasic
+#[tokio::test(start_paused = true)]
+async fn first_topic_spans_pages() {
+    let mock = Mock::new();
+    mock.on::<DescribeClusterRequest>(|_, _| cluster_response());
+    mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+        assert_eq!(asked(&request), (vec!["a", "b"], None));
+        page(vec![described("a", &[0], i32::MIN)], Some(("a", 1)))
+    });
+    mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+        assert_eq!(asked(&request), (vec!["a", "b"], Some(("a", 1))));
+        page(
+            vec![
+                described("a", &[1], i32::MIN),
+                described("b", &[0], i32::MIN),
+            ],
+            None,
+        )
+    });
+    let results = mock.admin().describe_topics(["b", "a"]).await.unwrap();
+    assert_eq!(results.len(), 2);
+    let a = results["a"].as_ref().unwrap();
+    let b = results["b"].as_ref().unwrap();
+    assert_eq!(a.partitions.len(), 2);
+    assert_eq!(a.partitions[0].partition, 0);
+    assert_eq!(a.partitions[1].partition, 1);
+    assert_eq!(b.partitions.len(), 1);
+    assert_eq!(b.partitions[0].partition, 0);
+    assert_eq!(b.authorized_operations, None);
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicPartitionsApiWithAuthorizedOps
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicPartitionsApiWithoutAuthorizedOps
+#[tokio::test(start_paused = true)]
+async fn topic_operations_are_optional() {
+    use kafka_client::admin::{
+        AclOperation::{Alter, Describe},
+        DescribeTopicsOptions,
+    };
+    for include in [false, true] {
+        let mock = Mock::new();
+        mock.on::<DescribeClusterRequest>(|_, _| cluster_response());
+        mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+            assert_eq!(asked(&request), (vec!["a"], None));
+            page(vec![described("a", &[], (1 << 7) | (1 << 8))], None)
+        });
+        let options = DescribeTopicsOptions {
+            include_authorized_operations: include,
+            ..Default::default()
+        };
+        let results = mock
+            .admin()
+            .describe_topics_with(["a"], options)
+            .await
+            .unwrap();
+        let a = results["a"].as_ref().unwrap();
+        assert_eq!(
+            a.authorized_operations,
+            include.then(|| [Describe, Alter].into())
+        );
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicsWithDescribeTopicPartitionsApiEdgeCase
 /// Java: KafkaAdminClientTest.testDescribeTopicsWithDescribeTopicPartitionsApiBasic,
 /// Java: KafkaAdminClientTest.testDescribeTopicsWithDescribeTopicPartitionsApiEdgeCase
 #[tokio::test(start_paused = true)]
@@ -750,8 +816,16 @@ async fn a_description_that_needs_several_responses_is_put_together() {
         page(vec![described("c", &[1], i32::MIN)], None)
     });
     let results = mock.admin().describe_topics(["b", "a", "c"]).await.unwrap();
-    let count = |t: &str| results[t].as_ref().unwrap().partitions.len();
-    assert_eq!([count("a"), count("b"), count("c")], [1, 2, 2]);
+    assert_eq!(results.len(), 3);
+    for (name, count) in [("a", 1), ("b", 2), ("c", 2)] {
+        let description = results[name].as_ref().unwrap();
+        assert_eq!(description.id, topic_id(name));
+        assert_eq!(description.partitions.len(), count);
+        for (index, partition) in description.partitions.iter().enumerate() {
+            assert_eq!(partition.partition, index as i32);
+        }
+        assert_eq!(description.authorized_operations, None);
+    }
     let b = results["b"].as_ref().unwrap();
     assert_eq!(b.partitions[1].partition, 1);
     assert_eq!(&*b.partitions[1].leader.as_ref().unwrap().host, "broker1");
@@ -759,6 +833,7 @@ async fn a_description_that_needs_several_responses_is_put_together() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicsWithDescribeTopicPartitionsApiErrorHandling
 /// Java: KafkaAdminClientTest.testDescribeTopicsWithDescribeTopicPartitionsApiErrorHandling,
 /// Java: KafkaAdminClientTest.testDescribeTopicPartitionsApiWithAuthorizedOps,
 /// Java: KafkaAdminClientTest.testDescribeTopicPartitionsApiWithoutAuthorizedOps
@@ -766,7 +841,8 @@ async fn a_description_that_needs_several_responses_is_put_together() {
 async fn a_topic_can_fail_alone_and_say_who_may_do_what() {
     let mock = Mock::new();
     mock.on::<DescribeClusterRequest>(|_, _| cluster_response());
-    mock.on::<DescribeTopicPartitionsRequest>(|_, _| {
+    mock.on::<DescribeTopicPartitionsRequest>(|_, request| {
+        assert_eq!(asked(&request), (vec!["a", "b"], None));
         let denied = code(ResponseError::TopicAuthorizationFailed);
         // Read is the third bit.
         let fine = described("a", &[0], 1 << 3);
@@ -777,7 +853,7 @@ async fn a_topic_can_fail_alone_and_say_who_may_do_what() {
         include_authorized_operations: true,
         ..Default::default()
     };
-    let results = mock.admin().describe_topics_with(["a", "b"], options).await;
+    let results = mock.admin().describe_topics_with(["b", "a"], options).await;
     let results = results.unwrap();
     assert_eq!(
         outcomes(&results)["b"],
