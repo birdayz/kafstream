@@ -1533,6 +1533,139 @@ async fn each_broker_describes_its_directories() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeLogDirsOfflineDir,
+/// Java: KafkaAdminClientTopicTest.testDescribeLogDirsPartialFailure
+#[tokio::test(start_paused = true)]
+async fn directory_broker_results() {
+    use super::mock::Action;
+    let mock = Mock::new();
+    let offline = ResponseError::KafkaStorageError;
+    mock.on::<DescribeLogDirsRequest>(move |broker, _| {
+        assert_eq!(broker, 0);
+        log_dirs(&[("/offline", code(offline), &[])])
+    });
+    let admin = mock.admin().with_timeout(Duration::from_secs(1));
+    let results = admin.describe_log_dirs([0]).await.unwrap();
+    assert_eq!(results.len(), 1);
+    let dirs = results[&0].as_ref().unwrap();
+    assert_eq!(dirs.len(), 1);
+    assert_eq!(
+        dirs["/offline"].error.as_ref().unwrap().code(),
+        Some(offline)
+    );
+    assert!(dirs["/offline"].replicas.is_empty());
+
+    for _ in 0..2 {
+        mock.act::<DescribeLogDirsRequest>(|broker, _, _| match broker {
+            0 => Action::Silent,
+            1 => Action::Reply(log_dirs(&[("/data", 0, &[])])),
+            _ => panic!("unexpected broker {broker}"),
+        });
+    }
+    let results = admin.describe_log_dirs([0, 1]).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results[&0].as_ref().unwrap_err().is_timeout());
+    assert!(results[&1].as_ref().unwrap()["/data"].error.is_none());
+    mock.done();
+}
+
+fn assert_missing_copy(dirs: &kafka_client::admin::ReplicaLogDirs) {
+    assert_eq!((&dirs.current, dirs.current_offset_lag), (&None, -1));
+    assert_eq!((&dirs.future, dirs.future_offset_lag), (&None, -1));
+}
+
+/// Java: KafkaAdminClientTopicTest.testDescribeReplicaLogDirs,
+/// Java: KafkaAdminClientTopicTest.testDescribeReplicaLogDirsUnexpected
+#[tokio::test(start_paused = true)]
+async fn replica_directory_results() {
+    let first = Replica {
+        topic: "a".into(),
+        partition: 12,
+        broker: 1,
+    };
+    let second = Replica {
+        broker: 2,
+        ..first.clone()
+    };
+    for replicas in [vec![first.clone()], vec![first.clone(), second.clone()]] {
+        let mock = Mock::new();
+        for _ in &replicas {
+            mock.on::<DescribeLogDirsRequest>(|broker, request| {
+                let topics = request.topics.unwrap();
+                assert_eq!(topics.len(), 1);
+                assert_eq!(topics[0].topic, topic("a"));
+                assert_eq!(topics[0].partitions, [12]);
+                match broker {
+                    // The wire carries no broker ID per copy. Both paths belong to the responding broker.
+                    1 => log_dirs(&[
+                        ("/current", 0, &[(12, 24, false)]),
+                        ("/future", 0, &[(12, 4321, true), (99, 0, false)]),
+                    ]),
+                    2 => log_dirs(&[("/offline", code(ResponseError::KafkaStorageError), &[])]),
+                    _ => panic!("unexpected broker {broker}"),
+                }
+            });
+        }
+        let results = mock
+            .admin()
+            .describe_replica_log_dirs(replicas.clone())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), replicas.len());
+        let dirs = results[&first].as_ref().unwrap();
+        assert_eq!(
+            (dirs.current.as_deref(), dirs.current_offset_lag),
+            (Some("/current"), 24)
+        );
+        assert_eq!(
+            (dirs.future.as_deref(), dirs.future_offset_lag),
+            (Some("/future"), 4321)
+        );
+        if replicas.len() == 2 {
+            assert_missing_copy(results[&second].as_ref().unwrap());
+        }
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testDescribeReplicaLogDirsWithNonExistReplica
+#[tokio::test(start_paused = true)]
+async fn missing_replica_directory() {
+    let mock = Mock::new();
+    mock.on::<DescribeLogDirsRequest>(|broker, request| {
+        assert_eq!(broker, 0);
+        let topics = request.topics.unwrap();
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics[0].topic, topic("a"));
+        assert_eq!(topics[1].topic, topic("b"));
+        assert!(topics.iter().all(|t| t.partitions == [12]));
+        log_dirs(&[("/current", 0, &[(12, 1, false)])])
+    });
+    let first = Replica {
+        topic: "a".into(),
+        partition: 12,
+        broker: 0,
+    };
+    let missing = Replica {
+        topic: "b".into(),
+        ..first.clone()
+    };
+    let results = mock
+        .admin()
+        .describe_replica_log_dirs([first.clone(), missing.clone()])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    let dirs = results[&first].as_ref().unwrap();
+    assert_eq!(
+        (dirs.current.as_deref(), dirs.current_offset_lag),
+        (Some("/current"), 1)
+    );
+    assert_eq!((&dirs.future, dirs.future_offset_lag), (&None, -1));
+    assert_missing_copy(results[&missing].as_ref().unwrap());
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeReplicaLogDirs,
 /// Java: KafkaAdminClientTest.testDescribeReplicaLogDirsWithNonExistReplica,
 /// Java: KafkaAdminClientTest.testDescribeReplicaLogDirsUnexpected
