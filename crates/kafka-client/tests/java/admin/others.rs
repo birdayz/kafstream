@@ -1289,6 +1289,42 @@ async fn quotas_are_altered_by_entity() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientConfigTest.testAlterUserScramCredentialsUnknownMechanism
+#[tokio::test(start_paused = true)]
+async fn unknown_scram_mechanisms_do_not_reach_the_controller() {
+    let mock = Mock::new();
+    mock.on::<AlterUserScramCredentialsRequest>(|_, request| {
+        assert!(request.deletions.is_empty());
+        assert_eq!(request.upsertions.len(), 1);
+        let valid = &request.upsertions[0];
+        assert_eq!(valid.name.as_str(), "user2");
+        assert_eq!(valid.mechanism, 1);
+        assert_eq!(valid.iterations, 4096);
+        let result = AlterUserScramCredentialsResult::default().with_user(str_bytes("user2"));
+        AlterUserScramCredentialsResponse::default().with_results(vec![result])
+    });
+    let changes = [
+        ScramAlteration::delete("user0", ScramMechanism::Unknown),
+        ScramAlteration::upsert("user1", ScramMechanism::Unknown, 8192, "password"),
+        ScramAlteration::upsert("user2", ScramMechanism::Sha256, 4096, "password"),
+    ];
+    let results = mock
+        .admin()
+        .alter_user_scram_credentials(changes)
+        .await
+        .unwrap();
+    let rejected = Some(ResponseError::UnsupportedSaslMechanism);
+    assert_eq!(
+        outcomes(&results),
+        BTreeMap::from([
+            ("user0".into(), rejected),
+            ("user1".into(), rejected),
+            ("user2".into(), None),
+        ])
+    );
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testAlterUserScramCredentials,
 /// Java: KafkaAdminClientTest.testAlterUserScramCredentialsUnknownMechanism
 #[tokio::test(start_paused = true)]
