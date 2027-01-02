@@ -72,6 +72,7 @@ pub struct Admin {
     client: Client,
     /// Instead of `default.api.timeout.ms`.
     timeout: Option<Duration>,
+    partition_retries: Option<u32>,
     /// As in Java, the leaders that the last calls have found.
     leaders: Arc<Mutex<BTreeMap<TopicPartition, i32>>>,
 }
@@ -81,6 +82,7 @@ impl Admin {
         Admin {
             client,
             timeout: None,
+            partition_retries: None,
             leaders: Arc::default(),
         }
     }
@@ -90,6 +92,16 @@ impl Admin {
         let config = self.client.config();
         let default = config.default_api_timeout.max(config.request_timeout);
         self.timeout.unwrap_or(default)
+    }
+
+    /// Limit retries for `list_offsets` and `delete_records` only. Each call gets one
+    /// initial attempt plus this many retries for metadata lookup and independently
+    /// for each broker. By default only the call deadline limits retries.
+    pub fn with_partition_retries(&self, retries: u32) -> Self {
+        Admin {
+            partition_retries: Some(retries),
+            ..self.clone()
+        }
     }
 
     /// The same, with another time for a whole call. Java: the `timeoutMs` of the options.

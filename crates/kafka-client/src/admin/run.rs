@@ -164,8 +164,17 @@ impl Admin {
     /// Runs a call until each key has a result, or its time is over.
     pub(crate) async fn run<A: Api>(
         &self,
+        api: A,
+        keys: impl IntoIterator<Item = A::Key>,
+    ) -> Results<A::Key, A::Value> {
+        self.run_with_limit(api, keys, None).await
+    }
+
+    pub(super) async fn run_with_limit<A: Api>(
+        &self,
         mut api: A,
         keys: impl IntoIterator<Item = A::Key>,
+        retries: Option<u32>,
     ) -> Results<A::Key, A::Value> {
         let now = Instant::now();
         let config = self.client.config();
@@ -181,6 +190,7 @@ impl Admin {
         let client = self.client.clone();
         let mut driver: Driver<A::Key, A::Value> =
             Driver::new(keys, now, deadline, move |n| client.retry_backoff(n));
+        driver.limit_retries(retries);
         {
             let leaders = self.leaders.lock();
             driver.known(|p| leaders.get(p).copied());
@@ -189,9 +199,6 @@ impl Admin {
             FuturesUnordered::new();
         loop {
             driver.expire(Instant::now());
-            if driver.is_done() {
-                break;
-            }
             for due in driver.poll() {
                 waiting.push(Box::pin(async move {
                     tokio::time::sleep_until(due.not_before).await;
@@ -201,6 +208,9 @@ impl Admin {
                         .await;
                     Step::Connected(due, conn)
                 }));
+            }
+            if driver.is_done() {
+                break;
             }
             let step = tokio::select! {
                 biased;

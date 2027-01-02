@@ -104,6 +104,8 @@ pub(crate) struct Driver<K, V> {
     pending: BTreeMap<K, Pending>,
     results: Results<K, V>,
     busy: BTreeSet<Scope>,
+    retries: Option<u32>,
+    dispatched: BTreeMap<Scope, u64>,
     deadline: Instant,
     batched: bool,
     backoff: Box<dyn Fn(u32) -> Duration + Send>,
@@ -139,6 +141,8 @@ impl<K: Ord + Clone, V> Driver<K, V> {
             pending: pending.collect(),
             results: BTreeMap::new(),
             busy: BTreeSet::new(),
+            retries: None,
+            dispatched: BTreeMap::new(),
             deadline,
             batched: true,
             backoff: Box::new(backoff),
@@ -160,6 +164,10 @@ impl<K: Ord + Clone, V> Driver<K, V> {
 
     pub fn route(&self, key: &K) -> Option<&Route> {
         self.pending.get(key).map(|p| &p.route)
+    }
+
+    pub fn limit_retries(&mut self, retries: Option<u32>) {
+        self.retries = retries;
     }
 
     /// The requests that are due now or later, at most one for each scope.
@@ -186,13 +194,23 @@ impl<K: Ord + Clone, V> Driver<K, V> {
             keys.push(key.clone());
             *not_before = (*not_before).max(after);
         }
-        let due = due.into_iter().map(|(scope, (keys, not_before))| {
+        let due = due.into_iter().filter_map(|(scope, (keys, not_before))| {
+            if let Some(limit) = self.retries {
+                let used = self.dispatched.entry(scope.clone()).or_default();
+                if *used > u64::from(limit) {
+                    for key in keys {
+                        self.finish(key, Err(Error::Timeout("admin retry limit")));
+                    }
+                    return None;
+                }
+                *used += 1;
+            }
             self.busy.insert(scope.clone());
-            Due {
+            Some(Due {
                 scope,
                 keys,
                 not_before,
-            }
+            })
         });
         due.collect()
     }

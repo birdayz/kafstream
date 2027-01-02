@@ -643,6 +643,27 @@ fn partitions_of(request: &DeleteRecordsRequest) -> Vec<i32> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delete_retry_scopes() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".into(), vec![1]);
+    mock.on::<DeleteRecordsRequest>(|_, _| {
+        records_response(&[(0, -1, code(ResponseError::RequestTimedOut))])
+    });
+    let state = mock.clone();
+    mock.on::<DeleteRecordsRequest>(move |_, _| {
+        state.state().topics.insert("a".into(), vec![2]);
+        records_response(&[(0, -1, code(ResponseError::NotLeaderOrFollower))])
+    });
+    mock.on::<DeleteRecordsRequest>(|_, _| records_response(&[(0, 3, 0)]));
+    let admin = mock.admin().with_partition_retries(1);
+    let results = admin.delete_records([(tp("a", 0), 3)]).await.unwrap();
+    assert_eq!(*results[&tp("a", 0)].as_ref().unwrap(), 3);
+    assert_eq!(mock.seen::<DeleteRecordsRequest>(), [1, 1, 2]);
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn delete_records_remaps_unknown_partitions() {
     let mock = Mock::new();
     mock.state().topics.insert("a".into(), vec![1]);
