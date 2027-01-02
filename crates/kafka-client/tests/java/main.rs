@@ -9,6 +9,7 @@ mod assignor;
 mod batch_end;
 mod batch_init;
 mod batch_offsets;
+mod batch_produce;
 mod network;
 #[cfg(feature = "oidc")]
 mod oidc;
