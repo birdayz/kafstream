@@ -367,6 +367,13 @@ on an incompatible connection, even on retry. This does not undo a previous atte
 The V2 lower bound follows from `KafkaVersions.lean::batch_produce_preserves_mode`.
 Checked by `batch_produce.rs::record_v2_requires_implicit_enrollment`.
 
+For record Produce v13, require a distinct nonzero ID per topic in the request, just as for
+batch Produce. Several partitions of one topic may share its ID. On a collision, cap the
+whole request at v12 and match replies by name: a reverse map keyed by ID would lose a topic.
+This uses the same safeguard as transactional offset commits rather than Java's rejection of
+ambiguous metadata. The v13 condition is in `KafkaVersions.lean::batch_produce_preserves_mode`.
+Checked by `batch_produce.rs::record_produce_needs_distinct_ids`.
+
 `BatchProducer` negotiates Produce on each send, including retries. V1 transactions use v3–11
 because they enlist partitions separately. Idempotent writes outside a transaction use v3–13.
 V2 uses v12–13: unlike Java’s builder, reject a downgrade that cannot enlist the partition.
