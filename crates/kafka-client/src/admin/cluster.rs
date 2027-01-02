@@ -73,6 +73,8 @@ pub struct LogDir {
     pub replicas: BTreeMap<TopicPartition, ReplicaInfo>,
     pub total_bytes: Option<i64>,
     pub usable_bytes: Option<i64>,
+    /// Whether the broker cordoned this directory. Always false before DescribeLogDirs v5.
+    pub is_cordoned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +161,7 @@ fn log_dirs(response: &DescribeLogDirsResponse) -> BTreeMap<String, LogDir> {
             replicas: replicas.collect(),
             total_bytes: (d.total_bytes >= 0).then_some(d.total_bytes),
             usable_bytes: (d.usable_bytes >= 0).then_some(d.usable_bytes),
+            is_cordoned: d.is_cordoned,
         };
         (d.log_dir.to_string(), dir)
     });
@@ -446,7 +449,7 @@ impl Admin {
         let brokers: BTreeSet<i32> = brokers.into_iter().collect();
         let call = Call::new(
             |&id: &i32| Route::Broker(id),
-            1..=4,
+            1..=5,
             |_: &[i32], _, _| DescribeLogDirsRequest::default().with_topics(None),
             |_, brokers: &[i32], response| {
                 let dirs = log_dirs(&response);
@@ -477,7 +480,7 @@ impl Admin {
         let replicas: BTreeSet<Replica> = replicas.into_iter().collect();
         let call = Call::new(
             |r: &Replica| Route::Broker(r.broker),
-            1..=4,
+            1..=5,
             |replicas: &[Replica], _, _| {
                 let mut topics: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
                 for r in replicas {

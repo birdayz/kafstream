@@ -448,6 +448,16 @@ theorem legacy_offsets_require_unknown_member (version : Nat) (generation : Int)
   have old : ¬ version ≥ 3 := by omega
   cases member <;> cases instanceId <;> simp [canEncodeMember, old]
 
+def logDirVersion (lo hi : Nat) : Option Nat :=
+  if max lo 1 ≤ min hi 5 then some (min hi 5) else none
+
+theorem cordon_visible (lo hi v : Nat) (flag : Bool) (sent : logDirVersion lo hi = some v) :
+    lo ≤ v ∧ v ≤ hi ∧ 1 ≤ v ∧ v ≤ 5 ∧
+      ((if v ≥ 5 then flag else false) = true ↔ lo ≤ 5 ∧ 5 ≤ hi ∧ flag = true) := by
+  unfold logDirVersion at sent
+  split at sent <;> simp at sent
+  cases flag <;> simp <;> omega
+
 def unregisterResult : List Int → Option Int
   | [] => none
   | code :: rest => if code = 7 then unregisterResult rest else some code
