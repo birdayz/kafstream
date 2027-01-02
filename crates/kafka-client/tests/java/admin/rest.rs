@@ -261,7 +261,8 @@ async fn errors_of_looking_up_the_coordinator_of_a_group() {
     }
 }
 
-/// Java: KafkaAdminClientTest.testDescribeUserScramCredentials
+/// Java: KafkaAdminClientTest.testDescribeUserScramCredentials,
+/// Java: KafkaAdminClientConfigTest.testDescribeUserScramCredentials
 #[tokio::test(start_paused = true)]
 async fn the_mechanisms_of_users_are_described() {
     let mock = Mock::new();
@@ -283,16 +284,30 @@ async fn the_mechanisms_of_users_are_described() {
     };
     let admin = mock.admin();
     let users = vec!["a".to_string(), "b".to_string()];
-    for (asked, sent) in [(None, None), (Some(vec![]), None), (Some(users), Some(2))] {
-        mock.on::<DescribeUserScramCredentialsRequest>(move |_, request| {
-            assert_eq!(request.users.map(|u| u.len()), sent);
-            response()
+    // Kafka 4.4.0 DescribeUserScramCredentialsRequest.Builder.build(0).serialize().
+    let all: &[u8] = &[1, 0];
+    let named: &[u8] = &[3, 2, b'a', 0, 2, b'b', 0, 0];
+    for (asked, sent) in [(None, all), (Some(vec![]), all), (Some(users), named)] {
+        mock.act::<DescribeUserScramCredentialsRequest>(move |_, version, request| {
+            use kafka_protocol::protocol::Encodable;
+            assert_eq!(version, 0);
+            let mut body = bytes::BytesMut::new();
+            request.encode(&mut body, version).unwrap();
+            assert_eq!(&body[..], sent);
+            Action::Reply(response())
         });
         let results = admin.describe_user_scram_credentials(asked).await.unwrap();
-        let a = results["a"].as_ref().unwrap();
-        assert_eq!(a[1].mechanism, ScramMechanism::Sha512);
-        assert_eq!(a[1].iterations, 8192);
-        assert_eq!(results["b"].as_ref().unwrap().len(), 1);
+        assert_eq!(results.len(), 2);
+        let sha256 = kafka_client::admin::ScramCredential {
+            mechanism: ScramMechanism::Sha256,
+            iterations: 4096,
+        };
+        let sha512 = kafka_client::admin::ScramCredential {
+            mechanism: ScramMechanism::Sha512,
+            iterations: 8192,
+        };
+        assert_eq!(results["a"].as_deref().unwrap(), [sha256, sha512]);
+        assert_eq!(results["b"].as_deref().unwrap(), [sha256]);
     }
     mock.done();
 }

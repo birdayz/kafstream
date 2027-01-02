@@ -203,7 +203,7 @@ fn principal(kind: &str, name: &str) -> Principal {
 }
 
 impl Admin {
-    /// The SCRAM mechanisms of these users, or of all users with `None`.
+    /// The SCRAM mechanisms of these users, or of all users with `None` or an empty list.
     pub async fn describe_user_scram_credentials(
         &self,
         users: Option<Vec<String>>,
@@ -212,13 +212,13 @@ impl Admin {
             Route::Any,
             0..=0,
             |_, _| {
-                let users = users.as_ref().filter(|u| !u.is_empty()).map(|users| {
-                    let names = users
-                        .iter()
-                        .map(|u| UserName::default().with_name(str_bytes(u)));
-                    names.collect()
-                });
-                DescribeUserScramCredentialsRequest::default().with_users(users)
+                // Java leaves the default empty array, not null, when asking for all users.
+                let names = users
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|u| UserName::default().with_name(str_bytes(u)));
+                DescribeUserScramCredentialsRequest::default().with_users(Some(names.collect()))
             },
             |response| {
                 let context = "DescribeUserScramCredentials";
