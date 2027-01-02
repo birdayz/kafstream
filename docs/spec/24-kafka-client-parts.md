@@ -366,6 +366,12 @@ network-order UUID bytes for these IDs. These are the error message fields, not
 the enclosing Rust error display or Java future exception wrapper.
 Checked by `topics.rs::topic_id_diagnostics` and `topics.rs::topics_are_described_by_their_ids`.
 
+For DescribeTopics by name, apply the options timeout to the initial DescribeCluster
+call. If that times out, fail the valid names without sending a partition request.
+As in Kafka 4.4.0, once nodes are available the DescribeTopicPartitions call gets
+its own options timeout. A longer request timeout cannot extend either deadline.
+Checked by `topics.rs::describe_topics_silence`.
+
 For DescribeTopics by name using DescribeTopicPartitions, request outstanding names in
 sorted order. On contiguous pages retain the partial topic, resuming at its collected
 partition count. Append subsequent partitions and drop completed topics from the next

@@ -727,6 +727,59 @@ fn asked(request: &DescribeTopicPartitionsRequest) -> (Vec<&str>, Option<(&str, 
     (topics, cursor)
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicsTimeoutWhenNoBrokerResponds
+#[tokio::test(start_paused = true)]
+async fn describe_topics_silence() {
+    for nodes_known in [false, true] {
+        let mock = Mock::new();
+        let nodes_at = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        if nodes_known {
+            // Make the first stage spend a retry backoff before the second starts.
+            mock.disconnect::<DescribeClusterRequest>();
+            let sent = nodes_at.clone();
+            mock.on::<DescribeClusterRequest>(move |_, _| {
+                *sent.lock() = Some(tokio::time::Instant::now());
+                cluster_response()
+            });
+            // The disconnect also schedules a metadata refresh. Its reply overtakes
+            // the silent request on this mock connection, so the client closes it
+            // on correlation mismatch and retries on a different broker.
+            mock.silent::<DescribeTopicPartitionsRequest>();
+            mock.silent::<DescribeTopicPartitionsRequest>();
+        } else {
+            mock.silent::<DescribeClusterRequest>();
+        }
+        let request_timeout = Duration::from_secs(30);
+        let client = mock.client_with(|config| config.request_timeout = request_timeout);
+        let limit = Duration::from_millis(200);
+        let admin = kafka_client::admin::Admin::new(client).with_timeout(limit);
+        let start = tokio::time::Instant::now();
+        let results = admin.describe_topics(["a"]).await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(results["a"].as_ref().unwrap_err().is_timeout());
+        assert!((limit..request_timeout).contains(&elapsed), "{elapsed:?}");
+        if nodes_known {
+            let nodes_at = nodes_at.lock().unwrap();
+            assert!(nodes_at > start);
+            assert_eq!(nodes_at.elapsed(), limit);
+        } else {
+            assert_eq!(elapsed, limit);
+        }
+        assert_eq!(
+            mock.seen::<DescribeClusterRequest>().len(),
+            if nodes_known { 2 } else { 1 }
+        );
+        let attempts = mock.seen::<DescribeTopicPartitionsRequest>();
+        if nodes_known {
+            assert_eq!(attempts.len(), 2);
+            assert_ne!(attempts[0], attempts[1]);
+        } else {
+            assert!(attempts.is_empty());
+        }
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTopicTest.testDescribeTopicsWithDescribeTopicPartitionsApiBasic
 #[tokio::test(start_paused = true)]
 async fn first_topic_spans_pages() {
