@@ -335,6 +335,10 @@ When a user deletes one SCRAM mechanism and adds another, send both changes
 alongside other users' changes but return only one result per user. Checked by
 `others.rs::scram_changes_share_a_result_by_user`.
 
+Admin DescribeAcls with a literal principal filter preserves the permissions of
+all matching bindings. An empty successful response returns an empty list;
+SecurityDisabled is an error. Checked by `others.rs::acls_by_principal`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
