@@ -542,6 +542,123 @@ fn acl(resource: &str) -> Acl {
     }
 }
 
+/// Java: CreateAclsRequestTest.shouldRoundTripV1
+/// Java: DeleteAclsRequestTest.shouldRoundTripV1
+/// Java: DescribeAclsRequestTest.shouldRoundTripAnyV1
+/// Java: DescribeAclsRequestTest.shouldRoundTripPrefixedV1
+#[tokio::test(start_paused = true)]
+async fn acl_request_bodies_v1() {
+    use kafka_protocol::protocol::Encodable;
+
+    // Java 4.4.0 build(1).serialize(), split at binding/filter boundaries.
+    const LITERAL: &[u8] = b"\x02\0\x03foo\x03\0\x0eUser:ANONYMOUS\0\x09127.0.0.1\x03\x02";
+    const PREFIX: &[u8] = b"\x03\0\x06prefix\x04\0\x06User:*\0\x09127.0.0.1\x05\x03";
+    const ANY: &[u8] = b"\x03\0\x03bar\x01\0\x06User:*\0\x09127.0.0.1\x05\x03";
+    fn body(request: impl Encodable) -> Vec<u8> {
+        let mut bytes = bytes::BytesMut::new();
+        request.encode(&mut bytes, 1).unwrap();
+        bytes.to_vec()
+    }
+    let mock = Mock::new();
+    mock.versions::<CreateAclsRequest>(1, 1);
+    mock.versions::<DeleteAclsRequest>(1, 1);
+    mock.versions::<DescribeAclsRequest>(1, 1);
+    let admin = mock.admin();
+    let literal = Acl {
+        principal: "User:ANONYMOUS".into(),
+        host: "127.0.0.1".into(),
+        permission: AclPermission::Deny,
+        ..acl("foo")
+    };
+    let prefix = Acl {
+        resource_type: ResourceType::Group,
+        resource_name: "prefix".into(),
+        pattern_type: PatternType::Prefixed,
+        principal: "User:*".into(),
+        host: "127.0.0.1".into(),
+        operation: AclOperation::Create,
+        permission: AclPermission::Allow,
+    };
+    let filter = |a: &Acl| AclFilter {
+        resource_type: a.resource_type,
+        resource_name: Some(a.resource_name.clone()),
+        pattern_type: a.pattern_type,
+        principal: Some(a.principal.clone()),
+        host: Some(a.host.clone()),
+        operation: a.operation,
+        permission: a.permission,
+    };
+    let any = AclFilter {
+        resource_name: Some("bar".into()),
+        pattern_type: PatternType::Any,
+        ..filter(&prefix)
+    };
+    mock.on::<CreateAclsRequest>(|_, request| {
+        assert_eq!(body(request), [b"\0\0\0\x02", LITERAL, PREFIX].concat());
+        CreateAclsResponse::default().with_results(vec![AclCreationResult::default(); 2])
+    });
+    let filters = [filter(&literal), filter(&prefix), any.clone()];
+    let created = admin.create_acls([literal, prefix]).await.unwrap();
+    assert_eq!(created.len(), 2);
+    assert!(created.values().all(Result::is_ok));
+    for (f, expected) in [(filters[1].clone(), PREFIX), (any, ANY)] {
+        mock.on::<DescribeAclsRequest>(move |_, request| {
+            assert_eq!(body(request), expected);
+            DescribeAclsResponse::default()
+        });
+        admin.describe_acls(f).await.unwrap();
+    }
+    mock.on::<DeleteAclsRequest>(|_, request| {
+        // Admin sorts the two Group filters by resource name: bar before prefix.
+        assert_eq!(
+            body(request),
+            [b"\0\0\0\x03", LITERAL, ANY, PREFIX].concat()
+        );
+        DeleteAclsResponse::default()
+            .with_filter_results(vec![DeleteAclsFilterResult::default(); 3])
+    });
+    let deleted = admin.delete_acls(filters).await.unwrap();
+    assert_eq!(deleted.len(), 3);
+    assert!(deleted.values().all(Result::is_ok));
+    mock.done();
+}
+
+/// Java: CreateAclsRequestTest.shouldThrowOnIfUnknown
+/// Java: DescribeAclsRequestTest.shouldThrowIfUnknown
+#[tokio::test(start_paused = true)]
+async fn unknown_acl_resource_type() {
+    let mock = Mock::new();
+    mock.versions::<CreateAclsRequest>(1, 1);
+    mock.versions::<DescribeAclsRequest>(1, 1);
+    let admin = mock.admin();
+    let binding = Acl {
+        resource_type: ResourceType::Unknown,
+        principal: "User:*".into(),
+        host: "127.0.0.1".into(),
+        operation: AclOperation::Create,
+        ..acl("unknown")
+    };
+    let results = admin.create_acls([binding.clone()]).await.unwrap();
+    assert_eq!(
+        outcomes(&results)[&binding],
+        Some(ResponseError::InvalidRequest)
+    );
+    let filter = AclFilter {
+        resource_type: ResourceType::Unknown,
+        resource_name: Some("foo".into()),
+        pattern_type: PatternType::Literal,
+        principal: Some("User:ANONYMOUS".into()),
+        host: Some("127.0.0.1".into()),
+        operation: AclOperation::Read,
+        permission: AclPermission::Deny,
+    };
+    let error = admin.describe_acls(filter).await.unwrap_err();
+    assert_eq!(error.code(), Some(ResponseError::InvalidRequest));
+    assert!(mock.seen::<CreateAclsRequest>().is_empty());
+    assert!(mock.seen::<DescribeAclsRequest>().is_empty());
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeAcls
 #[tokio::test(start_paused = true)]
 async fn acls_are_described() {
