@@ -643,6 +643,22 @@ fn partitions_of(request: &DeleteRecordsRequest) -> Vec<i32> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn delete_retry_exhaustion() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".into(), vec![1]);
+    for _ in 0..2 {
+        mock.on::<DeleteRecordsRequest>(|_, _| {
+            records_response(&[(0, -1, code(ResponseError::RequestTimedOut))])
+        });
+    }
+    let admin = mock.admin().with_partition_retries(1);
+    let results = admin.delete_records([(tp("a", 0), 3)]).await.unwrap();
+    assert!(results[&tp("a", 0)].as_ref().unwrap_err().is_timeout());
+    assert_eq!(mock.seen::<DeleteRecordsRequest>(), [1, 1]);
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn delete_retry_scopes() {
     let mock = Mock::new();
     mock.state().topics.insert("a".into(), vec![1]);
