@@ -1219,6 +1219,19 @@ async fn feature_target_survives_disconnect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn feature_target_new_broker() {
+    let mock = Mock::new();
+    let client = mock.client();
+    let known = client.update_metadata(&[]).await.unwrap();
+    assert!(!known.brokers.contains_key(&3));
+    mock.state().brokers.insert(3);
+    let admin = Admin::new(client.clone()).with_timeout(Duration::from_secs(2));
+    admin.describe_features_on(3).await.unwrap();
+    assert!(client.metadata().brokers.contains_key(&3));
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn feature_target_cold_start() {
     let mock = Mock::new();
     mock.state().transaction_v2 = true;

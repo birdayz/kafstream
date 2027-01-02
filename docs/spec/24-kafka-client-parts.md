@@ -295,8 +295,8 @@ for every explicit request, including retries, within the ordinary Admin deadlin
 may supply metadata or answer connection probes, never supply the selected broker's features.
 This selects the destination, not the v5 node check. Controller-only bootstrap is not implied.
 Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
-Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start` and
-`others.rs::feature_target_survives_disconnect`.
+Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
+`others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
 Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
 independently of the initial connection probe. A successful response before v3 has no feature
