@@ -305,6 +305,13 @@ value for each change. Match error codes and messages by resource, not reply ord
 a later successful call has its own results. Checked by
 `others.rs::incremental_config_errors_belong_to_their_resources`.
 
+DescribeUserScramCredentials v0 sends an empty compact array for all users
+(omitted or empty selection), not null. Both select all users, but Kafka 4.4.0's
+request builder serializes the former as `01 00`. Preserve explicit names in order;
+Rust strings cannot represent the null elements Java skips. Keep each user's
+ordered mechanism and iteration pairs. Checked by
+`rest.rs::the_mechanisms_of_users_are_described`.
+
 Admin AlterUserScramCredentials rejects unknown mechanisms on deletions and
 upsertions locally. Return UnsupportedSaslMechanism for those users without sending
 their changes. Other users in the same call retain their own results. Rust exposes
