@@ -1325,6 +1325,45 @@ async fn unknown_scram_mechanisms_do_not_reach_the_controller() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientConfigTest.testAlterUserScramCredentials
+#[tokio::test(start_paused = true)]
+async fn scram_changes_share_a_result_by_user() {
+    let mock = Mock::new();
+    mock.on::<AlterUserScramCredentialsRequest>(|_, request| {
+        let deleted: Vec<_> = request
+            .deletions
+            .iter()
+            .map(|d| (d.name.as_str(), d.mechanism))
+            .collect();
+        assert_eq!(deleted, [("user0", 1), ("user2", 2)]);
+        let added: Vec<_> = request
+            .upsertions
+            .iter()
+            .map(|u| (u.name.as_str(), u.mechanism, u.iterations))
+            .collect();
+        assert_eq!(added, [("user0", 2, 8192), ("user1", 1, 8192)]);
+        let results = ["user2", "user1", "user0"]
+            .map(|user| AlterUserScramCredentialsResult::default().with_user(str_bytes(user)));
+        AlterUserScramCredentialsResponse::default().with_results(results.into())
+    });
+    let changes = [
+        ScramAlteration::delete("user0", ScramMechanism::Sha256),
+        ScramAlteration::upsert("user0", ScramMechanism::Sha512, 8192, "password"),
+        ScramAlteration::upsert("user1", ScramMechanism::Sha256, 8192, "password"),
+        ScramAlteration::delete("user2", ScramMechanism::Sha512),
+    ];
+    let results = mock
+        .admin()
+        .alter_user_scram_credentials(changes)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    for user in ["user0", "user1", "user2"] {
+        results[user].as_ref().unwrap();
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testAlterUserScramCredentials,
 /// Java: KafkaAdminClientTest.testAlterUserScramCredentialsUnknownMechanism
 #[tokio::test(start_paused = true)]
