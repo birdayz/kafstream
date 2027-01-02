@@ -34,6 +34,19 @@ theorem v3_hides_zero_minimum (minima finalized : List Nat) :
       features 4 true true minima finalized = some (minima, finalized) := by
   exact ⟨minima.filter (· != 0), rfl, by simp, by simp, rfl⟩
 
+-- Each attempt has a default destination. A requested broker overrides it even after failure.
+def featureTargets (requested : Option Int) (defaults : List Int) : List Int :=
+  defaults.map (fun broker => requested.getD broker)
+
+theorem feature_target_stays_fixed (broker : Int) (defaults : List Int) :
+    featureTargets (some broker) defaults = List.replicate defaults.length broker ∧
+    featureTargets none defaults = defaults := by
+  induction defaults with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons head tail ih =>
+    simp [featureTargets] at ih ⊢
+    rw [ih, List.replicate_succ]
+
 -- Unlike the initial probe, describeFeatures already knows the broker range.
 theorem admin_feature_versions (lo hi : Nat) (common : lo ≤ min hi 5)
     (minima finalized : List Nat) :

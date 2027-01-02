@@ -289,6 +289,22 @@ perform a deletion Java's DeleteAcls builder rejects. Any is a wildcard, not Unk
 reports InvalidRequest for each distinct filter in place of Java 4.4.0's builder exception.
 Checked by `others.rs::unknown_element_prevents_all_deletions`.
 
+For every Admin call, when a broker connection attempt fails because the address is unknown,
+request metadata through the normal refresh backoff. Repeat on each such attempt, as Java
+4.4.0's ConstantNodeIdProvider does for fixed targets. This applies both to explicit broker
+routes and to leaders and coordinators already resolved to broker IDs. Refreshing addresses
+does not change those IDs or reset the call deadline.
+Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
+
+Admin `describe_features_on(broker)` corresponds to Java 4.4.0's DescribeFeaturesOptions.nodeId
+on broker connections. Use the fixed broker route
+for every explicit request, including retries, within the ordinary Admin deadline. Other brokers
+may supply metadata or answer connection probes, never supply the selected broker's features.
+This selects the destination, not the v5 node check. Controller-only bootstrap is not implied.
+Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
+Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
+`others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
+
 Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
 independently of the initial connection probe. A successful response before v3 has no feature
 maps or finalized epoch. From v3 send the client software name and version. As in Java 4.4.0's

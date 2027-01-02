@@ -83,7 +83,7 @@ fn encode<R: Encodable + HeaderVersion>(correlation: i32, version: i16, response
 }
 
 impl State {
-    fn api_versions(&self) -> ApiVersionsResponse {
+    pub(super) fn api_versions(&self) -> ApiVersionsResponse {
         let keys = ApiKey::iter().filter_map(|key| {
             let all = key.valid_versions();
             let (min, max) = match self.versions.get(&(key as i16)) {
