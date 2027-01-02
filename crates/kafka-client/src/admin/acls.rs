@@ -311,11 +311,18 @@ impl Admin {
     }
 
     /// Deletes all ACLs that match one of the filters, and gives those that there were for each.
+    /// An unknown element in any filter fails every filter without sending the request.
     pub async fn delete_acls(
         &self,
         filters: impl IntoIterator<Item = AclFilter>,
     ) -> Result<Results<AclFilter, Vec<Result<Acl>>>> {
         let filters: BTreeSet<AclFilter> = filters.into_iter().collect();
+        if let Some(error) = filters.iter().find_map(AclFilter::unknown) {
+            return Ok(filters
+                .into_iter()
+                .map(|f| (f, Err(error.clone())))
+                .collect());
+        }
         let call = Call::new(
             |_: &AclFilter| Route::Any,
             1..=3,

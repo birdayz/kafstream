@@ -607,6 +607,68 @@ async fn each_acl_that_is_created_has_a_result() {
     mock.done();
 }
 
+/// Java: DeleteAclsRequestTest.shouldThrowOnUnknownElements
+#[tokio::test(start_paused = true)]
+async fn unknown_element_prevents_all_deletions() {
+    let prefix = AclFilter {
+        resource_type: ResourceType::Group,
+        resource_name: Some("prefix".into()),
+        pattern_type: PatternType::Prefixed,
+        principal: Some("User:*".into()),
+        host: Some("127.0.0.1".into()),
+        operation: AclOperation::Create,
+        permission: AclPermission::Allow,
+    };
+    for invalid in [
+        AclFilter {
+            resource_type: ResourceType::Unknown,
+            ..prefix.clone()
+        },
+        AclFilter {
+            pattern_type: PatternType::Unknown,
+            ..prefix.clone()
+        },
+        AclFilter {
+            operation: AclOperation::Unknown,
+            ..prefix.clone()
+        },
+        AclFilter {
+            permission: AclPermission::Unknown,
+            ..prefix.clone()
+        },
+    ] {
+        for version in 1..=3 {
+            let mock = Mock::new();
+            mock.versions::<DeleteAclsRequest>(version, version);
+            let admin = mock.admin();
+            for filters in [
+                vec![invalid.clone()],
+                vec![AclFilter::default(), invalid.clone(), invalid.clone()],
+            ] {
+                let results = admin.delete_acls(filters.clone()).await.unwrap();
+                assert!(mock.seen::<DeleteAclsRequest>().is_empty());
+                assert_eq!(results.len(), filters.iter().collect::<BTreeSet<_>>().len());
+                for filter in filters {
+                    assert_eq!(
+                        outcomes(&results)[&filter],
+                        Some(ResponseError::InvalidRequest)
+                    );
+                }
+            }
+            mock.on::<DeleteAclsRequest>(|_, request| {
+                assert_eq!(request.filters.len(), 1);
+                assert_eq!(request.filters[0].pattern_type_filter, 1);
+                DeleteAclsResponse::default()
+                    .with_filter_results(vec![DeleteAclsFilterResult::default()])
+            });
+            let any = AclFilter::default();
+            let result = admin.delete_acls([any.clone()]).await.unwrap();
+            assert!(result[&any].is_ok());
+            mock.done();
+        }
+    }
+}
+
 /// Java: KafkaAdminClientTest.testDeleteAcls
 #[tokio::test(start_paused = true)]
 async fn deleting_acls_says_which_there_were() {

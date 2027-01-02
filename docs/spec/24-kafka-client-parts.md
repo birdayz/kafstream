@@ -263,6 +263,12 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+Admin `delete_acls` rejects the entire filter set locally if any resource type, pattern type,
+operation or permission is Unknown. Never send the remaining filters separately: that could
+perform a deletion Java's DeleteAcls builder rejects. Any is a wildcard, not Unknown. Rust
+reports InvalidRequest for each distinct filter in place of Java 4.4.0's builder exception.
+Checked by `others.rs::unknown_element_prevents_all_deletions`.
+
 Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
 independently of the initial connection probe. A successful response before v3 has no feature
 maps or finalized epoch. From v3 send the client software name and version. As in Java 4.4.0's
