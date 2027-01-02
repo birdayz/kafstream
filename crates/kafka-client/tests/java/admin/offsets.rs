@@ -497,6 +497,26 @@ async fn a_request_without_an_answer_is_sent_to_the_leader_of_now() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testListOffsetsMaxTimestampUnsupportedSingleOffsetSpec
+/// Java: KafkaAdminClientTopicTest.testListOffsetsUnsupportedNonMaxTimestamp
+#[tokio::test(start_paused = true)]
+async fn unsupported_single_offset_is_not_sent() {
+    for (max, spec) in [(6, OffsetSpec::MaxTimestamp), (0, OffsetSpec::Latest)] {
+        let mock = with_leaders(&[0]);
+        mock.versions::<ListOffsetsRequest>(0, max);
+        let key = tp("a", 0);
+        let requested = [(key.clone(), spec)];
+        let results = mock.admin().list_offsets(requested).await.unwrap();
+        assert!(matches!(
+            results[&key],
+            Err(kafka_client::Error::UnsupportedVersion(_))
+        ));
+        assert!(mock.seen::<ListOffsetsRequest>().is_empty());
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsMaxTimestampUnsupportedMultipleOffsetSpec
 /// Java: KafkaAdminClientTest.testListOffsetsMaxTimestampUnsupportedSingleOffsetSpec,
 /// Java: KafkaAdminClientTest.testListOffsetsMaxTimestampUnsupportedMultipleOffsetSpec,
 /// Java: KafkaAdminClientTest.testListOffsetsNonMaxTimestampDowngradedImmediately,
@@ -506,9 +526,12 @@ async fn a_request_without_an_answer_is_sent_to_the_leader_of_now() {
 async fn what_an_old_broker_cannot_say_fails_alone() {
     let mock = with_leaders(&[1, 1]);
     mock.versions::<ListOffsetsRequest>(1, 6);
-    mock.on::<ListOffsetsRequest>(|_, request| {
+    mock.act::<ListOffsetsRequest>(|broker, version, request| {
+        assert_eq!((broker, version), (1, 6));
         assert_eq!(asked(&request), [(1, -1)]);
-        offsets(&[(1, 9, 0)])
+        let mut reply = listed_topic("a", 345, -1, 543);
+        reply.partitions[0].partition_index = 1;
+        super::mock::Action::Reply(ListOffsetsResponse::default().with_topics(vec![reply]))
     });
     let admin = mock.admin();
     let partitions = [
@@ -520,7 +543,12 @@ async fn what_an_old_broker_cannot_say_fails_alone() {
         matches!(r, Err(kafka_client::Error::UnsupportedVersion(_)))
     };
     assert!(unsupported(&results[&tp("a", 0)]), "{results:?}");
-    assert_eq!(results[&tp("a", 1)].as_ref().unwrap().offset, 9);
+    let result = results[&tp("a", 1)].as_ref().unwrap();
+    assert_eq!(
+        (result.offset, result.timestamp, result.leader_epoch),
+        (345, -1, Some(543))
+    );
+    assert_eq!(mock.seen::<ListOffsetsRequest>(), [1]);
 
     // Without one that asks for the highest timestamp, all fail.
     mock.versions::<ListOffsetsRequest>(0, 0);
