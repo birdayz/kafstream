@@ -67,6 +67,56 @@ pub(super) fn response(
     TxnOffsetCommitResponse::default().with_topics(topics.collect())
 }
 
+/// Java: TxnOffsetCommitRequestTest.testVersionSupportForGroupMetadata
+#[tokio::test(start_paused = true)]
+async fn group_metadata_needs_version_three() {
+    for max in 0..=5 {
+        for (generation, member, instance) in [
+            (-1, "", None),
+            (5, "member", Some("instance")),
+            (-1, "member", None),
+            (-1, "", Some("instance")),
+            (0, "", None),
+            (-2, "", None),
+        ] {
+            let v2 = max == 5;
+            let (mock, _, producer) = setup(v2, max).await;
+            let group = GroupMetadata {
+                generation_id: generation,
+                member_id: member.into(),
+                group_instance_id: instance.map(String::from),
+                ..GroupMetadata::new("group")
+            };
+            if !v2 {
+                mock.on::<AddOffsetsToTxnRequest>(|_, _| AddOffsetsToTxnResponse::default());
+            }
+            let supported = max >= 3 || group == GroupMetadata::new("group");
+            if supported {
+                mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
+                    assert_eq!(version, max);
+                    assert_eq!(request.generation_id_or_member_epoch, generation);
+                    assert_eq!(request.member_id.as_str(), member);
+                    assert_eq!(request.group_instance_id.as_deref(), instance);
+                    Action::Reply(response(request, None))
+                });
+            }
+            let result = producer
+                .send_offsets([(("input", 0), offset())], &group)
+                .await;
+            if supported {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::UnsupportedVersion(_))),
+                    "v{max} {group:?}: {result:?}"
+                );
+                assert!(mock.seen::<TxnOffsetCommitRequest>().is_empty());
+            }
+            mock.done();
+        }
+    }
+}
+
 /// Java: EndTxnRequestTest.testEndTxnRequestWithParameterizedTransactionsV2
 #[tokio::test(start_paused = true)]
 async fn end_txn_uses_the_transaction_protocol() {

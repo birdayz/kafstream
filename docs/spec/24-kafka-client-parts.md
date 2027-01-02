@@ -323,6 +323,14 @@ waiting for offset topic metadata with a closed error, without submitting offset
 metadata must not send its offsets in a subsequent transaction. Use the shared client cache for warm
 topics. After a metadata response, a missing ID is a reason to use names, not to wait for another response.
 
+A record producer’s TxnOffsetCommit can use v0–2 only with the default group metadata:
+generation -1, empty member ID and no group instance ID. Any other generation, including -2,
+requires v3 or later, just as in Kafka 4.4.0. Reject an incompatible version before sending
+TxnOffsetCommit. This check is separate from application input validation and any earlier
+V1 AddOffsetsToTxn. From v3, preserve the supplied membership fields.
+Proven by `KafkaVersions.lean::legacy_offsets_require_unknown_member`.
+Checked by `txn_offsets.rs::group_metadata_needs_version_three`.
+
 For transaction V2, use TxnOffsetCommit v6 when the group coordinator supports it and every topic
 has a distinct nonzero ID. Otherwise use v5 with names for the entire request. In a direct Java
 4.4.0 `MetadataSnapshot` control, two names with the same ID throw `IllegalStateException`

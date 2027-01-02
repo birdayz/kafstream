@@ -425,4 +425,14 @@ theorem batch_produce_preserves_mode (mode : BatchMode) (zstd : Bool) (ids : Lis
   · have good : 0 ∉ ids ∧ ids.Nodup := by simpa using bad
     cases mode <;> cases zstd <;> simp [batchProduceVersion, good] at sent ⊢ <;> omega
 
+def canEncodeMember (version : Nat) (generation : Int) (member instanceId : Bool) : Bool :=
+  version >= 3 || !(member || generation != -1 || instanceId)
+
+theorem legacy_offsets_require_unknown_member (version : Nat) (generation : Int)
+    (member instanceId : Bool) (legacy : version < 3) :
+    canEncodeMember version generation member instanceId = true ↔
+      generation = -1 ∧ member = false ∧ instanceId = false := by
+  have old : ¬ version ≥ 3 := by omega
+  cases member <;> cases instanceId <;> simp [canEncodeMember, old]
+
 end KStreams.KafkaVersions

@@ -719,6 +719,13 @@ info: 'KafkaTxnVerification.legacy_fence_cannot_be_retried_with_previous_epoch' 
 
 /-- info: 'KStreams.KafkaVersions.batch_produce_preserves_mode' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.batch_produce_preserves_mode
+
+/--
+info: 'KStreams.KafkaVersions.legacy_offsets_require_unknown_member' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms KafkaVersions.legacy_offsets_require_unknown_member
 /-- info: 'KStreams.KafkaVersions.abort_skips_offset_retries' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.abort_skips_offset_retries
 /-- info: 'KStreams.KafkaVersions.offsets_stay_in_transaction' depends on axioms: [propext, Classical.choice, Quot.sound] -/

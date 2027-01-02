@@ -609,7 +609,7 @@ impl Asking {
                 };
                 let version = conn.version_in::<TxnOffsetCommitRequest>(versions)?;
                 let has_member = !group.member_id.is_empty()
-                    || group.generation_id >= 0
+                    || group.generation_id != -1
                     || group.group_instance_id.is_some();
                 if version < 3 && has_member {
                     let e = "the broker does not know members of groups in transactions";
