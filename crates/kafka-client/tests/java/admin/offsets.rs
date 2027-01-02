@@ -152,6 +152,93 @@ async fn departed_cached_leader() {
     mock.done();
 }
 
+fn listed_topic(name: &str, offset: i64, timestamp: i64, epoch: i32) -> ListOffsetsTopicResponse {
+    let partition = ListOffsetsPartitionResponse::default()
+        .with_partition_index(0)
+        .with_offset(offset)
+        .with_timestamp(timestamp)
+        .with_leader_epoch(epoch);
+    ListOffsetsTopicResponse::default()
+        .with_name(topic(name))
+        .with_partitions(vec![partition])
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsNonMaxTimestampDowngradedImmediately
+#[tokio::test(start_paused = true)]
+async fn listed_offset_epochs() {
+    for (max, epoch, expected) in [
+        (6, 321, Some(321)),
+        (3, -1, None),
+        (4, -1, None),
+        (4, -2, Some(-2)),
+        (11, i32::MIN, Some(i32::MIN)),
+        (11, 0, Some(0)),
+        (11, i32::MAX, Some(i32::MAX)),
+    ] {
+        let mock = with_leaders(&[0]);
+        mock.versions::<ListOffsetsRequest>(0, max);
+        mock.act::<ListOffsetsRequest>(move |broker, version, request| {
+            assert_eq!((broker, version), (0, max));
+            assert_eq!(asked(&request), [(0, -1)]);
+            let reply = listed_topic("a", 123, -1, epoch);
+            super::mock::Action::Reply(ListOffsetsResponse::default().with_topics(vec![reply]))
+        });
+        let results = mock.admin().list_offsets(latest(&[0])).await.unwrap();
+        let result = results[&tp("a", 0)].as_ref().unwrap();
+        assert_eq!(
+            (result.offset, result.timestamp, result.leader_epoch),
+            (123, -1, expected)
+        );
+        assert_eq!(mock.seen::<ListOffsetsRequest>(), [0]);
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsets
+#[tokio::test(start_paused = true)]
+async fn listed_offsets_by_topic() {
+    let mock = Mock::new();
+    let cases = [
+        ("foo", OffsetSpec::Latest, 123, -1, 321),
+        ("bar", OffsetSpec::Earliest, 234, -1, 432),
+        ("baz", OffsetSpec::Timestamp(500), 345, 123456789, 543),
+        ("qux", OffsetSpec::MaxTimestamp, 456, 234567890, 654),
+    ];
+    for (name, ..) in cases {
+        mock.state().topics.insert(name.into(), vec![0]);
+    }
+    mock.on::<ListOffsetsRequest>(move |broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(request.topics.len(), 4);
+        for (name, timestamp) in [("foo", -1), ("bar", -2), ("baz", 500), ("qux", -3)] {
+            let t = request
+                .topics
+                .iter()
+                .find(|t| t.name == topic(name))
+                .unwrap();
+            assert_eq!(t.partitions.len(), 1);
+            assert_eq!(t.partitions[0].partition_index, 0);
+            assert_eq!(t.partitions[0].timestamp, timestamp);
+        }
+        let replies = cases.map(|(name, _, offset, timestamp, epoch)| {
+            listed_topic(name, offset, timestamp, epoch)
+        });
+        ListOffsetsResponse::default().with_topics(replies.to_vec())
+    });
+    let requested = cases.map(|(name, spec, ..)| (tp(name, 0), spec));
+    let results = mock.admin().list_offsets(requested).await.unwrap();
+    assert_eq!(results.len(), 4);
+    assert!(!results.contains_key(&tp("unknown", 0)));
+    for (name, _, offset, timestamp, epoch) in cases {
+        let result = results[&tp(name, 0)].as_ref().unwrap();
+        assert_eq!(
+            (result.offset, result.timestamp, result.leader_epoch),
+            (offset, timestamp, Some(epoch))
+        );
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testListOffsets, ListOffsetsHandlerTest.testBuildRequestSimple,
 /// Java: ListOffsetsHandlerTest.testHandleSuccessfulResponse
 #[tokio::test(start_paused = true)]

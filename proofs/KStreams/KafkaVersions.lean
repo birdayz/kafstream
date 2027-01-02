@@ -466,6 +466,17 @@ theorem departed_broker_routes (targets : List (AdminTarget × Int)) :
     simp [afterDeparture] at ih
     cases route <;> simp [afterDeparture, ih, beq_iff_eq]
 
+def listedOffset (version : Nat) (offset timestamp epoch : Int) : Int × Int × Option Int :=
+  let decoded := if version ≥ 4 then epoch else -1
+  (offset, timestamp, if decoded = -1 then none else some decoded)
+
+theorem listed_offset_fields (version : Nat) (offset timestamp epoch : Int) :
+    listedOffset version offset timestamp epoch =
+      (offset, timestamp, if version < 4 ∨ epoch = -1 then none else some epoch) := by
+  by_cases modern : 4 ≤ version
+  · simp [listedOffset, modern, Nat.not_lt_of_le modern]
+  · simp [listedOffset, modern, Nat.lt_of_not_ge modern]
+
 def volumeBytes (version : Nat) (count : Int) : Option Int :=
   let decoded := if version ≥ 4 then count else -1
   if decoded = -1 then none else some decoded

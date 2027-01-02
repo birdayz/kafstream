@@ -61,6 +61,7 @@ pub struct ListedOffset {
     /// -1 if there is no record for a timestamp.
     pub offset: i64,
     pub timestamp: i64,
+    /// Raw broker value, absent before v4 or when the broker reports −1.
     pub leader_epoch: Option<i32>,
 }
 
@@ -133,7 +134,7 @@ impl Api for ListOffsets {
                 let offset = ListedOffset {
                     offset: p.offset,
                     timestamp: p.timestamp,
-                    leader_epoch: (p.leader_epoch >= 0).then_some(p.leader_epoch),
+                    leader_epoch: (p.leader_epoch != -1).then_some(p.leader_epoch),
                 };
                 let key = (t.name.0.to_string(), p.partition_index);
                 (key, p.error_code, offset)

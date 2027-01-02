@@ -392,6 +392,13 @@ transaction.version. Do not opt into the unstable two-phase commit protocol (v6)
 Proven by `KafkaVersions.lean::init_producer_newest_stable`.
 Checked by `batch_init.rs::batch_init_uses_the_newest_stable_version`.
 
+For successful Admin ListOffsets results, preserve the signed offset and timestamp.
+As in Kafka 4.4.0 ListOffsetsHandler, the leader epoch is absent before v4 and when
+it equals −1. Report every other epoch verbatim, not as a validated epoch for routing.
+This does not change validation in consumer position management or direct Client calls.
+Proven by `KafkaVersions.lean::listed_offset_fields`.
+Checked by `offsets.rs::listed_offset_epochs` and `offsets.rs::listed_offsets_by_topic`.
+
 ListOffsets negotiates up to v11 (Kafka 4.4.0) for Admin, consumers and direct client calls.
 The minimum is v1, v2 for `read_committed`, and at least the highest minimum of the requested
 timestamps at that leader: v7 for maximum timestamp (-3), v8 for earliest local (-4), v9 for latest
