@@ -484,3 +484,100 @@ impl Admin {
         Ok(self.run(call, changes.keys().cloned()).await)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Java: AclOperationTest.testCode
+    /// Java: AclOperationTest.testExhaustive
+    /// Java: AclOperationTest.testIsUnknown
+    #[test]
+    fn operation_codes() {
+        use AclOperation::*;
+        let expected = [
+            Unknown,
+            Any,
+            All,
+            Read,
+            Write,
+            Create,
+            Delete,
+            Alter,
+            Describe,
+            ClusterAction,
+            DescribeConfigs,
+            AlterConfigs,
+            IdempotentWrite,
+            CreateTokens,
+            DescribeTokens,
+            TwoPhaseCommit,
+        ];
+        assert_eq!(AclOperation::ALL, expected);
+        for (code, operation) in expected.into_iter().enumerate() {
+            assert_eq!(operation.wire(), code as i8);
+            let filter = AclFilter {
+                operation,
+                ..Default::default()
+            };
+            assert_eq!(filter.unknown().is_some(), code == 0);
+        }
+        for byte in i8::MIN..=i8::MAX {
+            let value = expected.get(byte as usize).copied().unwrap_or(Unknown);
+            assert_eq!(AclOperation::from_wire(byte), value);
+        }
+    }
+
+    /// Java: AclPermissionTypeTest.testCode
+    /// Java: AclPermissionTypeTest.testExhaustive
+    /// Java: AclPermissionTypeTest.testIsUnknown
+    #[test]
+    fn permission_codes() {
+        use AclPermission::*;
+        let expected = [Unknown, Any, Deny, Allow];
+        assert_eq!(AclPermission::ALL, expected);
+        for (code, permission) in expected.into_iter().enumerate() {
+            assert_eq!(permission.wire(), code as i8);
+            let filter = AclFilter {
+                permission,
+                ..Default::default()
+            };
+            assert_eq!(filter.unknown().is_some(), code == 0);
+        }
+        for byte in i8::MIN..=i8::MAX {
+            let value = expected.get(byte as usize).copied().unwrap_or(Unknown);
+            assert_eq!(AclPermission::from_wire(byte), value);
+        }
+    }
+
+    /// Java: ResourceTypeTest.testCode
+    /// Java: ResourceTypeTest.testExhaustive
+    /// Java: ResourceTypeTest.testIsUnknown
+    #[test]
+    fn resource_codes() {
+        use ResourceType::*;
+        let expected = [
+            Unknown,
+            Any,
+            Topic,
+            Group,
+            Cluster,
+            TransactionalId,
+            DelegationToken,
+            User,
+        ];
+        assert_eq!(ResourceType::ALL, expected);
+        for (code, resource_type) in expected.into_iter().enumerate() {
+            assert_eq!(resource_type.wire(), code as i8);
+            let filter = AclFilter {
+                resource_type,
+                ..Default::default()
+            };
+            assert_eq!(filter.unknown().is_some(), code == 0);
+        }
+        for byte in i8::MIN..=i8::MAX {
+            let value = expected.get(byte as usize).copied().unwrap_or(Unknown);
+            assert_eq!(ResourceType::from_wire(byte), value);
+        }
+    }
+}
