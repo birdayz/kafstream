@@ -159,8 +159,8 @@ fn log_dirs(response: &DescribeLogDirsResponse) -> BTreeMap<String, LogDir> {
         let dir = LogDir {
             error: check("DescribeLogDirs", d.error_code, None).err(),
             replicas: replicas.collect(),
-            total_bytes: (d.total_bytes >= 0).then_some(d.total_bytes),
-            usable_bytes: (d.usable_bytes >= 0).then_some(d.usable_bytes),
+            total_bytes: (d.total_bytes != -1).then_some(d.total_bytes),
+            usable_bytes: (d.usable_bytes != -1).then_some(d.usable_bytes),
             is_cordoned: d.is_cordoned,
         };
         (d.log_dir.to_string(), dir)

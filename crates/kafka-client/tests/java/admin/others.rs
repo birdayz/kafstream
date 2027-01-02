@@ -1415,6 +1415,56 @@ fn log_dirs(dirs: &[(&str, i16, &[OnDisk])]) -> DescribeLogDirsResponse {
     DescribeLogDirsResponse::default().with_results(results.collect())
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeLogDirs, KafkaAdminClientTopicTest.testDescribeLogDirsWithVolumeBytes
+#[tokio::test(start_paused = true)]
+async fn log_directory_volume_sizes() {
+    for (version, total, usable, expected) in [
+        (3, 123, 456, (None, None)),
+        (4, 123, 456, (Some(123), Some(456))),
+        (5, -1, -1, (None, None)),
+        (5, 123, 456, (Some(123), Some(456))),
+        (4, -2, -1, (Some(-2), None)),
+        (5, -1, i64::MIN, (None, Some(i64::MIN))),
+        (5, 0, i64::MAX, (Some(0), Some(i64::MAX))),
+    ] {
+        let mock = Mock::new();
+        mock.versions::<DescribeLogDirsRequest>(version, version);
+        mock.on::<DescribeLogDirsRequest>(move |_, _| {
+            let mut reply = log_dirs(&[("/data", 0, &[(12, 24, false)])]);
+            let dir = &mut reply.results[0];
+            dir.total_bytes = total;
+            dir.usable_bytes = usable;
+            dir.topics[0].partitions[0].partition_size = 1_234_567_890;
+            reply
+        });
+        let admin = mock.admin();
+        let results = admin.describe_log_dirs([0]).await.unwrap();
+        assert_eq!(results.len(), 1);
+        let dirs = results[&0].as_ref().unwrap();
+        assert_eq!(dirs.len(), 1);
+        let dir = &dirs["/data"];
+        assert!(dir.error.is_none());
+        assert!(!dir.is_cordoned);
+        assert_eq!((dir.total_bytes, dir.usable_bytes), expected);
+        assert_eq!(dir.replicas.len(), 1);
+        let replica = &dir.replicas[&tp("a", 12)];
+        assert_eq!((replica.size, replica.offset_lag), (1_234_567_890, 24));
+        assert!(!replica.is_future);
+
+        for (error, expected) in [
+            (0, ResponseError::ClusterAuthorizationFailed),
+            (-1, ResponseError::UnknownServerError),
+        ] {
+            mock.on::<DescribeLogDirsRequest>(move |_, _| {
+                DescribeLogDirsResponse::default().with_error_code(error)
+            });
+            let results = admin.describe_log_dirs([0]).await.unwrap();
+            assert_eq!(outcomes(&results)[&0], Some(expected));
+        }
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTopicTest.testDescribeLogDirsWithCordonedDir
 #[tokio::test(start_paused = true)]
 async fn log_directory_cordon_status() {

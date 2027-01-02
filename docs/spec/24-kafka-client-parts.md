@@ -296,6 +296,12 @@ routes and to leaders and coordinators already resolved to broker IDs. Refreshin
 does not change those IDs or reset the call deadline.
 Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
 
+Admin `describe_log_dirs` follows Java 4.4.0 LogDirDescription for both volume sizes.
+Before v4 the counts are absent. From v4 decode each independently: only −1 means
+unknown. Preserve other signed values verbatim, not as validated storage capacities.
+Proven by `KafkaVersions.lean::volume_bytes_present`.
+Checked by `others.rs::log_directory_volume_sizes`.
+
 Admin `describe_log_dirs` and `describe_replica_log_dirs` select the newest common
 DescribeLogDirs version in 1–5. As in Java 4.4.0, `LogDir.is_cordoned` reports the
 per-directory v5 flag and defaults to false on older versions. Cordoning does not hide

@@ -88,6 +88,7 @@ proof.
 | Batch producer initialization | K-25 | Choose the greatest common stable InitProducerId version or reject a disjoint range. | `KafkaVersions.lean` |
 | Transactional offsets | K-25 | Before v3 all membership fields must be absent. Only a complete ID mapping enables v6. Waiting for metadata cannot move offsets to another transaction. | `KafkaVersions.lean` |
 | ListOffsets | K-25 | Every timestamp in the request and its isolation level fit the negotiated version. | `KafkaVersions.lean` |
+| Log directory volume sizes | K-25 | From v4, only −1 denotes an absent byte count. | `KafkaVersions.lean` |
 | Admin log directories | K-25 | Cordon status is visible exactly when set and v5 is common. | `KafkaVersions.lean` |
 | Controller unregistration | K-25 | A prefix of request timeouts leaves the first other response final. | `KafkaVersions.lean` |
 | Admin feature queries | K-25 | Choose the newest common version through v5 and preserve an explicit broker across retries. Before v3 no features are visible. | `KafkaVersions.lean` |
