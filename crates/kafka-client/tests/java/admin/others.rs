@@ -1219,6 +1219,23 @@ async fn feature_target_survives_disconnect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn log_dirs_on_new_broker() {
+    let mock = Mock::new();
+    let client = mock.client();
+    let known = client.update_metadata(&[]).await.unwrap();
+    assert!(!known.brokers.contains_key(&3));
+    mock.state().brokers.insert(3);
+    mock.on::<DescribeLogDirsRequest>(|broker, _| {
+        assert_eq!(broker, 3);
+        log_dirs(&[("/new", 0, &[])])
+    });
+    let admin = Admin::new(client).with_timeout(Duration::from_secs(2));
+    let results = admin.describe_log_dirs([3]).await.unwrap();
+    assert!(results[&3].as_ref().unwrap().contains_key("/new"));
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
 async fn feature_target_new_broker() {
     let mock = Mock::new();
     let client = mock.client();
