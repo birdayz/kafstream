@@ -274,6 +274,11 @@ key order. Unknown resource types are rejected locally for creation (per binding
 description (whole request), with InvalidRequest instead of Java's builder exception.
 Checked by `others.rs::acl_request_bodies_v1` and `others.rs::unknown_acl_resource_type`.
 
+On v1 ACL replies, flatten each described resource into its bindings. Preserve each deletion
+filter's own matching list, including a binding repeated in another filter's list. Compare
+with serialized Kafka 4.4.0 responses in `others.rs::described_bindings_v1` and
+`others.rs::deleted_bindings_v1`.
+
 Admin `delete_acls` rejects the entire filter set locally if any resource type, pattern type,
 operation or permission is Unknown. Never send the remaining filters separately: that could
 perform a deletion Java's DeleteAcls builder rejects. Any is a wildcard, not Unknown. Rust

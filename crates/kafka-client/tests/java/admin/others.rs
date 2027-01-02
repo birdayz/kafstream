@@ -702,6 +702,109 @@ async fn unknown_acl_resource_type() {
     mock.done();
 }
 
+// Kafka 4.4.0 MessageUtil.toByteBufferAccessor(data, (short) 1) controls.
+fn acl_reply_v1<R: kafka_protocol::protocol::Decodable + kafka_protocol::protocol::Encodable>(
+    body: &'static [u8],
+) -> R {
+    let mut wire = Bytes::from_static(body);
+    let response = R::decode(&mut wire, 1).unwrap();
+    assert!(wire.is_empty());
+    let mut encoded = bytes::BytesMut::new();
+    response.encode(&mut encoded, 1).unwrap();
+    assert_eq!(&encoded[..], body);
+    response
+}
+
+/// Java: DescribeAclsResponseTest.shouldRoundTripV1
+/// Java: DescribeAclsResponseTest.testAclBindings
+#[tokio::test(start_paused = true)]
+async fn described_bindings_v1() {
+    let mock = Mock::new();
+    mock.versions::<DescribeAclsRequest>(1, 1);
+    let admin = mock.admin();
+    let literal = Acl {
+        principal: "User:ANONYMOUS".into(),
+        host: "127.0.0.1".into(),
+        operation: AclOperation::Create,
+        ..acl("foo")
+    };
+    let prefix = Acl {
+        resource_type: ResourceType::Group,
+        resource_name: "prefix".into(),
+        pattern_type: PatternType::Prefixed,
+        ..literal.clone()
+    };
+    mock.on::<DescribeAclsRequest>(|_, _| {
+        acl_reply_v1(
+            b"\0\0\0d\0\0\0\x04NONE\0\0\0\x01\
+            \x02\0\x03foo\x03\0\0\0\x01\0\x0eUser:ANONYMOUS\0\x09127.0.0.1\x05\x03",
+        )
+    });
+    let one = admin.describe_acls(AclFilter::default()).await.unwrap();
+    assert_eq!(one, std::slice::from_ref(&literal));
+    mock.on::<DescribeAclsRequest>(|_, _| {
+        acl_reply_v1(
+            b"\0\0\0d\0\0\0\x04NONE\0\0\0\x02\
+            \x02\0\x03foo\x03\0\0\0\x01\0\x0eUser:ANONYMOUS\0\x09127.0.0.1\x05\x03\
+            \x03\0\x06prefix\x04\0\0\0\x01\0\x0eUser:ANONYMOUS\0\x09127.0.0.1\x05\x03",
+        )
+    });
+    let both = admin.describe_acls(AclFilter::default()).await.unwrap();
+    assert_eq!(both, [literal, prefix]);
+    mock.done();
+}
+
+/// Java: DeleteAclsResponseTest.shouldRoundTripV1
+#[tokio::test(start_paused = true)]
+async fn deleted_bindings_v1() {
+    let mock = Mock::new();
+    mock.versions::<DeleteAclsRequest>(1, 1);
+    mock.on::<DeleteAclsRequest>(|_, _| {
+        acl_reply_v1(
+            b"\0\0\0\x0a\0\0\0\x02\
+            \0\0\0\0\0\0\0\x02\
+            \0\0\0\0\x02\0\x03foo\x03\0\x0eUser:ANONYMOUS\0\x09127.0.0.1\x03\x02\
+            \0\0\0\0\x03\0\x05group\x03\0\x06User:*\0\x09127.0.0.1\x04\x03\
+            \0\0\0\0\0\0\0\x02\
+            \0\0\0\0\x02\0\x03foo\x03\0\x0eUser:ANONYMOUS\0\x09127.0.0.1\x03\x02\
+            \0\0\0\0\x03\0\x06prefix\x04\0\x06User:*\0\x09127.0.0.1\x05\x03",
+        )
+    });
+    let any = AclFilter::default();
+    let local = AclFilter {
+        host: Some("127.0.0.1".into()),
+        ..any.clone()
+    };
+    let filters = [any.clone(), local.clone()];
+    let mut results = mock.admin().delete_acls(filters).await.unwrap();
+    let literal = Acl {
+        principal: "User:ANONYMOUS".into(),
+        host: "127.0.0.1".into(),
+        permission: AclPermission::Deny,
+        ..acl("foo")
+    };
+    let group = Acl {
+        resource_type: ResourceType::Group,
+        principal: "User:*".into(),
+        host: "127.0.0.1".into(),
+        operation: AclOperation::Write,
+        ..acl("group")
+    };
+    let prefix = Acl {
+        resource_name: "prefix".into(),
+        pattern_type: PatternType::Prefixed,
+        operation: AclOperation::Create,
+        ..group.clone()
+    };
+    for (filter, second) in [(any, group), (local, prefix)] {
+        let matches = results.remove(&filter).unwrap().unwrap();
+        let bindings: Vec<_> = matches.into_iter().map(Result::unwrap).collect();
+        assert_eq!(bindings, [literal.clone(), second]);
+    }
+    assert!(results.is_empty());
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeAcls
 #[tokio::test(start_paused = true)]
 async fn acls_are_described() {
