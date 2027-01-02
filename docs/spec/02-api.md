@@ -92,6 +92,14 @@ helpers accepting either runtime use `V: Value<C>, C: 'static` instead. This exp
 migrate windows, custom processors, external sinks or their reflection APIs. Explicit method type
 arguments on generalized methods need an additional inferred `_`.
 
+For a compatible schema, assume each writer emits a representation of the logical value and each
+reader accepts every such representation. Then changing the writer or reader independently for each
+entry of a checkpoint must preserve the recovered keys and logical values, including deletes and
+repeated writes. The legacy Prost writer and reader remain the same functions, not a transcode.
+Proven in `Protobuf.lean` at the level of codec laws; the generated implementations are tested, not
+formally verified. Benchmark the same `shop.v1.Order` input with unchanged Prost totals, and measure
+borrowed projections separately from owned processing. A borrowed view cannot escape its input.
+
 **A-9** (done) Strings and numbers look the same as from the Java serializers, not like protobuf wrappers.
 Checked by `value.rs::formats`.
 

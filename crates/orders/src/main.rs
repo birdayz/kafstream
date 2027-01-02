@@ -25,6 +25,11 @@ use kafstream_otel::Telemetry;
 use prost::Message;
 
 mod postgres_latency;
+#[cfg(feature = "buffa-bench")]
+#[allow(unused_imports, clippy::derivable_impls)]
+mod buffa_shop {
+    include!(concat!(env!("OUT_DIR"), "/shop.v1.mod.rs"));
+}
 mod shop {
     include!(concat!(env!("OUT_DIR"), "/shop.v1.rs"));
     pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
@@ -468,6 +473,11 @@ async fn generate(
 async fn topology(args: &Run) -> Result<Topology> {
     let t = Topology::new(&args.app).descriptors(shop::DESCRIPTORS);
     let totals = Topic::named(&args.output);
+    #[cfg(feature = "buffa-bench")]
+    let mut orders = t
+        .stream(Topic::<String, buffa_shop::Order>::named(&args.topic))
+        .filter(|o| o.status == buffa_shop::Status::Paid);
+    #[cfg(not(feature = "buffa-bench"))]
     let mut orders = t
         .stream(Topic::<String, Order>::named(&args.topic))
         .filter(|o| o.status() == Status::Paid);

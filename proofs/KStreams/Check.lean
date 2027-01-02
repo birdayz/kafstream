@@ -1,4 +1,5 @@
 import KStreams.Example
+import KStreams.Protobuf
 import KStreams.Time
 import KStreams.TaskTime
 import KStreams.Ticks
@@ -797,5 +798,8 @@ info: 'KStreams.KafkaVersions.legacy_offsets_require_unknown_member' depends on 
 #guard_msgs in #print axioms SimWait.no_missed_change
 /-- info: 'KStreams.SimWait.return_preserves_other_waits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms SimWait.return_preserves_other_waits
+
+/-- info: 'KStreams.Protobuf.replayPreserves' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Protobuf.replayPreserves
 
 end KStreams

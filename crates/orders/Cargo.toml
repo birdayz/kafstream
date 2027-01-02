@@ -6,7 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+buffa-bench = ["dep:buffa", "dep:buffa-codegen"]
+
 [dependencies]
+buffa = { version = "0.9", optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
@@ -28,10 +32,15 @@ tokio-postgres = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[[example]]
+name = "read_orders"
+required-features = ["buffa-bench"]
+
 [dev-dependencies]
 testcontainers-modules = { version = "0.16", features = ["postgres"] }
 
 [build-dependencies]
+buffa-codegen = { version = "0.9", optional = true }
 prost = "0.14"
 prost-build = "0.14"
 protox = "0.10"

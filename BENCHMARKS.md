@@ -421,3 +421,47 @@ With upserts (`crates/orders/tests/iceberg.rs`), 12 crashes at three points in a
 correct row per customer after 3M orders. While the application was stopped, DuckDB deleted 100 rows. All 16
 tasks rebuilt their indexes. After another 1M orders, iceberg-rust and DuckDB both read the correct totals
 for all 200,000 customers.
+
+## Protobuf prototype: changing the input reader
+
+The same 4M paid orders, 100k customers, 16 partitions, four workers on CPUs 4–7 of a Ryzen 9
+3900X. The producer, keyed aggregation, checkpoint format and output use the original schema;
+only the input reader changes. Totals remain Prost. Local Redpanda and S3 on tmpfs. Release
+builds, rustc 1.99.1, Prost 0.14.6 and Buffa 0.9.2. The old binary is `6e18c4d`, the inferred
+Prost binary `ce0e5a0`. For Buffa, build `cargo build --locked --release -p orders --features
+buffa-bench`. Only this benchmark feature generates a second set of types from `shop.proto`.
+
+Generate once with `orders gen --topic orders --partitions 16 --records 4000000 --customers 100000`.
+For each binary, run `orders run --topic orders --output OUT --app APP --until-end` with fresh
+names, then `orders check --output OUT --records 4000000 --customers 100000` with the old binary.
+All three warmups matched customer counts and amounts. For timing, place each binary in turn at
+`target/release/orders` and run `taskset -c 4-7 dev/bench.sh rust orders` (also with `--interval 10000`).
+Use all six permutations of old/Prost/Buffa at each interval. All 36 runs wrote 100k keys with
+zero task restarts. CPU per input record in ns, not wall time:
+
+| Reader | Default 1 s (median) | 10 s (median) |
+|---|---|---|
+| Original Prost | 740, 860, 685, 681, 1589, 838 **(789)** | 859, 821, 927, 785, 671, 774 **(803)** |
+| Inferred Prost | 746, 705, 751, 922, 771, 933 **(761)** | 786, 804, 816, 655, 687, 651 **(736.5)** |
+| Inferred Buffa | 736, 725, 729, 715, 1040, 806 **(732.5)** | 749, 763, 828, 648, 721, 722 **(735.5)** |
+
+No consistent regression vs the old binary. An earlier four-pair default run had Prost at 649.5
+before and 660.5 after (+1.7%). Load and the number of intermediate table outputs varied. The
+owned readers are too close to declare a winner in the full pipeline. Long intervals can make
+`--until-end` wait for the checkpoint; don't infer throughput from these timings.
+
+### Reading just status and amount
+
+Run `cargo build --locked --release -p orders --features buffa-bench --example read_orders`, then
+`taskset -c 4 target/release/examples/read_orders`. Same 16,384 encoded orders, one quarter refunded,
+64 passes per sample, rotating order after warmup. Each projection is checked against the expected
+amount before timing. Median elapsed ns/record over nine samples: Prost owned **198.05**, Buffa
+owned **161.89**, Buffa borrowed **83.55**. This measures decode, projection and drop, not encoding,
+Kafka or state. The order has four strings including a 144-byte note that the projection never uses.
+
+`HasMessageView::decode_view` borrows those strings. A synchronous source projection or timestamp
+extractor could use the view before handing an owned result to the stream. It must still strip registry
+framing and preserve the malformed-record policy. A view borrowing the input cannot be retained in
+state or across asynchronous work. Generating views is optional; don't require them for ordinary
+messages. Lazy views defer nested validation, which changes when errors surface and offers little for
+this flat schema. Neither read optimization is enabled in the engine here.
