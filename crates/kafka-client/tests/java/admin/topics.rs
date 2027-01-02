@@ -880,6 +880,65 @@ async fn an_old_broker_describes_topics_in_its_metadata() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeTopicsByIds
+#[tokio::test(start_paused = true)]
+async fn topic_id_diagnostics() {
+    fn message(error: &Error) -> &str {
+        match error {
+            Error::Broker {
+                message: Some(m), ..
+            } => m,
+            _ => panic!("missing error detail: {error}"),
+        }
+    }
+
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let nil = uuid::Uuid::nil();
+    let describe = admin.describe_topics_by_id([nil]).await.unwrap();
+    let delete = admin.delete_topics_by_id([nil]).await.unwrap();
+    for (error, label) in [
+        (describe[&nil].as_ref().unwrap_err(), "id"),
+        (delete[&nil].as_ref().unwrap_err(), "ID"),
+    ] {
+        assert_eq!(error.code(), Some(ResponseError::InvalidTopicException));
+        assert_eq!(
+            message(error),
+            format!(
+                "The given topic {label} 'AAAAAAAAAAAAAAAAAAAAAA' cannot be represented in a request."
+            )
+        );
+    }
+    assert!(mock.seen::<MetadataRequest>().is_empty());
+    assert!(mock.seen::<DeleteTopicsRequest>().is_empty());
+
+    mock.state().topics.insert("a".into(), vec![0]);
+    let id = topic_id("a");
+    let results = admin.describe_topics_by_id([id]).await.unwrap();
+    assert_eq!(results[&id].as_ref().unwrap().name, "a");
+
+    // Kafka Uuid.toString uses both URL-safe symbols for this bit pattern.
+    let missing = uuid::Uuid::from_u128(0xfbef_ffff_0123_4567_89ab_cdef_ffff_ffff);
+    let state = mock.clone();
+    mock.on::<MetadataRequest>(move |_, request| {
+        let topics = request.topics.as_ref().unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].topic_id, missing);
+        assert_eq!(topics[0].name, None);
+        let mut reply = state.state().metadata(&request);
+        reply.topics.clear();
+        reply
+    });
+    for _ in 0..2 {
+        // First the empty response, then the mock's nameless UNKNOWN_TOPIC_ID.
+        let results = admin.describe_topics_by_id([missing]).await.unwrap();
+        let error = results[&missing].as_ref().unwrap_err();
+        assert_eq!(error.code(), Some(ResponseError::UnknownTopicId));
+        assert_eq!(message(error), "TopicId --___wEjRWeJq83v_____w not found.");
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeTopicsByIds
 #[tokio::test(start_paused = true)]
 async fn topics_are_described_by_their_ids() {

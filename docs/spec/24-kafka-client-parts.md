@@ -358,6 +358,14 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+For DescribeTopics by ID, missing or nameless metadata yields UnknownTopicId with
+message `TopicId <id> not found.`. DescribeTopics and DeleteTopics reject the zero
+ID locally as InvalidTopicException with message `The given topic id '<id>' cannot be represented in a request.`
+(uppercase `ID` for DeleteTopics). Use Kafka's unpadded URL-safe Base64 of the 16
+network-order UUID bytes for these IDs. These are the error message fields, not
+the enclosing Rust error display or Java future exception wrapper.
+Checked by `topics.rs::topic_id_diagnostics` and `topics.rs::topics_are_described_by_their_ids`.
+
 For DescribeTopics by name using DescribeTopicPartitions, request outstanding names in
 sorted order. On contiguous pages retain the partial topic, resuming at its collected
 partition count. Append subsequent partitions and drop completed topics from the next
