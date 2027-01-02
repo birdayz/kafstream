@@ -1415,6 +1415,47 @@ fn log_dirs(dirs: &[(&str, i16, &[OnDisk])]) -> DescribeLogDirsResponse {
     DescribeLogDirsResponse::default().with_results(results.collect())
 }
 
+/// Java: KafkaAdminClientTopicTest.testDescribeLogDirsWithCordonedDir
+#[tokio::test(start_paused = true)]
+async fn log_directory_cordon_status() {
+    for (low, high) in [(1, 1), (1, 4), (1, 5), (5, 6)] {
+        let mock = Mock::new();
+        mock.versions::<DescribeLogDirsRequest>(low, high);
+        for filtered in [false, true] {
+            mock.act::<DescribeLogDirsRequest>(move |broker, version, request| {
+                assert_eq!((broker, version), (0, high.min(5)));
+                assert_eq!(request.topics.is_some(), filtered);
+                let mut reply = log_dirs(&[("/old", 0, &[(12, -1, false)]), ("/new", 0, &[])]);
+                reply.results[0].is_cordoned = true;
+                super::mock::Action::Reply(reply)
+            });
+        }
+        let admin = mock.admin();
+        let results = admin.describe_log_dirs([0]).await.unwrap();
+        assert_eq!(results.len(), 1);
+        let dirs = results[&0].as_ref().unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs["/old"].is_cordoned, high >= 5);
+        assert!(!dirs["/new"].is_cordoned);
+        assert_eq!(dirs["/old"].replicas.len(), 1);
+        assert_eq!(dirs["/old"].replicas[&tp("a", 12)].offset_lag, -1);
+        let replica = Replica {
+            topic: "a".to_string(),
+            partition: 12,
+            broker: 0,
+        };
+        let paths = admin
+            .describe_replica_log_dirs([replica.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            paths[&replica].as_ref().unwrap().current.as_deref(),
+            Some("/old")
+        );
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testDescribeLogDirs, KafkaAdminClientTest.testDescribeLogDirsWithVolumeBytes,
 /// Java: KafkaAdminClientTest.testDescribeLogDirsOfflineDir, KafkaAdminClientTest.testDescribeLogDirsPartialFailure
 #[tokio::test(start_paused = true)]

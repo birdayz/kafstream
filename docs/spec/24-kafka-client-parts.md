@@ -296,6 +296,14 @@ routes and to leaders and coordinators already resolved to broker IDs. Refreshin
 does not change those IDs or reset the call deadline.
 Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
 
+Admin `describe_log_dirs` and `describe_replica_log_dirs` select the newest common
+DescribeLogDirs version in 1–5. As in Java 4.4.0, `LogDir.is_cordoned` reports the
+per-directory v5 flag and defaults to false on older versions. Cordoning does not hide
+replicas or change their current and future paths. Adding the public field requires Rust
+callers constructing `LogDir` literals to supply it.
+Proven by `KafkaVersions.lean::cordon_visible` for negotiated flag visibility.
+Checked by `others.rs::log_directory_cordon_status`.
+
 On broker connections, Admin `unregister_controller(id)` sends UnregisterController v0
 through any broker with the original controller ID on each attempt. Without v0 it fails
 locally. As in Java 4.4.0, only REQUEST_TIMED_OUT among response codes permits a retry;
