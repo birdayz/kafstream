@@ -1320,6 +1320,71 @@ async fn quotas_are_described() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientConfigTest.testAlterClientQuotas
+#[tokio::test(start_paused = true)]
+async fn quota_alteration_errors_distinguish_entity_types() {
+    let mock = Mock::new();
+    let denied = ResponseError::ClusterAuthorizationFailed;
+    let invalid = ResponseError::InvalidRequest;
+    mock.on::<AlterClientQuotasRequest>(move |_, request| {
+        assert!(!request.validate_only);
+        let mut expected = BTreeMap::from([
+            (("user", "user-1"), ("consumer_byte_rate", 10000.0)),
+            (("user", "user-0"), ("producer_byte_rate", 10000.0)),
+            (("", "user-0"), ("producer_byte_rate", 100.0)),
+        ]);
+        for entry in &request.entries {
+            assert_eq!(entry.entity.len(), 1);
+            let part = &entry.entity[0];
+            let key = (
+                part.entity_type.as_str(),
+                part.entity_name.as_deref().unwrap(),
+            );
+            let (rate, value) = expected.remove(&key).unwrap();
+            assert_eq!(entry.ops.len(), 1);
+            let op = &entry.ops[0];
+            assert!(!op.remove);
+            assert_eq!(op.key.as_str(), rate);
+            assert_eq!(op.value, value);
+        }
+        assert!(expected.is_empty());
+        let reply = |kind, name, error| {
+            let part = quota_result::EntityData::default()
+                .with_entity_type(str_bytes(kind))
+                .with_entity_name(Some(str_bytes(name)));
+            quota_result::EntryData::default()
+                .with_entity(vec![part])
+                .with_error_code(code(error))
+        };
+        AlterClientQuotasResponse::default().with_entries(vec![
+            reply("user", "user-1", denied),
+            reply("user", "user-0", denied),
+            reply("", "user-0", invalid),
+        ])
+    });
+    let entity =
+        |kind: &str, name: &str| BTreeMap::from([(kind.to_string(), Some(name.to_string()))]);
+    let changes = [
+        ("user", "user-1", "consumer_byte_rate", 10000.0),
+        ("user", "user-0", "producer_byte_rate", 10000.0),
+        ("", "user-0", "producer_byte_rate", 100.0),
+    ]
+    .map(|(kind, name, key, value)| QuotaAlteration {
+        entity: entity(kind, name),
+        changes: vec![(key.into(), Some(value))],
+    });
+    let results = mock.admin().alter_client_quotas(changes).await.unwrap();
+    assert_eq!(
+        outcomes(&results),
+        BTreeMap::from([
+            (entity("user", "user-1"), Some(denied)),
+            (entity("user", "user-0"), Some(denied)),
+            (entity("", "user-0"), Some(invalid)),
+        ])
+    );
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testAlterClientQuotas
 #[tokio::test(start_paused = true)]
 async fn quotas_are_altered_by_entity() {

@@ -312,6 +312,12 @@ even when several users share a client ID. Checked by
 `others.rs::quota_filter_components_distinguish_default_from_any` and
 `others.rs::quota_results_keep_the_complete_entity`.
 
+AlterClientQuotas passes even an empty entity type to the broker. Keep its error
+separate from that of a user with the same name. Unlike Java's unmodifiable map
+of futures, Rust returns an owned snapshot: callers can edit their own copy but
+cannot change the client's results for other callers. Checked for error routing by
+`others.rs::quota_alteration_errors_distinguish_entity_types`.
+
 DescribeUserScramCredentials v0 sends an empty compact array for all users
 (omitted or empty selection), not null. Both select all users, but Kafka 4.4.0's
 request builder serializes the former as `01 00`. Preserve explicit names in order;
