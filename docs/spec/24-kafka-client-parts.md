@@ -292,6 +292,12 @@ Admin DescribeConfigs returns exactly the requested (resource type, name) keys.
 For topics (2), client metrics subscriptions (16) and groups (32), an empty list of
 entries is a success, not a missing result. Ignore unsolicited resources. A missing
 requested result fails only that key (Rust UnknownServerError for Java's ApiException).
+Checked by `others.rs::empty_topic_configs_are_not_missing_results` and
+`others.rs::each_subscription_and_group_has_its_own_empty_config`.
+
+DescribeConfigs sends each named broker (4) and broker logger (8) to that broker.
+Batch the two kinds for the same broker in one request, but keep both result keys
+even though their names coincide. Checked by `others.rs::describe_configs_groups_by_broker_not_kind`.
 
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
