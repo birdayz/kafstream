@@ -661,6 +661,62 @@ async fn tiered_storage_needs_a_broker_that_knows_it() {
     }
 }
 
+/// Java: KafkaAdminClientTopicTest.testListOffsetsWithLeaderChange
+/// Java: KafkaAdminClientTopicTest.testListOffsetsWithMultiplePartitionsLeaderChange
+#[tokio::test(start_paused = true)]
+async fn moved_partitions_follow_their_new_leaders() {
+    for partitions in [vec![0], vec![0, 1]] {
+        let split = partitions.len() == 2;
+        let mock = with_leaders(&vec![0; partitions.len()]);
+        let state = mock.clone();
+        mock.on::<ListOffsetsRequest>(move |broker, request| {
+            assert_eq!(broker, 0);
+            let mut first = listed_topic("a", 345, -1, 543);
+            first.partitions[0].error_code = code(ResponseError::NotLeaderOrFollower);
+            let mut replies = vec![first];
+            if split {
+                assert_eq!(asked(&request), [(0, -1), (1, -1)]);
+                let mut second = listed_topic("a", 123, -2, 456);
+                second.partitions[0].partition_index = 1;
+                second.partitions[0].error_code = code(ResponseError::LeaderNotAvailable);
+                replies.push(second);
+            } else {
+                assert_eq!(asked(&request), [(0, -1)]);
+            }
+            let leaders = if split { vec![1, 2] } else { vec![1] };
+            state.state().topics.insert("a".into(), leaders);
+            ListOffsetsResponse::default().with_topics(replies)
+        });
+        for _ in &partitions {
+            mock.on::<ListOffsetsRequest>(move |broker, request| {
+                assert!(broker == 1 || (split && broker == 2));
+                assert_eq!(asked(&request), [(broker - 1, -1)]);
+                let mut reply = if split && broker == 1 {
+                    listed_topic("a", 345, -1, 543)
+                } else {
+                    listed_topic("a", 123, -2, 456)
+                };
+                reply.partitions[0].partition_index = broker - 1;
+                ListOffsetsResponse::default().with_topics(vec![reply])
+            });
+        }
+        let requested = latest(&partitions);
+        let results = mock.admin().list_offsets(requested).await.unwrap();
+        let fields = |p| {
+            let result = results[&tp("a", p)].as_ref().unwrap();
+            (result.offset, result.timestamp, result.leader_epoch)
+        };
+        if split {
+            assert_eq!(fields(0), (345, -1, Some(543)));
+            assert_eq!(fields(1), (123, -2, Some(456)));
+        } else {
+            assert_eq!(fields(0), (123, -2, Some(456)));
+        }
+        assert_eq!(mock.lookups(), 2);
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testListOffsetsWithMultiplePartitionsLeaderChange
 #[tokio::test(start_paused = true)]
 async fn leaders_that_have_moved_are_looked_up_together() {
