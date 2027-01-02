@@ -448,6 +448,24 @@ theorem legacy_offsets_require_unknown_member (version : Nat) (generation : Int)
   have old : ¬ version ≥ 3 := by omega
   cases member <;> cases instanceId <;> simp [canEncodeMember, old]
 
+inductive AdminTarget where
+  | fixed | leader | coordinator
+  deriving DecidableEq
+
+def afterDeparture (targets : List (AdminTarget × Int)) : List (Option Int) :=
+  targets.map fun (route, id) => if route = .fixed then some id else none
+
+theorem departed_broker_routes (targets : List (AdminTarget × Int)) :
+    (afterDeparture targets).filterMap id =
+      (targets.filter fun t => t.1 == .fixed).map Prod.snd ∧
+    (afterDeparture targets).length = targets.length := by
+  induction targets with
+  | nil => simp [afterDeparture]
+  | cons head tail ih =>
+    obtain ⟨route, broker⟩ := head
+    simp [afterDeparture] at ih
+    cases route <;> simp [afterDeparture, ih, beq_iff_eq]
+
 def volumeBytes (version : Nat) (count : Int) : Option Int :=
   let decoded := if version ≥ 4 then count else -1
   if decoded = -1 then none else some decoded
