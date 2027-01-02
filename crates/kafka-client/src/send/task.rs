@@ -428,15 +428,15 @@ impl Task {
             () if has_ids(self.sender.topics(request)) => ProduceRequest::VERSIONS.max,
             () => ProduceRequest::VERSIONS.max.min(12),
         };
-        let version = match conn.version_in::<ProduceRequest>(ProduceRequest::VERSIONS.min..=newest)
-        {
-            Ok(version) => version,
-            Err(e) => {
-                self.replies
-                    .push(async move { (id, Reply::Unsupported(e)) }.boxed());
-                return;
-            }
-        };
+        let version =
+            match conn.version_in::<ProduceRequest>(config.compression.oldest_produce()..=newest) {
+                Ok(version) => version,
+                Err(e) => {
+                    self.replies
+                        .push(async move { (id, Reply::Unsupported(e)) }.boxed());
+                    return;
+                }
+            };
         let topic_id = |t: &str| metadata.topic_id(t).unwrap_or_default();
         let body = self.sender.body(request, version, topic_id);
         let timeout = self.queues.request_timeout;

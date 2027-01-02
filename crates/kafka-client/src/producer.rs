@@ -392,6 +392,20 @@ impl BatchProducer {
         Ok(())
     }
 
+    fn produce_versions(&self) -> RangeInclusive<i16> {
+        let oldest = if self.v2 {
+            12
+        } else {
+            self.codec.oldest_produce()
+        };
+        let newest = if self.txn_id.is_some() && !self.v2 {
+            11
+        } else {
+            13
+        };
+        oldest..=newest
+    }
+
     /// Sends what is new, except where something has to be sent again first.
     async fn dispatch(&mut self) -> Result<()> {
         let most = match self.bug {
@@ -453,7 +467,7 @@ impl BatchProducer {
                         &self.client,
                         &conn,
                         self.txn_id.as_deref(),
-                        self.v2,
+                        self.produce_versions(),
                         &batches,
                     )
                 });
@@ -551,12 +565,13 @@ impl BatchProducer {
         let left = part.batches.iter().take(part.sent);
         let left = left.filter(|b| !b.acknowledged);
         let left: Vec<_> = left.map(|b| (key.clone(), b.clone())).collect();
-        let (client, lane, v2) = (self.client.clone(), self.lane.lane(), self.v2);
+        let (client, lane) = (self.client.clone(), self.lane.lane());
+        let versions = self.produce_versions();
         let (txn_id, key) = (self.txn_id.clone(), key.clone());
         self.inflight.push(Box::pin(async move {
             let sequences = left.iter().map(|(_, b)| b.sequence).collect();
             let mut lost = false;
-            let result = send_again(client, lane, txn_id, v2, left, &mut lost).await;
+            let result = send_again(client, lane, txn_id, versions, left, &mut lost).await;
             (Answer::Again(key, sequences, result), lost)
         }));
     }
@@ -856,7 +871,7 @@ fn send_produce(
     client: &Client,
     conn: &Conn,
     txn_id: Option<&str>,
-    v2: bool,
+    versions: RangeInclusive<i16>,
     batches: &[(Key, Batch)],
 ) -> Result<SentProduce> {
     let deadline = batches.iter().filter_map(|(_, b)| b.deadline).min();
@@ -868,9 +883,8 @@ fn send_produce(
             .or_default()
             .push((*partition, &batch.data));
     }
-    let oldest = if v2 { 12 } else { 3 };
-    let newest = if txn_id.is_some() && !v2 { 11 } else { 13 };
-    let mut version = conn.version_in::<ProduceRequest>(oldest..=newest)?;
+    let oldest = *versions.start();
+    let mut version = conn.version_in::<ProduceRequest>(versions)?;
     let mut names = BTreeMap::new();
     let metadata = (version == 13).then(|| client.metadata());
     if let Some(metadata) = &metadata {
@@ -961,7 +975,7 @@ async fn send_again(
     client: Client,
     lane: Lane,
     txn_id: Option<String>,
-    v2: bool,
+    versions: RangeInclusive<i16>,
     mut left: Vec<(Key, Batch)>,
     lost: &mut bool,
 ) -> Result<()> {
@@ -986,7 +1000,7 @@ async fn send_again(
                         &client,
                         &conn,
                         txn_id.as_deref(),
-                        v2,
+                        versions.clone(),
                         std::slice::from_ref(b),
                     )
                 };
