@@ -642,6 +642,25 @@ fn partitions_of(request: &DeleteRecordsRequest) -> Vec<i32> {
     partitions.map(|p| p.partition_index).collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn delete_records_remaps_unknown_partitions() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".into(), vec![1]);
+    let state = mock.clone();
+    mock.on::<DeleteRecordsRequest>(move |_, _| {
+        state.state().topics.insert("a".into(), vec![2]);
+        records_response(&[(0, -1, code(ResponseError::UnknownTopicOrPartition))])
+    });
+    mock.on::<DeleteRecordsRequest>(|_, _| records_response(&[(0, 3, 0)]));
+    let key = tp("a", 0);
+    let before = [(key.clone(), 3)];
+    let results = mock.admin().delete_records(before).await.unwrap();
+    assert_eq!(*results[&key].as_ref().unwrap(), 3);
+    assert_eq!(mock.seen::<DeleteRecordsRequest>(), [1, 2]);
+    assert_eq!(mock.lookups(), 2);
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDeleteRecords,
 /// Java: KafkaAdminClientTest.testDeleteRecordsTopicAuthorizationError
 /// Java: DeleteRecordsHandlerTest.testBuildRequestSimple,

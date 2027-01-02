@@ -396,6 +396,9 @@ For Admin ListOffsets partition replies only LEADER_NOT_AVAILABLE (5) and
 NOT_LEADER_OR_FOLLOWER (6) invalidate the leader mapping. Retry other retriable
 partition errors on the same broker, even for UNKNOWN_TOPIC_OR_PARTITION. This
 is narrower than DeleteRecords, which remaps on invalid metadata generally.
+Proven for ListOffsets by `KafkaVersions.lean::listed_retry_keeps_broker`.
+Checked by `offsets.rs::only_leader_errors_remap_list_offsets` and
+`topics.rs::delete_records_remaps_unknown_partitions`.
 
 For successful Admin ListOffsets results, preserve the signed offset and timestamp.
 As in Kafka 4.4.0 ListOffsetsHandler, the leader epoch is absent before v4 and when
