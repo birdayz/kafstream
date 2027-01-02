@@ -1214,6 +1214,77 @@ async fn reassignments_have_a_result_for_each_partition() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testListPartitionReassignments
+#[tokio::test(start_paused = true)]
+async fn list_reassignments_after_controller_move() {
+    let mock = Mock::new();
+    let state = mock.clone();
+    mock.on::<ListPartitionReassignmentsRequest>(move |broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(request.topics, None);
+        state.state().controller = 1;
+        ListPartitionReassignmentsResponse::default()
+            .with_error_code(code(ResponseError::NotController))
+    });
+    let all = |broker, request: ListPartitionReassignmentsRequest| {
+        assert_eq!(broker, 1);
+        assert_eq!(request.topics, None);
+        let topics = ["b", "a"].map(|name| {
+            let partition = OngoingPartitionReassignment::default()
+                .with_partition_index(0)
+                .with_replicas((1..=6).map(BrokerId).collect())
+                .with_removing_replicas((1..=3).map(BrokerId).collect())
+                .with_adding_replicas((4..=6).map(BrokerId).collect());
+            OngoingTopicReassignment::default()
+                .with_name(topic(name))
+                .with_partitions(vec![partition])
+        });
+        ListPartitionReassignmentsResponse::default().with_topics(topics.into())
+    };
+    mock.on::<ListPartitionReassignmentsRequest>(all);
+    let unknown = ResponseError::UnknownTopicOrPartition;
+    mock.on::<ListPartitionReassignmentsRequest>(move |broker, request| {
+        assert_eq!(broker, 1);
+        let topics = request.topics.unwrap();
+        assert_eq!(topics.len(), 2);
+        for (t, name) in topics.iter().zip(["a", "b"]) {
+            assert_eq!(t.name, topic(name));
+            assert_eq!(t.partition_indexes, [0]);
+        }
+        ListPartitionReassignmentsResponse::default().with_error_code(code(unknown))
+    });
+    mock.on::<ListPartitionReassignmentsRequest>(all);
+    let admin = mock.admin();
+    let replica_sets = PartitionReassignment {
+        replicas: vec![1, 2, 3, 4, 5, 6],
+        adding_replicas: vec![4, 5, 6],
+        removing_replicas: vec![1, 2, 3],
+    };
+    let expected = BTreeMap::from([
+        (tp("a", 0), replica_sets.clone()),
+        (tp("b", 0), replica_sets),
+    ]);
+    assert_eq!(
+        admin.list_partition_reassignments(None).await.unwrap(),
+        expected
+    );
+    let selected = vec![tp("b", 0), tp("a", 0)];
+    let error = admin
+        .list_partition_reassignments(Some(selected))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(unknown));
+    assert_eq!(
+        admin.list_partition_reassignments(None).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        mock.seen::<ListPartitionReassignmentsRequest>(),
+        [0, 1, 1, 1]
+    );
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testListPartitionReassignments
 #[tokio::test(start_paused = true)]
 async fn reassignments_are_listed() {
