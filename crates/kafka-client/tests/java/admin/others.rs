@@ -542,6 +542,49 @@ fn acl(resource: &str) -> Acl {
     }
 }
 
+/// Java: CreateAclsRequestTest.shouldThrowOnV0IfNotLiteral
+/// Java: DeleteAclsRequestTest.shouldThrowOnV0IfPrefixed
+#[tokio::test(start_paused = true)]
+async fn acl_mutations_reject_v0() {
+    for pattern_type in [PatternType::Prefixed, PatternType::Literal] {
+        let mock = Mock::new();
+        mock.versions::<CreateAclsRequest>(0, 0);
+        mock.versions::<DeleteAclsRequest>(0, 0);
+        let admin = mock.admin();
+        let binding = Acl {
+            resource_type: ResourceType::Group,
+            resource_name: "prefix".into(),
+            pattern_type,
+            principal: "User:*".into(),
+            host: "127.0.0.1".into(),
+            operation: AclOperation::Create,
+            permission: AclPermission::Allow,
+        };
+        let created = admin.create_acls([binding.clone()]).await.unwrap();
+        assert!(matches!(
+            created[&binding],
+            Err(Error::UnsupportedVersion(_))
+        ));
+        let filter = AclFilter {
+            resource_type: binding.resource_type,
+            resource_name: Some(binding.resource_name),
+            pattern_type,
+            principal: Some(binding.principal),
+            host: Some(binding.host),
+            operation: binding.operation,
+            permission: binding.permission,
+        };
+        let deleted = admin.delete_acls([filter.clone()]).await.unwrap();
+        assert!(matches!(
+            deleted[&filter],
+            Err(Error::UnsupportedVersion(_))
+        ));
+        assert!(mock.seen::<CreateAclsRequest>().is_empty());
+        assert!(mock.seen::<DeleteAclsRequest>().is_empty());
+        mock.done();
+    }
+}
+
 /// Java: CreateAclsRequestTest.shouldRoundTripV1
 /// Java: DeleteAclsRequestTest.shouldRoundTripV1
 /// Java: DescribeAclsRequestTest.shouldRoundTripAnyV1
