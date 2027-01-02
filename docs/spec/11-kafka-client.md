@@ -3,6 +3,10 @@
 Our own, in `crates/kafka-client`. **This is the one that counts**: other projects use it from here, and what
 they need is added here (K-17).
 
+**K-29** (done) On Linux and macOS the `send` example reports CPU time per record for the whole
+producer process, not elapsed time. Failure to read the clock is an error, not a zero measurement.
+Checked by `send.rs::process_clock_counts_work`.
+
 **K-1** (done) Record batches are decoded and encoded by our own code, which borrows from the fetch buffer. All
 other messages use the `kafka-protocol` crate.
 Checked by `records.rs::kafka_protocol_reads_our_batches`.

@@ -52,5 +52,6 @@ x509-cert = "0.2"
 zstd = "0.13"
 
 [dev-dependencies]
+cpu-time = "1"
 kafka-sim = { path = "../kafka-sim" }
 tokio = { version = "1", features = ["full", "test-util"] }
