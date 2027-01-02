@@ -1181,6 +1181,50 @@ async fn acls_are_described() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientConfigTest.testCreateAcls
+#[tokio::test(start_paused = true)]
+async fn creation_errors_follow_the_sent_bindings() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let first = anonymous_acl("mytopic3", AclPermission::Allow);
+    let second = anonymous_acl("mytopic4", AclPermission::Deny);
+    for error in [None, Some(ResponseError::SecurityDisabled)] {
+        mock.on::<CreateAclsRequest>(move |_, request| {
+            let sent: Vec<_> = request
+                .creations
+                .iter()
+                .map(|c| (c.resource_name.as_str(), c.permission_type))
+                .collect();
+            assert_eq!(sent, [("mytopic3", 3), ("mytopic4", 2)]);
+            for binding in &request.creations {
+                assert_eq!(
+                    (binding.resource_type, binding.resource_pattern_type),
+                    (2, 3)
+                );
+                assert_eq!(binding.principal.as_str(), "User:ANONYMOUS");
+                assert_eq!(binding.host.as_str(), "*");
+                assert_eq!(binding.operation, 8);
+            }
+            let mut result = AclCreationResult::default();
+            if let Some(error) = error {
+                result = result
+                    .with_error_code(code(error))
+                    .with_error_message(Some(str_bytes("Security is disabled")));
+            }
+            CreateAclsResponse::default().with_results(vec![result, AclCreationResult::default()])
+        });
+        let results = admin
+            .create_acls([first.clone(), second.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes(&results),
+            BTreeMap::from([(first.clone(), error), (second.clone(), None)])
+        );
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testCreateAcls
 #[tokio::test(start_paused = true)]
 async fn each_acl_that_is_created_has_a_result() {

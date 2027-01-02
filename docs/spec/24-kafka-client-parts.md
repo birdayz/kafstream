@@ -339,6 +339,10 @@ Admin DescribeAcls with a literal principal filter preserves the permissions of
 all matching bindings. An empty successful response returns an empty list;
 SecurityDisabled is an error. Checked by `others.rs::acls_by_principal`.
 
+Admin CreateAcls matches replies by position in the sent batch. A SecurityDisabled
+error applies only to its binding. Rust returns individual outcomes instead of an
+additional aggregate future. Checked by `others.rs::creation_errors_follow_the_sent_bindings`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
