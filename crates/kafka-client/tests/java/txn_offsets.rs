@@ -29,7 +29,12 @@ fn coordinator(v2: bool, max: i16) -> Mock {
 }
 
 async fn setup(v2: bool, max: i16) -> (Mock, Client, Producer) {
+    setup_range(v2, 0, max).await
+}
+
+async fn setup_range(v2: bool, min: i16, max: i16) -> (Mock, Client, Producer) {
     let mock = coordinator(v2, max);
+    mock.versions::<TxnOffsetCommitRequest>(min, max);
     let client = mock.client();
     let config = ProducerConfig {
         max_block: Duration::from_secs(3),
@@ -65,6 +70,60 @@ pub(super) fn response(
             .with_partitions(parts.collect())
     });
     TxnOffsetCommitResponse::default().with_topics(topics.collect())
+}
+
+/// Java: TxnOffsetCommitRequestTest.testForTopicNamesCapsAtTransactionV1WhenTransactionV2IsDisabled
+/// Java: TxnOffsetCommitRequestTest.testForTopicNamesCapsAtV5WhenTransactionV2IsEnabled
+/// Java: TxnOffsetCommitRequestTest.testForTopicIdsOrNamesCapsAtTransactionV1WhenTransactionV2IsDisabled
+/// Java: TxnOffsetCommitRequestTest.testForTopicIdsOrNamesUsesLatestVersionWhenTransactionV2IsEnabled
+#[tokio::test(start_paused = true)]
+async fn offset_commit_version_ceilings() {
+    // Java exposes latestAllowedVersion. Observe the same boundary at negotiation,
+    // including coordinators that offer nothing at or below it.
+    for (v2, topic, ceiling) in [
+        (false, "missing", 4),
+        (true, "missing", 5),
+        (false, "input", 4),
+        (true, "input", 6),
+    ] {
+        for min in [0, ceiling, ceiling + 1] {
+            let (mock, client, producer) = setup_range(v2, min, 7).await;
+            if !v2 {
+                mock.on::<AddOffsetsToTxnRequest>(|_, _| AddOffsetsToTxnResponse::default());
+            }
+            if min <= ceiling {
+                mock.act::<TxnOffsetCommitRequest>(move |_, version, request| {
+                    assert_eq!(version, ceiling);
+                    let [entry] = request.topics.as_slice() else {
+                        panic!("expected one offset topic");
+                    };
+                    if ceiling == 6 {
+                        assert_eq!(entry.topic_id, topic_id(topic));
+                        assert!(entry.name.0.is_empty());
+                    } else {
+                        assert_eq!(entry.name.0.as_str(), topic);
+                        assert!(entry.topic_id.is_nil());
+                    }
+                    Action::Reply(response(request, None))
+                });
+            }
+            let result = producer
+                .send_offsets([((topic, 0), offset())], &GroupMetadata::new("group"))
+                .await;
+            let expected_id = (topic == "input").then(|| topic_id(topic));
+            assert_eq!(client.metadata().topic_id(topic), expected_id);
+            if min <= ceiling {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::UnsupportedVersion(_))),
+                    "{result:?}"
+                );
+                assert!(mock.seen::<TxnOffsetCommitRequest>().is_empty());
+            }
+            mock.done();
+        }
+    }
 }
 
 /// Java: TxnOffsetCommitRequestTest.testVersionSupportForGroupMetadata
