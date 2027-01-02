@@ -288,6 +288,11 @@ rejects v0 at the API boundary, not just for prefixed patterns. Report Unsupport
 without sending a mutation to a v0-only broker.
 Checked by `others.rs::acl_mutations_reject_v0`.
 
+Admin DescribeConfigs returns exactly the requested (resource type, name) keys.
+For topics (2), client metrics subscriptions (16) and groups (32), an empty list of
+entries is a success, not a missing result. Ignore unsolicited resources. A missing
+requested result fails only that key (Rust UnknownServerError for Java's ApiException).
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
