@@ -311,7 +311,8 @@ fn new_epoch(error: i16) -> InitProducerIdResponse {
 /// Java: KafkaAdminClientTransactionTest.testForceTerminateTransactionWithCustomTimeout
 #[tokio::test(start_paused = true)]
 async fn terminate_fences_one_transactional_id() {
-    use kafka_protocol::messages::FindCoordinatorRequest;
+    use kafka_protocol::messages::find_coordinator_response::Coordinator;
+    use kafka_protocol::messages::{FindCoordinatorRequest, FindCoordinatorResponse};
 
     let denied = ResponseError::TransactionalIdAuthorizationFailed;
     for (id, timeout, response) in [
@@ -336,7 +337,16 @@ async fn terminate_fences_one_transactional_id() {
         ),
     ] {
         let mock = Mock::new();
-        mock.state().coordinators.insert(id.to_string(), 2);
+        mock.on::<FindCoordinatorRequest>(move |_, request| {
+            assert_eq!(request.key_type, 1);
+            assert_eq!(request.coordinator_keys, [str_bytes(id)]);
+            let found = Coordinator::default()
+                .with_key(str_bytes(id))
+                .with_node_id(BrokerId(2))
+                .with_host(str_bytes("broker2"))
+                .with_port(9092);
+            FindCoordinatorResponse::default().with_coordinators(vec![found])
+        });
         let admin =
             Admin::new(mock.client_with(|config| config.request_timeout = Duration::from_secs(17)));
         let expected = response.error_code;
