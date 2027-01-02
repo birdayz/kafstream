@@ -358,6 +358,12 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+ElectLeaders sends preferred (0) or unclean (1) elections to the controller,
+grouping selected partitions by topic. Partition errors, including cluster
+authorization failures, are individual outcomes. A top-level failure or silence
+through the call deadline fails the call instead of returning a partition map.
+Checked by `topics.rs::election_partition_results_and_timeout` and `topics.rs::leaders_are_elected`.
+
 ListPartitionReassignments sends null topics for the unfiltered call or the selected
 partitions grouped by topic. After NOT_CONTROLLER refresh the controller and retry;
 UNKNOWN_TOPIC_OR_PARTITION is a final call error. Return the ordered full, adding
