@@ -642,6 +642,60 @@ fn partitions_of(request: &DeleteRecordsRequest) -> Vec<i32> {
     partitions.map(|p| p.partition_index).collect()
 }
 
+/// Java: KafkaAdminClientTopicTest.testDeleteRecordsTopicAuthorizationError
+#[tokio::test(start_paused = true)]
+async fn denied_lookup_prevents_deletion() {
+    let mock = Mock::new();
+    let client = mock.client();
+    client.update_metadata(&[]).await.unwrap();
+    let denied = ResponseError::TopicAuthorizationFailed;
+    mock.lookup_errors(code(denied), 0);
+    let admin = kafka_client::admin::Admin::new(client);
+    let results = admin.delete_records([(tp("a", 0), 10)]).await.unwrap();
+    assert_eq!(outcomes(&results)[&tp("a", 0)], Some(denied));
+    assert!(mock.seen::<DeleteRecordsRequest>().is_empty());
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testDeleteRecords
+#[tokio::test(start_paused = true)]
+async fn delete_after_unknown_topic_preserves_partial_results() {
+    let mock = Mock::new();
+    mock.state().topics.insert("a".into(), vec![0; 4]);
+    let client = mock.client();
+    client.update_metadata(&[]).await.unwrap();
+    for error in [
+        ResponseError::LeaderNotAvailable,
+        ResponseError::UnknownTopicOrPartition,
+    ] {
+        mock.lookup_errors(code(error), code(error));
+    }
+    let range = ResponseError::OffsetOutOfRange;
+    let denied = ResponseError::TopicAuthorizationFailed;
+    mock.on::<DeleteRecordsRequest>(move |broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(request.topics.len(), 1);
+        assert_eq!(request.topics[0].name, topic("a"));
+        let requested: Vec<_> = request.topics[0]
+            .partitions
+            .iter()
+            .map(|p| (p.partition_index, p.offset))
+            .collect();
+        assert_eq!(requested, [(0, 3), (1, 10), (2, 10), (3, 10)]);
+        records_response(&[(0, 3, 0), (1, -1, code(range)), (2, -1, code(denied))])
+    });
+    let admin = kafka_client::admin::Admin::new(client);
+    let before = (0..4).map(|p| (tp("a", p), if p == 0 { 3 } else { 10 }));
+    let results = admin.delete_records(before).await.unwrap();
+    assert_eq!(*results[&tp("a", 0)].as_ref().unwrap(), 3);
+    let errors = outcomes(&results);
+    assert_eq!(errors[&tp("a", 1)], Some(range));
+    assert_eq!(errors[&tp("a", 2)], Some(denied));
+    assert_eq!(errors[&tp("a", 3)], Some(ResponseError::UnknownServerError));
+    assert_eq!(mock.lookups(), 1); // Successful lookup after the two errors.
+    mock.done();
+}
+
 #[tokio::test(start_paused = true)]
 async fn delete_retry_exhaustion() {
     let mock = Mock::new();

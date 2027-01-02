@@ -466,22 +466,6 @@ async fn a_partition_can_fail_or_be_left_out() {
     mock.done();
 }
 
-fn lookup_errors(mock: &Mock, topic_error: i16, partition_error: i16) {
-    use kafka_protocol::messages::MetadataRequest;
-    let state = mock.clone();
-    mock.on::<MetadataRequest>(move |_, request| {
-        let mut reply = state.state().metadata(&request);
-        assert_eq!(reply.topics.len(), 1);
-        let topic = &mut reply.topics[0];
-        assert_eq!(topic.name, Some(super::topic("a")));
-        topic.error_code = topic_error;
-        for partition in &mut topic.partitions {
-            partition.error_code = partition_error;
-        }
-        reply
-    });
-}
-
 /// Java: KafkaAdminClientTopicTest.testListOffsetsMetadataNonRetriableErrors
 #[tokio::test(start_paused = true)]
 async fn topic_lookup_failure_takes_precedence_over_partition_errors() {
@@ -496,7 +480,7 @@ async fn topic_lookup_failure_takes_precedence_over_partition_errors() {
         let mock = with_leaders(&[0]);
         let client = mock.client();
         client.update_metadata(&[]).await.unwrap();
-        lookup_errors(&mock, code(error), partition);
+        mock.lookup_errors(code(error), partition);
         let admin = kafka_client::admin::Admin::new(client);
         let results = admin.list_offsets(latest(&[0])).await.unwrap();
         assert_eq!(outcomes(&results)[&tp("a", 0)], Some(error));
@@ -512,8 +496,9 @@ async fn partition_unknown_after_a_leader_error_retries_the_lookup() {
     let mock = with_leaders(&[0, 1]);
     let client = mock.client();
     client.update_metadata(&[]).await.unwrap();
-    lookup_errors(&mock, code(ResponseError::LeaderNotAvailable), 0);
-    lookup_errors(&mock, 0, code(ResponseError::UnknownTopicOrPartition));
+    let unavailable = code(ResponseError::LeaderNotAvailable);
+    mock.lookup_errors(unavailable, unavailable);
+    mock.lookup_errors(0, code(ResponseError::UnknownTopicOrPartition));
     for _ in 0..2 {
         mock.on::<ListOffsetsRequest>(|broker, request| {
             assert_eq!(asked(&request), [(broker, -1)]);
@@ -620,7 +605,7 @@ async fn zero_retries_prevents_a_second_lookup() {
     let mock = with_leaders(&[1]);
     let client = mock.client();
     client.update_metadata(&[]).await.unwrap();
-    lookup_errors(&mock, code(ResponseError::LeaderNotAvailable), 0);
+    mock.lookup_errors(code(ResponseError::LeaderNotAvailable), 0);
     let admin = kafka_client::admin::Admin::new(client).with_partition_retries(0);
     let results = admin.list_offsets(latest(&[0])).await.unwrap();
     assert!(results[&tp("a", 0)].as_ref().unwrap_err().is_timeout());

@@ -350,6 +350,22 @@ impl Mock {
         Client::new(config).expect("a client")
     }
 
+    /// One metadata lookup for topic a, with independent topic and partition errors.
+    pub fn lookup_errors(&self, topic_error: i16, partition_error: i16) {
+        let state = self.clone();
+        self.on::<MetadataRequest>(move |_, request| {
+            let mut reply = state.state().metadata(&request);
+            assert_eq!(reply.topics.len(), 1);
+            let topic = &mut reply.topics[0];
+            assert_eq!(topic.name, Some(super::topic("a")));
+            topic.error_code = topic_error;
+            for partition in &mut topic.partitions {
+                partition.error_code = partition_error;
+            }
+            reply
+        });
+    }
+
     pub fn admin(&self) -> Admin {
         Admin::new(self.client())
     }
