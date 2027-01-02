@@ -56,9 +56,24 @@ fn new_topics(names: &[&str]) -> Vec<NewTopic> {
     names.iter().map(|n| NewTopic::new(*n, 1, 1)).collect()
 }
 
+fn assigned(name: &str) -> NewTopic {
+    NewTopic::assigned(name, BTreeMap::from([(0, vec![0, 1, 2])]))
+}
+
+fn assert_assignment(request: &CreateTopicsRequest, expected: &[&str]) {
+    assert_eq!(names(request), expected);
+    for t in &request.topics {
+        assert_eq!((t.num_partitions, t.replication_factor), (-1, -1));
+        assert_eq!(t.assignments.len(), 1);
+        assert_eq!(t.assignments[0].partition_index, 0);
+        assert_eq!(t.assignments[0].broker_ids, [0, 1, 2].map(BrokerId));
+    }
+}
+
 const QUOTA: ResponseError = ResponseError::ThrottlingQuotaExceeded;
 const EXISTS: ResponseError = ResponseError::TopicAlreadyExists;
 
+/// Java: KafkaAdminClientTopicTest.testCreateTopics
 /// Java: KafkaAdminClientTest.testCreateTopics
 #[tokio::test(start_paused = true)]
 async fn topics_are_created_by_the_controller() {
@@ -66,10 +81,8 @@ async fn topics_are_created_by_the_controller() {
     mock.state().controller = 2;
     mock.on::<CreateTopicsRequest>(|broker, request| {
         assert_eq!(broker, 2);
-        assert_eq!(names(&request), ["a"]);
+        assert_assignment(&request, &["a"]);
         let t = &request.topics[0];
-        assert_eq!((t.num_partitions, t.replication_factor), (-1, -1));
-        assert_eq!(t.assignments[0].broker_ids, [0, 1, 2].map(BrokerId));
         assert_eq!(t.configs[0].name.as_str(), "cleanup.policy");
         let result = created("a", 0)
             .with_topic_id(topic_id("a"))
@@ -77,50 +90,56 @@ async fn topics_are_created_by_the_controller() {
             .with_replication_factor(3);
         CreateTopicsResponse::default().with_topics(vec![result])
     });
-    let assignments = BTreeMap::from([(0, vec![0, 1, 2])]);
-    let new = NewTopic::assigned("a", assignments).config("cleanup.policy", "compact");
-    let results = mock.admin().create_topics([new]).await.unwrap();
+    let new = assigned("a").config("cleanup.policy", "compact");
+    let admin = mock.admin().with_timeout(Duration::from_secs(10));
+    let results = admin.create_topics([new]).await.unwrap();
     let topic = results["a"].as_ref().unwrap();
     assert_eq!(topic.id, topic_id("a"));
     assert_eq!(topic.metadata.as_ref().unwrap().replication_factor, 3);
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testCreateTopicsPartialResponse
 /// Java: KafkaAdminClientTest.testCreateTopicsPartialResponse
 #[tokio::test(start_paused = true)]
 async fn a_topic_that_the_response_leaves_out_fails() {
     let mock = Mock::new();
-    mock.on::<CreateTopicsRequest>(|_, _| create_response(0, &[("a", 0)]));
-    let results = mock.admin().create_topics(new_topics(&["a", "b"])).await;
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_assignment(&request, &["a", "b"]);
+        create_response(0, &[("a", 0)])
+    });
+    let admin = mock.admin().with_timeout(Duration::from_secs(10));
+    let results = admin.create_topics([assigned("a"), assigned("b")]).await;
     let failed = Some(ResponseError::UnknownServerError);
     let expected = BTreeMap::from([("a".to_string(), None), ("b".to_string(), failed)]);
     assert_eq!(outcomes(&results.unwrap()), expected);
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testCreateTopicsHandleNotControllerException
 /// Java: KafkaAdminClientTest.testCreateTopicsHandleNotControllerException
 #[tokio::test(start_paused = true)]
 async fn a_new_controller_is_found() {
     let mock = Mock::new();
     let state = mock.clone();
-    mock.on::<CreateTopicsRequest>(move |broker, _| {
+    mock.on::<CreateTopicsRequest>(move |broker, request| {
+        assert_assignment(&request, &["a"]);
         assert_eq!(broker, 0);
         state.state().controller = 1;
         create_response(0, &[("a", code(ResponseError::NotController))])
     });
-    mock.on::<CreateTopicsRequest>(|broker, _| {
+    mock.on::<CreateTopicsRequest>(|broker, request| {
+        assert_assignment(&request, &["a"]);
         assert_eq!(broker, 1);
         create_response(0, &[("a", 0)])
     });
-    let results = mock
-        .admin()
-        .create_topics(new_topics(&["a"]))
-        .await
-        .unwrap();
+    let admin = mock.admin().with_timeout(Duration::from_secs(10));
+    let results = admin.create_topics([assigned("a")]).await.unwrap();
     assert!(results["a"].is_ok(), "{results:?}");
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testCreateTopicsRetryThrottlingExceptionWhenEnabled
 /// Java: KafkaAdminClientTest.testCreateTopicsRetryThrottlingExceptionWhenEnabled
 #[tokio::test(start_paused = true)]
 async fn only_the_topics_that_wait_for_a_quota_are_sent_again() {

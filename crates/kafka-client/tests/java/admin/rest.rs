@@ -128,6 +128,7 @@ async fn a_failed_login_fails_every_call_at_once() {
     );
 }
 
+/// Java: KafkaAdminClientTopicTest.testCreateTopicsRetryBackoff
 /// Java: KafkaAdminClientTest.testCreateTopicsRetryBackoff,
 /// Java: KafkaAdminClientTest.testOffsetCommitRetryBackoff, KafkaAdminClientTest.testStreamsOffsetCommitRetryBackoff,
 /// Java: KafkaAdminClientTest.testDeleteConsumerGroupOffsetsRetryBackoff,
@@ -141,7 +142,9 @@ async fn a_second_attempt_waits_for_the_retry_backoff() {
     let times = Arc::new(parking_lot::Mutex::new(Vec::new()));
     for attempt in 0..2 {
         let times = times.clone();
-        mock.act::<CreateTopicsRequest>(move |_, _, _| {
+        mock.act::<CreateTopicsRequest>(move |_, _, request| {
+            assert_eq!(request.topics.len(), 1);
+            assert_eq!(request.topics[0].name, topic("a"));
             times.lock().push(tokio::time::Instant::now());
             if attempt == 0 {
                 return Action::Disconnect;
@@ -150,9 +153,13 @@ async fn a_second_attempt_waits_for_the_retry_backoff() {
             Action::Reply(CreateTopicsResponse::default().with_topics(vec![topic]))
         });
     }
-    let results = mock.admin().create_topics([NewTopic::new("a", 1, 1)]).await;
+    let admin = mock.admin().with_timeout(Duration::from_secs(10));
+    let new = NewTopic::assigned("a", [(0, vec![0, 1, 2])].into());
+    let results = admin.create_topics([new]).await;
     assert!(results.unwrap()["a"].is_ok());
+    mock.done();
     let times = times.lock();
+    assert_eq!(times.len(), 2);
     let pause = times[1] - times[0];
     // 100 ms, give or take a fifth, and the way there and back.
     assert!(

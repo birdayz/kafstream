@@ -358,6 +358,18 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+Admin CreateTopics sends explicit replica assignments to the controller with partition
+count and replication factor set to −1. On NOT_CONTROLLER refresh the controller and
+resend the assignments. After a disconnect observe retry backoff before resending.
+Checked by `rest.rs::a_second_attempt_waits_for_the_retry_backoff`.
+Match results by name; an omitted topic gets the local
+missing-result error (UnknownServerError) without losing successful siblings.
+With quota retries enabled, retry only throttled topics after the requested delay,
+retaining successes and final errors across repeated throttling.
+Checked by `topics.rs::topics_are_created_by_the_controller`, `topics.rs::a_new_controller_is_found`,
+`topics.rs::a_topic_that_the_response_leaves_out_fails` and
+`topics.rs::only_the_topics_that_wait_for_a_quota_are_sent_again`.
+
 Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
 independently of the initial connection probe. A successful response before v3 has no feature
 maps or finalized epoch. From v3 send the client software name and version. As in Java 4.4.0's
