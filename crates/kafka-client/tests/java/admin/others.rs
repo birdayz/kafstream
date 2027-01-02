@@ -540,6 +540,49 @@ async fn each_subscription_and_group_has_its_own_empty_config() {
     }
 }
 
+/// Java: KafkaAdminClientConfigTest.testDescribeBrokerConfigs,
+/// Java: KafkaAdminClientConfigTest.testDescribeBrokerAndLogConfigs
+#[tokio::test(start_paused = true)]
+async fn describe_configs_groups_by_broker_not_kind() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    for _ in 0..2 {
+        mock.on::<DescribeConfigsRequest>(|broker, request| {
+            assert!(matches!(broker, 0 | 1));
+            let name = broker.to_string();
+            assert_eq!(request.resources.len(), 1);
+            assert_eq!(request.resources[0].resource_type, 4);
+            assert_eq!(request.resources[0].resource_name.as_str(), name);
+            described(vec![empty_config(4, &name)])
+        });
+    }
+    let brokers = [ConfigResource::broker(0), ConfigResource::broker(1)];
+    let results = admin.describe_configs(brokers.clone()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    for broker in brokers {
+        assert!(results[&broker].as_ref().unwrap().is_empty());
+    }
+
+    mock.on::<DescribeConfigsRequest>(|broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(request.resources.len(), 2);
+        let keys: BTreeSet<_> = request
+            .resources
+            .iter()
+            .map(|r| (r.resource_type, r.resource_name.as_str()))
+            .collect();
+        assert_eq!(keys, BTreeSet::from([(4, "0"), (8, "0")]));
+        described(vec![empty_config(8, "0"), empty_config(4, "0")])
+    });
+    let both = [ConfigResource::broker(0), ConfigResource::broker_logger(0)];
+    let results = admin.describe_configs(both.clone()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    for resource in both {
+        assert!(results[&resource].as_ref().unwrap().is_empty());
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeBrokerConfigs, KafkaAdminClientTest.testDescribeBrokerAndLogConfigs,
 /// Java: KafkaAdminClientTest.testDescribeConfigsPartialResponse, KafkaAdminClientTest.testDescribeConfigsUnrequested,
 /// Java: KafkaAdminClientTest.testDescribeConsumerGroupConfigs, KafkaAdminClientTest.testDescribeClientMetricsConfigs
