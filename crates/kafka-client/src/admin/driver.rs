@@ -59,7 +59,7 @@ pub(crate) struct Reply<K, V> {
     pub done: Vec<(K, Result<V>)>,
     /// The broker does not lead or coordinate these, so it has to be looked up again.
     pub unmap: Vec<K>,
-    /// What a key failed with, if it is still not done when the time of the call is over.
+    /// The error to report for an unfinished key when the deadline or retry limit is reached.
     pub later: Vec<(K, Error)>,
     /// The others go out again right away, and this is not another attempt: the response was only a part.
     pub more: bool,

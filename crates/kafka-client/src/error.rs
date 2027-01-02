@@ -19,7 +19,7 @@ pub enum Error {
     /// One attempt took too long.
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
-    /// All attempts together took too long. This is what the last one said.
+    /// Time or retries ran out. This is the last recorded failure.
     #[error("gave up: {0}")]
     GaveUp(Arc<Error>),
     /// The broker answered with an error code, and maybe with more about it.
@@ -148,7 +148,7 @@ impl Error {
         }
     }
 
-    /// It took too long, on our side.
+    /// A local timeout, including exhaustion of the retry budget.
     pub fn is_timeout(&self) -> bool {
         matches!(self, Error::Timeout(_) | Error::GaveUp(_))
     }
