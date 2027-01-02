@@ -263,6 +263,10 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+For Kafka 4.4.0, operation codes are 0–15, permission codes 0–3 and resource type codes
+0–7. Decode zero and every unassigned signed byte as Unknown, never as the Any wildcard.
+Checked by `acls.rs::operation_codes`, `acls.rs::permission_codes` and `acls.rs::resource_codes`.
+
 CreateAcls and DeleteAcls require v1 or later even for literal patterns. Kafka 4.4.0
 rejects v0 at the API boundary, not just for prefixed patterns. Report UnsupportedVersion
 without sending a mutation to a v0-only broker.
