@@ -343,6 +343,12 @@ Admin CreateAcls matches replies by position in the sent batch. A SecurityDisabl
 error applies only to its binding. Rust returns individual outcomes instead of an
 additional aggregate future. Checked by `others.rs::creation_errors_follow_the_sent_bindings`.
 
+DeleteAcls retains SecurityDisabled at the level where it occurred. A failed
+filter is not a successful filter with a failed match. Preserve successful matches
+in reply order, including an empty list. Rust exposes the nested results rather
+than an aggregate future and returns just the error for a failed match, not its
+binding. Checked by `others.rs::deletion_errors_stay_at_their_own_level`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and

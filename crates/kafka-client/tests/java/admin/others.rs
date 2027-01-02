@@ -1311,6 +1311,92 @@ async fn unknown_element_prevents_all_deletions() {
     }
 }
 
+/// Java: KafkaAdminClientConfigTest.testDeleteAcls
+#[tokio::test(start_paused = true)]
+async fn deletion_errors_stay_at_their_own_level() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let matching = |name, permission| {
+        DeleteAclsMatchingAcl::default()
+            .with_resource_type(2)
+            .with_resource_name(str_bytes(name))
+            .with_pattern_type(3)
+            .with_principal(str_bytes("User:ANONYMOUS"))
+            .with_host(str_bytes("*"))
+            .with_operation(8)
+            .with_permission_type(permission)
+    };
+    let one = matching("mytopic3", 3);
+    let two = matching("mytopic4", 2);
+    let denied = ResponseError::SecurityDisabled;
+    let failed = DeleteAclsMatchingAcl::default()
+        .with_resource_type(4)
+        .with_pattern_type(3)
+        .with_operation(7)
+        .with_permission_type(3)
+        .with_error_code(code(denied))
+        .with_error_message(Some(str_bytes("No security")));
+    let reply = |matches, second| {
+        let first = DeleteAclsFilterResult::default().with_matching_acls(matches);
+        let response = DeleteAclsResponse::default().with_filter_results(vec![first, second]);
+        mock.on::<DeleteAclsRequest>(move |_, request| {
+            let filters: Vec<_> = request
+                .filters
+                .iter()
+                .map(|f| (f.principal_filter.as_deref(), f.pattern_type_filter))
+                .collect();
+            assert_eq!(
+                filters,
+                [(Some("User:ANONYMOUS"), 3), (Some("User:bob"), 3)]
+            );
+            response.clone()
+        });
+    };
+    let filters = [
+        principal_filter("User:ANONYMOUS"),
+        principal_filter("User:bob"),
+    ];
+    let [first, second] = &filters;
+    let allow = anonymous_acl("mytopic3", AclPermission::Allow);
+    let deny = anonymous_acl("mytopic4", AclPermission::Deny);
+
+    reply(
+        vec![one.clone(), two.clone()],
+        DeleteAclsFilterResult::default()
+            .with_error_code(code(denied))
+            .with_error_message(Some(str_bytes("No security"))),
+    );
+    let results = admin.delete_acls(filters.clone()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    let matches = results[first].as_deref().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].as_ref().unwrap(), &allow);
+    assert_eq!(matches[1].as_ref().unwrap(), &deny);
+    assert_eq!(results[second].as_ref().unwrap_err().code(), Some(denied));
+
+    reply(vec![one.clone(), failed], DeleteAclsFilterResult::default());
+    let results = admin.delete_acls(filters.clone()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    let matches = results[first].as_deref().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].as_ref().unwrap(), &allow);
+    assert_eq!(matches[1].as_ref().unwrap_err().code(), Some(denied));
+    assert!(results[second].as_ref().unwrap().is_empty());
+
+    reply(
+        vec![one],
+        DeleteAclsFilterResult::default().with_matching_acls(vec![two]),
+    );
+    let results = admin.delete_acls(filters.clone()).await.unwrap();
+    assert_eq!(results.len(), 2);
+    for (filter, expected) in [(first, allow), (second, deny)] {
+        let matches = results[filter].as_deref().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].as_ref().unwrap(), &expected);
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDeleteAcls
 #[tokio::test(start_paused = true)]
 async fn deleting_acls_says_which_there_were() {
