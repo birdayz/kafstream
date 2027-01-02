@@ -272,6 +272,144 @@ fn delete_response(throttle_ms: i32, topics: &[(&str, i16)]) -> DeleteTopicsResp
         .with_responses(topics.iter().map(|&(t, e)| deleted(t, e)).collect())
 }
 
+fn expect_delete(request: &DeleteTopicsRequest, by_id: bool, names: &[&str]) {
+    assert!(request.topic_names.is_empty());
+    assert_eq!(request.topics.len(), names.len());
+    for (key, name) in request.topics.iter().zip(names) {
+        if by_id {
+            assert_eq!(key.name, None);
+            assert_eq!(key.topic_id, topic_id(name));
+        } else {
+            assert_eq!(key.name, Some(topic(name)));
+            assert!(key.topic_id.is_nil());
+        }
+    }
+}
+
+fn delete_reply(by_id: bool, delay: i32, topics: &[(&str, i16)]) -> DeleteTopicsResponse {
+    let mut reply = delete_response(delay, topics);
+    for result in &mut reply.responses {
+        if by_id {
+            result.name = None;
+        } else {
+            result.topic_id = Default::default();
+        }
+    }
+    reply
+}
+
+/// Java: KafkaAdminClientTopicTest.testDeleteTopics
+/// Java: KafkaAdminClientTopicTest.testDeleteTopicsPartialResponse
+#[tokio::test(start_paused = true)]
+async fn delete_topic_results() {
+    for by_id in [false, true] {
+        let mock = Mock::new();
+        let admin = mock.admin();
+        let unknown = if by_id {
+            ResponseError::UnknownTopicId
+        } else {
+            ResponseError::UnknownTopicOrPartition
+        };
+        for error in [
+            None,
+            Some(ResponseError::TopicDeletionDisabled),
+            Some(unknown),
+        ] {
+            mock.on::<DeleteTopicsRequest>(move |_, request| {
+                expect_delete(&request, by_id, &["a"]);
+                delete_reply(by_id, 0, &[("a", error.map_or(0, code))])
+            });
+            if by_id {
+                let results = admin.delete_topics_by_id([topic_id("a")]).await.unwrap();
+                assert_eq!(outcomes(&results)[&topic_id("a")], error);
+            } else {
+                let results = admin.delete_topics(["a"]).await.unwrap();
+                assert_eq!(outcomes(&results)["a"], error);
+            }
+        }
+        mock.on::<DeleteTopicsRequest>(move |_, request| {
+            expect_delete(&request, by_id, &["a", "b"]);
+            delete_reply(by_id, 1000, &[("a", 0)])
+        });
+        let missing = Some(ResponseError::UnknownServerError);
+        if by_id {
+            let results = admin.delete_topics_by_id(["a", "b"].map(topic_id)).await;
+            let results = outcomes(&results.unwrap());
+            assert_eq!(results[&topic_id("a")], None);
+            assert_eq!(results[&topic_id("b")], missing);
+        } else {
+            let results = outcomes(&admin.delete_topics(["a", "b"]).await.unwrap());
+            assert_eq!(results["a"], None);
+            assert_eq!(results["b"], missing);
+        }
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testDeleteTopicsRetryThrottlingExceptionWhenEnabled
+/// Java: KafkaAdminClientTopicTest.testDeleteTopicsDontRetryThrottlingExceptionWhenDisabled
+/// Java: KafkaAdminClientTopicTest.testDeleteTopicsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
+#[tokio::test(start_paused = true)]
+async fn delete_topic_quota_retries() {
+    for by_id in [false, true] {
+        let terminal = if by_id {
+            ResponseError::UnknownTopicId
+        } else {
+            EXISTS
+        };
+        for (retry, timeout) in [(true, false), (false, false), (true, true)] {
+            let mock = Mock::new();
+            let names = ["a", "b", "c"];
+            mock.on::<DeleteTopicsRequest>(move |_, request| {
+                expect_delete(&request, by_id, &names);
+                let results = [("a", 0), ("b", code(QUOTA)), ("c", code(terminal))];
+                delete_reply(by_id, 1000, &results)
+            });
+            if retry {
+                mock.on::<DeleteTopicsRequest>(move |_, request| {
+                    expect_delete(&request, by_id, &["b"]);
+                    delete_reply(by_id, 1000, &[("b", code(QUOTA))])
+                });
+                mock.act::<DeleteTopicsRequest>(move |_, _, request| {
+                    expect_delete(&request, by_id, &["b"]);
+                    if timeout {
+                        super::mock::Action::Silent
+                    } else {
+                        super::mock::Action::Reply(delete_reply(by_id, 0, &[("b", 0)]))
+                    }
+                });
+            }
+            let options = DeleteTopicsOptions {
+                retry_on_quota_violation: retry,
+            };
+            let admin = mock.admin().with_timeout(Duration::from_secs(10));
+            let [a, b, c] = if by_id {
+                let mut results = admin
+                    .delete_topics_by_id_with(names.map(topic_id), options)
+                    .await
+                    .unwrap();
+                names.map(|n| results.remove(&topic_id(n)).unwrap())
+            } else {
+                let mut results = admin.delete_topics_with(names, options).await.unwrap();
+                names.map(|n| results.remove(n).unwrap())
+            };
+            a.unwrap();
+            assert_eq!(c.unwrap_err().code(), Some(terminal));
+            if retry && !timeout {
+                b.unwrap();
+            } else {
+                assert_eq!(quota_ms(&b), if retry { 0 } else { 1000 });
+                assert_eq!(b.unwrap_err().code(), Some(QUOTA));
+            }
+            assert_eq!(
+                mock.seen::<DeleteTopicsRequest>().len(),
+                if retry { 3 } else { 1 }
+            );
+            mock.done();
+        }
+    }
+}
+
 /// Java: KafkaAdminClientTest.testDeleteTopics, KafkaAdminClientTest.testDeleteTopicsPartialResponse
 #[tokio::test(start_paused = true)]
 async fn topics_are_deleted_by_name_and_by_id() {

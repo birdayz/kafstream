@@ -370,6 +370,13 @@ Checked by `topics.rs::topics_are_created_by_the_controller`, `topics.rs::a_new_
 `topics.rs::a_topic_that_the_response_leaves_out_fails` and
 `topics.rs::only_the_topics_that_wait_for_a_quota_are_sent_again`.
 
+DeleteTopics matches the requested key kind throughout a call. A name request needs
+no IDs in the response; an ID request needs no names. Return deletion-disabled and
+unknown-name or unknown-ID errors without retrying. An omitted key fails locally
+with UnknownServerError. Preserve these results and successes while retrying only
+quota failures, using the original key kind.
+Checked by `topics.rs::delete_topic_results` and `topics.rs::delete_topic_quota_retries`.
+
 For CreateTopics, DeleteTopics by name or ID and CreatePartitions, return
 `Error::ThrottlingQuotaExceeded` with the broker message and throttle time in ms.
 With quota retries disabled report the signed wire value unchanged. If the call
