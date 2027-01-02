@@ -358,6 +358,14 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+CreateTopics, DeleteTopics and DescribeTopics reject empty names locally. If no valid
+names remain, send neither the operation nor a discovery request. Rust string inputs
+exclude Java's null case. The shared Admin empty-name check returns InvalidTopicException
+with message `The given topic name '' cannot be represented in a request.`, including
+when called by the local partition validator. This keeps Rust's stronger local checks
+where Java would defer validation to the broker.
+Checked by `topics.rs::a_topic_without_a_name_is_not_sent`.
+
 For DescribeTopics by ID, missing or nameless metadata yields UnknownTopicId with
 message `TopicId <id> not found.`. DescribeTopics and DeleteTopics reject the zero
 ID locally as InvalidTopicException with message `The given topic id '<id>' cannot be represented in a request.`

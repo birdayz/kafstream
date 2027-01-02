@@ -190,7 +190,7 @@ pub(crate) fn invalid_topic(name: &str) -> Option<Error> {
         refused(
             "admin",
             ResponseError::InvalidTopicException,
-            "the topic name cannot be empty",
+            "The given topic name '' cannot be represented in a request.",
         )
     })
 }

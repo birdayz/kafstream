@@ -655,22 +655,44 @@ async fn partitions_are_added_and_quotas_are_waited_for() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testInvalidTopicNames
 /// Java: KafkaAdminClientTest.testInvalidTopicNames
 #[tokio::test(start_paused = true)]
 async fn a_topic_without_a_name_is_not_sent() {
+    // Java also checks null, which cannot be passed as a Rust string.
     let mock = Mock::new();
     let admin = mock.admin();
-    let invalid = Some(ResponseError::InvalidTopicException);
-    let results = admin.delete_topics([""]).await.unwrap();
-    assert_eq!(outcomes(&results)[""], invalid);
-    let results = admin.describe_topics([""]).await.unwrap();
-    assert_eq!(outcomes(&results)[""], invalid);
-    let results = admin
+    let deleted = admin.delete_topics([""]).await.unwrap();
+    let described = admin.describe_topics([""]).await.unwrap();
+    let created = admin
         .create_topics([NewTopic::new("", 1, 1)])
         .await
         .unwrap();
-    assert_eq!(outcomes(&results)[""], invalid);
-    assert_eq!(mock.seen::<MetadataRequest>(), [] as [i32; 0]);
+    let partitions = admin
+        .alter_partition_reassignments([(tp("", 0), None)])
+        .await
+        .unwrap();
+    for error in [
+        partitions[&tp("", 0)].as_ref().unwrap_err(),
+        deleted[""].as_ref().unwrap_err(),
+        described[""].as_ref().unwrap_err(),
+        created[""].as_ref().unwrap_err(),
+    ] {
+        assert_eq!(error.code(), Some(ResponseError::InvalidTopicException));
+        let Error::Broker { message, .. } = error else {
+            panic!("expected a topic error: {error}");
+        };
+        assert_eq!(
+            message.as_deref(),
+            Some("The given topic name '' cannot be represented in a request.")
+        );
+    }
+    assert!(mock.seen::<MetadataRequest>().is_empty());
+    assert!(mock.seen::<DescribeClusterRequest>().is_empty());
+    assert!(mock.seen::<DescribeTopicPartitionsRequest>().is_empty());
+    assert!(mock.seen::<DeleteTopicsRequest>().is_empty());
+    assert!(mock.seen::<CreateTopicsRequest>().is_empty());
+    assert!(mock.seen::<AlterPartitionReassignmentsRequest>().is_empty());
     mock.done();
 }
 
