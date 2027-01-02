@@ -296,6 +296,12 @@ routes and to leaders and coordinators already resolved to broker IDs. Refreshin
 does not change those IDs or reset the call deadline.
 Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
 
+Admin `alter_replica_log_dirs` groups requested moves by broker, path and topic. Apply
+partition results only to the responding broker's requested replicas. Ignore extra results;
+for an omitted replica report the local missing-result error (`UnknownServerError` in
+Rust, a generic ApiException in Java). A broker timeout leaves other results intact.
+Checked by `others.rs::directory_moves_by_broker` and `others.rs::directory_move_partitions`.
+
 Admin directory results are independent per broker. A silent broker timing out does not
 remove another broker's directories. `describe_log_dirs` retains an offline directory
 with its storage error; `describe_replica_log_dirs` skips it. Within each responding

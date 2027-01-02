@@ -1704,6 +1704,118 @@ async fn a_replica_says_where_it_is_and_where_it_goes() {
     mock.done();
 }
 
+fn move_response(partitions: &[i32], error: i16) -> AlterReplicaLogDirsResponse {
+    let results = partitions.iter().map(|&partition| {
+        AlterReplicaLogDirPartitionResult::default()
+            .with_partition_index(partition)
+            .with_error_code(error)
+    });
+    let result = AlterReplicaLogDirTopicResult::default()
+        .with_topic_name(topic("a"))
+        .with_partitions(results.collect());
+    AlterReplicaLogDirsResponse::default().with_results(vec![result])
+}
+
+fn assert_move(request: AlterReplicaLogDirsRequest, path: &str, partitions: &[i32]) {
+    assert_eq!(request.dirs.len(), 1);
+    let dir = &request.dirs[0];
+    assert_eq!(dir.path.as_str(), path);
+    assert_eq!(dir.topics.len(), 1);
+    assert_eq!(dir.topics[0].name, topic("a"));
+    assert_eq!(dir.topics[0].partitions, partitions);
+}
+
+/// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsSuccess,
+/// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsLogDirNotFound,
+/// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsPartialFailure
+#[tokio::test(start_paused = true)]
+async fn directory_moves_by_broker() {
+    use super::mock::Action;
+    let missing = ResponseError::LogDirNotFound;
+    for (silent, error) in [(false, None), (false, Some(missing)), (true, None)] {
+        let mock = Mock::new();
+        let partition = move |broker| if silent { broker + 1 } else { 0 };
+        let path = move |broker| {
+            if silent || broker == 1 {
+                "/data1"
+            } else {
+                "/data0"
+            }
+        };
+        let replica = |broker| Replica {
+            topic: "a".into(),
+            partition: partition(broker),
+            broker,
+        };
+        for _ in 0..2 {
+            mock.act::<AlterReplicaLogDirsRequest>(move |broker, _, request| {
+                let parts = [partition(broker)];
+                assert_move(request, path(broker), &parts);
+                match broker {
+                    0 if silent => Action::Silent,
+                    0 => Action::Reply(move_response(&parts, 0)),
+                    1 => Action::Reply(move_response(&parts, error.map_or(0, code))),
+                    _ => panic!("unexpected broker {broker}"),
+                }
+            });
+        }
+        let moves = [0, 1].map(|broker| (replica(broker), path(broker).to_owned()));
+        let admin = mock.admin().with_timeout(Duration::from_secs(1));
+        let results = admin.alter_replica_log_dirs(moves).await.unwrap();
+        assert_eq!(results.len(), 2);
+        if silent {
+            assert!(results[&replica(0)].as_ref().unwrap_err().is_timeout());
+        } else {
+            results[&replica(0)].as_ref().unwrap();
+        }
+        if let Some(expected) = error {
+            assert_eq!(
+                results[&replica(1)].as_ref().unwrap_err().code(),
+                Some(expected)
+            );
+        } else {
+            results[&replica(1)].as_ref().unwrap();
+        }
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsUnrequested,
+/// Java: KafkaAdminClientTopicTest.testAlterReplicaLogDirsPartialResponse
+#[tokio::test(start_paused = true)]
+async fn directory_move_partitions() {
+    let replica = |partition| Replica {
+        topic: "a".into(),
+        partition,
+        broker: 0,
+    };
+    for (requested, returned) in [(vec![1], vec![1, 2]), (vec![1, 2], vec![1])] {
+        let mock = Mock::new();
+        let moves = requested
+            .iter()
+            .map(|&p| (replica(p), "/data1".to_owned()))
+            .collect::<Vec<_>>();
+        mock.on::<AlterReplicaLogDirsRequest>(move |broker, request| {
+            assert_eq!(broker, 0);
+            assert_move(request, "/data1", &requested);
+            move_response(&returned, 0)
+        });
+        let results = mock
+            .admin()
+            .alter_replica_log_dirs(moves.clone())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), moves.len());
+        results[&replica(1)].as_ref().unwrap();
+        if moves.len() == 2 {
+            let error = results[&replica(2)].as_ref().unwrap_err();
+            assert_eq!(error.code(), Some(ResponseError::UnknownServerError));
+            assert!(error.to_string().contains("no result"), "{error}");
+        }
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testAlterReplicaLogDirsSuccess,
 /// Java: KafkaAdminClientTest.testAlterReplicaLogDirsLogDirNotFound,
 /// Java: KafkaAdminClientTest.testAlterReplicaLogDirsUnrequested,
