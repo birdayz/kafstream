@@ -16,6 +16,7 @@ atomic_refcell = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 apache-avro = "0.23"
 async-trait = "0.1"
+buffa = "0.9"
 bytes = "1"
 fastrand = "2"
 foldhash = "0.2"
@@ -42,5 +43,7 @@ tracing = "0.1"
 zstd = "0.13"
 
 [dev-dependencies]
+buffa-types = "0.9"
+prost-types = "0.14"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 apache-avro = { version = "0.23", features = ["derive"] }

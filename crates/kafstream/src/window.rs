@@ -615,7 +615,7 @@ impl<'t, K: Key, V: Clone + Send + 'static, M: 'static> WindowedStream<'t, K, V,
             KeySchema::Struct(vec![KeySchema::Bytes]),
             ValueSchema::Bytes,
         );
-        let notes = topology.add_store::<Vec<u8>>(info, SHARED, &flow, at);
+        let notes = topology.add_store::<Vec<u8>, ()>(info, SHARED, &flow, at);
         let run = Run {
             steps,
             notes,
@@ -739,7 +739,7 @@ impl<'t, K: Key, O: Send + 'static> WindowTable<'t, K, O> {
     {
         let sink = self
             .topology
-            .sink::<Windowed<K>, O>(topic.name(), &self.flow);
+            .sink::<Windowed<K>, O, ()>(topic.name(), &self.flow);
         if self.later.is_none() {
             // It gets another key with each record, so there would be a lot to delete again (O-47).
             self.topology.sink_waits(sink);
@@ -1081,7 +1081,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
     ) -> (Consumer<V>, Tick, SendLater<O>, Find<O>) {
         let schema = KeySchema::Struct(vec![Windowed::<K>::schema()]);
         let info = StoreInfo::new(&*self.name, schema, A::schema());
-        self.store = topology.add_store::<A>(info, SHARED, flow, at);
+        self.store = topology.add_store::<A, ()>(info, SHARED, flow, at);
         let run = Arc::new(self);
         let of = run.clone();
         topology.flush(
@@ -1090,7 +1090,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
                 let Some(outputs) = of.outputs.of(parts, out, when) else {
                     return;
                 };
-                for (key, value) in cache_of::<A>(store).borrow().changed(when) {
+                for (key, value) in cache_of::<A, ()>(store).borrow().changed(when) {
                     // Deleting it from the state does not take back the result.
                     let Some(value) = value else { continue };
                     let key = Windowed::<K>::read_part(&mut &key[..]).expect("written by us");
@@ -1242,7 +1242,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
         cx.with_key(0, Some(key), |cx| {
             let now = cx.time();
             cx.send_found(out, topic_key, now, |cx, send| {
-                let all = cx.peek::<Sessions<A>>(self.store);
+                let all = cx.peek::<Sessions<A>, ()>(self.store);
                 let shown = |s: &&One<A>| s.shown == Some(window);
                 match all.as_ref().and_then(|all| all.list.iter().find(shown)) {
                     Some(s) => (self.steps.show)(&s.state, &mut |value| send(Some(value))),
@@ -1489,7 +1489,7 @@ pub fn sessions_of(mut bytes: &[u8]) -> Result<Vec<(i64, i64, &[u8])>> {
     Ok(all.map(|s| (s.start, s.end, s.state)).collect())
 }
 
-impl<A: Value> Value for Sessions<A> {
+impl<A: Value<C>, C> Value<C> for Sessions<A> {
     fn write(&self, out: &mut BytesMut) {
         out.put_i64(self.check.unwrap_or(i64::MIN));
         out.put_u32(self.gone.len() as u32);
@@ -1515,13 +1515,13 @@ impl<A: Value> Value for Sessions<A> {
 }
 
 /// The state of a session, for tests.
-pub(crate) fn session<A: Value>(
+pub(crate) fn session<A: Value<C>, C: 'static>(
     store: &dyn std::any::Any,
     key: &[u8],
     (start, end): (i64, i64),
 ) -> Option<Option<A>> {
     let store = store
-        .downcast_ref::<AtomicRefCell<Cache<Sessions<A>>>>()?
+        .downcast_ref::<AtomicRefCell<Cache<Sessions<A>, C>>>()?
         .borrow();
     let found = store.find(key).and_then(|all| {
         let mut list = all.list.iter();
@@ -1543,7 +1543,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
         at: &'static Location<'static>,
     ) -> (Consumer<V>, Tick, Find<O>) {
         let info = StoreInfo::new(&*self.name, K::schema(), Sessions::<A>::schema());
-        self.store = topology.add_store::<Sessions<A>>(info, StoreKind::Keyed, flow, at);
+        self.store = topology.add_store::<Sessions<A>, ()>(info, StoreKind::Keyed, flow, at);
         let run = Arc::new(self);
         let of = run.clone();
         topology.flush(
@@ -1553,7 +1553,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
                 if when == When::Early {
                     return;
                 }
-                let mut store = cache_of::<Sessions<A>>(store).borrow_mut();
+                let mut store = cache_of::<Sessions<A>, ()>(store).borrow_mut();
                 store.changed_mut(when, |key, all| {
                     if let Some(all) = all {
                         of.show(key, all, &mut |key, value| {
@@ -1617,7 +1617,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
         let key = rest.key.unwrap_or_default();
         let now = self.time(cx);
         // Others may need the stores meanwhile.
-        let (mut store, slot) = cx.store::<Sessions<A>>(self.store);
+        let (mut store, slot) = cx.store::<Sessions<A>, ()>(self.store);
         let mut all = store.take(slot).unwrap_or_default();
         drop(store);
         let result = match self.update(cx, key, &mut all, now, None).await {
@@ -1630,7 +1630,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
         // After an error, something may have changed before.
         let changed = *result.as_ref().unwrap_or(&true);
         self.plan(cx, key, &mut all);
-        let (mut store, slot) = cx.store::<Sessions<A>>(self.store);
+        let (mut store, slot) = cx.store::<Sessions<A>, ()>(self.store);
         store.restore(slot, (!all.list.is_empty()).then_some(all), changed);
         result.map(drop)
     }

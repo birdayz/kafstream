@@ -275,9 +275,12 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// outside topic, before cloning the stream. The timestamp travels with the record. The extractor must be deterministic:
     /// merging can ask for the timestamp more than once.
     #[track_caller]
-    pub fn timestamp_by(self, f: impl Fn(&V) -> Timestamp + Send + Sync + 'static) -> Self
+    pub fn timestamp_by<C: 'static>(
+        self,
+        f: impl Fn(&V) -> Timestamp + Send + Sync + 'static,
+    ) -> Self
     where
-        V: Value,
+        V: Value<C>,
     {
         let at = Location::caller();
         let topology = self.topology;
@@ -294,7 +297,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                 source,
                 at,
                 Arc::new(move |origins, r| {
-                    let v = origins.read::<V>(r.value?, r, false).ok()?;
+                    let v = origins.read::<V, C>(r.value?, r, false).ok()?;
                     Some(read(&v).as_millis())
                 }),
             );
@@ -502,13 +505,13 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// Changing the name starts a new, empty topic. Use [`partitions`](Self::partitions) to set the
     /// partition count at creation. To change only the output key, use [`Topic::with_key`] instead.
     #[track_caller]
-    pub fn repartition<K2: Key>(
+    pub fn repartition<K2: Key, C: 'static>(
         self,
         name: &str,
         key: impl Fn(&V) -> K2 + Send + Sync + 'static,
     ) -> Stream<'t, K2, V>
     where
-        V: Value,
+        V: Value<C>,
     {
         let topology = self.topology;
         let (sink, source) = topology.repartition::<K2>(name, &self.flow, Location::caller());
@@ -563,9 +566,9 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// again after a crash. Use [`confirmed`](crate::ToTopic::confirmed) to keep this topic transactional.
     ///
     /// The records have the key of the stream, or another one with [`Topic::with_key`].
-    pub fn to(self, topic: impl IntoTopic<K, V>) -> crate::ToTopic<'t>
+    pub fn to<C: 'static>(self, topic: impl IntoTopic<K, V, C>) -> crate::ToTopic<'t>
     where
-        V: Value,
+        V: Value<C>,
     {
         topic.end(self)
     }
@@ -630,7 +633,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     ///     .to(TEMPERATURES);
     /// ```
     #[track_caller]
-    pub fn aggregate<A: Value + Default>(
+    pub fn aggregate<A: Value<C> + Default, C: 'static>(
         self,
         store: impl Into<Store<K, A>>,
         update: impl Fn(&mut A, V) + Send + Sync + 'static,
@@ -658,13 +661,13 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     /// t.stream(BIDS).reduce("highest", |a, b| a.max(b)).to(HIGHEST);
     /// ```
     #[track_caller]
-    pub fn reduce(
+    pub fn reduce<C: 'static>(
         self,
         store: impl Into<Store<K, V>>,
         combine: impl Fn(V, V) -> V + Send + Sync + 'static,
     ) -> Table<'t, K, V>
     where
-        V: Value,
+        V: Value<C>,
     {
         self.update(store.into(), Location::caller(), move |state, value| {
             *state = Some(match state.take() {
@@ -674,7 +677,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         })
     }
 
-    fn update<A: Value>(
+    fn update<A: Value<C>, C: 'static>(
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
@@ -688,7 +691,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
     }
 
     /// `show` and `own` make the result from the state: one to look at, or one to keep.
-    pub(crate) fn fold<A: Value, O: Send + 'static>(
+    pub(crate) fn fold<A: Value<C>, C: 'static, O: Send + 'static>(
         self,
         store: Store<K, A>,
         at: &'static Location<'static>,
@@ -715,7 +718,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         self.attach(Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
-            let (mut store, slot) = cx.store::<A>(store);
+            let (mut store, slot) = cx.store::<A, C>(store);
             let state = store.get_mut(slot);
             let was = state.is_some();
             add(state, value)?;
@@ -820,7 +823,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                 rest.require_key()?;
                 let record = rest.record(value)?;
                 // Others may need the stores while `f` runs, so it gets the state itself.
-                let (mut states, slot) = cx.store::<S>(store);
+                let (mut states, slot) = cx.store::<S, ()>(store);
                 let mut state = State {
                     value: states.take(slot),
                     changed: false,
@@ -841,7 +844,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
                         time,
                     },
                 );
-                let (mut states, slot) = cx.store::<S>(store);
+                let (mut states, slot) = cx.store::<S, ()>(store);
                 states.restore(slot, state.value, state.changed);
                 result.and(sent)
             })
@@ -1239,15 +1242,15 @@ impl<'a> Rest<'a> {
     label = "has other types",
     note = "for another key, use `TOPIC.with_key(|value| ..)`, and for other values `map` before it"
 )]
-pub trait IntoTopic<K, V> {
+pub trait IntoTopic<K, V, C = ()> {
     #[doc(hidden)]
     fn end(self, stream: Stream<'_, K, V>) -> crate::ToTopic<'_>;
 }
 
-impl<K: Key, V: Value> IntoTopic<K, V> for Topic<K, V> {
+impl<K: Key, V: Value<C>, C: 'static> IntoTopic<K, V, C> for Topic<K, V> {
     fn end(self, stream: Stream<'_, K, V>) -> crate::ToTopic<'_> {
         let topology = stream.topology;
-        let sink = topology.sink::<K, V>(self.name(), &stream.flow);
+        let sink = topology.sink::<K, V, C>(self.name(), &stream.flow);
         stream.attach(Arc::new(move |cx, item| {
             cx.send(sink, item);
             Ok(())
@@ -1256,14 +1259,14 @@ impl<K: Key, V: Value> IntoTopic<K, V> for Topic<K, V> {
     }
 }
 
-impl<K: Key, K2: Key, V: Value, F> IntoTopic<K, V> for crate::Keyed<K2, V, F>
+impl<K: Key, K2: Key, V: Value<C>, F, C: 'static> IntoTopic<K, V, C> for crate::Keyed<K2, V, F>
 where
     F: Fn(&V) -> K2 + Send + Sync + 'static,
 {
     fn end(self, stream: Stream<'_, K, V>) -> crate::ToTopic<'_> {
         let crate::Keyed { topic, key } = self;
         let topology = stream.topology;
-        let sink = topology.sink::<K2, V>(topic.name(), &stream.flow);
+        let sink = topology.sink::<K2, V, C>(topic.name(), &stream.flow);
         topology.sink_other_keys(sink);
         stream.attach(Arc::new(move |cx, item| {
             cx.send_to(sink, &key(&item.value), item);

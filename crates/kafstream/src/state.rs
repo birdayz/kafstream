@@ -120,7 +120,7 @@ pub(crate) struct Changes {
 const ENTRY_HEADER: usize = 8;
 
 impl Changes {
-    pub fn push(&mut self, store: u8, key: &[u8], value: Option<&impl Value>) {
+    pub fn push<C>(&mut self, store: u8, key: &[u8], value: Option<&impl Value<C>>) {
         let at = self.buf.len();
         self.buf.put_u32(1 + key.len() as u32);
         self.buf.put_u32(0);

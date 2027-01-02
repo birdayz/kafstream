@@ -70,7 +70,7 @@ impl<A> Clone for View<A> {
 
 impl<A: Send + 'static> View<A> {
     /// `show` makes the value from the state.
-    pub fn of_store<S: Value>(
+    pub fn of_store<S: Value<C>, C: 'static>(
         topology: &Topology,
         store: usize,
         show: Arc<impl Fn(&S, &mut dyn FnMut(&A)) + Send + Sync + 'static>,
@@ -78,13 +78,13 @@ impl<A: Send + 'static> View<A> {
         let touched = topology.tee(|was| *was);
         View {
             stores: vec![Base { store, touched }],
-            look: Arc::new(move |cx, f| match cx.peek::<S>(store) {
+            look: Arc::new(move |cx, f| match cx.peek::<S, C>(store) {
                 Some(state) => show(&state, &mut |value| f(Some(value))),
                 None => f(None),
             }),
             has: Arc::new(move |cx, before| match before.store == store {
                 true => before.was,
-                false => cx.peek::<S>(store).is_some(),
+                false => cx.peek::<S, C>(store).is_some(),
             }),
         }
     }
@@ -95,13 +95,16 @@ impl<A: Send + 'static> View<A> {
     }
 }
 
-impl<'t, K: Key, A: Value> Table<'t, K, A> {
+impl<'t, K: Key, A> Table<'t, K, A> {
     /// Also returns what to do with the records of the topic.
-    pub(crate) fn of_topic(
+    pub(crate) fn of_topic<C: 'static>(
         topology: &'t Topology,
         source: usize,
         store: usize,
-    ) -> (Self, Consumer<Option<A>>) {
+    ) -> (Self, Consumer<Option<A>>)
+    where
+        A: Value<C>,
+    {
         let table = Table {
             topology,
             flow: Flow::from(source),
@@ -120,7 +123,7 @@ impl<'t, K: Key, A: Value> Table<'t, K, A> {
         let step: Consumer<Option<A>> = Arc::new(move |cx, item| {
             let (value, rest) = item.split();
             rest.require_key()?;
-            let (mut store, slot) = cx.store::<A>(store);
+            let (mut store, slot) = cx.store::<A, C>(store);
             let was = store.value(slot).is_some();
             if !was && value.is_none() {
                 return Ok(());
@@ -168,11 +171,11 @@ impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     ///
     /// It can also be less often than that, see [`Sending::every`].
     #[track_caller]
-    pub fn to(&self, topic: Topic<K, A>) -> Sending<'t>
+    pub fn to<C: 'static>(&self, topic: Topic<K, A>) -> Sending<'t>
     where
-        A: Value,
+        A: Value<C>,
     {
-        let sink = self.topology.sink::<K, A>(topic.name(), &self.flow);
+        let sink = self.topology.sink::<K, A, C>(topic.name(), &self.flow);
         let (look, scope, out) = (self.view.look.clone(), self.flow.scopes[0], to_topic(sink));
         let repair = send_now(scope, Arc::new(out), look);
         self.topology.repair(sink, scope, repair);
@@ -453,7 +456,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
 }
 
 /// Writes the values of a table to a topic.
-pub(crate) fn to_topic<A: Value>(sink: usize) -> Out<A> {
+pub(crate) fn to_topic<A: Value<C>, C: 'static>(sink: usize) -> Out<A> {
     let write = move |parts: &Parts, out: &mut Output, key: &[u8], value: Option<&A>, at| {
         let (internal, sink) = (parts.internal[sink], parts.sink_at[sink]);
         out.send_value(sink, at, Some(key), value, HeadersRef::default(), internal);

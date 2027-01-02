@@ -254,7 +254,7 @@ impl<K, V> TickContext<'_, K, V> {
 /// Map values can be borrowed even after the cache changes. On disk they are ordinary values.
 pub(crate) struct Shared<V>(pub Arc<V>);
 
-impl<V: Value> Value for Shared<V> {
+impl<V: Value<C>, C> Value<C> for Shared<V> {
     fn write(&self, out: &mut BytesMut) {
         self.0.write(out);
     }
@@ -493,7 +493,9 @@ impl<'a> Declare<'a> {
             may_be_renamed: !options.new,
             ..StoreInfo::new(name, key, V::schema())
         };
-        let store = self.topology.add_store::<V>(info, kind, self.flow, self.at);
+        let store = self
+            .topology
+            .add_store::<V, ()>(info, kind, self.flow, self.at);
         self.stores.push(store);
     }
 }
@@ -545,7 +547,7 @@ impl<S: Value> Field for State<S> {
 
     fn take(from: &mut Access<'_, '_>) -> Self {
         let store = from.next();
-        let (mut states, slot) = from.cx.store::<S>(store);
+        let (mut states, slot) = from.cx.store::<S, ()>(store);
         State {
             value: states.take(slot),
             changed: false,
@@ -554,7 +556,7 @@ impl<S: Value> Field for State<S> {
 
     fn give_back(self, to: &mut Access<'_, '_>) {
         let store = to.next();
-        let (mut states, slot) = to.cx.store::<S>(store);
+        let (mut states, slot) = to.cx.store::<S, ()>(store);
         states.restore(slot, self.value, self.changed);
     }
 }

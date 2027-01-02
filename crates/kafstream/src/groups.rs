@@ -62,7 +62,7 @@ impl<'t, K: Key, V: Value> Table<'t, K, V> {
             Member::<G, V>::schema(),
         );
         let kind = StoreKind::Keyed;
-        let members = topology.add_store::<Member<G, V>>(store, kind, &self.flow, at);
+        let members = topology.add_store::<Member<G, V>, ()>(store, kind, &self.flow, at);
         let (sink, source) = topology.repartition::<G>(name, &self.flow, at);
         // Retractions cannot be repeated after a crash (L-6).
         topology.sink_waits(sink);
@@ -72,7 +72,7 @@ impl<'t, K: Key, V: Value> Table<'t, K, V> {
             look(cx, &mut |value| {
                 new = value.map(|value| Member::new(&group(&key, value), value));
             });
-            let (mut store, slot) = cx.store::<Member<G, V>>(members);
+            let (mut store, slot) = cx.store::<Member<G, V>, ()>(members);
             let parts = |m: &Member<G, V>| (m.group.clone(), m.value.clone());
             let (old, new_value) = (store.value(slot).map(parts), new.as_ref().map(parts));
             if old == new_value {

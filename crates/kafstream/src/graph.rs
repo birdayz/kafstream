@@ -241,7 +241,12 @@ pub(crate) struct Origins<'a> {
 
 impl Origins<'_> {
     /// `internal` is for topics that only this application writes.
-    pub fn read<V: Value>(&self, raw: &[u8], r: &RawRecord<'_>, internal: bool) -> Result<V> {
+    pub fn read<V: Value<C>, C: 'static>(
+        &self,
+        raw: &[u8],
+        r: &RawRecord<'_>,
+        internal: bool,
+    ) -> Result<V> {
         match internal {
             true => V::read(raw),
             false => V::read_topic(raw, r.headers, self.schemas),
@@ -252,7 +257,7 @@ impl Origins<'_> {
 /// Reads a record from a topic and passes it on.
 pub(crate) type Root = Arc<dyn Fn(&mut Cx<'_>, &RawRecord<'_>) -> Result<()> + Send + Sync>;
 
-pub(crate) fn root<V: Value>(
+pub(crate) fn root<V: Value<C>, C: 'static>(
     topic: Arc<str>,
     internal: bool,
     extract: bool,
@@ -281,7 +286,10 @@ pub(crate) fn root<V: Value>(
 }
 
 /// The same for a table, where a record without a value deletes the key.
-pub(crate) fn table_root<V: Value>(topic: Arc<str>, next: Consumer<Option<V>>) -> Root {
+pub(crate) fn table_root<V: Value<C>, C: 'static>(
+    topic: Arc<str>,
+    next: Consumer<Option<V>>,
+) -> Root {
     Arc::new(move |cx, r| {
         let value = r
             .value
@@ -640,7 +648,7 @@ impl<'c> Cx<'c> {
 
     /// The store with that number in the topology, and the place of the current key.
     #[inline]
-    pub fn store<S: Value>(&self, store: usize) -> (RefMut<'_, Cache<S>>, Slot) {
+    pub fn store<S: Value<C>, C: 'static>(&self, store: usize) -> (RefMut<'_, Cache<S, C>>, Slot) {
         let i = self.parts.store_at[store];
         (self.cache(i).borrow_mut(), self.slot_of(i))
     }
@@ -655,16 +663,16 @@ impl<'c> Cx<'c> {
     }
 
     #[inline]
-    fn cache<S: Value>(&self, i: usize) -> &AtomicRefCell<Cache<S>> {
+    fn cache<S: Value<C>, C: 'static>(&self, i: usize) -> &AtomicRefCell<Cache<S, C>> {
         let any = &*self.stores[i].store as &dyn Any;
         any.downcast_ref().expect("the topology knows the type")
     }
 
     /// The value of the current key in that store, without changing it.
-    pub fn peek<S: Value>(&self, store: usize) -> Option<Ref<'_, S>> {
+    pub fn peek<S: Value<C>, C: 'static>(&self, store: usize) -> Option<Ref<'_, S>> {
         let i = self.parts.store_at[store];
         let slot = self.slot_of(i);
-        Ref::filter_map(self.cache(i).borrow(), |s| s.value(slot))
+        Ref::filter_map(self.cache::<S, C>(i).borrow(), |s| s.value(slot))
     }
 
     /// The same for any key, as far as it is in memory.
@@ -867,7 +875,7 @@ impl<'c> Cx<'c> {
     }
 
     #[inline]
-    pub fn send<V: Value>(&mut self, sink: usize, item: Item<'_, V>) {
+    pub fn send<V: Value<C>, C: 'static>(&mut self, sink: usize, item: Item<'_, V>) {
         let Item {
             key,
             value,
@@ -907,7 +915,12 @@ impl<'c> Cx<'c> {
     }
 
     #[inline]
-    pub fn send_to<V: Value>(&mut self, sink: usize, key: &impl Key, item: Item<'_, V>) {
+    pub fn send_to<V: Value<C>, C: 'static>(
+        &mut self,
+        sink: usize,
+        key: &impl Key,
+        item: Item<'_, V>,
+    ) {
         let mut buf = std::mem::take(&mut self.own.scratch);
         buf.clear();
         key.write(&mut buf);
@@ -1187,7 +1200,7 @@ pub(crate) enum Policy {
 }
 
 /// Writes what has changed in a table with one entry for each key. `show` makes the result from the state.
-pub(crate) fn flush<A: Value, O: 'static>(
+pub(crate) fn flush<A: Value<C>, C: 'static, O: 'static>(
     outputs: Arc<Outputs<O>>,
     show: impl Fn(&A, &mut dyn FnMut(&O)) + Send + Sync + 'static,
 ) -> Flush {
@@ -1195,7 +1208,7 @@ pub(crate) fn flush<A: Value, O: 'static>(
         let Some(outputs) = outputs.of(parts, out, when) else {
             return;
         };
-        let store = cache_of::<A>(store).borrow();
+        let store = cache_of::<A, C>(store).borrow();
         for (key, value) in store.changed(when) {
             out.cause = store.cause(when, key);
             match value {
@@ -1209,7 +1222,9 @@ pub(crate) fn flush<A: Value, O: 'static>(
     })
 }
 
-pub(crate) fn cache_of<S: Value>(store: &dyn StateStore) -> &AtomicRefCell<Cache<S>> {
+pub(crate) fn cache_of<S: Value<C>, C: 'static>(
+    store: &dyn StateStore,
+) -> &AtomicRefCell<Cache<S, C>> {
     let any = store as &dyn Any;
     any.downcast_ref().expect("made for this type")
 }

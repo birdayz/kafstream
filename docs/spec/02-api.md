@@ -76,6 +76,22 @@ Checked by `api.rs::state_needs_a_key`.
 (G-16), strings, bytes, numbers and `bool`. Other formats implement `Value`.
 Checked by `value.rs::formats`.
 
+**Prototype: inferred Protobuf codecs.** For ordinary streams, topic tables and non-windowed
+`aggregate` and `reduce`, generated Prost and Buffa messages are peers. A topology can use both
+without owning the generated types. `Topic<K, V>`, `Store<K, V>`, `Stream` and `Table` do not name a
+codec. Each serialization boundary infers the marker in `Value<C>` from the concrete value type.
+A type with multiple applicable codecs requires disambiguation. The marker has no representation
+in records or state. Both use the Protobuf full name, plain message bytes for state and the same
+registry prefix handling on input. Interoperability means compatible messages, not identical
+serialization order or unknown-field retention. Checked by `protobuf.rs::mixed_codecs`,
+`protobuf.rs::join_across_codecs`, `protobuf.rs::reduce_and_read_with_the_other_runtime`,
+`protobuf.rs::same_schema_and_framing` and `store.rs::protobuf_checkpoints_cross_runtimes`.
+
+The default marker preserves existing `Value` implementations and bounds, including Prost. Generic
+helpers accepting either runtime use `V: Value<C>, C: 'static` instead. This experiment does not
+migrate windows, custom processors, external sinks or their reflection APIs. Explicit method type
+arguments on generalized methods need an additional inferred `_`.
+
 **A-9** (done) Strings and numbers look the same as from the Java serializers, not like protobuf wrappers.
 Checked by `value.rs::formats`.
 

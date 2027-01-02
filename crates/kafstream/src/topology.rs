@@ -86,9 +86,9 @@ struct Build {
 }
 
 /// The time of a record, if it can be read.
-fn can_read<V: Value>(internal: bool) -> graph::ReadTime {
+fn can_read<V: Value<C>, C: 'static>(internal: bool) -> graph::ReadTime {
     Arc::new(move |origins, r| {
-        let value = origins.read::<V>(r.value?, r, internal);
+        let value = origins.read::<V, C>(r.value?, r, internal);
         value.ok().map(|_| r.timestamp)
     })
 }
@@ -160,7 +160,7 @@ impl Topology {
 
     /// Reads a topic. It has to exist when the application starts.
     #[track_caller]
-    pub fn stream<K: Key, V: Value>(&self, topic: Topic<K, V>) -> Stream<'_, K, V> {
+    pub fn stream<K: Key, V: Value<C>, C: 'static>(&self, topic: Topic<K, V>) -> Stream<'_, K, V> {
         let mut b = self.build.borrow_mut();
         let known = b.sources.iter().position(|s| s.topic == topic.name());
         let source = known.unwrap_or_else(|| b.source(topic.name(), topic.name().into(), None));
@@ -193,7 +193,7 @@ impl Topology {
     ///
     /// The state has all of them, so the topic does not have to be compacted.
     #[track_caller]
-    pub fn table<K: Key, V: Value>(
+    pub fn table<K: Key, V: Value<C>, C: 'static>(
         &self,
         store: impl Into<Store<K, V>>,
         topic: Topic<K, V>,
@@ -208,7 +208,7 @@ impl Topology {
         let mut build = self.build.borrow_mut();
         let s = build.reader::<K>(source);
         if s.timestamp_by.is_none() {
-            s.times.push(can_read::<V>(s.at.is_some()));
+            s.times.push(can_read::<V, C>(s.at.is_some()));
         }
         if V::OWN_FORMAT {
             s.needs_schemas = Some(V::schema().to_string());
@@ -307,12 +307,12 @@ impl Topology {
     }
 
     #[track_caller]
-    pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
+    pub(crate) fn read<K: Key, V: Value<C>, C: 'static>(&self, source: usize) -> Stream<'_, K, V> {
         Stream::new(self, Flow::from(source), move |next: Consumer<V>| {
             let mut build = self.build.borrow_mut();
             let s = build.reader::<K>(source);
             if s.timestamp_by.is_none() {
-                s.times.push(can_read::<V>(s.at.is_some()));
+                s.times.push(can_read::<V, C>(s.at.is_some()));
             }
             if V::OWN_FORMAT && s.at.is_none() {
                 s.needs_schemas = Some(V::schema().to_string());
@@ -334,7 +334,7 @@ impl Topology {
         at: &'static Location<'static>,
     ) -> (usize, usize) {
         let topic = format!("{}-{name}-repartition", self.app_id);
-        let sink = self.sink::<K, Vec<u8>>(&topic, from);
+        let sink = self.sink::<K, Vec<u8>, ()>(&topic, from);
         let mut b = self.build.borrow_mut();
         b.sinks[sink].moves = true;
         b.sinks[sink].other_keys = true;
@@ -349,7 +349,7 @@ impl Topology {
         (sink, b.source(name, topic, Some(at)))
     }
 
-    pub(crate) fn sink<K: Key, V: Value>(&self, topic: &str, flow: &Flow) -> usize {
+    pub(crate) fn sink<K: Key, V: Value<C>, C: 'static>(&self, topic: &str, flow: &Flow) -> usize {
         let mut b = self.build.borrow_mut();
         let same = |s: &&SinkDef| s.topic == topic && s.tail != K::TAIL;
         if b.sinks.iter().any(|s| same(&s)) {
@@ -432,17 +432,17 @@ impl Topology {
         self.build.borrow_mut().sinks[sink].partitions = Some(partitions);
     }
 
-    pub(crate) fn store<K: Key, V: Value>(
+    pub(crate) fn store<K: Key, V: Value<C>, C: 'static>(
         &self,
         store: Store<K, V>,
         flow: &Flow,
         at: &'static Location<'static>,
     ) -> usize {
         let info = StoreInfo::new(store.name(), K::schema(), V::schema());
-        self.add_store::<V>(info, StoreKind::Keyed, flow, at)
+        self.add_store::<V, C>(info, StoreKind::Keyed, flow, at)
     }
 
-    pub(crate) fn add_store<V: Value>(
+    pub(crate) fn add_store<V: Value<C>, C: 'static>(
         &self,
         info: StoreInfo,
         kind: StoreKind,
@@ -463,7 +463,7 @@ impl Topology {
             part: StorePart {
                 kind,
                 scopes: flow.scopes.clone(),
-                new: || Arc::new(AtomicRefCell::new(Cache::<V>::new())),
+                new: || Arc::new(AtomicRefCell::new(Cache::<V, C>::new())),
                 flush: None,
             },
             at,

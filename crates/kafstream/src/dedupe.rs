@@ -52,13 +52,13 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         });
         // When each was seen, and the same in the order of the time, to forget them.
         let info = StoreInfo::new(store, <(K, Id)>::schema(), <i64 as Value>::schema());
-        let seen = topology.add_store::<i64>(info, SHARED, &flow, at);
+        let seen = topology.add_store::<i64, ()>(info, SHARED, &flow, at);
         let info = StoreInfo::new(
             format!("{store}{NOTES}"),
             KeySchema::Struct(vec![KeySchema::Bytes]),
             <() as Value>::schema(),
         );
-        let order = topology.add_store::<()>(info, SHARED, &flow, at);
+        let order = topology.add_store::<(), ()>(info, SHARED, &flow, at);
         let ids = Arc::new(Ids { seen, order, keep });
         // It does not have to be exact: whether something is too old is looked up each time.
         let step = (keep / 4).clamp(1, 1000);
