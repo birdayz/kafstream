@@ -29,6 +29,13 @@ order. The client's request timeout and retry backoffs apply to metadata and to 
 timeout also sets the minimum delivery timeout together with linger. Where a Java default makes no sense for
 us, the rule and the documentation say so.
 
+For a dedicated Admin client, `ClientConfig::from_admin_settings` follows Kafka 4.4.0
+`configureDefaultApiTimeoutMs`. An explicit `default.api.timeout.ms` must fit a nonnegative
+Java int and be at least `request.timeout.ms`. If omitted, raise the 60 s default to the
+request timeout when necessary. Shared `ClientConfig::from_settings` and direct struct
+construction do not retain which fields were explicit: `Admin::new` on such a client
+still uses the larger timeout. Per-call overrides can be shorter.
+
 **K-23** (building) **`Producer::send` is one `async` function that returns when there is room, with a future for the
 result.**
 

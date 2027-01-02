@@ -122,6 +122,25 @@ impl ClientConfig {
         }
     }
 
+    /// Like [`Self::from_settings`], but for a dedicated Admin client. An explicit
+    /// `default.api.timeout.ms` shorter than `request.timeout.ms` is an error.
+    /// Only an omitted default can be raised to cover one request.
+    pub fn from_admin_settings(all: &mut Settings) -> Result<Self> {
+        let explicit = all.millis("default.api.timeout.ms", ..=i32::MAX as u64)?;
+        let mut config = Self::from_settings(all)?;
+        if let Some(timeout) = explicit {
+            if timeout < config.request_timeout {
+                return Err(Error::Config(
+                    "default.api.timeout.ms must be no smaller than request.timeout.ms".into(),
+                ));
+            }
+            config.default_api_timeout = timeout;
+        } else {
+            config.default_api_timeout = config.default_api_timeout.max(config.request_timeout);
+        }
+        Ok(config)
+    }
+
     /// Takes its settings out of `all`. What is left there is for others, see [`Settings`].
     pub fn from_settings(all: &mut Settings) -> Result<Self> {
         let mut c = ClientConfig::default();
