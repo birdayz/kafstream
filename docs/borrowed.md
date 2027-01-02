@@ -31,6 +31,9 @@ ordinary topic output. Processor **state** (`process`, `State` and `Map`), windo
 stream-stream joins, `group_by` and external sinks still require a default `Value` such as
 Prost, a primitive or a JSON type. Owning a Buffa message does not change that bound.
 
+`dedupe_by` needs to keep the value while it checks the ID store. It materializes the
+message automatically, so both the ID selector and the next step see the owned type.
+
 ## Stateful processing
 
 For a running byte count per key, replace the pipeline above with a synchronous `process`.

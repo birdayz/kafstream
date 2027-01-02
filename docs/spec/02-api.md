@@ -90,7 +90,8 @@ serialization order or unknown-field retention. Checked by `protobuf.rs::mixed_c
 
 Checked by `borrowed.rs::project_and_aggregate_views`, `borrowed.rs::owned_reader_moves_the_string`,
 `borrowed.rs::synchronous_process_keeps_only_the_total`, `borrowed.rs::suspended_processor_then_deferred_branch`,
-`borrowed.rs::borrowed_repartition_resumes_over_original_bytes`, `borrowed.rs::borrowed_join_and_owning_boundaries` and
+`borrowed.rs::borrowed_repartition_resumes_over_original_bytes`, `borrowed.rs::borrowed_join_and_owning_boundaries`,
+`borrowed.rs::dedupe_materializes_the_first_value` and
 `borrowed.rs::invalid_utf8_in_an_unused_field_goes_to_dead_letters`.
 
 The default marker preserves `Value` implementations and bounds, including Prost. A stream also
@@ -114,7 +115,7 @@ once, not again on internal or resumed reads.
 
 `Stream::into_owned` turns a view into the whole owned message, moving already owned values.
 It preserves the record metadata and raw bytes. `reduce`, `records`, `map_async`, `aggregate_with`,
-`split`, window input and `Topic::with_key` use owned values. `merge` requires the same read mode;
+`split`, `dedupe_by`, window input and `Topic::with_key` use owned values. `merge` requires the same read mode;
 use `into_owned` to combine a view stream with an owned stream. `repartition` keeps the read mode
 on the new source. Tables keep owned state. Processor state (including `process`), window state,
 `near`, `group_by` and external sinks still require the default `Value`, not `Value<Buffa>`.
@@ -125,8 +126,11 @@ For a compatible schema, assume each writer emits a representation of the logica
 reader accepts every such representation. Then changing the writer or reader independently for each
 entry of a checkpoint must preserve the recovered keys and logical values, including deletes and
 repeated writes. The legacy Prost writer and reader remain the same functions, not a transcode.
-Proven in `Protobuf.lean` at the level of codec laws; the generated implementations are tested, not
-formally verified. Benchmark the same `shop.v1.Order` input with unchanged Prost totals, and measure
+Proven by `Protobuf.lean::replayPreserves`, `Protobuf.lean::borrowedProjection`,
+`Protobuf.lean::resumePreserves` and `Protobuf.lean::badInput`. These proofs assume codec laws;
+the generated implementations are tested, not formally verified.
+
+Benchmark the same `shop.v1.Order` input with unchanged Prost totals, and measure
 borrowed projections separately from owned processing. A borrowed view cannot escape its input.
 
 **A-9** (done) Strings and numbers look the same as from the Java serializers, not like protobuf wrappers.

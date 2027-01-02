@@ -175,6 +175,22 @@ fn borrowed_repartition_resumes_over_original_bytes() {
 }
 
 #[test]
+fn dedupe_materializes_the_first_value() {
+    let t = Topology::new("unique");
+    t.stream(EVENTS)
+        .dedupe_by("seen", std::time::Duration::from_secs(60), |e: &Any| {
+            e.type_url.clone()
+        })
+        .map(|e: Any| e.value.len() as u64)
+        .to(SIZES);
+    let mut app = TestDriver::new(t);
+    app.send(WRITER, "a", event("order", &[1]));
+    app.send(WRITER, "a", event("order", &[1, 2]));
+    app.send(WRITER, "a", event("item", &[1, 2, 3]));
+    assert_eq!(app.received(SIZES), [("a".into(), 1), ("a".into(), 3)]);
+}
+
+#[test]
 fn borrowed_join_and_owning_boundaries() {
     use kafstream::{Tumbling, Windowed};
     use std::time::Duration;
