@@ -290,7 +290,9 @@ reports InvalidRequest for each distinct filter in place of Java 4.4.0's builder
 Checked by `others.rs::unknown_element_prevents_all_deletions`.
 
 Admin `describe_features_on(broker)` corresponds to Java 4.4.0's DescribeFeaturesOptions.nodeId
-on broker connections. Request metadata if the broker is not known. Use the fixed broker route
+on broker connections. On every Admin connection attempt to an unknown broker, request
+metadata through the normal refresh backoff. Do not rely on the first refresh already
+containing a newly joined broker. Use the fixed broker route
 for every explicit request, including retries, within the ordinary Admin deadline. Other brokers
 may supply metadata or answer connection probes, never supply the selected broker's features.
 This selects the destination, not the v5 node check. Controller-only bootstrap is not implied.

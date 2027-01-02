@@ -316,9 +316,6 @@ impl Admin {
 
     /// Ask this broker only, including on retries. Java: DescribeFeaturesOptions.nodeId.
     pub async fn describe_features_on(&self, broker: i32) -> Result<Features> {
-        if !self.client.metadata().brokers.contains_key(&broker) {
-            self.client.request_metadata(&[]);
-        }
         self.features_from(Route::Broker(broker)).await
     }
 

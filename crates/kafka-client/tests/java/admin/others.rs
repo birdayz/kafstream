@@ -1224,7 +1224,14 @@ async fn feature_target_new_broker() {
     let client = mock.client();
     let known = client.update_metadata(&[]).await.unwrap();
     assert!(!known.brokers.contains_key(&3));
-    mock.state().brokers.insert(3);
+    // The first refresh still lacks broker 3. Only another refresh can find it.
+    let state = mock.clone();
+    mock.on::<kafka_protocol::messages::MetadataRequest>(move |_, request| {
+        let mut state = state.state();
+        let reply = state.metadata(&request);
+        state.brokers.insert(3);
+        reply
+    });
     let admin = Admin::new(client.clone()).with_timeout(Duration::from_secs(2));
     admin.describe_features_on(3).await.unwrap();
     assert!(client.metadata().brokers.contains_key(&3));

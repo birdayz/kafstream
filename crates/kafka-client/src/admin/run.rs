@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
+use kafka_protocol::error::ResponseError;
 use kafka_protocol::protocol::{Decodable, HeaderVersion, Request};
 use tokio::time::Instant;
 
@@ -213,6 +214,12 @@ impl Admin {
                 .max(Duration::from_millis(1));
             match step {
                 Step::Connected(due, Err(e)) => {
+                    // The broker may have joined since the last metadata reply.
+                    if matches!(due.scope, Scope::Node(Node::Broker(_)))
+                        && e.code() == Some(ResponseError::LeaderNotAvailable)
+                    {
+                        self.client.request_metadata(&[]);
+                    }
                     self.client.failed(destination(&due.scope), &e);
                     driver.failed(&due.scope, &due.keys, e, now);
                 }
