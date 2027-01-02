@@ -1094,6 +1094,71 @@ async fn a_throttle_counts_without_a_reader() {
     }
 }
 
+/// Java: EndTxnRequestTest.testConstructor
+#[tokio::test(start_paused = true)]
+async fn end_txn_commit_error() {
+    use kafka_protocol::messages::{EndTxnRequest, ProducerId};
+
+    let net = Net::new();
+    let client = net.client(|_| {});
+    client.update_metadata(&[]).await.unwrap();
+    let conn = client.conn(0, Lane::Control).await.unwrap();
+    let commit = EndTxnRequest::default()
+        .with_transactional_id(text("txn_id").into())
+        .with_producer_id(ProducerId(1))
+        .with_producer_epoch(0)
+        .with_committed(true);
+    for version in 0..=5 {
+        net.script(move |r| {
+            if r.api != ApiKey::EndTxn {
+                return None;
+            }
+            // Kafka 4.4.0: build(version).serialize() and getErrorResponse(10, NOT_COORDINATOR).
+            assert_eq!(r.version, version);
+            let expected = if version < 3 {
+                b"\x00\x06txn_id\0\0\0\0\0\0\0\x01\0\0\x01"
+            } else {
+                b"\x07txn_id\0\0\0\0\0\0\0\x01\0\0\x01\0"
+            };
+            assert_eq!(&r.body[..], expected);
+            assert!(r.read::<EndTxnRequest>().committed);
+            let mut wire = BytesMut::new();
+            wire.put_i32(0);
+            wire.put_i32(r.id);
+            if version >= 3 {
+                wire.put_u8(0); // response header tags
+            }
+            wire.put_i32(10);
+            wire.put_i16(16);
+            if version == 5 {
+                wire.put_i64(-1);
+                wire.put_i16(-1);
+            }
+            if version >= 3 {
+                wire.put_u8(0);
+            }
+            let len = wire.len() as i32 - 4;
+            wire[..4].copy_from_slice(&len.to_be_bytes());
+            Some(Do::Answer(wire.freeze()))
+        });
+        let reply = conn
+            .start(&commit, version, SEC)
+            .unwrap()
+            .recv()
+            .await
+            .unwrap();
+        assert_eq!(reply.error_code, ResponseError::NotCoordinator.code());
+        assert_eq!(reply.throttle_time_ms, 10);
+        if version == 5 {
+            assert_eq!((reply.producer_id.0, reply.producer_epoch), (-1, -1));
+        }
+        assert_eq!(
+            conn.throttled_until(),
+            (version >= 1).then(|| Instant::now() + 10 * MS)
+        );
+    }
+}
+
 /// OffsetDelete v0 puts its top-level error before the throttle duration.
 #[tokio::test(start_paused = true)]
 async fn offset_delete_throttle_follows_the_error_code() {
