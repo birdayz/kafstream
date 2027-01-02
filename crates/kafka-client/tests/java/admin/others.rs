@@ -634,6 +634,118 @@ async fn configs_of_a_broker_come_from_that_broker() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientConfigTest.testIncrementalAlterConfigs
+#[tokio::test(start_paused = true)]
+async fn incremental_config_errors_belong_to_their_resources() {
+    use ResponseError::{ClusterAuthorizationFailed, InvalidConfig, InvalidRequest};
+    use kafka_client::admin::ConfigOp;
+
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let broker = ConfigResource::default_broker();
+    let metric = ConfigResource::client_metrics("metric1");
+    let topic = ConfigResource::topic("topic1");
+    let group = ConfigResource::group("group1");
+    let append = |name, value| AlterConfigOp {
+        op: ConfigOp::Append,
+        ..AlterConfigOp::set(name, value)
+    };
+    let mut changes = BTreeMap::from([
+        (
+            broker.clone(),
+            vec![AlterConfigOp::set("log.segment.bytes", "1073741")],
+        ),
+        (metric.clone(), vec![append("interval.ms", "1000")]),
+        (topic.clone(), vec![append("compression.type", "gzip")]),
+        (
+            group.clone(),
+            vec![AlterConfigOp::set(
+                "group.initial.rebalance.delay.ms",
+                "1000",
+            )],
+        ),
+    ]);
+    let replies = [
+        (4, "", ClusterAuthorizationFailed, "authorization error"),
+        (16, "metric1", InvalidRequest, "Subscription is not allowed"),
+        (
+            2,
+            "topic1",
+            InvalidRequest,
+            "Config value append is not allowed for config",
+        ),
+        (
+            32,
+            "group1",
+            InvalidConfig,
+            "Unknown group config name: group.initial.rebalance.delay.ms",
+        ),
+    ];
+    for success in [false, true] {
+        mock.on::<IncrementalAlterConfigsRequest>(move |_, request| {
+            assert!(!request.validate_only);
+            let mut expected = BTreeMap::from([
+                ((4, ""), (0, "log.segment.bytes", "1073741")),
+                ((16, "metric1"), (2, "interval.ms", "1000")),
+                (
+                    (32, "group1"),
+                    (0, "group.initial.rebalance.delay.ms", "1000"),
+                ),
+            ]);
+            if !success {
+                expected.insert((2, "topic1"), (2, "compression.type", "gzip"));
+            }
+            for resource in &request.resources {
+                let key = (resource.resource_type, resource.resource_name.as_str());
+                let (op, name, value) = expected.remove(&key).unwrap();
+                assert_eq!(resource.configs.len(), 1);
+                let config = &resource.configs[0];
+                assert_eq!(config.config_operation, op);
+                assert_eq!(config.name.as_str(), name);
+                assert_eq!(config.value.as_deref(), Some(value));
+            }
+            assert!(expected.is_empty());
+            let responses = replies
+                .into_iter()
+                .filter(|(kind, ..)| !success || *kind != 2)
+                .map(|(kind, name, error, message)| {
+                    let reply = AlterConfigsResourceResponse::default()
+                        .with_resource_type(kind)
+                        .with_resource_name(str_bytes(name));
+                    if success {
+                        reply
+                    } else {
+                        reply
+                            .with_error_code(code(error))
+                            .with_error_message(Some(str_bytes(message)))
+                    }
+                });
+            IncrementalAlterConfigsResponse::default().with_responses(responses.collect())
+        });
+    }
+    let results = admin
+        .incremental_alter_configs(changes.clone())
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    for (key, (_, _, expected, detail)) in
+        [&broker, &metric, &topic, &group].into_iter().zip(replies)
+    {
+        let error = results[key].as_ref().unwrap_err();
+        assert_eq!(error.code(), Some(expected));
+        assert!(
+            matches!(error, Error::Broker { message, .. } if message.as_deref() == Some(detail))
+        );
+    }
+    changes.remove(&topic);
+    let results = admin.incremental_alter_configs(changes).await.unwrap();
+    assert_eq!(results.len(), 3);
+    for key in [broker, metric, group] {
+        results[&key].as_ref().unwrap();
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testIncrementalAlterConfigs
 #[tokio::test(start_paused = true)]
 async fn configs_are_altered_one_value_at_a_time() {

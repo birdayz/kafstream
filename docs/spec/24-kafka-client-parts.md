@@ -299,6 +299,12 @@ DescribeConfigs sends each named broker (4) and broker logger (8) to that broker
 Batch the two kinds for the same broker in one request, but keep both result keys
 even though their names coincide. Checked by `others.rs::describe_configs_groups_by_broker_not_kind`.
 
+IncrementalAlterConfigs batches the default broker (empty name), topics, client metrics
+and groups together on a broker connection. Preserve SET (0) and APPEND (2) and the
+value for each change. Match error codes and messages by resource, not reply order;
+a later successful call has its own results. Checked by
+`others.rs::incremental_config_errors_belong_to_their_resources`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
