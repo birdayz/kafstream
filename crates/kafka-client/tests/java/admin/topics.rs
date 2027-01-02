@@ -174,11 +174,22 @@ async fn only_the_topics_that_wait_for_a_quota_are_sent_again() {
     mock.done();
 }
 
+fn quota_ms<T>(result: &Result<T, Error>) -> i32 {
+    match result {
+        Err(Error::ThrottlingQuotaExceeded {
+            throttle_time_ms, ..
+        }) => *throttle_time_ms,
+        _ => panic!("expected a topic quota error"),
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testCreateTopicsDontRetryThrottlingExceptionWhenDisabled
 /// Java: KafkaAdminClientTest.testCreateTopicsDontRetryThrottlingExceptionWhenDisabled
 #[tokio::test(start_paused = true)]
 async fn a_quota_can_be_an_error_right_away() {
     let mock = Mock::new();
-    mock.on::<CreateTopicsRequest>(|_, _| {
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_eq!(names(&request), ["a", "b", "c"]);
         create_response(1000, &[("a", 0), ("b", code(QUOTA)), ("c", code(EXISTS))])
     });
     let options = CreateTopicsOptions {
@@ -187,28 +198,64 @@ async fn a_quota_can_be_an_error_right_away() {
     };
     let topics = new_topics(&["a", "b", "c"]);
     let results = mock.admin().create_topics_with(topics, options).await;
-    let results = outcomes(&results.unwrap());
+    let results = results.unwrap();
+    assert_eq!(quota_ms(&results["b"]), 1000);
+    let results = outcomes(&results);
     assert_eq!(results["a"], None);
     assert_eq!(results["b"], Some(QUOTA));
     assert_eq!(results["c"], Some(EXISTS));
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testCreateTopicsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
 /// Java: KafkaAdminClientTest.testCreateTopicsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
 #[tokio::test(start_paused = true)]
 async fn a_quota_that_never_has_room_is_the_error_at_the_end() {
     let mock = Mock::new();
-    mock.on::<CreateTopicsRequest>(|_, _| {
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_eq!(names(&request), ["a", "b", "c"]);
         create_response(1000, &[("a", 0), ("b", code(QUOTA)), ("c", code(EXISTS))])
     });
-    mock.on::<CreateTopicsRequest>(|_, _| create_response(1000, &[("b", code(QUOTA))]));
-    mock.silent::<CreateTopicsRequest>();
+    mock.on::<CreateTopicsRequest>(|_, request| {
+        assert_eq!(names(&request), ["b"]);
+        create_response(1000, &[("b", code(QUOTA))])
+    });
+    mock.act::<CreateTopicsRequest>(|_, _, request| {
+        assert_eq!(names(&request), ["b"]);
+        super::mock::Action::Silent
+    });
     let admin = mock.admin().with_timeout(Duration::from_secs(20));
     let results = admin.create_topics(new_topics(&["a", "b", "c"])).await;
-    let results = outcomes(&results.unwrap());
+    let results = results.unwrap();
+    assert_eq!(quota_ms(&results["b"]), 0);
+    let results = outcomes(&results);
     assert_eq!(results["a"], None);
     assert_eq!(results["b"], Some(QUOTA));
     assert_eq!(results["c"], Some(EXISTS));
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_time_from_latest_reply() {
+    let mock = Mock::new();
+    mock.on::<CreateTopicsRequest>(|_, _| create_response(1000, &[("a", code(QUOTA))]));
+    let latest = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let sent = latest.clone();
+    mock.on::<CreateTopicsRequest>(move |_, _| {
+        *sent.lock() = Some(tokio::time::Instant::now());
+        let error = created("a", code(QUOTA)).with_error_message(Some(str_bytes("last refusal")));
+        CreateTopicsResponse::default()
+            .with_throttle_time_ms(5000)
+            .with_topics(vec![error])
+    });
+    let admin = mock.admin().with_timeout(Duration::from_secs(3));
+    let results = admin.create_topics(new_topics(&["a"])).await.unwrap();
+    let elapsed = latest.lock().unwrap().elapsed().as_millis() as i32;
+    assert!((1..5000).contains(&elapsed));
+    assert_eq!(quota_ms(&results["a"]), 5000 - elapsed);
+    let error = results["a"].as_ref().unwrap_err();
+    assert!(error.to_string().contains("last refusal"));
+    assert_eq!(error.is_retriable(), QUOTA.is_retriable());
     mock.done();
 }
 
@@ -279,14 +326,43 @@ async fn deleting_waits_for_quotas_as_creating_does() {
         retry_on_quota_violation: false,
     };
     let results = admin.delete_topics_with(["a", "b"], options).await;
-    assert_eq!(outcomes(&results.unwrap())["b"], Some(QUOTA));
+    let results = results.unwrap();
+    assert_eq!(quota_ms(&results["b"]), 1000);
+    assert_eq!(outcomes(&results)["b"], Some(QUOTA));
 
     mock.on::<DeleteTopicsRequest>(first);
     mock.silent::<DeleteTopicsRequest>();
     let short = admin.with_timeout(Duration::from_secs(20));
     let results = short.delete_topics(["a", "b"]).await.unwrap();
     assert_eq!(outcomes(&results)["b"], Some(QUOTA));
+    assert_eq!(quota_ms(&results["b"]), 0);
     mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_time_by_id() {
+    let id = topic_id("a");
+    for (retry, delay, expected) in [(false, 1000, 1000), (false, -1, -1), (true, 1000, 0)] {
+        let mock = Mock::new();
+        mock.on::<DeleteTopicsRequest>(move |_, request| {
+            assert_eq!(request.topics[0].topic_id, id);
+            let result = deleted("a", code(QUOTA)).with_name(None);
+            DeleteTopicsResponse::default()
+                .with_throttle_time_ms(delay)
+                .with_responses(vec![result])
+        });
+        if retry {
+            mock.silent::<DeleteTopicsRequest>();
+        }
+        let options = DeleteTopicsOptions {
+            retry_on_quota_violation: retry,
+        };
+        let admin = mock.admin().with_timeout(Duration::from_secs(3));
+        let results = admin.delete_topics_by_id_with([id], options).await.unwrap();
+        assert_eq!(outcomes(&results)[&id], Some(QUOTA));
+        assert_eq!(quota_ms(&results[&id]), expected);
+        mock.done();
+    }
 }
 
 fn partitions_response(throttle_ms: i32, topics: &[(&str, i16)]) -> CreatePartitionsResponse {
@@ -337,13 +413,17 @@ async fn partitions_are_added_and_quotas_are_waited_for() {
     let results = admin
         .create_partitions_with(more(&["a", "b", "c"]), options)
         .await;
-    assert_eq!(outcomes(&results.unwrap())["b"], Some(QUOTA));
+    let results = results.unwrap();
+    assert_eq!(quota_ms(&results["b"]), 1000);
+    assert_eq!(outcomes(&results)["b"], Some(QUOTA));
 
     mock.on::<CreatePartitionsRequest>(first);
     mock.silent::<CreatePartitionsRequest>();
     let short = admin.with_timeout(Duration::from_secs(20));
     let results = short.create_partitions(more(&["a", "b", "c"])).await;
-    assert_eq!(outcomes(&results.unwrap())["b"], Some(QUOTA));
+    let results = results.unwrap();
+    assert_eq!(quota_ms(&results["b"]), 0);
+    assert_eq!(outcomes(&results)["b"], Some(QUOTA));
     mock.done();
 }
 

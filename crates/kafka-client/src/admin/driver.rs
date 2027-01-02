@@ -96,13 +96,13 @@ struct Pending {
     look_after: Instant,
     send_after: Instant,
     last: Option<Error>,
-    later: Option<Error>,
+    later: Option<(Error, Instant)>,
 }
 
 impl Pending {
     fn give_up(self) -> Error {
         match (self.later, self.last) {
-            (Some(later), _) => later,
+            (Some((later, _)), _) => later,
             (None, Some(last)) => Error::GaveUp(std::sync::Arc::new(last)),
             (None, None) => Error::Timeout("the admin call"),
         }
@@ -291,7 +291,7 @@ impl<K: Ord + Clone, V> Driver<K, V> {
         }
         for (key, error) in reply.later {
             if let Some(p) = self.pending.get_mut(&key) {
-                p.later = Some(error);
+                p.later = Some((error, now));
             }
         }
         self.retry_lookup(&reply.unmap, now);
@@ -332,7 +332,18 @@ impl<K: Ord + Clone, V> Driver<K, V> {
         if now < self.deadline {
             return;
         }
-        for (key, p) in std::mem::take(&mut self.pending) {
+        for (key, mut p) in std::mem::take(&mut self.pending) {
+            if let Some((
+                Error::ThrottlingQuotaExceeded {
+                    throttle_time_ms, ..
+                },
+                since,
+            )) = &mut p.later
+            {
+                // Java narrows the delta to int before subtracting and clamping.
+                let elapsed = now.duration_since(*since).as_millis() as i32;
+                *throttle_time_ms = throttle_time_ms.wrapping_sub(elapsed).max(0);
+            }
             self.results.insert(key, Err(p.give_up()));
         }
     }

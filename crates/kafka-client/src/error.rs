@@ -29,6 +29,13 @@ pub enum Error {
         error: ResponseError,
         message: Option<Arc<str>>,
     },
+    /// A topic mutation exceeded its quota. On retry timeout the delay is what remains.
+    #[error("{context}: ThrottlingQuotaExceeded{}", message.as_ref().map(|m| format!(" ({m})")).unwrap_or_default())]
+    ThrottlingQuotaExceeded {
+        context: &'static str,
+        message: Option<Arc<str>>,
+        throttle_time_ms: i32,
+    },
     /// The broker is too old or too new for this.
     #[error("not supported by the broker: {0}")]
     UnsupportedVersion(String),
@@ -100,6 +107,7 @@ impl Error {
     pub fn code(&self) -> Option<ResponseError> {
         match self {
             Error::Broker { error, .. } => Some(*error),
+            Error::ThrottlingQuotaExceeded { .. } => Some(ResponseError::ThrottlingQuotaExceeded),
             Error::Consumer(crate::consumer::ConsumerError::TopicAuthorization(_)) => {
                 Some(ResponseError::TopicAuthorizationFailed)
             }
@@ -129,6 +137,9 @@ impl Error {
             | Error::Timeout(_)
             | Error::GaveUp(_)
             | Error::Expired(_) => true,
+            Error::ThrottlingQuotaExceeded { .. } => {
+                ResponseError::ThrottlingQuotaExceeded.is_retriable()
+            }
             Error::Broker { error, .. } => {
                 error.is_retriable() || *error == ResponseError::ConcurrentTransactions
             }
