@@ -525,6 +525,12 @@ Proven for ListOffsets by `KafkaVersions.lean::listed_retry_keeps_broker`.
 Checked by `offsets.rs::only_leader_errors_remap_list_offsets` and
 `topics.rs::delete_records_remaps_unknown_partitions`.
 
+For DeleteRecords, a SASL refusal when reconnecting to one partition leader is a
+terminal login failure for its keys only. Do not send a deletion to that leader.
+Keep low watermarks from successful leaders. Rust surfaces the broker refusal as
+`Error::Login` rather than Java’s SaslAuthenticationException.
+Checked by `topics.rs::delete_records_login_failure`.
+
 For successful Admin ListOffsets results, preserve the signed offset and timestamp.
 As in Kafka 4.4.0 ListOffsetsHandler, the leader epoch is absent before v4 and when
 it equals −1. Report every other epoch verbatim, not as a validated epoch for routing.
