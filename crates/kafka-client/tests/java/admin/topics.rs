@@ -1356,6 +1356,62 @@ async fn reassignments_are_listed() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testElectLeaders
+#[tokio::test(start_paused = true)]
+async fn election_partition_results_and_timeout() {
+    use super::mock::Action;
+    for (mode, wire) in [(ElectionType::Preferred, 0), (ElectionType::Unclean, 1)] {
+        let mock = Mock::new();
+        mock.state().controller = 2;
+        let admin = mock.admin();
+        let selected = || Some(vec![tp("topic", 0), tp("topic", 2)]);
+        let denied = ResponseError::ClusterAuthorizationFailed;
+        for (index, error) in [Some(denied), None, None].into_iter().enumerate() {
+            mock.act::<ElectLeadersRequest>(move |broker, _, request| {
+                assert_eq!(broker, 2);
+                assert_eq!(request.election_type, wire);
+                let groups = request.topic_partitions.unwrap();
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].topic, topic("topic"));
+                assert_eq!(groups[0].partitions, [0, 2]);
+                if index == 2 {
+                    assert!((1..=100).contains(&request.timeout_ms));
+                    return Action::Silent;
+                }
+                let results = [2, 0].map(|id| {
+                    PartitionResult::default()
+                        .with_partition_id(id)
+                        .with_error_code(error.map_or(0, code))
+                });
+                let result = ReplicaElectionResult::default()
+                    .with_topic(topic("topic"))
+                    .with_partition_result(results.into());
+                Action::Reply(
+                    ElectLeadersResponse::default().with_replica_election_results(vec![result]),
+                )
+            });
+        }
+        for expected in [Some(denied), None] {
+            let results = admin.elect_leaders(mode, selected()).await.unwrap();
+            assert_eq!(
+                outcomes(&results),
+                BTreeMap::from([(tp("topic", 0), expected), (tp("topic", 2), expected)])
+            );
+        }
+        let limit = Duration::from_millis(100);
+        let start = tokio::time::Instant::now();
+        let error = admin
+            .with_timeout(limit)
+            .elect_leaders(mode, selected())
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout());
+        assert_eq!(start.elapsed(), limit);
+        assert_eq!(mock.seen::<ElectLeadersRequest>(), [2, 2, 2]);
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testElectLeaders
 #[tokio::test(start_paused = true)]
 async fn leaders_are_elected() {
