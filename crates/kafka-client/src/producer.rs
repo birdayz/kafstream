@@ -449,7 +449,13 @@ impl BatchProducer {
                     continue;
                 }
                 let sent = conn.and_then(|conn| {
-                    send_produce(&conn, self.txn_id.as_deref(), self.v2, &batches)
+                    send_produce(
+                        &self.client,
+                        &conn,
+                        self.txn_id.as_deref(),
+                        self.v2,
+                        &batches,
+                    )
                 });
                 let batches: Vec<_> = batches.into_iter().map(|(k, b)| (k, b.sequence)).collect();
                 self.pace.sent(Instant::now());
@@ -832,9 +838,10 @@ fn part_of<'a>(parts: &'a mut BTreeMap<Key, Part>, key: &Key) -> &'a mut Part {
     parts.get_mut(key).expect("it has got a batch before")
 }
 
-/// The newest version of `Produce` that we use. From 12 on, a batch adds its partition to the transaction.
-fn newest_produce(v2: bool) -> i16 {
-    if v2 { 12 } else { 11 }
+struct SentProduce {
+    reply: Reply<ProduceResponse>,
+    // Only v13 needs the mapping from the instant this request went out.
+    names: BTreeMap<Uuid, Topic>,
 }
 
 fn check_deadline(deadline: Option<Instant>) -> Result<()> {
@@ -846,11 +853,12 @@ fn check_deadline(deadline: Option<Instant>) -> Result<()> {
 
 /// Sends these batches in one request. They are not copied for that.
 fn send_produce(
+    client: &Client,
     conn: &Conn,
     txn_id: Option<&str>,
     v2: bool,
     batches: &[(Key, Batch)],
-) -> Result<Reply<ProduceResponse>> {
+) -> Result<SentProduce> {
     let deadline = batches.iter().filter_map(|(_, b)| b.deadline).min();
     check_deadline(deadline)?;
     let mut topics: BTreeMap<&Topic, Vec<(i32, &Bytes)>> = BTreeMap::new();
@@ -860,23 +868,61 @@ fn send_produce(
             .or_default()
             .push((*partition, &batch.data));
     }
-    let version = conn.version_in::<ProduceRequest>(3..=newest_produce(v2))?;
+    let oldest = if v2 { 12 } else { 3 };
+    let newest = if txn_id.is_some() && !v2 { 11 } else { 13 };
+    let mut version = conn.version_in::<ProduceRequest>(oldest..=newest)?;
+    let mut names = BTreeMap::new();
+    let metadata = (version == 13).then(|| client.metadata());
+    if let Some(metadata) = &metadata {
+        for &topic in topics.keys() {
+            if let Some(id) = metadata.topic_id(topic)
+                && names.insert(id, topic.clone()).is_none()
+            {
+                continue;
+            }
+            // No unambiguous ID for every topic. Use names for the whole request.
+            names.clear();
+            version = conn.version_in::<ProduceRequest>(oldest..=12)?;
+            break;
+        }
+    }
     let mut body = ProduceBody::new(version, txn_id, -1, PRODUCE_TIMEOUT, topics.len());
     for (topic, batches) in topics {
-        body.topic(topic, Uuid::nil(), batches.len());
+        let id = metadata
+            .as_ref()
+            .and_then(|m| m.topic_id(topic))
+            .unwrap_or_default();
+        body.topic(topic, id, batches.len());
         for (partition, data) in batches {
             body.batch(partition, data.clone());
         }
         body.end_topic();
     }
-    conn.start_parts_until::<ProduceRequest>(version, body.finish(), PRODUCE_TIMEOUT, deadline)
+    let reply = conn.start_parts_until::<ProduceRequest>(
+        version,
+        body.finish(),
+        PRODUCE_TIMEOUT,
+        deadline,
+    )?;
+    Ok(SentProduce { reply, names })
 }
 
 /// Only a queued request without an answer can leave a copy on its way (K-16).
-async fn receive(sent: Result<Reply<ProduceResponse>>, lost: &mut bool) -> Result<ProduceResponse> {
-    let response = sent?.recv().await;
+async fn receive(sent: Result<SentProduce>, lost: &mut bool) -> Result<ProduceResponse> {
+    let SentProduce { reply, names } = sent?;
+    let response = reply.recv().await;
     *lost |= response.is_err();
-    response
+    let mut response = response?;
+    if !names.is_empty() {
+        response.responses.retain_mut(|t| {
+            let Some(name) = names.get(&t.topic_id) else {
+                return false;
+            };
+            t.name = topic_name(name);
+            true
+        });
+    }
+    Ok(response)
 }
 
 /// What the answer says about each batch.
@@ -894,7 +940,7 @@ fn results(batches: Vec<(Key, i32)>, resp: Result<ProduceResponse>) -> Vec<(Key,
             None => Err(Error::protocol("no answer for a batch")),
         },
         Err(Error::Timeout(what)) => Err(Error::Timeout(what)),
-        Err(e @ Error::Broker { .. }) => Err(e.clone()),
+        Err(e @ (Error::Broker { .. } | Error::UnsupportedVersion(_))) => Err(e.clone()),
         Err(e) if e.is_retriable() => Err(Error::Closed),
         Err(e) => Err(Error::protocol(e)),
     };
@@ -936,7 +982,13 @@ async fn send_again(
             Err(e) => error = Some(e),
             Ok(conn) => {
                 let send = |b: &(Key, Batch)| {
-                    send_produce(&conn, txn_id.as_deref(), v2, std::slice::from_ref(b))
+                    send_produce(
+                        &client,
+                        &conn,
+                        txn_id.as_deref(),
+                        v2,
+                        std::slice::from_ref(b),
+                    )
                 };
                 let replies: Vec<_> = left.iter().map(send).collect();
                 let mut missing = Vec::new();

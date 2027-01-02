@@ -338,6 +338,17 @@ only against that mapping, not current metadata. An unknown ID cannot acknowledg
 commits, including retries, so a deleted topic cannot keep EndTxn behind its old ID. Process any
 in-flight reply first, including fatal errors. This rule concerns the general producer, not `BatchProducer`.
 
+`BatchProducer` negotiates Produce on each send, including retries. V1 transactions use v3–11
+because they enlist partitions separately. Idempotent writes outside a transaction use v3–13.
+V2 uses v12–13: unlike Java’s builder, reject a downgrade that cannot enlist the partition.
+Use the highest common version, limiting it to v12 if any topic in that request lacks a nonzero
+ID or shares its ID with another requested topic. Java 4.4.0 can send a zero ID; Rust uses names
+instead of relying on `UNKNOWN_TOPIC_ID` for that case. Match v13 replies by the IDs captured
+for that send and partition index, never by position or subsequent metadata. A missing match
+cannot acknowledge a batch. Retry with refreshed routing and the original record bytes.
+Proven by `KafkaVersions.lean::batch_produce_preserves_mode`.
+Checked by `batch_produce.rs::batch_produce_versions`, `batch_produce.rs::batch_produce_matches_ids_on_retry`.
+
 Both producers negotiate EndTxn on each coordinator connection for commits and aborts. For V1 use
 its highest common version through v4 (`TRANSACTION_ABORTABLE`), as in Kafka 4.4.0. For V2 require
 v5: unlike Java’s builder, never downgrade to a reply without the next producer ID and epoch.
