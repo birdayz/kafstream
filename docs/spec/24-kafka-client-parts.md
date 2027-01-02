@@ -338,6 +338,13 @@ only against that mapping, not current metadata. An unknown ID cannot acknowledg
 commits, including retries, so a deleted topic cannot keep EndTxn behind its old ID. Process any
 in-flight reply first, including fatal errors. This rule concerns the general producer, not `BatchProducer`.
 
+The low-level Produce body encoder covers v3–13, independent of the producer’s selection policy.
+Compare the full uncompressed request bodies, including record batches, with Java 4.4.0 for the
+current-format builder cases with and without a topic ID and the default builder with a keyed
+record. The name-only control deliberately encodes a zero ID at v13; it tests the builder, not
+which version to send to a broker.
+Checked by `produce_body.rs::java_produce_builders`.
+
 `BatchProducer` negotiates Produce on each send, including retries. V1 transactions use v3–11
 because they enlist partitions separately. Idempotent writes outside a transaction use v3–13.
 V2 uses v12–13: unlike Java’s builder, reject a downgrade that cannot enlist the partition.
