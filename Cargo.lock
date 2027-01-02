@@ -3157,6 +3157,7 @@ dependencies = [
  "jiff 1.1.1",
  "kafka-client",
  "kafstream-derive",
+ "libc",
  "lz4_flex 0.13.2",
  "opentelemetry",
  "opentelemetry-semantic-conventions",

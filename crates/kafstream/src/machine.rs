@@ -1,10 +1,32 @@
 //! What the process may use: from the cgroup of its container, or of the whole machine.
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{Container, all_cpus};
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_room(
+    host: Option<(u64, u64)>,
+    footprint: Option<u64>,
+    held: u64,
+    most: Option<u64>,
+) -> Room {
+    let used = footprint.unwrap_or(held);
+    let limit = match host {
+        Some((total, available)) => used.saturating_add(available).min(total),
+        None => 2 << 30,
+    };
+    let limit = most.filter(|&n| n > 0).map_or(limit, |n| n.min(limit));
+    Room { limit, used }
+}
+
+#[cfg(not(target_os = "macos"))]
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Room {
-    /// More than that, and Linux kills the process.
+    /// Memory budget for the whole process, in bytes.
     pub limit: u64,
     pub used: u64,
 }
@@ -34,6 +56,7 @@ pub struct CpuUse {
     pub limit: f64,
 }
 
+#[cfg(not(target_os = "macos"))]
 /// The real one.
 pub(crate) struct Container {
     root: PathBuf,
@@ -43,6 +66,7 @@ pub(crate) struct Container {
     most: Option<u64>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Container {
     pub fn new(most: Option<u64>) -> Self {
         Self::at(Path::new("/"), most)
@@ -109,6 +133,7 @@ impl Container {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Machine for Container {
     fn memory(&self, _: u64) -> Room {
         let info = std::fs::read_to_string(self.root.join("proc/meminfo")).unwrap_or_default();
@@ -163,10 +188,12 @@ impl Machine for Container {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn number(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn field(text: &str, name: &str) -> u64 {
     let line = text.lines().find_map(|l| {
         let mut words = l.split_whitespace();
@@ -175,6 +202,7 @@ fn field(text: &str, name: &str) -> u64 {
     line.and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
+#[cfg(not(target_os = "macos"))]
 /// All CPUs that the process may run on, whatever the limit of the container is now.
 pub(crate) fn all_cpus() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -195,6 +223,28 @@ mod tests {
 
     const GB: u64 = 1 << 30;
 
+    #[test]
+    fn mac_memory_caps_and_missing_samples() {
+        let host = Some((16 * GB, 5 * GB));
+        let own = Some(2 * GB);
+        let room = |limit, used| Room { limit, used };
+        assert_eq!(mac_room(host, own, GB, None), room(7 * GB, 2 * GB));
+        assert_eq!(mac_room(host, own, GB, Some(GB)), room(GB, 2 * GB));
+        assert_eq!(mac_room(host, own, GB, Some(9 * GB)), room(7 * GB, 2 * GB));
+        assert_eq!(mac_room(host, None, GB, None), room(6 * GB, GB));
+        assert_eq!(mac_room(None, own, GB, None), room(2 * GB, 2 * GB));
+        assert_eq!(mac_room(None, None, GB, Some(GB)), room(GB, GB));
+        assert_eq!(
+            mac_room(Some((8 * GB, 7 * GB)), own, 0, None),
+            room(8 * GB, 2 * GB)
+        );
+        assert_eq!(
+            mac_room(Some((8 * GB, 0)), own, 0, None),
+            room(2 * GB, 2 * GB)
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn files(name: &str, files: &[(&str, &str)]) -> PathBuf {
         let root = std::env::temp_dir().join(format!("kstreams-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -213,6 +263,7 @@ mod tests {
         root
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_tightest_limit_counts() {
         let root = files(
@@ -255,6 +306,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn old_cgroups_and_none_at_all() {
         let v1 = files(

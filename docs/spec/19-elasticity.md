@@ -20,7 +20,12 @@ In a container with 4 GiB, 820 MiB stay free. If everything else needs 800 MiB, 
 **E-1** (done) **The limit is read again five times per second**, together with the memory in use. It is
 `memory.max` of the cgroup, or of one above it if that has less room, also with cgroup v1. Without a container,
 it is what others leave free on the machine. `Config::memory` can only make it smaller.
-Checked by `machine.rs::the_tightest_limit_counts`, `machine.rs::old_cgroups_and_none_at_all`.
+On macOS, count the process's current physical footprint, not its peak. Add the free and inactive pages
+as an estimate of the room left, at most physical RAM in total. If the footprint is unavailable, count what
+the stores hold instead. If host statistics are unavailable, assume a limit of 2 GiB. A positive configured
+limit still caps either estimate, even when the process already exceeds it.
+Checked by `machine.rs::the_tightest_limit_counts`, `machine.rs::old_cgroups_and_none_at_all`,
+`machine.rs::mac_memory_caps_and_missing_samples`, `macos.rs::reads_this_process`.
 
 *Why not inotify:* it works for the limits, in Docker and in Kubernetes, and we have tried it. But there are no
 events for the memory in use, so somebody has to look anyway. inotify would only be faster by 0.2 seconds.
@@ -188,7 +193,9 @@ No test: only numbers.
 **E-12** (done) **Not more partitions are processed at the same time than the container has CPUs** (`cpu.max`),
 which is looked at together with the memory. There are as many workers as the machine has CPUs, or
 `Config::threads` (H-3). If that are too many, some of them do nothing for a while.
-Checked by `scheduler.rs::cpus_come_and_go`.
+On macOS, use the available parallelism (four if unknown). Report cumulative user and system CPU time in
+seconds with zero cgroup throttling, or omit the sample if the process counters are unavailable.
+Checked by `scheduler.rs::cpus_come_and_go`, `macos.rs::reads_this_process`.
 
 *Why:* with more CPU later, nothing would get faster if the number was fixed. With less, Linux stops all threads
 for parts of each 100 ms, also those for the heartbeats.
