@@ -296,6 +296,14 @@ routes and to leaders and coordinators already resolved to broker IDs. Refreshin
 does not change those IDs or reset the call deadline.
 Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
 
+Admin directory results are independent per broker. A silent broker timing out does not
+remove another broker's directories. `describe_log_dirs` retains an offline directory
+with its storage error; `describe_replica_log_dirs` skips it. Within each responding
+broker, match by topic and partition. Current and future paths have independent lags;
+a missing copy has no path and lag −1. Ignore unrequested partitions.
+Checked by `others.rs::directory_broker_results`, `others.rs::replica_directory_results`
+and `others.rs::missing_replica_directory`.
+
 Admin `describe_log_dirs` follows Java 4.4.0 LogDirDescription for both volume sizes.
 Before v4 the counts are absent. From v4 decode each independently: only −1 means
 unknown. Preserve other signed values verbatim, not as validated storage capacities.
