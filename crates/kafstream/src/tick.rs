@@ -186,7 +186,7 @@ impl<P: Processor> Ticking<P> {
     }
 }
 
-struct Sending<'a, 'c, V> {
+struct Sending<'a, 'c, V: 'a> {
     cx: &'a mut Cx<'c>,
     scope: usize,
     next: &'a Consumer<V>,
@@ -198,7 +198,7 @@ struct Sending<'a, 'c, V> {
     sent: Option<Result<bool>>,
 }
 
-impl<V: Send> Sending<'_, '_, V> {
+impl<'a, V: Send + 'a> Sending<'a, '_, V> {
     async fn try_send<K: Key>(&mut self, key: K, value: V) -> Result<bool> {
         let bytes = check(&key, self.task.0, self.task.1)?;
         let item = Item {

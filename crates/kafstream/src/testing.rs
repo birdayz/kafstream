@@ -401,7 +401,7 @@ fn read<T>(topic: &str, result: crate::Result<T>) -> T {
 }
 
 /// A value that the application or the test has written to a topic.
-fn own<V: Value>(bytes: &[u8]) -> crate::Result<V> {
+fn own<V: Value<C>, C: 'static>(bytes: &[u8]) -> crate::Result<V> {
     V::read_topic(bytes, HeadersRef::default(), &Schemas::own())
 }
 
@@ -499,7 +499,7 @@ impl TestDriver {
 
     /// Writes a value to a topic, and processes it.
     #[track_caller]
-    pub fn send<K: Key, V: Value>(
+    pub fn send<K: Key, V: Value<C>, C: 'static>(
         &mut self,
         topic: Topic<K, V>,
         key: impl Into<K>,
@@ -510,7 +510,11 @@ impl TestDriver {
 
     /// Writes a record without a value, which deletes the key of a [`table`](Topology::table).
     #[track_caller]
-    pub fn delete<K: Key, V: Value>(&mut self, topic: Topic<K, V>, key: impl Into<K>) {
+    pub fn delete<K: Key, V: Value<C>, C: 'static>(
+        &mut self,
+        topic: Topic<K, V>,
+        key: impl Into<K>,
+    ) {
         self.now = self.now + Duration::from_millis(1);
         let mut bytes = BytesMut::new();
         key.into().write(&mut bytes);
@@ -529,7 +533,11 @@ impl TestDriver {
 
     /// Writes a record with headers or its own time, and processes it.
     #[track_caller]
-    pub fn send_record<K: Key, V: Value>(&mut self, topic: Topic<K, V>, record: Record<K, V>) {
+    pub fn send_record<K: Key, V: Value<C>, C: 'static>(
+        &mut self,
+        topic: Topic<K, V>,
+        record: Record<K, V>,
+    ) {
         self.now = self.now + Duration::from_millis(1);
         let time = match record.timestamp {
             Timestamp::UNSET => self.now,
@@ -555,14 +563,14 @@ impl TestDriver {
     /// New keys and values in a topic since the last call. Takes a checkpoint first, so tables have sent
     /// their changes.
     #[track_caller]
-    pub fn received<K: Key, V: Value>(&mut self, topic: Topic<K, V>) -> Vec<(K, V)> {
+    pub fn received<K: Key, V: Value<C>, C: 'static>(&mut self, topic: Topic<K, V>) -> Vec<(K, V)> {
         let records = self.received_records(topic).into_iter();
         records.map(Record::into_key_value).collect()
     }
 
     /// Like [`received`](Self::received), for the topic of a table: `None` deletes the key.
     #[track_caller]
-    pub fn received_changes<K: Key, V: Value>(
+    pub fn received_changes<K: Key, V: Value<C>, C: 'static>(
         &mut self,
         topic: Topic<K, V>,
     ) -> Vec<(K, Option<V>)> {
@@ -580,7 +588,10 @@ impl TestDriver {
 
     /// The newest value of each key that the application has ever written to a topic, without those that were deleted.
     /// This is what a reader of the topic of a table has in the end.
-    pub fn table<K: Key + Ord, V: Value>(&mut self, topic: Topic<K, V>) -> BTreeMap<K, V> {
+    pub fn table<K: Key + Ord, V: Value<C>, C: 'static>(
+        &mut self,
+        topic: Topic<K, V>,
+    ) -> BTreeMap<K, V> {
         self.run(true);
         let name = topic.name();
         let mut table = BTreeMap::new();
@@ -596,7 +607,10 @@ impl TestDriver {
 
     /// Like [`received`](Self::received), with timestamps and headers.
     #[track_caller]
-    pub fn received_records<K: Key, V: Value>(&mut self, topic: Topic<K, V>) -> Vec<Record<K, V>> {
+    pub fn received_records<K: Key, V: Value<C>, C: 'static>(
+        &mut self,
+        topic: Topic<K, V>,
+    ) -> Vec<Record<K, V>> {
         let name = topic.name();
         let new = self.new_records(name).into_iter();
         new.map(|r| {
@@ -644,7 +658,7 @@ impl TestDriver {
 
     /// The state of a key. For windows, that is a [`Windowed`](crate::Windowed) key.
     #[track_caller]
-    pub fn state<K: Key, V: Value + Clone>(
+    pub fn state<K: Key, V: Value<C> + Clone, C: 'static>(
         &mut self,
         store: Store<K, V>,
         key: impl Into<K>,
@@ -664,7 +678,7 @@ impl TestDriver {
             if let KeySchema::Windowed(of) = &schema {
                 if info.key == **of {
                     let (key, window) = split_window(&bytes).expect("written right here");
-                    let found = session::<V>(any, key, window);
+                    let found = session::<V, C>(any, key, window);
                     return found
                         .unwrap_or_else(|| panic!("the values of {store:?} are {}", info.value));
                 }
@@ -673,10 +687,10 @@ impl TestDriver {
             } else {
                 assert_eq!(info.key, schema, "{store:?} has other keys");
             }
-            if let Some(map) = any.downcast_ref::<AtomicRefCell<Cache<Shared<V>>>>() {
+            if let Some(map) = any.downcast_ref::<AtomicRefCell<Cache<Shared<V>, C>>>() {
                 return map.borrow().find(&bytes).map(|v| (*v.0).clone());
             }
-            let Some(store) = any.downcast_ref::<AtomicRefCell<Cache<V>>>() else {
+            let Some(store) = any.downcast_ref::<AtomicRefCell<Cache<V, C>>>() else {
                 panic!("the values of {store:?} are of type {}", info.value);
             };
             return store.borrow().find(&bytes).cloned();

@@ -217,8 +217,22 @@ Stop the processor with `Ctrl+C`. To use your own Grafana, [import](dashboards/R
 
 ## Protobuf
 
-Generated [prost](https://github.com/tokio-rs/prost) messages work directly as topic values and in state.
-A registry is optional. Save [shop.proto](crates/orders/proto/shop.proto) as `proto/shop.proto` and add
+[Prost](https://github.com/tokio-rs/prost) and [Buffa](https://github.com/anthropics/buffa)
+messages with generated names work together in one topology. Use `Topic<K, V>` for either.
+Prost streams yield owned messages. Buffa streams use eager views, so a filter can read a
+string or byte field without copying it. Use `t.stream(EVENTS.owned())` for Buffa types built
+without views. Topic tables and non-windowed `aggregate` and `reduce` store owned values, not views.
+
+Buffa works for stream inputs, including custom processor inputs, stream-table joins and
+ordinary topic output. Processor **state** (`process`, `State` and `Map`), window state, `near`
+stream-stream joins, `group_by` and external sinks still require a default `Value` such as
+Prost, a primitive or a JSON type. Owning a Buffa message does not change that bound.
+
+See [borrowed reads and custom processors](docs/borrowed.md) for examples, including borrowing
+across an `await`. The [orders benchmark](BENCHMARKS.md#protobuf-input-readers)
+uses the same schema with either reader.
+
+A registry is optional. For a Prost example, save [shop.proto](crates/orders/proto/shop.proto) as `proto/shop.proto` and add
 `prost = "0.14"` to `[dependencies]` and `prost-build = "0.14"` to `[build-dependencies]`.
 With `protoc` installed, generate the Rust types in `build.rs`:
 

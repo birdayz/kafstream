@@ -22,8 +22,8 @@ use crate::stream::{Flow, Stream};
 use crate::table::Table;
 use crate::tick::Tick;
 use crate::{
-    ExactlyOnceSink, Key, KeySchema, Result, SchemaId, SchemaRegistry, SinkRecord, Store, Topic,
-    Value, ValueSchema,
+    ExactlyOnceSink, Input, Key, KeySchema, ReadMode, Result, SchemaId, SchemaRegistry, SinkRecord,
+    Store, Topic, Value, ValueSchema,
 };
 
 /// What an application does. See the [crate documentation](crate) for an example.
@@ -86,9 +86,9 @@ struct Build {
 }
 
 /// The time of a record, if it can be read.
-fn can_read<V: Value>(internal: bool) -> graph::ReadTime {
+fn can_read<V: Value<C>, C: 'static, R: ReadMode<V>>(internal: bool) -> graph::ReadTime {
     Arc::new(move |origins, r| {
-        let value = origins.read::<V>(r.value?, r, internal);
+        let value = origins.read::<V, C, R>(r.value?, r, internal);
         value.ok().map(|_| r.timestamp)
     })
 }
@@ -159,13 +159,43 @@ impl Topology {
     }
 
     /// Reads a topic. It has to exist when the application starts.
+    ///
+    /// A named Prost message is owned. A Buffa message lends its generated view to
+    /// each callback. Use [`Topic::owned`] instead when views weren't generated or
+    /// when the first step needs to move the entire message.
+    ///
+    /// ```
+    /// use buffa_types::Any;
+    /// use kafstream::{Topic, Topology};
+    /// const EVENTS: Topic<String, Any> = Topic::new("events");
+    /// const SIZES: Topic<String, u64> = Topic::new("sizes");
+    /// let t = Topology::new("sizes");
+    /// t.stream(EVENTS)
+    ///     .filter(|e| e.type_url.starts_with("shop/"))
+    ///     .map(|e| e.value.len() as u64)
+    ///     .to(SIZES);
+    /// ```
+    ///
+    /// A projection cannot keep a borrowed string. Use `e.type_url.to_owned()` instead.
+    ///
+    /// ```compile_fail
+    /// # use buffa_types::Any;
+    /// # use kafstream::{Topic, Topology};
+    /// # const EVENTS: Topic<String, Any> = Topic::new("events");
+    /// # let t = Topology::new("sizes");
+    /// t.stream(EVENTS).map(|e| e.type_url).ignore();
+    /// ```
     #[track_caller]
-    pub fn stream<K: Key, V: Value>(&self, topic: Topic<K, V>) -> Stream<'_, K, V> {
+    pub fn stream<K: Key, V: Value<C>, C: 'static, R: ReadMode<V>>(
+        &self,
+        topic: impl Input<K, V, C, R>,
+    ) -> Stream<'_, K, V, R> {
+        let topic = topic.topic();
         let mut b = self.build.borrow_mut();
         let known = b.sources.iter().position(|s| s.topic == topic.name());
         let source = known.unwrap_or_else(|| b.source(topic.name(), topic.name().into(), None));
         drop(b);
-        let mut stream = self.read(source);
+        let mut stream = self.read::<K, V, C, R>(source);
         stream.direct = true;
         stream
     }
@@ -193,7 +223,7 @@ impl Topology {
     ///
     /// The state has all of them, so the topic does not have to be compacted.
     #[track_caller]
-    pub fn table<K: Key, V: Value>(
+    pub fn table<K: Key, V: Value<C>, C: 'static>(
         &self,
         store: impl Into<Store<K, V>>,
         topic: Topic<K, V>,
@@ -208,7 +238,7 @@ impl Topology {
         let mut build = self.build.borrow_mut();
         let s = build.reader::<K>(source);
         if s.timestamp_by.is_none() {
-            s.times.push(can_read::<V>(s.at.is_some()));
+            s.times.push(can_read::<V, C, ()>(s.at.is_some()));
         }
         if V::OWN_FORMAT {
             s.needs_schemas = Some(V::schema().to_string());
@@ -307,17 +337,20 @@ impl Topology {
     }
 
     #[track_caller]
-    pub(crate) fn read<K: Key, V: Value>(&self, source: usize) -> Stream<'_, K, V> {
-        Stream::new(self, Flow::from(source), move |next: Consumer<V>| {
+    pub(crate) fn read<K: Key, V: Value<C>, C: 'static, R: ReadMode<V>>(
+        &self,
+        source: usize,
+    ) -> Stream<'_, K, V, R> {
+        Stream::new(self, Flow::from(source), move |next: Consumer<V, R>| {
             let mut build = self.build.borrow_mut();
             let s = build.reader::<K>(source);
             if s.timestamp_by.is_none() {
-                s.times.push(can_read::<V>(s.at.is_some()));
+                s.times.push(can_read::<V, C, R>(s.at.is_some()));
             }
             if V::OWN_FORMAT && s.at.is_none() {
                 s.needs_schemas = Some(V::schema().to_string());
             }
-            s.roots.push(graph::root(
+            s.roots.push(graph::root::<V, C, R>(
                 s.topic.as_str().into(),
                 s.at.is_some(),
                 s.timestamp_by.is_some(),
@@ -334,7 +367,7 @@ impl Topology {
         at: &'static Location<'static>,
     ) -> (usize, usize) {
         let topic = format!("{}-{name}-repartition", self.app_id);
-        let sink = self.sink::<K, Vec<u8>>(&topic, from);
+        let sink = self.sink::<K, Vec<u8>, ()>(&topic, from);
         let mut b = self.build.borrow_mut();
         b.sinks[sink].moves = true;
         b.sinks[sink].other_keys = true;
@@ -349,7 +382,7 @@ impl Topology {
         (sink, b.source(name, topic, Some(at)))
     }
 
-    pub(crate) fn sink<K: Key, V: Value>(&self, topic: &str, flow: &Flow) -> usize {
+    pub(crate) fn sink<K: Key, V: Value<C>, C: 'static>(&self, topic: &str, flow: &Flow) -> usize {
         let mut b = self.build.borrow_mut();
         let same = |s: &&SinkDef| s.topic == topic && s.tail != K::TAIL;
         if b.sinks.iter().any(|s| same(&s)) {
@@ -432,17 +465,17 @@ impl Topology {
         self.build.borrow_mut().sinks[sink].partitions = Some(partitions);
     }
 
-    pub(crate) fn store<K: Key, V: Value>(
+    pub(crate) fn store<K: Key, V: Value<C>, C: 'static>(
         &self,
         store: Store<K, V>,
         flow: &Flow,
         at: &'static Location<'static>,
     ) -> usize {
         let info = StoreInfo::new(store.name(), K::schema(), V::schema());
-        self.add_store::<V>(info, StoreKind::Keyed, flow, at)
+        self.add_store::<V, C>(info, StoreKind::Keyed, flow, at)
     }
 
-    pub(crate) fn add_store<V: Value>(
+    pub(crate) fn add_store<V: Value<C>, C: 'static>(
         &self,
         info: StoreInfo,
         kind: StoreKind,
@@ -463,7 +496,7 @@ impl Topology {
             part: StorePart {
                 kind,
                 scopes: flow.scopes.clone(),
-                new: || Arc::new(AtomicRefCell::new(Cache::<V>::new())),
+                new: || Arc::new(AtomicRefCell::new(Cache::<V, C>::new())),
                 flush: None,
             },
             at,
@@ -583,6 +616,10 @@ impl Topology {
     }
 
     pub(crate) fn tee_without_clone<V: Send + 'static>(&self) -> Arc<Tee<V>> {
+        self.stream_tee()
+    }
+
+    pub(crate) fn stream_tee<V: Send + 'static, R: ReadMode<V>>(&self) -> Arc<Tee<V, R>> {
         let tee = Arc::new(Tee::new());
         let later = tee.clone();
         let complete = &mut self.build.borrow_mut().complete;

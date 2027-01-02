@@ -214,7 +214,7 @@ impl<O: 'static> Later<O> {
             <()>::schema(),
         );
         let out = LaterOut {
-            changed: topology.add_store::<()>(info, SHARED, flow, at),
+            changed: topology.add_store::<(), ()>(info, SHARED, flow, at),
             name: name.to_string(),
             out: Arc::new(out),
         };

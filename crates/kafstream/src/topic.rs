@@ -3,6 +3,27 @@
 use std::fmt;
 use std::marker::PhantomData;
 
+/// Source of a stream. Normally a [`Topic`]; [`Topic::owned`] selects owned decoding.
+pub trait Input<K, V, C, R> {
+    #[doc(hidden)]
+    fn topic(self) -> Topic<K, V>;
+}
+
+impl<K, V, C> Input<K, V, C, C> for Topic<K, V> {
+    fn topic(self) -> Topic<K, V> {
+        self
+    }
+}
+
+/// An input that always decodes into the owned value, even for a borrowing codec.
+pub struct OwnedTopic<K, V>(Topic<K, V>);
+
+impl<K, V, C> Input<K, V, C, ()> for OwnedTopic<K, V> {
+    fn topic(self) -> Topic<K, V> {
+        self.0
+    }
+}
+
 /// A topic, and the types of its keys and values.
 ///
 /// Declare each topic once, and use it wherever the topic is read or written. The compiler then checks that
@@ -44,6 +65,11 @@ impl<K, V> Topic<K, V> {
 
     pub const fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// Use the owned value in stream callbacks, e.g. for messages generated without views.
+    pub const fn owned(self) -> OwnedTopic<K, V> {
+        OwnedTopic(self)
     }
 
     /// The records get this key in the topic, instead of that of the stream. Only for [`Stream::to`](crate::Stream::to).

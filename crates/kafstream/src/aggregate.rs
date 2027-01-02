@@ -323,7 +323,7 @@ impl<T: Value> Value for List<T> {
     }
 }
 
-pub(crate) fn write_with_len(value: &impl Value, out: &mut BytesMut) {
+pub(crate) fn write_with_len<C>(value: &impl Value<C>, out: &mut BytesMut) {
     let at = out.len();
     out.put_u32(0);
     value.write(out);

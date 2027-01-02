@@ -323,12 +323,12 @@ impl Output {
     }
 
     #[inline]
-    pub fn send_value(
+    pub fn send_value<C>(
         &mut self,
         sink: usize,
         timestamp: i64,
         key: Option<&[u8]>,
-        value: Option<&impl Value>,
+        value: Option<&impl Value<C>>,
         headers: HeadersRef<'_>,
         internal: bool,
     ) {

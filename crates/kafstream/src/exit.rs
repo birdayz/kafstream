@@ -250,7 +250,7 @@ mod tests {
         impl Processor for Cancel {
             type State = Fields;
             type Key = String;
-            type In = u64;
+            type In<'a> = u64;
             type Out = String;
 
             fn tick_every(&self) -> Option<Duration> {
@@ -260,7 +260,7 @@ mod tests {
             async fn process(
                 &self,
                 _: &mut Fields,
-                r: Record<String, u64>,
+                r: Record<String, Self::In<'_>>,
                 cx: &mut Context<'_, String>,
             ) -> Result<()> {
                 for _ in 0..7 {

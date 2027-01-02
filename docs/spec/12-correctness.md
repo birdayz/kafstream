@@ -43,6 +43,7 @@ proof.
 | At least once | L-1 to L-5 | No loss, replay in order for repeatable results, one owner at a time even with bounded delays | done |
 | Topology | M-4 to M-8 | Nothing is lost or duplicated between tasks; the result does not depend on timing | done |
 | Aggregation | A-18, A-19 | Totals are right, in the state and in the topic, for both ways to send | done |
+| Borrowed Protobuf input | A-8 | Owned and borrowed projections agree. Queuing at any split preserves the result and callback trace | `Protobuf.lean` |
 | Cache of the state | S-3, E-15 | Dropping entries preserves reads. Reclaiming applied deletions also preserves completeness | done |
 | Draining in portions | F-3, T-16 | No live entry is skipped when a drain resumes after a write or an eviction | done |
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
@@ -114,6 +115,14 @@ proof.
 | Consumer group reconciliation | D-31 to D-33 | A partition being revoked or parked stays reserved; a stale heartbeat cannot commit offsets; a protocol change preserves offsets | partition-level model |
 | Encoding of keys | A-6 | Different keys have different encodings, in the same order | done |
 | Look for forgotten partitions | K-27 | At most one rejoin of its own per join without a member ID; nothing from an earlier generation is used; a claimed partition is left alone | done |
+
+For A-8, `Protobuf.lean` assumes that eager and owned readers agree on logical fields and on
+which payloads fail. Callbacks depend only on those fields. For any list of inspections and filters
+followed by a projection, `borrowedProjection` compares both readers. `resumePreserves` splits
+that list anywhere: retaining the same unframed bytes and resuming only the remaining callbacks
+preserves both output and call order. `badInput` gives a decode error before any call, not a filtered
+record or a delete. `lostPayload` shows how stripping a second prefix can change the output.
+The model does not check generated decoders, Rust lifetimes or when buffers are freed.
 
 ### Assumptions
 
@@ -211,7 +220,9 @@ no transaction markers (L-1). The stream can repeat but must not skip a change. 
 the reference (L-2, L-3). Dead letters and results with other keys can repeat too. Check the other branches,
 including ticks and external sinks, against confirmed results as before. The random at-least-once runs do not
 yet include joins, windows, schema changes or repartitioning: what is late and which records come again
-downstream can differ on replay.
+downstream can differ on replay. Random topology generation does not include view streams. A
+dedicated simulation checks borrowed fields across a cold map lookup after restart
+(`functions.rs::borrowed_input_survives_cold_reads`).
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as a commit that forgets where changes are
 (C-17), an object that is deleted although a commit names it (C-9), using the clock too late (T-3), asking for

@@ -15,8 +15,10 @@ use crate::topology::StoreInfo;
 use crate::window::{NOTES, SHARED, millis};
 use crate::{Key, KeySchema, Result, Value};
 
-impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
+impl<'t, K: Key, V: Send + 'static, R: crate::ReadMode<V>> Stream<'t, K, V, R> {
     /// Drops a record if there was one with the same key and the same ID in the last `keep`. The first one stays.
+    ///
+    /// Borrowed inputs become owned before the ID lookup. The next step receives an owned value.
     ///
     /// For producers that write something again if they do not know whether it has worked. The time counts from the first
     /// record: its own time, or that of the task if it was further already.
@@ -43,7 +45,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         store: &str,
         keep: Duration,
         id: impl Fn(&V) -> Id + Send + Sync + 'static,
-    ) -> Self {
+    ) -> Stream<'t, K, V> {
         let at = Location::caller();
         let (topology, flow) = self.parts();
         let keep = millis(keep, "`keep`").unwrap_or_else(|e| {
@@ -52,13 +54,13 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
         });
         // When each was seen, and the same in the order of the time, to forget them.
         let info = StoreInfo::new(store, <(K, Id)>::schema(), <i64 as Value>::schema());
-        let seen = topology.add_store::<i64>(info, SHARED, &flow, at);
+        let seen = topology.add_store::<i64, ()>(info, SHARED, &flow, at);
         let info = StoreInfo::new(
             format!("{store}{NOTES}"),
             KeySchema::Struct(vec![KeySchema::Bytes]),
             <() as Value>::schema(),
         );
-        let order = topology.add_store::<()>(info, SHARED, &flow, at);
+        let order = topology.add_store::<(), ()>(info, SHARED, &flow, at);
         let ids = Arc::new(Ids { seen, order, keep });
         // It does not have to be exact: whether something is too old is looked up each time.
         let step = (keep / 4).clamp(1, 1000);
@@ -77,7 +79,7 @@ impl<'t, K: Key, V: Send + 'static> Stream<'t, K, V> {
             },
         };
         topology.tick(topology.tick_order(), flow.source(), tick);
-        self.then(move |next: Consumer<V>| {
+        self.into_owned().then(move |next: Consumer<V>| {
             waiting(Dedupe {
                 ids,
                 id,

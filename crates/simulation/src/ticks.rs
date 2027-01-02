@@ -51,7 +51,7 @@ struct Beats {
 impl Processor for Pulse {
     type State = Beats;
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
 
     fn tick_every(&self) -> Option<Duration> {
@@ -80,7 +80,7 @@ impl Processor for Pulse {
     async fn process(
         &self,
         beats: &mut Beats,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         _: &mut Context<'_, u64>,
     ) -> Result<()> {
         *beats.last = Some(r.key().clone());
@@ -102,7 +102,7 @@ struct Waiting {
 impl Processor for Portions {
     type State = Waiting;
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
 
     fn tick_every(&self) -> Option<Duration> {
@@ -132,7 +132,7 @@ impl Processor for Portions {
     async fn process(
         &self,
         waiting: &mut Waiting,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         _: &mut Context<'_, u64>,
     ) -> Result<()> {
         let count = waiting.count.get_or_insert_default();

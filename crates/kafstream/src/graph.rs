@@ -29,7 +29,7 @@ use crate::telemetry::{Cause, Spans, Tracing};
 use crate::tick::{Fired, Ticked};
 use crate::value::is_bytes;
 use crate::world::Bug;
-use crate::{Error, Key, Result, Value};
+use crate::{Error, Key, ReadMode, Result, Value};
 
 /// A value on its way through the operators.
 pub(crate) struct Item<'a, V> {
@@ -42,6 +42,16 @@ pub(crate) struct Item<'a, V> {
 }
 
 impl<'a, V> Item<'a, V> {
+    #[inline]
+    pub fn materialize<W, R: ReadMode<W, Read<'a> = V>>(self) -> Result<Item<'a, W>> {
+        let raw = self.raw;
+        let (value, rest) = self.split();
+        Ok(Item {
+            raw,
+            ..rest.with(R::materialize(value)?)
+        })
+    }
+
     #[inline]
     pub fn split(self) -> (V, Rest<'a>) {
         let rest = Rest {
@@ -121,6 +131,19 @@ impl Kept {
         }
     }
 
+    pub fn resume<'a, V, R: ReadMode<V>>(
+        &'a self,
+        record: Option<&'a RawRecord<'a>>,
+        held: R::Held,
+    ) -> Result<Item<'a, R::Read<'a>>> {
+        let item = self.with(record, ());
+        let value = R::resume(held, item.raw)?;
+        Ok(Item {
+            raw: item.raw,
+            ..item.split().1.with(value)
+        })
+    }
+
     fn with<'a, V>(&'a self, record: Option<&'a RawRecord<'a>>, value: V) -> Item<'a, V> {
         let raw = match &self.own {
             Some(own) => own.raw.as_deref(),
@@ -168,17 +191,17 @@ pub(crate) trait Later: Send {
 }
 
 /// The next step with an item that was kept.
-struct Pass<V> {
-    next: Consumer<V>,
+struct Pass<V, R: ReadMode<V>> {
+    next: Consumer<V, R>,
     kept: Kept,
-    value: V,
+    value: R::Held,
 }
 
-impl<V: Send + 'static> Later for Pass<V> {
+impl<V: 'static, R: ReadMode<V, Held: Send + 'static>> Later for Pass<V, R> {
     fn run<'x>(self: Box<Self>, cx: &'x mut Cx<'_>) -> BoxFuture<'x, Result<()>> {
         let Pass { next, kept, value } = *self;
-        let item = kept.with(cx.raw_record(), value);
-        Box::pin(std::future::ready(next(cx, item)))
+        let item = kept.resume::<V, R>(cx.raw_record(), value);
+        Box::pin(std::future::ready(item.and_then(|item| next(cx, item))))
     }
 }
 
@@ -228,8 +251,11 @@ fn without(headers: HeadersRef<'_>, name: &str) -> Option<Headers> {
 }
 
 /// What happens next with a value. It has no state of its own, so all tasks can share it.
-pub(crate) type Consumer<V> =
-    Arc<dyn for<'c, 'a> Fn(&mut Cx<'c>, Item<'a, V>) -> Result<()> + Send + Sync>;
+pub(crate) type Consumer<V, R = ()> = Arc<
+    dyn for<'c, 'a> Fn(&mut Cx<'c>, Item<'a, <R as ReadMode<V>>::Read<'a>>) -> Result<()>
+        + Send
+        + Sync,
+>;
 
 /// Reads the time of a record that has a value.
 pub(crate) type ReadTime = Arc<dyn Fn(&Origins<'_>, &RawRecord<'_>) -> Option<i64> + Send + Sync>;
@@ -241,29 +267,31 @@ pub(crate) struct Origins<'a> {
 
 impl Origins<'_> {
     /// `internal` is for topics that only this application writes.
-    pub fn read<V: Value>(&self, raw: &[u8], r: &RawRecord<'_>, internal: bool) -> Result<V> {
-        match internal {
-            true => V::read(raw),
-            false => V::read_topic(raw, r.headers, self.schemas),
-        }
+    pub fn read<'a, V: Value<C>, C: 'static, R: ReadMode<V>>(
+        &self,
+        raw: &'a [u8],
+        r: &RawRecord<'_>,
+        internal: bool,
+    ) -> Result<R::Read<'a>> {
+        R::decode::<C>(raw, r.headers, self.schemas, internal)
     }
 }
 
 /// Reads a record from a topic and passes it on.
 pub(crate) type Root = Arc<dyn Fn(&mut Cx<'_>, &RawRecord<'_>) -> Result<()> + Send + Sync>;
 
-pub(crate) fn root<V: Value>(
+pub(crate) fn root<V: Value<C>, C: 'static, R: ReadMode<V>>(
     topic: Arc<str>,
     internal: bool,
     extract: bool,
-    next: Consumer<V>,
+    next: Consumer<V, R>,
 ) -> Root {
     Arc::new(move |cx, r| {
         // A record without a value deletes a key in a table. In a stream it means nothing.
         let Some(raw) = r.value else {
             return Ok(());
         };
-        let value = (cx.parts.origins().read(raw, r, internal))
+        let value = (cx.parts.origins().read::<V, C, R>(raw, r, internal))
             .with_context(|| format!("cannot read a record of {topic}"))?;
         if !extract {
             cx.timestamp_by(|| r.timestamp);
@@ -272,7 +300,7 @@ pub(crate) fn root<V: Value>(
             key: r.key,
             value,
             // One with a format of its own has the schema of its writer, and our topics have ours.
-            raw: (!V::OWN_FORMAT).then(|| V::bare(raw)),
+            raw: (!V::OWN_FORMAT).then(|| if internal { raw } else { V::bare(raw) }),
             timestamp: r.timestamp,
             headers: r.headers,
         };
@@ -281,11 +309,14 @@ pub(crate) fn root<V: Value>(
 }
 
 /// The same for a table, where a record without a value deletes the key.
-pub(crate) fn table_root<V: Value>(topic: Arc<str>, next: Consumer<Option<V>>) -> Root {
+pub(crate) fn table_root<V: Value<C>, C: 'static>(
+    topic: Arc<str>,
+    next: Consumer<Option<V>>,
+) -> Root {
     Arc::new(move |cx, r| {
         let value = r
             .value
-            .map(|raw| cx.parts.origins().read(raw, r, false))
+            .map(|raw| cx.parts.origins().read::<V, C, ()>(raw, r, false))
             .transpose();
         let value = value.with_context(|| format!("cannot read a record of {topic}"))?;
         cx.timestamp_by(|| r.timestamp);
@@ -310,13 +341,13 @@ pub(crate) fn forward(external: usize) -> Root {
 }
 
 /// Passes values on to several consumers, which are known when the topology is complete.
-pub(crate) struct Tee<V> {
-    new: Mutex<Vec<Consumer<V>>>,
-    consumers: OnceLock<Vec<Consumer<V>>>,
+pub(crate) struct Tee<V, R: ReadMode<V> = ()> {
+    new: Mutex<Vec<Consumer<V, R>>>,
+    consumers: OnceLock<Vec<Consumer<V, R>>>,
     clone: OnceLock<fn(&V) -> V>,
 }
 
-impl<V: Send + 'static> Tee<V> {
+impl<V: Send + 'static, R: ReadMode<V>> Tee<V, R> {
     pub fn new() -> Self {
         Tee {
             new: Mutex::default(),
@@ -329,7 +360,7 @@ impl<V: Send + 'static> Tee<V> {
         self.clone.get_or_init(|| clone);
     }
 
-    pub fn add(&self, consumer: Consumer<V>) {
+    pub fn add(&self, consumer: Consumer<V, R>) {
         self.new.lock().expect("no panics here").push(consumer);
     }
 
@@ -344,6 +375,26 @@ impl<V: Send + 'static> Tee<V> {
         self.consumers.get().is_some_and(|c| !c.is_empty())
     }
 
+    pub fn branch<'a>(&self, cx: &mut Cx<'_>, item: Item<'a, R::Read<'a>>) -> Result<()>
+    where
+        R::Read<'a>: Clone,
+        R::Held: Send + 'static,
+    {
+        let Some((last, others)) = self.consumers.get().and_then(|c| c.split_last()) else {
+            return Ok(());
+        };
+        for next in others {
+            let copy = Item {
+                value: item.value.clone(),
+                ..item
+            };
+            cx.pass_read::<V, R>(next, copy)?;
+        }
+        cx.pass_read::<V, R>(last, item)
+    }
+}
+
+impl<V: Send + 'static> Tee<V> {
     pub fn copy(&self, value: &V) -> V {
         self.clone.get().expect("set before a consumer is added")(value)
     }
@@ -463,10 +514,18 @@ impl<'c> Cx<'c> {
     /// not.
     #[inline]
     pub fn pass<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) -> Result<()> {
+        self.pass_read::<V, ()>(next, item)
+    }
+
+    fn pass_read<'a, V: 'static, R: ReadMode<V, Held: Send + 'static>>(
+        &mut self,
+        next: &Consumer<V, R>,
+        item: Item<'a, R::Read<'a>>,
+    ) -> Result<()> {
         if self.own.jobs.is_empty() {
             return next(self, item);
         }
-        self.pass_later(next, item);
+        self.pass_later::<V, R>(next, item);
         Ok(())
     }
 
@@ -480,15 +539,23 @@ impl<'c> Cx<'c> {
         if self.own.jobs.is_empty() {
             return next(self, item);
         }
-        self.pass_later(next, item);
+        self.pass_later::<V, ()>(next, item);
         self.own.jobs.last_mut().expect("just added").always = true;
         Ok(())
     }
 
-    fn pass_later<V: Send + 'static>(&mut self, next: &Consumer<V>, item: Item<'_, V>) {
+    fn pass_later<'a, V: 'static, R: ReadMode<V, Held: Send + 'static>>(
+        &mut self,
+        next: &Consumer<V, R>,
+        item: Item<'a, R::Read<'a>>,
+    ) {
         let (value, kept) = item.keep(self.raw_record());
         let next = next.clone();
-        self.later(Pass { next, kept, value });
+        self.later(Pass::<V, R> {
+            next,
+            kept,
+            value: R::hold(value),
+        });
     }
 
     /// Runs the rest of a step when the plain functions before it are done. Whoever waits for them calls `settle`.
@@ -640,7 +707,7 @@ impl<'c> Cx<'c> {
 
     /// The store with that number in the topology, and the place of the current key.
     #[inline]
-    pub fn store<S: Value>(&self, store: usize) -> (RefMut<'_, Cache<S>>, Slot) {
+    pub fn store<S: Value<C>, C: 'static>(&self, store: usize) -> (RefMut<'_, Cache<S, C>>, Slot) {
         let i = self.parts.store_at[store];
         (self.cache(i).borrow_mut(), self.slot_of(i))
     }
@@ -655,16 +722,16 @@ impl<'c> Cx<'c> {
     }
 
     #[inline]
-    fn cache<S: Value>(&self, i: usize) -> &AtomicRefCell<Cache<S>> {
+    fn cache<S: Value<C>, C: 'static>(&self, i: usize) -> &AtomicRefCell<Cache<S, C>> {
         let any = &*self.stores[i].store as &dyn Any;
         any.downcast_ref().expect("the topology knows the type")
     }
 
     /// The value of the current key in that store, without changing it.
-    pub fn peek<S: Value>(&self, store: usize) -> Option<Ref<'_, S>> {
+    pub fn peek<S: Value<C>, C: 'static>(&self, store: usize) -> Option<Ref<'_, S>> {
         let i = self.parts.store_at[store];
         let slot = self.slot_of(i);
-        Ref::filter_map(self.cache(i).borrow(), |s| s.value(slot))
+        Ref::filter_map(self.cache::<S, C>(i).borrow(), |s| s.value(slot))
     }
 
     /// The same for any key, as far as it is in memory.
@@ -867,7 +934,7 @@ impl<'c> Cx<'c> {
     }
 
     #[inline]
-    pub fn send<V: Value>(&mut self, sink: usize, item: Item<'_, V>) {
+    pub fn send<V: Value<C>, C: 'static>(&mut self, sink: usize, item: Item<'_, V>) {
         let Item {
             key,
             value,
@@ -907,7 +974,33 @@ impl<'c> Cx<'c> {
     }
 
     #[inline]
-    pub fn send_to<V: Value>(&mut self, sink: usize, key: &impl Key, item: Item<'_, V>) {
+    pub fn send_read<'a, V: Value<C>, C: 'static, R: ReadMode<V>>(
+        &mut self,
+        sink: usize,
+        item: Item<'_, R::Read<'a>>,
+    ) -> Result<()> {
+        if let Some(raw) = item.raw {
+            self.output.send(
+                self.parts.sink_at[sink],
+                item.timestamp,
+                item.key,
+                Some(raw),
+                item.headers,
+            );
+        } else {
+            let (value, rest) = item.split();
+            self.send(sink, rest.with(R::materialize(value)?));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn send_to<'a, V: Value<C>, C: 'static, R: ReadMode<V>>(
+        &mut self,
+        sink: usize,
+        key: &impl Key,
+        item: Item<'_, R::Read<'a>>,
+    ) -> Result<()> {
         let mut buf = std::mem::take(&mut self.own.scratch);
         buf.clear();
         key.write(&mut buf);
@@ -916,7 +1009,7 @@ impl<'c> Cx<'c> {
             true => None,
             false => without(item.headers, KEY_HEADER),
         };
-        self.send(
+        let result = self.send_read::<V, C, R>(
             sink,
             Item {
                 key: Some(&buf),
@@ -925,6 +1018,7 @@ impl<'c> Cx<'c> {
             },
         );
         self.own.scratch = buf;
+        result
     }
 }
 
@@ -1187,7 +1281,7 @@ pub(crate) enum Policy {
 }
 
 /// Writes what has changed in a table with one entry for each key. `show` makes the result from the state.
-pub(crate) fn flush<A: Value, O: 'static>(
+pub(crate) fn flush<A: Value<C>, C: 'static, O: 'static>(
     outputs: Arc<Outputs<O>>,
     show: impl Fn(&A, &mut dyn FnMut(&O)) + Send + Sync + 'static,
 ) -> Flush {
@@ -1195,7 +1289,7 @@ pub(crate) fn flush<A: Value, O: 'static>(
         let Some(outputs) = outputs.of(parts, out, when) else {
             return;
         };
-        let store = cache_of::<A>(store).borrow();
+        let store = cache_of::<A, C>(store).borrow();
         for (key, value) in store.changed(when) {
             out.cause = store.cause(when, key);
             match value {
@@ -1209,7 +1303,9 @@ pub(crate) fn flush<A: Value, O: 'static>(
     })
 }
 
-pub(crate) fn cache_of<S: Value>(store: &dyn StateStore) -> &AtomicRefCell<Cache<S>> {
+pub(crate) fn cache_of<S: Value<C>, C: 'static>(
+    store: &dyn StateStore,
+) -> &AtomicRefCell<Cache<S, C>> {
     let any = store as &dyn Any;
     any.downcast_ref().expect("made for this type")
 }

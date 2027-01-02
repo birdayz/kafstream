@@ -163,15 +163,15 @@ impl<'t, K: Key, V: Value, W: Value> Near<'t, K, V, W> {
             (info, StoreKind::Map { keyed: false })
         };
         let (info, kind) = entries("left", V::schema());
-        let left_store = topology.add_store::<V>(info, kind, &flow, at);
+        let left_store = topology.add_store::<V, ()>(info, kind, &flow, at);
         let (info, kind) = entries("right", W::schema());
-        let right_store = topology.add_store::<W>(info, kind, &flow, at);
+        let right_store = topology.add_store::<W, ()>(info, kind, &flow, at);
         let info = StoreInfo::new(
             format!("{store}{NOTES}"),
             KeySchema::Struct(vec![KeySchema::Bytes]),
             ValueSchema::Bytes,
         );
-        let notes = topology.add_store::<Vec<u8>>(info, kind, &flow, at);
+        let notes = topology.add_store::<Vec<u8>, ()>(info, kind, &flow, at);
         // What is sent late, because it had to wait, is behind the gate. Then everything is, so that it has one time.
         let results = match alone {
             (false, false) => flow.clone(),
@@ -195,7 +195,7 @@ impl<'t, K: Key, V: Value, W: Value> Near<'t, K, V, W> {
         topology.tick(topology.tick_order(), flow.source(), pairs.clone().tick());
         left.attach(waiting(first));
         right.attach(waiting(second));
-        Stream::with_end(topology, results, end, move |next| pairs.results.add(next))
+        Stream::<K, R>::with_end(topology, results, end, move |next| pairs.results.add(next))
     }
 }
 

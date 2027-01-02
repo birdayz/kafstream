@@ -35,4 +35,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+buffa = "0.9"
+buffa-types = "0.9"
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }

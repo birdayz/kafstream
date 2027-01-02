@@ -84,14 +84,14 @@ struct Counts {
 
 impl Processor for Buckets {
     type Key = String;
-    type In = u64;
+    type In<'a> = u64;
     type Out = u64;
     type State = Counts;
 
     async fn process(
         &self,
         counts: &mut Counts,
-        r: Record<String, u64>,
+        r: Record<String, Self::In<'_>>,
         cx: &mut Context<'_, u64>,
     ) -> Result<()> {
         let bucket = r.value % 20;

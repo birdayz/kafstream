@@ -40,14 +40,14 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 ///
 /// impl Processor for NewPages {
 ///     type Key = String;
-///     type In = String;
+///     type In<'a> = String;
 ///     type Out = (String, u64);
 ///     type State = Visitor;
 ///
 ///     async fn process(
 ///         &self,
 ///         visitor: &mut Visitor,
-///         visit: Record<String, String>,
+///         visit: Record<String, Self::In<'_>>,
 ///         cx: &mut Context<'_, (String, u64)>,
 ///     ) -> Result<()> {
 ///         let page = visit.value;
@@ -78,6 +78,72 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// assert_eq!(new, ["1: /", "2: /cart"]);
 /// ```
 ///
+/// # Borrowed inputs
+///
+/// A view can be used across an `await` within `process`. Copy the fields you need to keep:
+///
+/// ```
+/// use buffa::HasMessageView;
+/// use buffa_types::Any;
+/// use kafstream::{Context, Processor, Record, Result, State, Stores};
+///
+/// #[derive(Stores)]
+/// struct Last { url: State<String> }
+/// struct TypeUrl;
+/// impl Processor for TypeUrl {
+///     type Key = String;
+///     type In<'a> = <Any as HasMessageView>::View<'a>;
+///     type Out = String;
+///     type State = Last;
+///
+///     async fn process(&self, last: &mut Last, record: Record<String, Self::In<'_>>,
+///                      cx: &mut Context<'_, String>) -> Result<()> {
+///         let url = record.value.type_url;
+///         cx.send(url.to_owned()).await;
+///         last.url.replace(url.to_owned());
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// The borrowed field itself cannot be sent:
+///
+/// ```compile_fail,E0521
+/// # use buffa::HasMessageView;
+/// # use buffa_types::Any;
+/// # use kafstream::{Context, Processor, Record, Result, State, Stores};
+/// # #[derive(Stores)]
+/// # struct Last { url: State<String> }
+/// # struct TypeUrl;
+/// # impl Processor for TypeUrl {
+/// #     type Key = String;
+///     type In<'a> = <Any as HasMessageView>::View<'a>;
+///     type Out = &'static str;
+/// #     type State = Last;
+/// #     async fn process(&self, _: &mut Last, record: Record<String, Self::In<'_>>,
+/// #                      cx: &mut Context<'_, Self::Out>) -> Result<()> {
+///         cx.send(record.value.type_url).await;
+/// #         Ok(())
+/// #     }
+/// # }
+/// ```
+///
+/// Nor can a borrowed field be kept in the state for the next call:
+///
+/// ```compile_fail
+/// # use std::borrow::Cow;
+/// # use buffa_types::Any;
+/// # use kafstream::{Json, State, SyncContext, Topic, Topology};
+/// # #[derive(Json, serde::Serialize, serde::Deserialize)]
+/// # struct Name(Cow<'static, str>);
+/// # let t = Topology::new("urls");
+/// # const INPUT: Topic<String, Any> = Topic::new("input");
+/// t.stream(INPUT).process("last", |last: &mut State<Name>, r, _: &mut SyncContext<'_, ()>| {
+///     last.replace(Name(Cow::Borrowed(r.value.type_url)));
+///     Ok(())
+/// }).ignore();
+/// ```
+///
 /// # Functions wait
 ///
 /// State does not have to fit in memory. [`Map::get`] and the `next` and `next_back` of a range wait for missing entries, and
@@ -91,7 +157,8 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// So it must not have effects of its own, such as calling another service.
 pub trait Processor: Send + Sync + 'static {
     type Key: Key;
-    type In: Send + 'static;
+    /// The record value. Owned inputs ignore `'a`; a view borrows for this call only.
+    type In<'a>: Send;
     /// What it sends. For several outputs, use an enum with [`Split`](trait@crate::Split).
     type Out: Send + 'static;
     type State: Stores;
@@ -127,10 +194,10 @@ pub trait Processor: Send + Sync + 'static {
     ///
     /// impl Processor for Remind {
     /// #   type Key = String;
-    /// #   type In = String;
+    /// #   type In<'a> = String;
     /// #   type Out = String;
     /// #   type State = Reminders;
-    /// #   async fn process(&self, _: &mut Reminders, _: Record<String, String>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
+    /// #   async fn process(&self, _: &mut Reminders, _: Record<String, Self::In<'_>>, _: &mut Context<'_, String>) -> Result<()> { Ok(()) }
     /// #   fn tick_every(&self) -> Option<Duration> { Some(Duration::from_secs(1)) }
     ///     // ...
     ///     async fn on_tick(
@@ -165,7 +232,7 @@ pub trait Processor: Send + Sync + 'static {
     fn process(
         &self,
         state: &mut Self::State,
-        record: Record<Self::Key, Self::In>,
+        record: Record<Self::Key, Self::In<'_>>,
         cx: &mut Context<'_, Self::Out>,
     ) -> impl Future<Output = Result<()>> + Send;
 }
@@ -254,7 +321,7 @@ impl<K, V> TickContext<'_, K, V> {
 /// Map values can be borrowed even after the cache changes. On disk they are ordinary values.
 pub(crate) struct Shared<V>(pub Arc<V>);
 
-impl<V: Value> Value for Shared<V> {
+impl<V: Value<C>, C> Value<C> for Shared<V> {
     fn write(&self, out: &mut BytesMut) {
         self.0.write(out);
     }
@@ -493,7 +560,9 @@ impl<'a> Declare<'a> {
             may_be_renamed: !options.new,
             ..StoreInfo::new(name, key, V::schema())
         };
-        let store = self.topology.add_store::<V>(info, kind, self.flow, self.at);
+        let store = self
+            .topology
+            .add_store::<V, ()>(info, kind, self.flow, self.at);
         self.stores.push(store);
     }
 }
@@ -545,7 +614,7 @@ impl<S: Value> Field for State<S> {
 
     fn take(from: &mut Access<'_, '_>) -> Self {
         let store = from.next();
-        let (mut states, slot) = from.cx.store::<S>(store);
+        let (mut states, slot) = from.cx.store::<S, ()>(store);
         State {
             value: states.take(slot),
             changed: false,
@@ -554,7 +623,7 @@ impl<S: Value> Field for State<S> {
 
     fn give_back(self, to: &mut Access<'_, '_>) {
         let store = to.next();
-        let (mut states, slot) = to.cx.store::<S>(store);
+        let (mut states, slot) = to.cx.store::<S, ()>(store);
         states.restore(slot, self.value, self.changed);
     }
 }

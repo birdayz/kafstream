@@ -125,7 +125,8 @@ pub struct Sample {
 /// records, or waits for it in the middle of a function (`Cx::load`).
 ///
 /// Slots are valid until the end of the slice. Values borrowed from a map have their own owners.
-pub struct Cache<V> {
+pub struct Cache<V, C = ()> {
+    codec: std::marker::PhantomData<fn() -> C>,
     hasher: Hasher,
     index: Index,
     entries: Segments<Entry<V>>,
@@ -190,15 +191,16 @@ pub struct Needed {
     pub limit: usize,
 }
 
-impl<V: Value> Default for Cache<V> {
+impl<V: Value<C>, C: 'static> Default for Cache<V, C> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V: Value> Cache<V> {
+impl<V: Value<C>, C: 'static> Cache<V, C> {
     pub fn new() -> Self {
         Cache {
+            codec: std::marker::PhantomData,
             hasher: Default::default(),
             index: Index::default(),
             entries: Segments::new(),
@@ -361,7 +363,7 @@ impl<V: Value> Cache<V> {
         &'a self,
         from: &[u8],
         to: Option<&[u8]>,
-    ) -> impl DoubleEndedIterator<Item = (&'a [u8], Slot)> + use<'a, V> {
+    ) -> impl DoubleEndedIterator<Item = (&'a [u8], Slot)> + use<'a, V, C> {
         let order = self.order.get_or_init(|| {
             let used = self.entries.iter().enumerate().filter(|(_, e)| !e.free);
             used.map(|(i, e)| (e.key.clone(), i as u32)).collect()
@@ -381,7 +383,7 @@ impl<V: Value> Cache<V> {
         &'a self,
         from: &[u8],
         to: Option<&[u8]>,
-    ) -> impl DoubleEndedIterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
+    ) -> impl DoubleEndedIterator<Item = (&'a [u8], &'a V)> + use<'a, V, C> {
         let all = self.places_of(from, to);
         all.map(|(k, slot)| (k, self.value(slot).expect("only those that exist")))
     }
@@ -636,7 +638,7 @@ pub trait StateStore: Any + Send + Sync {
     fn len(&self) -> usize;
 }
 
-impl<V: Value> StateStore for AtomicRefCell<Cache<V>> {
+impl<V: Value<C>, C: 'static> StateStore for AtomicRefCell<Cache<V, C>> {
     #[inline]
     fn want(&self, key: &[u8]) -> Slot {
         self.borrow_mut().want(key)
@@ -750,7 +752,7 @@ impl<V: Value> StateStore for AtomicRefCell<Cache<V>> {
     }
 }
 
-impl<V: Value> Cache<V> {
+impl<V: Value<C>, C: 'static> Cache<V, C> {
     fn want_all(&mut self, keys: &[&[u8]], slots: &mut Vec<Slot>) {
         const TOGETHER: usize = 32;
         for keys in keys.chunks(TOGETHER) {
@@ -1071,6 +1073,32 @@ mod tests {
             let got: Vec<_> = store.range(&all).unwrap().map(|(_, v)| v[0]).collect();
             assert_eq!(got, b"bc");
         }
+    }
+
+    #[test]
+    fn protobuf_checkpoints_cross_runtimes() {
+        fn restore<V: Value<C>, C: 'static, W: Value<D>, D: 'static>(value: V) -> W {
+            let mut before = Cache::new();
+            before.put(b"key", Some(value));
+            let mut changes = Changes::default();
+            before.collect_changes(1, 3, &mut changes);
+            let changes = changes.freeze();
+            assert_eq!(changes.len(), 1);
+            let (key, bytes) = changes.iter().next().unwrap();
+            assert_eq!(&key[..], b"\x03key");
+            let mut after = Cache::new();
+            after.add_loaded(&key[1..], bytes.as_deref()).unwrap();
+            let slot = after.want(b"key");
+            after.get_mut(slot).take().unwrap()
+        }
+        let time = prost_types::Timestamp {
+            seconds: -5,
+            nanos: 42,
+        };
+        let other: buffa_types::Timestamp = restore(time);
+        assert_eq!((other.seconds, other.nanos), (-5, 42));
+        let back: prost_types::Timestamp = restore(other);
+        assert_eq!(back, time);
     }
 
     #[test]

@@ -25,6 +25,11 @@ use kafstream_otel::Telemetry;
 use prost::Message;
 
 mod postgres_latency;
+#[cfg(feature = "buffa-bench")]
+#[allow(unused_imports, clippy::derivable_impls)]
+mod buffa_shop {
+    include!(concat!(env!("OUT_DIR"), "/shop.v1.mod.rs"));
+}
 mod shop {
     include!(concat!(env!("OUT_DIR"), "/shop.v1.rs"));
     pub const DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.pb"));
@@ -468,11 +473,20 @@ async fn generate(
 async fn topology(args: &Run) -> Result<Topology> {
     let t = Topology::new(&args.app).descriptors(shop::DESCRIPTORS);
     let totals = Topic::named(&args.output);
+    #[cfg(feature = "buffa-bench")]
+    let input = Topic::<String, buffa_shop::Order>::named(&args.topic);
+    #[cfg(feature = "buffa-owned")]
+    let input = input.owned();
+    #[cfg(feature = "buffa-bench")]
+    let mut orders = t
+        .stream(input)
+        .filter(|o| o.status == buffa_shop::Status::Paid);
+    #[cfg(not(feature = "buffa-bench"))]
     let mut orders = t
         .stream(Topic::<String, Order>::named(&args.topic))
         .filter(|o| o.status() == Status::Paid);
     if args.rekey {
-        orders = orders.repartition("by-customer", |o| o.customer.clone());
+        orders = orders.repartition("by-customer", |o| o.customer.to_owned());
     }
     let customers = orders.aggregate("customers", |t: &mut Totals, o| {
         t.orders += 1;
@@ -480,7 +494,7 @@ async fn topology(args: &Run) -> Result<Topology> {
         t.largest_cents = t.largest_cents.max(o.amount_cents);
         t.last_order_ms = o.created_ms;
         // Moving it would be shorter, but this keeps the memory of the old one.
-        t.last_item.clone_from(&o.item);
+        o.item.clone_into(&mut t.last_item);
     });
     if let Some(url) = &args.postgres {
         let db = kafstream_postgres::Postgres::new(url, &args.app)?;
