@@ -332,6 +332,32 @@ async fn a_leader_that_is_slow_is_asked_again_and_one_that_has_moved_is_looked_u
     mock.done();
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_leader_errors_remap_list_offsets() {
+    use ResponseError::*;
+    for (error, expected) in [
+        (UnknownTopicOrPartition, 1),
+        (ReplicaNotAvailable, 1),
+        (KafkaStorageError, 1),
+        (LeaderNotAvailable, 2),
+        (NotLeaderOrFollower, 2),
+    ] {
+        let mock = with_leaders(&[1]);
+        let state = mock.clone();
+        mock.on::<ListOffsetsRequest>(move |broker, _| {
+            assert_eq!(broker, 1);
+            state.state().topics.insert("a".to_string(), vec![2]);
+            offsets(&[(0, -1, code(error))])
+        });
+        mock.on::<ListOffsetsRequest>(|broker, _| offsets(&[(0, i64::from(broker), 0)]));
+        let results = mock.admin().list_offsets(latest(&[0])).await.unwrap();
+        let offset = results[&tp("a", 0)].as_ref().unwrap().offset;
+        assert_eq!(offset, expected, "{error:?}");
+        assert_eq!(mock.lookups(), expected as usize);
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testListOffsetsNonRetriableErrors,
 /// Java: KafkaAdminClientTest.testListOffsetsPartialResponse,
 /// Java: ListOffsetsHandlerTest.testHandleUnexpectedPartitionErrorResponse,

@@ -87,6 +87,7 @@ proof.
 | Batch offset enrollment | K-25 | A selected offset commit version enrolls the group or follows separate enrollment. | `KafkaVersions.lean` |
 | Batch producer initialization | K-25 | Choose the greatest common stable InitProducerId version or reject a disjoint range. | `KafkaVersions.lean` |
 | Transactional offsets | K-25 | Before v3 all membership fields must be absent. Only a complete ID mapping enables v6. Waiting for metadata cannot move offsets to another transaction. | `KafkaVersions.lean` |
+| Admin ListOffsets retries | K-25 | A retriable partition reply retains its broker unless the code is 5 or 6. | `KafkaVersions.lean` |
 | Admin ListOffsets results | K-25 | Preserve offset and timestamp; only v4+ can return a leader epoch, with −1 absent. | `KafkaVersions.lean` |
 | ListOffsets | K-25 | Every timestamp in the request and its isolation level fit the negotiated version. | `KafkaVersions.lean` |
 | Log directory volume sizes | K-25 | From v4, only −1 denotes an absent byte count. | `KafkaVersions.lean` |
