@@ -125,7 +125,9 @@ impl ClientConfig {
     /// Like [`Self::from_settings`], but for a dedicated Admin client. An explicit
     /// `default.api.timeout.ms` shorter than `request.timeout.ms` is an error.
     /// Only an omitted default can be raised to cover one request.
+    /// `bootstrap.resolve.timeout.ms` may be omitted or zero; positive budgets are unsupported.
     pub fn from_admin_settings(all: &mut Settings) -> Result<Self> {
+        all.millis("bootstrap.resolve.timeout.ms", ..=0)?;
         let explicit = all.millis("default.api.timeout.ms", ..=i32::MAX as u64)?;
         let mut config = Self::from_settings(all)?;
         if let Some(timeout) = explicit {
