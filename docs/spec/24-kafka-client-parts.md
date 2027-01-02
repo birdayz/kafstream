@@ -338,6 +338,13 @@ only against that mapping, not current metadata. An unknown ID cannot acknowledg
 commits, including retries, so a deleted topic cannot keep EndTxn behind its old ID. Process any
 in-flight reply first, including fatal errors. This rule concerns the general producer, not `BatchProducer`.
 
+Both producers require Produce v7 or later for Zstd on every connection, including retries and
+requests without acknowledgments. Kafka 4.4.0’s builder rejects v3–6 with
+`UnsupportedCompressionTypeException`. Rust reports the local version mismatch as
+`UnsupportedVersion` rather than a broker error. Do not send the request or change the codec.
+Other codecs retain the v3 minimum unless the transaction protocol requires a newer version.
+Checked by `batch_produce.rs::zstd_requires_produce_v7`.
+
 The low-level Produce body encoder covers v3–13, independent of the producer’s selection policy.
 Compare the full uncompressed request bodies, including record batches, with Java 4.4.0 for the
 current-format builder cases with and without a topic ID and the default builder with a keyed

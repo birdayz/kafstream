@@ -42,6 +42,11 @@ pub enum KafkaCompression {
 }
 
 impl KafkaCompression {
+    /// Kafka added Zstandard in Produce v7 (KIP-110).
+    pub(crate) fn oldest_produce(self) -> i16 {
+        if self == Self::Zstd { 7 } else { 3 }
+    }
+
     pub fn to_protocol(self) -> Compression {
         match self {
             KafkaCompression::None => Compression::None,

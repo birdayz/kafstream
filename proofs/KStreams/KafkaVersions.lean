@@ -411,18 +411,18 @@ inductive BatchMode where
   | idempotent | v1 | v2
   deriving DecidableEq
 
-def batchProduceVersion (mode : BatchMode) (ids : List Nat) (lo hi : Nat) : Option Nat :=
-  let floor := if mode = .v2 then 12 else 3
+def batchProduceVersion (mode : BatchMode) (zstd : Bool) (ids : List Nat) (lo hi : Nat) : Option Nat :=
+  let floor := if mode = .v2 then 12 else if zstd then 7 else 3
   let ceiling := if mode = .v1 then 11 else if 0 ∈ ids ∨ ¬ids.Nodup then 12 else 13
   if max lo floor ≤ min hi ceiling then some (min hi ceiling) else none
 
-theorem batch_produce_preserves_mode (mode : BatchMode) (ids : List Nat) (lo hi v : Nat)
-    (sent : batchProduceVersion mode ids lo hi = some v) :
-    lo ≤ v ∧ v ≤ hi ∧ 3 ≤ v ∧ v ≤ 13 ∧ (mode = .v1 → v ≤ 11) ∧
+theorem batch_produce_preserves_mode (mode : BatchMode) (zstd : Bool) (ids : List Nat) (lo hi v : Nat)
+    (sent : batchProduceVersion mode zstd ids lo hi = some v) :
+    lo ≤ v ∧ v ≤ hi ∧ 3 ≤ v ∧ v ≤ 13 ∧ (zstd → 7 ≤ v) ∧ (mode = .v1 → v ≤ 11) ∧
       (mode = .v2 → 12 ≤ v) ∧ (v = 13 → 0 ∉ ids ∧ ids.Nodup) := by
   by_cases bad : 0 ∈ ids ∨ ¬ids.Nodup
-  · cases mode <;> simp [batchProduceVersion, bad] at sent ⊢ <;> omega
+  · cases mode <;> cases zstd <;> simp [batchProduceVersion, bad] at sent ⊢ <;> omega
   · have good : 0 ∉ ids ∧ ids.Nodup := by simpa using bad
-    cases mode <;> simp [batchProduceVersion, good] at sent ⊢ <;> omega
+    cases mode <;> cases zstd <;> simp [batchProduceVersion, good] at sent ⊢ <;> omega
 
 end KStreams.KafkaVersions

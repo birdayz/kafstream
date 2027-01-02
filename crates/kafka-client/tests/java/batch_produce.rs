@@ -83,6 +83,92 @@ fn success(req: ProduceRequest) -> ProduceResponse {
     )
 }
 
+/// Java: ProduceRequestTest.testV6AndBelowCannotUseZStdCompression
+#[tokio::test(start_paused = true)]
+async fn zstd_requires_produce_v7() {
+    use kafka_client::compression::KafkaCompression::{Gzip, Zstd};
+    use kafka_client::send::{Acks, Producer, ProducerConfig, Record};
+
+    for batch in [false, true] {
+        for (codec, max, retry, acks) in [
+            (Zstd, 3, false, Acks::Leader),
+            (Zstd, 4, false, Acks::Leader),
+            (Zstd, 5, false, Acks::Leader),
+            (Zstd, 6, false, Acks::Leader),
+            (Zstd, 6, false, Acks::None),
+            (Zstd, 7, false, Acks::Leader),
+            (Zstd, 7, true, Acks::Leader),
+            (Gzip, 3, false, Acks::Leader),
+        ] {
+            if batch && acks == Acks::None {
+                continue;
+            }
+            let mock = Mock::new();
+            mock.state().topics.insert("t".into(), vec![0]);
+            mock.versions::<ProduceRequest>(3, max);
+            let supported = codec != Zstd || max >= 7;
+            if supported {
+                let changed = mock.clone();
+                mock.act::<ProduceRequest>(move |_, version, req| {
+                    assert_eq!(version, max);
+                    let records = req.topic_data[0].partition_data[0]
+                        .records
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(records[22] & 7, codec.to_protocol() as u8);
+                    if retry {
+                        changed.versions::<ProduceRequest>(3, 6);
+                        Action::Disconnect
+                    } else {
+                        Action::Reply(success(req))
+                    }
+                });
+            }
+            let result = if batch {
+                mock.on::<InitProducerIdRequest>(|_, _| {
+                    InitProducerIdResponse::default()
+                        .with_producer_id(ProducerId(17))
+                        .with_producer_epoch(2)
+                });
+                let mut p = BatchProducer::idempotent(mock.client(), codec)
+                    .await
+                    .unwrap();
+                let mut b = BatchBuilder::default();
+                b.push(10, None, Some(b"a"));
+                p.send([(&Arc::from("t"), 0, &mut b)]).await.unwrap();
+                p.flush().await
+            } else {
+                let p = Producer::new(
+                    mock.client(),
+                    ProducerConfig {
+                        acks,
+                        enable_idempotence: Some(false),
+                        compression: codec,
+                        linger: Duration::ZERO,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                p.send(Record::new("t").partition(0).timestamp(10).value("a"))
+                    .await
+                    .unwrap()
+                    .await
+                    .map(|_| ())
+            };
+            if supported && !retry {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::UnsupportedVersion(_))),
+                    "batch={batch} max={max} retry={retry}: {result:?}"
+                );
+            }
+            assert_eq!(mock.seen::<ProduceRequest>().len(), usize::from(supported));
+            mock.done();
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn batch_produce_versions() {
     for (tx, max, ids, expected) in [
