@@ -28,6 +28,10 @@ It is built on its own [Kafka client](#kafka-client), which you can use without 
 
 ## Quick start
 
+On macOS (Apple Silicon or Intel), use stable Rust and the Xcode Command Line Tools
+(`xcode-select --install` if needed). Both the Kafka client and Kafstream run natively.
+You don't need Docker for these examples or for the library tests.
+
 From the repository root, run either example with Rust and Cargo. Both use `TestDriver` and need no broker:
 
 ```sh
