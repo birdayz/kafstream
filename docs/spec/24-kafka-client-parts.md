@@ -406,12 +406,16 @@ and n retries independently for the leader lookup and each destination broker.
 Count dispatches before connection or version negotiation, not individual keys.
 Revisiting a scope does not reset its count. At exhaustion time out only that
 scope's pending keys before another dispatch; retain successes and the original
-call deadline. Without an explicit limit Rust keeps its deadline-only behavior
+call deadline. As at deadline, retain the last recorded request failure as
+`GaveUp(cause)` (timeout, not a disconnect), exposing its broker code if any.
+A retriable partition reply alone records no request failure; without a recorded
+cause report a plain timeout. Without an explicit limit Rust keeps its deadline-only behavior
 (Java defaults to 2³¹−1 retries). This is not a general Admin configuration parser
 or a retry limit for other operations. Connection-level retries internal to a
 Java Call need not correspond one-to-one to Rust dispatches.
 Proven by `KafkaVersions.lean::partition_retry_budget`.
-Checked by `offsets.rs::partition_retry_limit` and `topics.rs::delete_retry_scopes`.
+Checked by `offsets.rs::partition_retry_limit`, `offsets.rs::missing_leader_exhausts_lookup`
+and `topics.rs::delete_retry_scopes`.
 
 For Admin ListOffsets partition replies only LEADER_NOT_AVAILABLE (5) and
 NOT_LEADER_OR_FOLLOWER (6) invalidate the leader mapping. Retry other retriable
