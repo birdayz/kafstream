@@ -1057,6 +1057,89 @@ async fn deleted_bindings_v1() {
     mock.done();
 }
 
+fn principal_filter(name: &str) -> AclFilter {
+    AclFilter {
+        pattern_type: PatternType::Literal,
+        principal: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+fn anonymous_acl(topic: &str, permission: AclPermission) -> Acl {
+    Acl {
+        principal: "User:ANONYMOUS".into(),
+        operation: AclOperation::Describe,
+        permission,
+        ..acl(topic)
+    }
+}
+
+/// Java: KafkaAdminClientConfigTest.testDescribeAcls
+#[tokio::test(start_paused = true)]
+async fn acls_by_principal() {
+    let mock = Mock::new();
+    let admin = mock.admin();
+    let check = |request: DescribeAclsRequest, principal: &str| {
+        assert_eq!(request.resource_type_filter, 1);
+        assert_eq!(request.resource_name_filter, None);
+        assert_eq!(request.pattern_type_filter, 3);
+        assert_eq!(request.principal_filter.as_deref(), Some(principal));
+        assert_eq!(request.host_filter, None);
+        assert_eq!((request.operation, request.permission_type), (1, 1));
+    };
+    mock.on::<DescribeAclsRequest>(move |_, request| {
+        check(request, "User:ANONYMOUS");
+        let resource = |name, permission| {
+            let entry = AclDescription::default()
+                .with_principal(str_bytes("User:ANONYMOUS"))
+                .with_host(str_bytes("*"))
+                .with_operation(8)
+                .with_permission_type(permission);
+            DescribeAclsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(str_bytes(name))
+                .with_pattern_type(3)
+                .with_acls(vec![entry])
+        };
+        DescribeAclsResponse::default()
+            .with_resources(vec![resource("mytopic3", 3), resource("mytopic4", 2)])
+    });
+    let bindings = admin
+        .describe_acls(principal_filter("User:ANONYMOUS"))
+        .await
+        .unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings.contains(&anonymous_acl("mytopic3", AclPermission::Allow)));
+    assert!(bindings.contains(&anonymous_acl("mytopic4", AclPermission::Deny)));
+    let bob = principal_filter("User:bob");
+    mock.on::<DescribeAclsRequest>(move |_, request| {
+        check(request, "User:bob");
+        DescribeAclsResponse::default()
+    });
+    assert!(admin.describe_acls(bob.clone()).await.unwrap().is_empty());
+    let disabled = ResponseError::SecurityDisabled;
+    mock.on::<DescribeAclsRequest>(move |_, request| {
+        check(request, "User:bob");
+        DescribeAclsResponse::default()
+            .with_error_code(code(disabled))
+            .with_error_message(Some(str_bytes("Security is disabled")))
+    });
+    assert_eq!(
+        admin.describe_acls(bob.clone()).await.unwrap_err().code(),
+        Some(disabled)
+    );
+    let unknown = AclFilter {
+        resource_type: ResourceType::Unknown,
+        ..bob
+    };
+    assert_eq!(
+        admin.describe_acls(unknown).await.unwrap_err().code(),
+        Some(ResponseError::InvalidRequest)
+    );
+    assert_eq!(mock.seen::<DescribeAclsRequest>().len(), 3);
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeAcls
 #[tokio::test(start_paused = true)]
 async fn acls_are_described() {
