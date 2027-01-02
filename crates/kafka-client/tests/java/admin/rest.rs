@@ -39,6 +39,45 @@ async fn takes(admin: &Admin) -> u64 {
     start.elapsed().as_secs()
 }
 
+/// Java: KafkaAdminClientTest.testDefaultApiTimeoutAndRequestTimeoutConflicts
+#[test]
+fn only_an_implicit_admin_timeout_can_be_raised() {
+    use kafka_client::{ClientConfig, settings::Settings};
+
+    let parse = |text| {
+        let mut settings = Settings::parse(text)?;
+        let config = ClientConfig::from_admin_settings(&mut settings)?;
+        settings.finish()?;
+        Ok(config.default_api_timeout)
+    };
+    for conflict in [
+        "default.api.timeout.ms=500",
+        "request.timeout.ms=120000\ndefault.api.timeout.ms=60000",
+    ] {
+        assert!(matches!(parse(conflict), Err(Error::Config(message))
+            if message.contains("default.api.timeout.ms") && message.contains("request.timeout.ms")));
+    }
+    assert!(matches!(
+        parse("default.api.timeout.ms=2147483648"),
+        Err(Error::Config(_))
+    ));
+    for (text, seconds) in [
+        ("", 60),
+        ("request.timeout.ms=120000", 120),
+        ("default.api.timeout.ms=30000", 30),
+        ("default.api.timeout.ms=45000", 45),
+    ] {
+        assert_eq!(parse(text).unwrap(), Duration::from_secs(seconds));
+    }
+    let mut shared = Settings::parse("default.api.timeout.ms=500").unwrap();
+    assert_eq!(
+        ClientConfig::from_settings(&mut shared)
+            .unwrap()
+            .default_api_timeout,
+        Duration::from_millis(500)
+    );
+}
+
 /// Java: KafkaAdminClientTest.testDefaultApiTimeout, KafkaAdminClientTest.testDefaultApiTimeoutOverride,
 /// Java: KafkaAdminClientTest.testRequestTimeoutExceedingDefaultApiTimeout
 #[tokio::test(start_paused = true)]
