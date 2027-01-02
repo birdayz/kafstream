@@ -519,6 +519,96 @@ fn more(topics: &[&str]) -> Vec<(String, NewPartitions)> {
     topics.iter().map(more).collect()
 }
 
+/// Java: KafkaAdminClientTopicTest.testCreatePartitions
+#[tokio::test(start_paused = true)]
+async fn partition_assignments_and_errors() {
+    let mock = Mock::new();
+    let invalid = ResponseError::InvalidTopicException;
+    mock.on::<CreatePartitionsRequest>(move |_, request| {
+        let [a, b] = request.topics.as_slice() else {
+            panic!("expected two topics")
+        };
+        assert_eq!((&a.name, a.count), (&topic("a"), 3));
+        assert!(a.assignments.is_none());
+        assert_eq!((&b.name, b.count), (&topic("b"), 3));
+        let assignments = b.assignments.as_ref().unwrap();
+        assert_eq!(assignments.len(), 2);
+        assert_eq!(assignments[0].broker_ids, [BrokerId(2)]);
+        assert_eq!(assignments[1].broker_ids, [BrokerId(3)]);
+        let mut reply = partitions_response(1000, &[("b", code(invalid)), ("a", 0)]);
+        reply.results[0].error_message = Some(str_bytes("some detailed reason"));
+        reply
+    });
+    let explicit = NewPartitions {
+        total_count: 3,
+        assignments: Some(vec![vec![2], vec![3]]),
+    };
+    let counts = [("a", NewPartitions::increase_to(3)), ("b", explicit)];
+    let results = mock.admin().create_partitions(counts).await.unwrap();
+    results["a"].as_ref().unwrap();
+    let error = results["b"].as_ref().unwrap_err();
+    assert_eq!(error.code(), Some(invalid));
+    assert!(
+        matches!(error, Error::Broker { message: Some(m), .. } if &**m == "some detailed reason")
+    );
+    mock.done();
+}
+
+/// Java: KafkaAdminClientTopicTest.testCreatePartitionsRetryThrottlingExceptionWhenEnabled
+/// Java: KafkaAdminClientTopicTest.testCreatePartitionsDontRetryThrottlingExceptionWhenDisabled
+/// Java: KafkaAdminClientTopicTest.testCreatePartitionsRetryThrottlingExceptionWhenEnabledUntilRequestTimeOut
+#[tokio::test(start_paused = true)]
+async fn partition_quota_retries() {
+    use super::mock::Action;
+    for (retry, timeout) in [(true, false), (false, false), (true, true)] {
+        let mock = Mock::new();
+        let attempts = if retry { 3 } else { 1 };
+        for attempt in 0..attempts {
+            mock.act::<CreatePartitionsRequest>(move |_, _, request| {
+                let counts: Vec<_> = request
+                    .topics
+                    .iter()
+                    .map(|t| (t.name.0.as_str(), t.count))
+                    .collect();
+                if attempt == 0 {
+                    assert_eq!(counts, [("a", 1), ("b", 2), ("c", 3)]);
+                    return Action::Reply(partitions_response(
+                        1000,
+                        &[("a", 0), ("b", code(QUOTA)), ("c", code(EXISTS))],
+                    ));
+                }
+                assert_eq!(counts, [("b", 2)]);
+                if attempt == 1 {
+                    Action::Reply(partitions_response(1000, &[("b", code(QUOTA))]))
+                } else if timeout {
+                    Action::Silent
+                } else {
+                    Action::Reply(partitions_response(0, &[("b", 0)]))
+                }
+            });
+        }
+        let options = CreatePartitionsOptions {
+            retry_on_quota_violation: retry,
+            ..Default::default()
+        };
+        let counts =
+            [("a", 1), ("b", 2), ("c", 3)].map(|(name, n)| (name, NewPartitions::increase_to(n)));
+        let admin = mock.admin().with_timeout(Duration::from_secs(10));
+        let results = admin.create_partitions_with(counts, options).await.unwrap();
+        let codes = outcomes(&results);
+        assert_eq!(codes["a"], None);
+        assert_eq!(codes["c"], Some(EXISTS));
+        if retry && !timeout {
+            assert_eq!(codes["b"], None);
+        } else {
+            assert_eq!(codes["b"], Some(QUOTA));
+            assert_eq!(quota_ms(&results["b"]), if retry { 0 } else { 1000 });
+        }
+        assert_eq!(mock.seen::<CreatePartitionsRequest>().len(), attempts);
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testCreatePartitions,
 /// Java: KafkaAdminClientTest.testCreatePartitionsRetryThrottlingExceptionWhenEnabled,
 /// Java: KafkaAdminClientTest.testCreatePartitionsDontRetryThrottlingExceptionWhenDisabled,
