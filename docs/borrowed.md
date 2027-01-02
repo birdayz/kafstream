@@ -26,6 +26,11 @@ owned message or generated it without views, use `t.stream(EVENTS.owned())`. For
 A Prost producer can write the same topic. A stream declared with `prost_types::Any` reads
 owned messages by default.
 
+Buffa works for stream inputs, including custom processor inputs, stream-table joins and
+ordinary topic output. Processor **state** (`process`, `State` and `Map`), window state, `near`
+stream-stream joins, `group_by` and external sinks still require a default `Value` such as
+Prost, a primitive or a JSON type. Owning a Buffa message does not change that bound.
+
 ## Stateful processing
 
 For a running byte count per key, replace the pipeline above with a synchronous `process`.

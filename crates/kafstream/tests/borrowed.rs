@@ -175,6 +175,75 @@ fn borrowed_repartition_resumes_over_original_bytes() {
 }
 
 #[test]
+fn borrowed_join_and_owning_boundaries() {
+    use kafstream::{Tumbling, Windowed};
+    use std::time::Duration;
+    const LABELS: Topic<String, String> = Topic::new("labels");
+    const REKEYED: Topic<String, Any> = Topic::new("rekeyed");
+    const COUNTS: Topic<Windowed<String>, u64> = Topic::new("counts");
+    let t = Topology::new("boundaries");
+    let labels = t.table("labels", LABELS);
+    let events = t.stream(EVENTS);
+    events.clone().process_with(Describe).to(NAMES);
+    events
+        .clone()
+        .to(REKEYED.with_key(|e: &Any| e.type_url.clone()));
+    events
+        .clone()
+        .join(&labels, |e, label| {
+            let name: &str = e.type_url;
+            format!("{label}:{name}")
+        })
+        .to(NAMES);
+    events.clone().records().map(|r| r.value.type_url).to(NAMES);
+    events
+        .clone()
+        .into_owned()
+        .map(|e: Any| e.type_url)
+        .to(NAMES);
+    events
+        .clone()
+        .window(Tumbling::new(Duration::from_secs(60)))
+        .aggregate("per-minute", |sum: &mut u64, e: Any| {
+            *sum += e.value.len() as u64
+        })
+        .to(COUNTS);
+    events
+        .map_async(1, (), async |(), e: Any| Ok(e.value.len() as u64))
+        .to(SIZES);
+    let mut app = TestDriver::new(t);
+    app.send(LABELS, "a", "label");
+    let input = event("shop/Order", &[1, 2]);
+    app.send(WRITER, "a", input.clone());
+    let names: Vec<_> = app
+        .received(NAMES)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "no-trace:1:shop/Order:[1, 2]",
+            "label:shop/Order",
+            "shop/Order",
+            "shop/Order"
+        ]
+    );
+    assert_eq!(
+        app.received(Topic::<String, ProstAny>::new(REKEYED.name())),
+        [("shop/Order".into(), input)]
+    );
+    assert_eq!(app.received(SIZES), [("a".into(), 2)]);
+    assert_eq!(
+        app.received(COUNTS)
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+}
+
+#[test]
 fn invalid_utf8_in_an_unused_field_goes_to_dead_letters() {
     let t = Topology::new("errors");
     t.on_error(OnError::dead_letters("bad"));

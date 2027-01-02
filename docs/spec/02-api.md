@@ -3,7 +3,8 @@
 The best developer experience of any stream processing library is a goal in itself. Only correctness comes
 before it. These principles decide in case of doubt:
 
-1. **If you know `Iterator`, you know this.** Same names, same signatures, values are moved.
+1. **If you know `Iterator`, you know this.** Values move through the operators. A stream can
+   yield owned values or record-scoped views (A-8).
 2. **Your types, everywhere.** No wrappers, no serializers as arguments, no `Any`.
 3. **What stays has a name and a type.** Topics and state outlive the process, so they are declared. Nothing
    else needs a name.
@@ -88,8 +89,8 @@ serialization order or unknown-field retention. Checked by `protobuf.rs::mixed_c
 `protobuf.rs::same_schema_and_framing` and `store.rs::protobuf_checkpoints_cross_runtimes`.
 
 Checked by `borrowed.rs::project_and_aggregate_views`, `borrowed.rs::owned_reader_moves_the_string`,
-`borrowed.rs::synchronous_process_keeps_only_the_total`, `borrowed.rs::suspended_processor_then_deferred_branch`
-`borrowed.rs::borrowed_repartition_resumes_over_original_bytes` and
+`borrowed.rs::synchronous_process_keeps_only_the_total`, `borrowed.rs::suspended_processor_then_deferred_branch`,
+`borrowed.rs::borrowed_repartition_resumes_over_original_bytes`, `borrowed.rs::borrowed_join_and_owning_boundaries` and
 `borrowed.rs::invalid_utf8_in_an_unused_field_goes_to_dead_letters`.
 
 The default marker preserves `Value` implementations and bounds, including Prost. A stream also
@@ -111,10 +112,13 @@ queue a later branch under the same rules. Bad inputs follow the existing record
 never use lazy validation or treat a decoding failure as a tombstone. Registry framing is removed
 once, not again on internal or resumed reads.
 
-Operators that retain the whole value (such as `reduce`, `records`, `map_async` and windows)
-may materialize an owned message. `repartition` keeps the codec on the new source. Tables keep
-owned state. This does not change window state codecs, derived processor store codecs, connector
-reflection or external sink support. The orders benchmark compares old and current Prost, owned
+`Stream::into_owned` turns a view into the whole owned message, moving already owned values.
+It preserves the record metadata and raw bytes. `reduce`, `records`, `map_async`, `aggregate_with`,
+`split`, window input and `Topic::with_key` use owned values. `merge` requires the same read mode;
+use `into_owned` to combine a view stream with an owned stream. `repartition` keeps the read mode
+on the new source. Tables keep owned state. Processor state (including `process`), window state,
+`near`, `group_by` and external sinks still require the default `Value`, not `Value<Buffa>`.
+Connector reflection is unchanged. The orders benchmark compares old and current Prost, owned
 Buffa and borrowed Buffa on the same input with the same owned output.
 
 For a compatible schema, assume each writer emits a representation of the logical value and each

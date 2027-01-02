@@ -10,7 +10,12 @@ use serde::{Deserialize, Serialize};
 use crate::avro::Schemas;
 use crate::{KeySchema, Result};
 
-/// A type that can be the value of a [`Topic`](crate::Topic) and of the state.
+/// A codec for a [`Topic`](crate::Topic) value. A bound of `Value` alone means `Value<()>`.
+///
+/// Both Protobuf runtimes work for streams, topic tables, stream-table joins, processor inputs
+/// and non-windowed `aggregate` and `reduce`. Processor state (including `process`), window
+/// state, `near`, `group_by` and external sinks still require the default `Value`, not
+/// `Value<Buffa>`. Reading an owned message does not change its codec.
 ///
 /// - **Protobuf**: use Buffa messages with `MessageName` or Prost messages with `Name`
 ///   (`prost_build::Config::enable_type_names`). The codec marker is inferred at each boundary.
@@ -30,10 +35,10 @@ use crate::{KeySchema, Result};
 /// }
 /// ```
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be the value of a topic or store",
-    label = "not a value",
+    message = "`{Self}` is not a supported value at this boundary",
+    label = "unsupported value or codec",
     note = "for JSON, add `#[derive(kafstream::Json, serde::Serialize, serde::Deserialize)]`",
-    note = "for protobuf, use a Buffa message with MessageName or a Prost message with Name",
+    note = "Prost requires Name; Buffa requires MessageName and a boundary accepting Value<Buffa>, not plain Value",
     note = "if this comes from an async function, use `map_async` instead of `map`"
 )]
 pub trait Value<C = ()>: Sized + Send + Sync + 'static {

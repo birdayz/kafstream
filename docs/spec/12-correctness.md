@@ -220,7 +220,9 @@ no transaction markers (L-1). The stream can repeat but must not skip a change. 
 the reference (L-2, L-3). Dead letters and results with other keys can repeat too. Check the other branches,
 including ticks and external sinks, against confirmed results as before. The random at-least-once runs do not
 yet include joins, windows, schema changes or repartitioning: what is late and which records come again
-downstream can differ on replay.
+downstream can differ on replay. Random topology generation does not include view streams. A
+dedicated simulation checks borrowed fields across a cold map lookup after restart
+(`functions.rs::borrowed_input_survives_cold_reads`).
 
 **V-20** (done) Tests of the tests: known bugs are put back in, such as a commit that forgets where changes are
 (C-17), an object that is deleted although a commit names it (C-9), using the clock too late (T-3), asking for

@@ -128,15 +128,20 @@ use crate::{Context, Key, KeySchema, Record, Result, State, Value};
 /// # }
 /// ```
 ///
-/// Nor can it be stored for the next call:
+/// Nor can a borrowed field be kept in the state for the next call:
 ///
-/// ```compile_fail,E0521
-/// # use buffa::HasMessageView;
+/// ```compile_fail
+/// # use std::borrow::Cow;
 /// # use buffa_types::Any;
-/// # use kafstream::State;
-/// fn remember(last: &mut State<&'static str>, view: <Any as HasMessageView>::View<'_>) {
-///     last.replace(view.type_url);
-/// }
+/// # use kafstream::{Json, State, SyncContext, Topic, Topology};
+/// # #[derive(Json, serde::Serialize, serde::Deserialize)]
+/// # struct Name(Cow<'static, str>);
+/// # let t = Topology::new("urls");
+/// # const INPUT: Topic<String, Any> = Topic::new("input");
+/// t.stream(INPUT).process("last", |last: &mut State<Name>, r, _: &mut SyncContext<'_, ()>| {
+///     last.replace(Name(Cow::Borrowed(r.value.type_url)));
+///     Ok(())
+/// }).ignore();
 /// ```
 ///
 /// # Functions wait

@@ -453,8 +453,8 @@ The same 4M paid orders, 100k customers, 16 partitions, four workers on CPUs 4â€
 3900X. The producer, keyed aggregation, checkpoint format and output use the original schema;
 only the input reader changes. Totals remain Prost. Local Redpanda and S3 on tmpfs. Release
 builds, rustc 1.99.1, Prost 0.14.6 and Buffa 0.9.2. The old binary is `6e18c4d`, the inferred
-Prost binary `ce0e5a0`. The owned Buffa binary used `--features buffa-bench` at `c72a112`, before the default
-changed to views. On the current branch use `--features buffa-owned` instead.
+Prost binary `ce0e5a0`. The owned Buffa binary is `c72a112` with `--features buffa-bench`.
+For the owned reader in the four-way comparison above use `--features buffa-owned`.
 
 Generate once with `orders gen --topic orders --partitions 16 --records 4000000 --customers 100000`.
 For each binary, run `orders run --topic orders --output OUT --app APP --until-end` with fresh
@@ -484,9 +484,6 @@ amount before timing. Median elapsed ns/record over nine samples: Prost owned **
 owned **161.89**, Buffa borrowed **83.55**. This measures decode, projection and drop, not encoding,
 Kafka or state. The order has four strings including a 144-byte note that the projection never uses.
 
-`HasMessageView::decode_view` borrows those strings. A synchronous source projection or timestamp
-extractor could use the view before handing an owned result to the stream. It must still strip registry
-framing and preserve the malformed-record policy. A view borrowing the input cannot be retained in
-state or across asynchronous work. Generating views is optional; don't require them for ordinary
-messages. Lazy views defer nested validation, which changes when errors surface and offers little for
-this flat schema. The engine now uses eager views on Buffa streams; it does not use lazy views.
+`HasMessageView::decode_view` borrows strings from the input. A processor can keep that view
+across an `await` within the same call because the record bytes remain available. State and output
+must own what they retain. The reader uses eager views so malformed fields are not silently skipped.

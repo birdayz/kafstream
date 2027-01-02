@@ -181,6 +181,80 @@ async fn functions_run_once_also_if_their_state_is_not_in_memory() {
     assert_eq!(got, expected);
 }
 
+#[tokio::test(start_paused = true)]
+async fn borrowed_input_survives_cold_reads() {
+    use buffa::HasMessageView;
+    use buffa_types::Any;
+    use kafstream::Value;
+
+    struct Add;
+    impl Processor for Add {
+        type Key = String;
+        type In<'a> = <Any as HasMessageView>::View<'a>;
+        type State = Links;
+        type Out = u64;
+
+        async fn process(
+            &self,
+            links: &mut Links,
+            r: Record<String, Self::In<'_>>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            let index = r.value.type_url.parse::<u64>()?;
+            let bytes: &[u8] = r.value.value;
+            let old = links.next.get(&index).await.copied().unwrap_or_default();
+            let total = old + u64::from_be_bytes(bytes.try_into()?);
+            links.next.put(&index, total);
+            cx.send(total).await;
+            Ok(())
+        }
+    }
+
+    let setup = Setup::new();
+    let load = |offset: u64| {
+        let t = Topology::new("borrowed");
+        t.stream(Topic::<String, Any>::new("in"))
+            .process_with(Add)
+            .to(OUT);
+        for i in 0..KEYS {
+            let mut raw = BytesMut::new();
+            Any {
+                type_url: i.to_string(),
+                value: (i + offset).to_be_bytes().to_vec().into(),
+                ..Default::default()
+            }
+            .write(&mut raw);
+            setup.cluster.append(
+                "in",
+                0,
+                setup.sim.now_ms(),
+                Some(format!("k{i}").as_bytes()),
+                Some(&raw),
+            );
+        }
+        t
+    };
+    setup.run_app(load(1), |w| w).await;
+    let machine = Arc::new(FullAtFirst(tokio::time::Instant::now()));
+    let stats = setup
+        .run_app(load(100), |mut w| {
+            w.machine = Some(machine);
+            w.with_scan_pause(Duration::from_secs(1))
+        })
+        .await;
+    assert_eq!((stats.input, stats.restarts), (KEYS, 0));
+    assert!(stats.loaded >= KEYS);
+    let got: Vec<_> = setup
+        .cluster
+        .read("out", 0)
+        .unwrap()
+        .into_iter()
+        .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+        .collect();
+    let expected: Vec<_> = (1..=KEYS).chain((0..KEYS).map(|i| 2 * i + 101)).collect();
+    assert_eq!(got, expected);
+}
+
 /// Sends more than may wait, and looks how much of it has arrived before it ends.
 struct Much {
     ordinary: bool,

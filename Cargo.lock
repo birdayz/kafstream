@@ -5764,6 +5764,8 @@ dependencies = [
  "apache-avro 0.23.0",
  "arrow-array",
  "async-trait",
+ "buffa",
+ "buffa-types",
  "bytes",
  "chrono",
  "clap",
