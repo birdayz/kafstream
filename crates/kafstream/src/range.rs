@@ -358,16 +358,15 @@ impl<K: Key, V: Value> Drain<'_, K, V> {
         Some(self.remove(next).await)
     }
 
-    async fn remove(&self, (key, value): (Bytes, Found<V>)) -> (K, V) {
+    async fn remove(&mut self, (key, value): (Bytes, Found<V>)) -> (K, V) {
         let store = &self.walk.store;
         {
             let mut cache = store.cache.borrow_mut();
-            let slot = cache.place(&key);
-            *cache.get_mut(slot) = None;
-            if let Front::Following(writes) = self.front
-                && cache.writes == writes
-            {
+            let extends = matches!(self.front, Front::Following(writes) if writes == cache.writes);
+            *cache.for_put(&key) = None;
+            if extends {
                 cache.drained = Some(key.clone());
+                self.front = Front::Following(cache.writes);
             }
         }
         let value = match value {

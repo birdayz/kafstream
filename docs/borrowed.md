@@ -26,10 +26,11 @@ owned message or generated it without views, use `t.stream(EVENTS.owned())`. For
 A Prost producer can write the same topic. A stream declared with `prost_types::Any` reads
 owned messages by default.
 
-Buffa works for stream inputs, including custom processor inputs, stream-table joins and
+Buffa works for stream inputs, including custom processor inputs, plain stream-table joins and
 ordinary topic output. Processor **state** (`process`, `State` and `Map`), window state, `near`
 stream-stream joins, `group_by` and external sinks still require a default `Value` such as
-Prost, a primitive or a JSON type. Owning a Buffa message does not change that bound.
+Prost, a primitive or a JSON type. [`wait_on_miss`](spec/07-joins.md#wait-on-a-miss) requires
+owned values with the default codec on both sides. Owning a Buffa message does not change its codec.
 
 `dedupe_by` needs to keep the value while it checks the ID store. It materializes the
 message automatically, so both the ID selector and the next step see the owned type.

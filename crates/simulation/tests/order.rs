@@ -169,6 +169,47 @@ fn a_quiet_topic_does_not_hold_up_others() {
 }
 
 #[test]
+fn waiting_on_a_single_source_requires_java_partitioning() {
+    for key in ["b", "d"] {
+        in_world(async |sim, cluster| {
+            cluster.create_topic("a", 2);
+            // Go past the startup sample with correctly partitioned records.
+            assert_eq!(partition_for(b"a", 2), 0);
+            for _ in 0..1000 {
+                write(&cluster, "a", 0, "a", 1, 0);
+            }
+            write(&cluster, "a", 0, key, 2, 0);
+            if key == "b" {
+                // Only the valid miss gets an update. Reject the other before any release.
+                assert_eq!(partition_for(b"b", 2), 0);
+                write(&cluster, "a", 0, key, 3, 0);
+            } else {
+                assert_eq!(partition_for(b"d", 2), 1);
+            }
+            let t = Topology::new("app");
+            let events = t.stream(SOURCES[0]).map(|v| v.n);
+            let orders = events
+                .clone()
+                .filter(|n| *n == 3)
+                .reduce("orders", |_, b| b);
+            events
+                .filter(|n| *n == 2)
+                .join(orders.wait_on_miss("pending"), |v, order| v + order)
+                .to(OUT);
+            let stats = run(t, &sim, &cluster, None, 10).await;
+            if key == "b" {
+                assert_eq!(stats.restarts, 0);
+                assert_eq!(times(&cluster), [5]);
+            } else {
+                assert!(stats.restarts > 0);
+                let (offset, end) = cluster.progress("app", "a", 0);
+                assert!(offset.is_none_or(|(n, _)| n < end));
+            }
+        });
+    }
+}
+
+#[test]
 fn a_topic_with_another_partitioner_is_refused() {
     for (stateful, wrong) in [(false, true), (true, false), (true, true)] {
         in_world(async |sim, cluster| {

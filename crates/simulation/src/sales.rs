@@ -28,7 +28,7 @@ const TOTALS: Topic<String, Total> = Topic::new("sales-totals");
 const SHOPS: Topic<String, Total> = Topic::new("sales-shops");
 
 /// Topics with a schema, if they are there.
-const WITH_SCHEMA: [&str; 11] = [
+const WITH_SCHEMA: [&str; 12] = [
     "sales-copy",
     "sales-totals",
     "sales-shops",
@@ -36,6 +36,7 @@ const WITH_SCHEMA: [&str; 11] = [
     "windows-table",
     "windows-large",
     "looked-up",
+    "matches",
     "profiles",
     "profiles-again",
     "groups",

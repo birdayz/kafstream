@@ -106,17 +106,7 @@ async fn main() -> Result<()> {
             key,
         } => {
             let s = Store::open(store, &app, &name, kafka).await?;
-            let (bytes, of) = (s.info.key.find(&key))
-                .with_context(|| format!("{key:?} is not a key of {name}: {:?}", s.info.key))?;
-            let partition = partition_for(&of, s.sub.partitions as usize) as i32;
-            let db = s.reader(partition).await?;
-            let db = db.with_context(|| format!("no state for partition {partition} yet"))?;
-            let (id, _) =
-                (db.store(&name)).context("the task has not started with this store yet")?;
-            let value = db.get(id, &bytes).await?;
-            let value =
-                value.with_context(|| format!("no key {key:?} in partition {partition}"))?;
-            println!("{}", serde_json::to_string_pretty(&s.decode(&value)?)?);
+            println!("{}", serde_json::to_string_pretty(&s.get(&key).await?)?);
             Ok(())
         }
         Command::Scan {
@@ -129,13 +119,7 @@ async fn main() -> Result<()> {
             output,
         } => {
             let s = Store::open(store, &app, &name, kafka).await?;
-            let mut rows = s.scan(&prefix, partition, limit, top.as_deref()).await?;
-            if let Some(field) = &top {
-                rows.sort_by(|a, b| number(&b.2, field).total_cmp(&number(&a.2, field)));
-            }
-            if limit > 0 {
-                rows.truncate(limit);
-            }
+            let rows = s.scan(&prefix, partition, limit, top.as_deref()).await?;
             print_rows(&s, rows, output)
         }
     }
@@ -297,7 +281,9 @@ impl Store {
         while let ValueSchema::List(of)
         | ValueSchema::Sessions(of)
         | ValueSchema::Group(of)
-        | ValueSchema::Member(_, of) = schema
+        | ValueSchema::Member(_, of)
+        | ValueSchema::Pending(of)
+        | ValueSchema::Matched(of) = schema
         {
             schema = of;
         }
@@ -320,6 +306,70 @@ impl Store {
 
     async fn reader(&self, partition: i32) -> Result<Option<Reader>> {
         self.states.task(&self.sub, partition).await
+    }
+
+    fn is_queue_map(&self) -> bool {
+        if matches!(
+            self.info.value,
+            ValueSchema::Pending(_) | ValueSchema::Matched(_)
+        ) {
+            return true;
+        }
+        let Some((queue, "positions" | "ready")) = self.info.name.rsplit_once('.') else {
+            return false;
+        };
+        self.sub.stores.iter().any(|store| {
+            matches!(store.value, ValueSchema::Pending(_))
+                && store.name.strip_suffix(".entries") == Some(queue)
+        })
+    }
+
+    async fn get(&self, key: &str) -> Result<Map<String, Value>> {
+        let name = &self.info.name;
+        let invalid = || format!("{key:?} is not a key of {name}: {:?}", self.info.key);
+        // Queue maps store key parts, not the original Kafka partition bytes.
+        if self.is_queue_map() {
+            let bytes = queue_key(&self.info.key, key).with_context(invalid)?;
+            for partition in 0..self.sub.partitions {
+                let Some(db) = self.reader(partition).await? else {
+                    continue;
+                };
+                let result = match db.store(name) {
+                    Some((id, _)) => db.get(id, &bytes).await,
+                    None => Ok(None),
+                };
+                let closed = db.close().await;
+                let value = result?;
+                closed?;
+                if let Some(value) = value {
+                    return self.decode(&value);
+                }
+            }
+            bail!("no key {key:?} in {name}");
+        }
+        let (bytes, of) = self.info.key.find(key).with_context(invalid)?;
+        let partition = partition_for(&of, self.sub.partitions as usize) as i32;
+        let db = self.reader(partition).await?;
+        let db = db.with_context(|| format!("no state for partition {partition} yet"))?;
+        let (id, _) = db
+            .store(name)
+            .context("the task has not started with this store yet")?;
+        let value = db.get(id, &bytes).await?;
+        let value = value.with_context(|| format!("no key {key:?} in partition {partition}"))?;
+        self.decode(&value)
+    }
+
+    fn columns(&self) -> Option<Vec<String>> {
+        // In a queue the protobuf descriptor describes only the nested `value`.
+        let fields: &[&str] = match &self.info.value {
+            ValueSchema::Pending(_) => &["match", "time", "headers", "value"],
+            ValueSchema::Matched(_) => &["end", "value"],
+            _ => {
+                let message = self.message.as_ref()?;
+                return Some(message.fields().map(|f| f.name().to_string()).collect());
+            }
+        };
+        Some(fields.iter().map(|f| f.to_string()).collect())
     }
 
     fn decode(&self, value: &[u8]) -> Result<Map<String, Value>> {
@@ -357,6 +407,20 @@ impl Store {
                 fields.extend(self.fields(of, value)?);
                 return Ok(fields.into());
             }
+            ValueSchema::Pending(of) => {
+                let (id, time, headers, bytes) = kafstream::runtime::pending_of(value)?;
+                let headers: Vec<_> = headers
+                    .iter_nullable()
+                    .map(|(name, v)| (name, v.map(hex)))
+                    .collect();
+                return Ok(
+                    serde_json::json!({"match": id, "time": time, "headers": headers, "value": self.value(of, bytes)?}),
+                );
+            }
+            ValueSchema::Matched(of) => {
+                let (end, bytes) = kafstream::runtime::match_of(value)?;
+                return Ok(serde_json::json!({"end": end, "value": self.value(of, bytes)?}));
+            }
             ValueSchema::Proto(_) => self.message.as_ref().context("no message")?,
             _ => return plain(schema, value),
         };
@@ -391,10 +455,9 @@ impl Store {
         top: Option<&str>,
     ) -> Result<Vec<Row>> {
         if let Some(field) = top
-            && let Some(message) = &self.message
-            && message.get_field_by_name(field).is_none()
+            && let Some(names) = self.columns()
+            && !names.iter().any(|name| name == field)
         {
-            let names: Vec<_> = message.fields().map(|f| f.name().to_string()).collect();
             bail!("no field {field:?}, there is: {}", names.join(", "));
         }
         let partitions = match partition {
@@ -413,6 +476,12 @@ impl Store {
             if top.is_none() && limit > 0 && out.len() >= limit {
                 break;
             }
+        }
+        if let Some(field) = top {
+            out.sort_by(|a, b| number(&b.2, field).total_cmp(&number(&a.2, field)));
+        }
+        if limit > 0 {
+            out.truncate(limit);
         }
         Ok(out)
     }
@@ -495,12 +564,282 @@ fn plain(schema: &ValueSchema, value: &[u8]) -> Result<Value> {
     })
 }
 
+// Split off only the queue's ordinal. The original key may itself contain slashes.
+fn queue_key(schema: &KeySchema, key: &str) -> Result<bytes::BytesMut> {
+    use kafstream::Key;
+
+    let KeySchema::Struct(parts) = schema else {
+        return schema.parse(key);
+    };
+    let part = |of: &KeySchema, text: &str| {
+        if *of == KeySchema::Text {
+            let mut bytes = bytes::BytesMut::new();
+            text.to_owned().write_part(&mut bytes);
+            Ok(bytes)
+        } else {
+            KeySchema::Struct(vec![of.clone()]).parse(text)
+        }
+    };
+    match parts.as_slice() {
+        [KeySchema::Struct(pair)] => match pair.as_slice() {
+            [of, KeySchema::U64] => {
+                let (text, position) = key.rsplit_once('/').context("expected key/position")?;
+                let mut bytes = part(of, text)?;
+                position.parse::<u64>()?.write_part(&mut bytes);
+                Ok(bytes)
+            }
+            [KeySchema::U64, of] => {
+                let (turn, text) = key.split_once('/').context("expected turn/key")?;
+                let mut bytes = bytes::BytesMut::new();
+                turn.parse::<u64>()?.write_part(&mut bytes);
+                bytes.extend_from_slice(&part(of, text)?);
+                Ok(bytes)
+            }
+            _ => schema.parse(key),
+        },
+        [of] => part(of, key),
+        _ => schema.parse(key),
+    }
+}
+
 fn key_text(schema: &KeySchema, key: &[u8]) -> String {
     schema.show(key).unwrap_or_else(|_| hex(key))
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn pending_records_and_matches_show_their_values() {
+    use bytes::{BufMut, BytesMut};
+    use slatedb::object_store::memory::InMemory;
+
+    let reader = Store {
+        states: AppReader::new(Arc::new(InMemory::new()), "app"),
+        sub: SubInfo {
+            name: "prices".into(),
+            partitions: 1,
+            sources: vec![],
+            sinks: vec![],
+            stores: vec![],
+        },
+        info: StoreInfo::new(
+            "pending.entries",
+            KeySchema::Bytes,
+            ValueSchema::Pending(Box::new(ValueSchema::Text)),
+        ),
+        message: None,
+    };
+    let mut entry = BytesMut::new();
+    entry.put_u64(7);
+    entry.put_i64(42);
+    entry.put_u32(3);
+    for value in [Some(&[255u8][..]), None, Some(&[])] {
+        entry.put_u32(2);
+        entry.extend_from_slice(b"id");
+        entry.put_u32(value.map_or(u32::MAX, |v| v.len() as u32));
+        entry.extend_from_slice(value.unwrap_or_default());
+    }
+    entry.extend_from_slice(b"tea");
+    assert_eq!(
+        Value::Object(reader.decode(&entry).unwrap()),
+        serde_json::json!({
+            "match": 7, "time": 42, "headers": [["id", "ff"], ["id", null], ["id", ""]], "value": "tea"
+        })
+    );
+    let schema = ValueSchema::Matched(Box::new(ValueSchema::Number("u64".into())));
+    let data = [5u64.to_be_bytes(), 19u64.to_be_bytes()].concat();
+    assert_eq!(
+        reader.value(&schema, &data).unwrap(),
+        serde_json::json!({"end":19, "value":5})
+    );
+}
+
+#[cfg(test)]
+async fn queued_protobufs(text: &str) -> Result<(Arc<dyn ObjectStore>, [Store; 4])> {
+    use bytes::{BufMut, BytesMut};
+    use prost_reflect::prost::Message;
+    use prost_reflect::prost_types::EnumValueDescriptorProto;
+    use slatedb::config::{FlushOptions, FlushType};
+    use slatedb::object_store::{ObjectStoreExt, memory::InMemory};
+
+    let objects = InMemory::new();
+    let key = KeySchema::Struct(vec![<(String, u64) as kafstream::Key>::schema()]);
+    let message = Box::new(ValueSchema::Proto(
+        "google.protobuf.EnumValueDescriptorProto".into(),
+    ));
+    let entries = StoreInfo::new(
+        "pending.entries",
+        key.clone(),
+        ValueSchema::Pending(message.clone()),
+    );
+    let matches = StoreInfo::new("pending.matches", key, ValueSchema::Matched(message));
+    let positions = StoreInfo::new(
+        "pending.positions",
+        KeySchema::Struct(vec![KeySchema::Text]),
+        ValueSchema::Numbers(
+            ["first", "bound", "end", "last_missing"]
+                .map(|name| (name.into(), "u64".into()))
+                .into(),
+        ),
+    );
+    let ready = StoreInfo::new(
+        "pending.ready",
+        KeySchema::Struct(vec![<(u64, String) as kafstream::Key>::schema()]),
+        ValueSchema::Number("bool".into()),
+    );
+    let sub = SubInfo {
+        name: "prices".into(),
+        partitions: 3,
+        sources: vec![],
+        sinks: vec![],
+        stores: vec![entries, matches, positions, ready],
+    };
+    let app = AppInfo {
+        app_id: "app".into(),
+        subs: vec![sub.clone()],
+        topics: Default::default(),
+        stores: Default::default(),
+    };
+    objects
+        .put(&"app/app.json".into(), serde_json::to_vec(&app)?.into())
+        .await?;
+    objects
+        .put(
+            &"app/descriptors.pb".into(),
+            DescriptorPool::global().encode_to_vec().into(),
+        )
+        .await?;
+
+    fn db_key(id: u8, key: impl kafstream::Key) -> BytesMut {
+        let mut bytes = BytesMut::new();
+        bytes.put_u8(id);
+        key.write_part(&mut bytes);
+        bytes
+    }
+    let partition = partition_for(text.as_bytes(), 3);
+    let path = Layout::new("app").task_db(&sub.name, partition as i32);
+    let db = slatedb::Db::builder(path, Arc::new(objects.clone()))
+        .with_seed(1)
+        .build()
+        .await?;
+    let mut stores = serde_json::to_value(&sub.stores)?;
+    for (i, store) in stores.as_array_mut().unwrap().iter_mut().enumerate() {
+        store["id"] = (i + 1).into();
+        store["since"] = 0.into();
+    }
+    let registry = serde_json::json!({"next": 5, "stores": stores});
+    db.put(b"\0s", serde_json::to_vec(&registry)?).await?;
+    for id in 0..2u64 {
+        let payload = EnumValueDescriptorProto {
+            number: Some(42 - id as i32),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut entry = BytesMut::new();
+        entry.put_u64(id);
+        entry.put_i64(100 + id as i64);
+        entry.put_u32(0);
+        entry.extend_from_slice(&payload);
+        let mut matched = payload;
+        matched.put_u64(id + 1);
+        db.put(db_key(1, (text.to_owned(), id)), entry).await?;
+        db.put(db_key(2, (text.to_owned(), id)), matched).await?;
+    }
+    let positions = [0u64, 2, 2, 0].map(u64::to_be_bytes).concat();
+    db.put(db_key(3, text.to_owned()), positions).await?;
+    db.put(db_key(4, (0u64, text.to_owned())), [1]).await?;
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+    db.close().await?;
+    let objects = Arc::new(objects);
+    let stores = [
+        Store::open(objects.clone(), "app", "pending.entries", None).await?,
+        Store::open(objects.clone(), "app", "pending.matches", None).await?,
+        Store::open(objects.clone(), "app", "pending.positions", None).await?,
+        Store::open(objects.clone(), "app", "pending.ready", None).await?,
+    ];
+    Ok((objects, stores))
+}
+
+#[tokio::test]
+async fn queue_get_closes_partition_readers() -> Result<()> {
+    let (objects, [mut entries, ..]) = queued_protobufs("a").await?;
+    entries.get("a/0").await?;
+    assert!(entries.get("a/2").await.is_err());
+    entries.info.name = "new.entries".into();
+    assert!(entries.get("a/0").await.is_err());
+    drop(entries);
+    // A live manifest poller would still hold the object store.
+    assert_eq!(Arc::strong_count(&objects), 1);
+    Ok(())
+}
+
+#[test]
+fn queue_keys_keep_the_whole_window() -> Result<()> {
+    use kafstream::{Key, Timestamp, Windowed};
+
+    fn check<K: Key>(key: K) -> Result<()> {
+        let schema = KeySchema::Struct(vec![K::schema()]);
+        let mut bytes = bytes::BytesMut::new();
+        key.write_part(&mut bytes);
+        let shown = key_text(&schema, &bytes);
+        assert_eq!(queue_key(&schema, &shown)?, bytes);
+        Ok(())
+    }
+
+    let time = Timestamp::from_millis;
+    let window = Windowed::<(String, i32)>::new(("alice".into(), -5), time(-1000), time(60_000));
+    check(window.clone())?;
+    check((window.clone(), 42u64))?;
+    check((42u64, window))
+}
+
+#[tokio::test]
+async fn get_finds_queue_rows_by_their_scan_keys() -> Result<()> {
+    for text in ["a", "orders/42"] {
+        let (_, stores) = queued_protobufs(text).await?;
+        let keys = [
+            format!("{text}/0"),
+            format!("{text}/0"),
+            text.to_owned(),
+            format!("0/{text}"),
+        ];
+        for (store, expected) in stores.into_iter().zip(keys) {
+            let rows = store.scan("", None, 0, None).await?;
+            let (partition, key, row) = &rows[0];
+            assert_eq!(key, &expected);
+            if text == "a" {
+                // Hashing the stored key would read a different task in all four cases.
+                assert_ne!(
+                    *partition as usize,
+                    partition_for(&store.info.key.parse(key)?, 3)
+                );
+            }
+            assert_eq!(&store.get(key).await?, row);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scan_shows_and_ranks_queue_fields() -> Result<()> {
+    let (_, [entries, matches, ..]) = queued_protobufs("a").await?;
+    for (store, top, columns) in [
+        (entries, "time", vec!["match", "time", "headers", "value"]),
+        (matches, "end", vec!["end", "value"]),
+    ] {
+        let rows = store.scan("", None, 1, Some(top)).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "a/1");
+        assert_eq!(rows[0].2["value"]["number"], 41);
+        assert_eq!(store.columns().unwrap(), columns);
+        assert!(store.scan("", None, 1, Some("number")).await.is_err());
+    }
+    Ok(())
 }
 
 fn number(row: &Map<String, Value>, field: &str) -> f64 {
@@ -527,8 +866,8 @@ fn print_rows(store: &Store, rows: Vec<Row>, format: Format) -> Result<()> {
             }
         }
         Format::Table => {
-            let fields: Vec<String> = match &store.message {
-                Some(message) => message.fields().map(|f| f.name().to_string()).collect(),
+            let fields = match store.columns() {
+                Some(fields) => fields,
                 None => {
                     let mut names: Vec<String> = Vec::new();
                     for name in rows.iter().flat_map(|r| r.2.keys()) {

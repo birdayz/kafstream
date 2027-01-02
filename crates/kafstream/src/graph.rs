@@ -1344,6 +1344,8 @@ struct Core {
 /// A task of a sub-topology.
 pub(crate) struct Graph {
     core: Arc<Core>,
+    /// Map-driven ticks: tick, local store, writes seen at the end of the last turn.
+    watching: Vec<(usize, usize, Option<u64>)>,
     at: usize,
     /// The next one that is prefetched begins another. Not when `at` is 0, because there are chunks without records.
     chunk_is_over: bool,
@@ -1399,6 +1401,12 @@ impl Graph {
             slots: Vec::new(),
         };
         Graph {
+            watching: parts
+                .ticks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| Some((i, parts.store_at[t.on_write?], None)))
+                .collect(),
             calls: Calls::new(&parts.calls),
             core: Arc::new(Core {
                 stores: parts.stores.iter().map(store).collect(),
@@ -1644,6 +1652,22 @@ impl Graph {
             lane: None,
         };
         (&self.core, with)
+    }
+
+    pub fn has_wake_map(&self) -> bool {
+        !self.watching.is_empty()
+    }
+
+    pub fn wakes(&self, i: usize) -> bool {
+        self.core.parts.ticks[i].on_write.is_some()
+    }
+
+    /// Check once on startup, then only after a writer has added work. Replays restore the
+    /// map, not this hint. The tick itself reports any work it could not finish.
+    pub fn woken(&self) -> impl Iterator<Item = usize> + '_ {
+        self.watching.iter().filter_map(|&(i, store, seen)| {
+            (Some(self.core.stores[store].store.writes()) != seen).then_some(i)
+        })
     }
 
     /// A step can be due both because time advanced and because it has work left (T-16).
@@ -1974,6 +1998,7 @@ impl Graph {
         &'x mut self,
         i: usize,
         partitions: i32,
+        wake_round: usize,
         output: &'x mut Output,
     ) -> BoxFuture<'x, Result<Ticked>> {
         Box::pin(async move {
@@ -1983,6 +2008,9 @@ impl Graph {
             let (core, with) = self.with(output);
             let partition = core.partition;
             let mut cx = core.cx(With { at: 0, ..with });
+            if tick.on_write.is_some() {
+                cx.round = cx.round.min(wake_round);
+            }
             let frame = cx.enter(tick.scope, None).await;
             let result = (tick.call)(&mut cx, partition, partitions).await;
             let settled = cx.settle().await;
@@ -1994,6 +2022,13 @@ impl Graph {
                     tick.name
                 )
             })?;
+            if tick.on_write.is_some() {
+                for (index, store, seen) in &mut self.watching {
+                    if *index == i {
+                        *seen = Some(self.core.stores[*store].store.writes());
+                    }
+                }
+            }
             if let Some(gate) = &tick.gate {
                 self.core().gates.ticked(gate, now, open);
             }

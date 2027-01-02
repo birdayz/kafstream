@@ -172,8 +172,16 @@ and knows the lag. Without, the state can be a minute old, and it says so.
 | `repartition APP TOPIC N` | Another number of partitions for a topic of the application, while it runs ([14](14-repartitioning.md)) | shelved |
 
 **R-7** (done) Keys and values are shown and parsed by their types. Keys with several parts are written with `/`
-in between.
-Checked by `key.rs::tools_can_show_and_parse_keys`.
+in between. For queue maps (J-15), `get` looks across partitions for the key shown by `scan`: `key` for
+positions, `key/position` for entries and matches, `turn/key` for ready rows. Only the original key determines
+the task. Split off the position or turn before parsing the original key, so a string containing `/`
+or a window over a multi-part key keeps its usual spelling. The original key must itself be parseable.
+For example, `/` inside a field of a tuple of strings is ambiguous: `scan` does not escape separators.
+`scan` shows `match`, `time`, `headers`, `value` for entries and
+`end`, `value` for matches. `--top` ranks by an outer field such as `time` or `end`, not by fields of a
+protobuf message inside `value`.
+Checked by `key.rs::tools_can_show_and_parse_keys`, `main.rs::get_finds_queue_rows_by_their_scan_keys`,
+`main.rs::queue_keys_keep_the_whole_window` and `main.rs::scan_shows_and_ranks_queue_fields`.
 
 **R-8** (planned) Every command has `--output json`, with a stable format. Commands that delete something ask
 first, or need `--yes`.

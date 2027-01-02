@@ -39,8 +39,17 @@ next capabilities to design, in order. Each needs a specification before impleme
    which downstream step blocks output. Extend the [task activity metrics](spec/20-telemetry.md) and verify
    the diagnosis with a slow sink, a cold state read and an idle partition.
 
+### Stream–table joins
+
+- [x] Let a join [wait on a miss](spec/07-joins.md#wait-on-a-miss). Test takeover
+  with no more input, both before the first update and partway through release.
+- [ ] Decide how to identify late tick outputs in dead letters. Delayed matches have a timestamp
+  and headers but no original input record to send ([W-6](spec/06-windows.md)).
+
 ### API and measurements
 
+- [ ] Define how `scan` and `get` can round-trip keys with `/` inside a field of a composite key
+  without changing existing key spellings ([R-7](spec/09-operations.md)).
 - [x] Rename `key_by(name, key)` to `repartition(name, key)`. The topic name and `.partitions(n)`
   behavior stay the same ([A-12](spec/02-api.md), [R-14](spec/09-operations.md)).
 - [ ] Run the [repartition benchmark](comparison.md#performance) on all three engines. Publish throughput,

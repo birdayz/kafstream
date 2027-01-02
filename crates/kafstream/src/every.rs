@@ -260,6 +260,7 @@ impl<O: 'static> LaterOut<O> {
     pub fn tick(self, topology: &Topology, flow: &Flow, every: i64, send: Repair) {
         let tick = Tick {
             due: Arc::new(move |_, before, now| before / every < now / every),
+            on_write: None,
             id: None,
             gate: None,
             name: format!("what has changed for {}", self.name),

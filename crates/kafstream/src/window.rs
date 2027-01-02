@@ -1114,6 +1114,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
                 let ends = |d: i64| ends.may_end(before.saturating_sub(d), now.saturating_sub(d));
                 before < now && (ends(due.after()) || ends(due.keep))
             }),
+            on_write: None,
             id: None,
             gate: Some(run.gate.clone()),
             name: format!("the windows of {}", run.name),
@@ -1573,6 +1574,7 @@ impl<K: Key, V: Clone + Send + 'static, A: Value, O: Send + 'static> Run<K, V, A
                 let now = time_behind(now, &due.gate.before, gates);
                 due.gate.looked(before) < due.gate.looked(now)
             }),
+            on_write: None,
             id: None,
             gate: Some(run.gate.clone()),
             name: format!("the sessions of {}", run.name),

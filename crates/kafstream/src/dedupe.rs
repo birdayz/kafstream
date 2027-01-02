@@ -66,6 +66,7 @@ impl<'t, K: Key, V: Send + 'static, R: crate::ReadMode<V>> Stream<'t, K, V, R> {
         let step = (keep / 4).clamp(1, 1000);
         let tick = Tick {
             due: Arc::new(move |_, before, now| before / step < now / step),
+            on_write: None,
             id: None,
             gate: None,
             name: format!("the IDs of {store}"),

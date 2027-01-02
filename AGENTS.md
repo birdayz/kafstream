@@ -18,4 +18,7 @@
   which uses only the public sink API. If a connector needs more than that, stop and discuss it with the user
   first. It has to become something general that makes sense for any sink, not a special case or a way around the
   API.
+- **Compose first (A-38).** Before adding a DSL operator, show how a user would build it from existing
+  operators, `Processor` and `Stores`. If a building block is missing, prefer a reusable public API over
+  a special case in the engine. Justify exceptions in the spec.
 - Read the principles at the start of [02 API](docs/spec/02-api.md).

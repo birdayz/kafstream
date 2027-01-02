@@ -309,7 +309,7 @@ mod tests {
                 .with_exit(way);
             let run = async {
                 if tick {
-                    graph.tick(0, 1, &mut out).await?;
+                    graph.tick(0, 1, usize::MAX, &mut out).await?;
                 } else {
                     let r = kafka_client::records::Record {
                         offset: 0,

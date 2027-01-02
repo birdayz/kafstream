@@ -92,13 +92,16 @@ once, and process nothing new until none of it is used. If even then nothing get
 taken all of the memory, each task still processes 1,000 records in its turn, one task per second. Heartbeats
 and transactions go on.
 
-Without input, count a round of built-in ticks against the same 1,000 records. Use the batch limit (W-10), not a
-whole turn for each batch if the limit is smaller. A round with a processor's `on_tick` still takes a whole
-turn: only the processor knows how much work it does. Advancing time without running a tick costs nothing.
+Without input, count a round of built-in ticks or wake processors against the same 1,000 records,
+including the startup round.
+Charge the largest batch limit in the round (W-10, T-17), not a whole turn for each small batch.
+A periodic processor still takes a whole turn: only the processor knows how much work it does.
+Advancing time without running a tick costs nothing.
 
 Proven by `Memory.lean::small_batches_share_a_turn`, `Memory.lean::something_can_be_done`,
 `Memory.lean::everything_is_processed`.
-Checked by `ticks.rs::small_batches_share_a_turn`, `sim.rs::a_task_that_waits_for_memory_forever_is_found`,
+Checked by `ticks.rs::small_batches_share_a_turn`, `ticks.rs::small_wake_batches_share_a_turn`,
+`functions.rs::startup_spends_a_memory_turn`, `sim.rs::a_task_that_waits_for_memory_forever_is_found`,
 `sim.rs::output_is_correct_after_any_faults`.
 
 *Why each task has its turn:* at first, one task of all could go on every second. In one of 4,000 runs of the

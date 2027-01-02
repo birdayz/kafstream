@@ -49,8 +49,9 @@ proof.
 | Time of written topics | T-4 | Nobody makes others late; time moves on | done |
 | Time of quiet topics | T-3 | Silence makes nothing late | done |
 | Time of a task | T-1 to T-5 | The minimum is safe, committed time never goes back, and quiet chains can advance | done |
-| Ticks | T-14, T-16 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover. A round without input calls each due or unfinished step once | done |
+| Ticks | T-14, T-16, T-17 | Each committed crossing has one tick per due processor, with time, state and output committed together, even across retries and takeover. A round without input calls each due or unfinished step once | done |
 | Turns under memory pressure | E-7 | Small batches share a turn. A finite amount of work gets done even if the memory stays full | done |
+| Waiting on a join miss | J-14 to J-16 | A miss takes the first subsequent value. Matches stay in order, even at takeover | `WaitOnMiss.lean` |
 | Join of streams | J-9 to J-11 | Every pair once, none is lost by forgetting; a record without a partner is sent once, and only when none can come | done |
 | Tasks with several sources | M-11, `merge` | Exactly once with several positions, in whatever order the task reads them; no source has to wait | done |
 | Order of several sources | M-7, T-6 | The order of the timestamps, and no source waits forever for another | done |
@@ -141,6 +142,7 @@ The model does not check generated decoders, Rust lifetimes or when buffers are 
 | V-A11 | At least once | Bounds on elapsed time and on late appends, including buffers and pauses (L-4). Deployment assumption, not a guarantee of either broker. |
 | V-A12 | Kafka | The coordinator rejects an incompatible group protocol before replacing a static member, even the only member. Checked by `parity_groups.rs::legacy_static_replacement_and_group_delete`. |
 | V-A13 | Kafka | DescribeGroups of a Stable classic group returns each member's assignment and the metadata of its last join, which a static replacement replaces (K-27). Checked by `consumer_java.rs::a_restart_in_a_handoff_strands_nothing`. |
+| V-A14 | Kafka | Topics accept the timestamps the application writes and retain records until all required readers have caught up, including across outages. This depends on topic configuration, not the transaction (C-2, J-15). |
 
 ## Deterministic simulation
 
@@ -199,7 +201,12 @@ one jump from several. Compare the output, including keys, times and order, when
 windows, the application writes down the task time of each change and result, in one topic, so in order. Which
 records are late follows from that. Then every record has to be in its windows or in the dead letters, exactly
 once, and each result has to be what was in the window at its time. The results of joins say which values they
-were made of. Those have to be in the topics, in that order.
+were made of. Those have to be in the topics, in that order. For a join that waits on misses, use the
+recorded order of lookups and insertions across topics. Check each key's insertions against all its
+non-deleting table inputs, including duplicates, in order. Check lookups at the same position in
+that key's history. A lookup must see the current value. Deletions leave no trace, so a miss can
+advance that position past a deletion, but never past an insertion.
+Checked by `joins.rs::the_trace_must_include_every_insertion_in_order`.
 
 **V-16** (planned) Invariants are checked during the run, not only at the end: whatever a reader sees at any
 moment is a state that was committed.

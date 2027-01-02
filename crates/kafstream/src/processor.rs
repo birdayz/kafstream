@@ -168,7 +168,13 @@ pub trait Processor: Send + Sync + 'static {
         None
     }
 
-    /// Called once per jump before the triggering record, also when a quiet task advances. Like `process`, it must have no
+    /// Called once per jump before the triggering record if `tick_every` is set. Alternatively, mark
+    /// one `Map` field `#[store(per_partition, wake)]` to check for work on startup and after `process`
+    /// puts, removes or drains entries in either direction. All keyed inputs to this task must use
+    /// Java partitioning (murmur2), even with a single source. Writes in a slice can share one call.
+    /// No further input or time advance is needed. A call may find an empty map.
+    /// Writes in `on_tick` itself do not wake it
+    /// again: use [`TickContext::again`] for unfinished work. Like `process`, it must have no
     /// outside effects.
     ///
     /// Use a streaming range for large scans. Changes, distinct point reads and all output that cannot leave early must
@@ -290,11 +296,12 @@ pub type PartitionOf<S> = <S as Stores>::Partition;
 pub struct TickContext<'a, K, V> {
     pub(crate) time: crate::Timestamp,
     pub(crate) again: bool,
+    pub(crate) round: usize,
     pub(crate) out: &'a mut dyn SendWithKey<K, V>,
 }
 
 pub(crate) trait SendWithKey<K, V>: Send {
-    fn send(&mut self, key: K, value: V) -> BoxFuture<'_, ()>;
+    fn send(&mut self, record: Record<K, V>) -> BoxFuture<'_, ()>;
 }
 
 impl<K, V> TickContext<'_, K, V> {
@@ -314,7 +321,20 @@ impl<K, V> TickContext<'_, K, V> {
     /// output drains during a tick. For other output, keep each portion small and use [`again`](Self::again).
     /// Cancelling a send after it starts fails this task attempt.
     pub async fn send(&mut self, key: K, value: V) {
-        self.out.send(key, value).await;
+        self.send_record(Record::new(key, value).at(self.time))
+            .await;
+    }
+
+    /// Like [`send`](Self::send), keeping the supplied record's timestamp and headers.
+    /// Use [`Record::at`] to set a time; even [`Timestamp::UNSET`](crate::Timestamp::UNSET) is forwarded.
+    pub async fn send_record(&mut self, record: Record<K, V>) {
+        self.out.send(record).await;
+    }
+
+    /// Send budget for a wake turn. Limit work to this many records, even with no input.
+    /// Call [`again`](Self::again) to keep going. For periodic ticks this is a suggestion.
+    pub fn round(&self) -> usize {
+        self.round
     }
 }
 
@@ -516,6 +536,7 @@ pub struct Declare<'a> {
     name: Option<&'a str>,
     prefix: String,
     stores: Vec<usize>,
+    wake: Option<usize>,
 }
 
 pub struct Options {
@@ -524,6 +545,7 @@ pub struct Options {
     /// The name is that of the store, and not only of the field.
     pub full_name: bool,
     pub per_partition: bool,
+    pub wake: bool,
     /// It is certain that this is not one that got a new name.
     pub new: bool,
 }
@@ -534,7 +556,7 @@ impl<'a> Declare<'a> {
         flow: &'a Flow,
         name: Option<&'a str>,
         at: &'static Location<'static>,
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, Option<usize>) {
         let mut declare = Declare {
             topology,
             flow,
@@ -542,9 +564,10 @@ impl<'a> Declare<'a> {
             name,
             prefix: String::new(),
             stores: Vec::new(),
+            wake: None,
         };
         S::declare::<K>(&mut declare);
-        declare.stores
+        (declare.stores, declare.wake)
     }
 
     pub fn name(&mut self, name: &str) {
@@ -563,6 +586,15 @@ impl<'a> Declare<'a> {
         let store = self
             .topology
             .add_store::<V, ()>(info, kind, self.flow, self.at);
+        if options.wake {
+            if !matches!(kind, StoreKind::Map { keyed: false }) {
+                self.topology
+                    .problem(format!("wake needs a per_partition Map at {}", self.at));
+            } else if self.wake.replace(store).is_some() {
+                self.topology
+                    .problem(format!("only one wake map per processor at {}", self.at));
+            }
+        }
         self.stores.push(store);
     }
 }

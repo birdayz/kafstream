@@ -190,6 +190,8 @@ struct Task {
     source_tails: Vec<usize>,
     /// Records to process before the task looks at other things again.
     slice: usize,
+    /// Suggested sends per wake turn, including on retry (T-17).
+    wake_round: usize,
     /// About functions that block the thread. Once is enough.
     warned: bool,
     /// Ticks that have more to do.
@@ -442,6 +444,14 @@ async fn run_with(
         waits: waits.clone(),
         counts: counts.clone(),
     };
+    let check = if processor.has_wake_map() {
+        // A later send must not discover a routing error after the queue has committed.
+        usize::MAX
+    } else if sub.same_keys {
+        KEYS_TO_CHECK
+    } else {
+        0
+    };
     let mut task = Task {
         clock,
         committed_time: saved_time.time,
@@ -501,9 +511,10 @@ async fn run_with(
         rest: None,
         chosen: 0,
         first: sub.first.clone(),
-        unchecked: vec![if sub.same_keys { KEYS_TO_CHECK } else { 0 }; sub.sources.len()],
+        unchecked: vec![check; sub.sources.len()],
         source_tails: sub.source_tails.clone(),
         slice: FIRST_SLICE,
+        wake_round: if retry { 1 } else { cx.world.round },
         warned: false,
         stop: stop.clone(),
         got_on,
@@ -592,7 +603,21 @@ impl Task {
         // What was left undone, before anything new.
         if self.processor.has_ticks() {
             self.output.slice.time = self.clock.now;
-            self.ticks(self.clock.now, false).await?;
+            // Validate every window and restore all sent-time gates before the first checkpoint.
+            let mut work = self.ticks(self.clock.now, false).await?;
+            let split = self.retry && self.processor.has_wake_map();
+            if split {
+                self.save_startup().await?;
+            }
+            for i in self.processor.woken().collect::<Vec<_>>() {
+                self.limit_calls();
+                work = work.max(self.tick(i, !split).await?);
+                if split {
+                    self.save_startup().await?;
+                }
+            }
+            self.unfinished.extend(self.processor.woken());
+            self.spent_idle(work);
         }
         loop {
             // On retry, do not build the same oversized transaction out of many small slices (A-51).
@@ -1119,12 +1144,14 @@ impl Task {
         &key[..key.len().saturating_sub(self.source_tails[source])]
     }
 
-    /// Whether the first keys of each source are where this application expects them (M-10).
+    /// Whether keys are where this application expects them (M-10).
     fn check_partition(&mut self, source: usize, r: &RawRecord<'_>) -> Result<()> {
         if self.unchecked[source] == 0 {
             return Ok(());
         }
-        self.unchecked[source] -= 1;
+        if self.unchecked[source] != usize::MAX {
+            self.unchecked[source] -= 1;
+        }
         let Some(key) = r.key else { return Ok(()) };
         let topic = &self.sources[source].topic;
         let key = self.partition_key(source, key);
@@ -1204,13 +1231,12 @@ impl Task {
         }
         let since = self.counts.spent.state_time();
         self.observe();
-        let ticks = if self.retry && count > 0 && before == self.clock.now {
-            // The first portion belongs to this record. Save unfinished ticks with it (T-16)
-            // before running another portion, unless an advance requires another round now.
-            0
-        } else {
-            self.between_slices(before).await?
-        };
+        self.unfinished.extend(self.processor.woken());
+        // A pending end mark can require time ticks. On retry save the new work with
+        // the input before running any optional continuation (A-51, T-17).
+        let ticks = self
+            .between_slices(before, !self.retry || count == 0)
+            .await?;
         let waited = waited + self.counts.spent.state_time() - since;
         self.slice = match self.processor.calls() {
             None => next_slice(self.slice, count, started.elapsed().saturating_sub(waited)),
@@ -1253,16 +1279,21 @@ impl Task {
 
     /// A turn without input (E-7).
     async fn idle_ticks(&mut self, before: i64) -> Result<()> {
-        let work = self.between_slices(before).await?;
-        if work > 0 {
-            self.count_memory();
-            self.spend(0, work);
-        }
+        let work = self.between_slices(before, true).await?;
+        self.spent_idle(work);
         Ok(())
     }
 
+    fn spent_idle(&mut self, work: usize) {
+        if work > 0 {
+            self.count_memory();
+            self.spend(0, work);
+            self.count_late();
+        }
+    }
+
     /// One round, whether time has advanced, a tick has work left, or both.
-    async fn between_slices(&mut self, before: i64) -> Result<usize> {
+    async fn between_slices(&mut self, before: i64, resume: bool) -> Result<usize> {
         if self.clock.now != before {
             #[cfg(feature = "simulation")]
             if self.cx.world.observe_checkpoint.is_some() {
@@ -1271,11 +1302,28 @@ impl Task {
             if !self.processor.has_ticks() || self.cx.world.has(Bug::ForgetIdleTick) {
                 return Ok(0);
             }
-        } else if self.unfinished.is_empty() {
+        } else if !resume || self.unfinished.is_empty() {
             return Ok(0);
         }
         self.output.slice.time = self.clock.now;
-        self.ticks(before, true).await
+        let work = self.ticks(before, resume).await?;
+        self.unfinished.extend(self.processor.woken());
+        Ok(work)
+    }
+
+    /// On retry each restored queue must fit alone, not together with the others (T-17).
+    async fn save_startup(&mut self) -> Result<()> {
+        if self.progressed {
+            self.count_late();
+            self.start_checkpoint(false).await?;
+            let done = wait(&mut self.checkpoint).await;
+            self.checkpoint_done(done)?;
+            if !self.may_checkpoint() {
+                let epoch = wait(&mut self.flush).await?;
+                self.flushed(epoch);
+            }
+        }
+        Ok(())
     }
 
     async fn ticks(&mut self, before: i64, resume: bool) -> Result<usize> {
@@ -1291,16 +1339,15 @@ impl Task {
                 self.calls().await?;
                 self.limit_calls();
             }
-            work = work.max(self.tick(i).await?);
-            // The steps behind it have to see everything before their own time goes on.
-            self.calls().await?;
+            work = work.max(self.tick(i, !self.retry).await?);
             start = i + 1;
         }
         Ok(work)
     }
 
     /// Runs a tick once. If there is more to do, it is remembered.
-    async fn tick(&mut self, i: usize) -> Result<usize> {
+    async fn tick(&mut self, i: usize, adapt: bool) -> Result<usize> {
+        let started = (adapt && self.processor.wakes(i)).then(Instant::now);
         let partitions = self.cx.partitions[&self.sources[0].topic];
         self.set_complete();
         self.counts.waits_for(Activity::Calls);
@@ -1308,7 +1355,10 @@ impl Task {
             changed,
             again,
             counts,
-        } = (self.processor.tick(i, partitions, &mut self.output)).await?;
+        } = self
+            .processor
+            .tick(i, partitions, self.wake_round, &mut self.output)
+            .await?;
         let was_open = match again {
             true => !self.unfinished.insert(i),
             false => self.unfinished.remove(&i),
@@ -1316,8 +1366,23 @@ impl Task {
         // Otherwise it would be called once more after a restart.
         self.progressed |= changed || counts && was_open && !again;
         self.cx.stats.ticks.fetch_add(counts.into(), Relaxed);
-        // Built-in steps have a batch limit. Only the processor knows how much its on_tick does.
-        Ok(if counts { TURN } else { self.cx.world.round })
+        // The steps behind it have to see everything before their own time goes on.
+        self.calls().await?;
+        // Only a periodic processor has no batch limit (E-7).
+        Ok(if self.processor.wakes(i) {
+            let budget = self.wake_round;
+            if let Some(started) = started
+                && again
+            {
+                self.wake_round =
+                    next_slice(budget, budget, started.elapsed()).min(self.cx.world.round);
+            }
+            budget
+        } else if counts {
+            TURN
+        } else {
+            self.cx.world.round
+        })
     }
 
     /// With records, count the slice as usual. A slice of just transaction markers is like no input.

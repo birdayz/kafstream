@@ -589,6 +589,9 @@ pub trait StateStore: Any + Send + Sync {
     fn knows(&self, key: &[u8]) -> bool;
     #[doc(hidden)]
     fn dirty(&self) -> bool;
+    /// Number of map writes in this task, independent of checkpoints.
+    #[doc(hidden)]
+    fn writes(&self) -> u64;
     /// From here on, remember what has changed since `sent`.
     #[doc(hidden)]
     fn track(&self);
@@ -659,6 +662,10 @@ impl<V: Value<C>, C: 'static> StateStore for AtomicRefCell<Cache<V, C>> {
 
     fn knows(&self, key: &[u8]) -> bool {
         self.borrow().knows(key)
+    }
+
+    fn writes(&self) -> u64 {
+        self.borrow().writes
     }
 
     fn dirty(&self) -> bool {

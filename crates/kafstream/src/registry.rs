@@ -242,6 +242,48 @@ mod tests {
     }
 
     #[test]
+    fn a_new_queue_name_starts_fresh_after_a_format_change() {
+        use crate::{Topic, Topology, Value};
+
+        fn queue<V: Value>(name: &str) -> Vec<StoreInfo> {
+            let t = Topology::new("app");
+            let prices = t.table("prices", Topic::<String, u64>::new("prices"));
+            t.stream(Topic::<String, V>::new("items"))
+                .join(prices.wait_on_miss(name), |v, _| v)
+                .ignore();
+            t.subs().unwrap().pop().unwrap().stores
+        }
+
+        let (r, _) = Registry::default()
+            .open(0, &queue::<u64>("pending"))
+            .unwrap();
+        let error = r.open(1, &queue::<String>("pending")).unwrap_err();
+        assert!(error.to_string().contains("pending.entries"), "{error}");
+        for wanted in [queue::<String>("pending2"), queue::<u64>("pending2")] {
+            let (now, opened) = r.open(1, &wanted).unwrap();
+            assert_eq!(opened.new.len(), 5);
+            assert!(opened.new.iter().all(|n| n.starts_with("pending2.")));
+            assert_eq!(now.find("prices"), r.find("prices"));
+        }
+    }
+
+    #[test]
+    fn pending_and_matched_formats_are_checked() {
+        for wrap in [ValueSchema::Pending, ValueSchema::Matched] {
+            let mut queue = stores(&["pending"]);
+            let old = queue[0].value.clone();
+            queue[0].value = wrap(Box::new(old.clone()));
+            let (r, _) = Registry::default().open(0, &queue).unwrap();
+            queue[0].value = wrap(Box::new(ValueSchema::Proto("renamed".into())));
+            assert!(r.open(1, &queue).is_ok());
+            queue[0].value = wrap(Box::new(ValueSchema::Text));
+            assert!(r.open(1, &queue).is_err());
+            queue[0].value = old;
+            assert!(r.open(1, &queue).is_err());
+        }
+    }
+
+    #[test]
     fn other_types_are_rejected() {
         let (r, _) = Registry::default().open(0, &stores(&["a"])).unwrap();
         let mut other = stores(&["a"]);
