@@ -358,6 +358,12 @@ Proven by `KafkaVersions.lean::feature_target_stays_fixed`.
 Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_target_cold_start`,
 `others.rs::feature_target_survives_disconnect` and `others.rs::feature_target_new_broker`.
 
+ListPartitionReassignments sends null topics for the unfiltered call or the selected
+partitions grouped by topic. After NOT_CONTROLLER refresh the controller and retry;
+UNKNOWN_TOPIC_OR_PARTITION is a final call error. Return the ordered full, adding
+and removing replica lists for each partition.
+Checked by `topics.rs::list_reassignments_after_controller_move` and `topics.rs::reassignments_are_listed`.
+
 AlterPartitionReassignments counts the partition entries across all returned topics,
 including extra entries, against the distinct valid keys sent. If the top level and
 every partition report success but the counts differ, fail every sent key with
