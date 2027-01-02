@@ -309,9 +309,22 @@ impl Admin {
         .await
     }
 
+    /// Ask any broker for the cluster's finalized features and its own supported versions.
     pub async fn describe_features(&self) -> Result<Features> {
+        self.features_from(Route::Any).await
+    }
+
+    /// Ask this broker only, including on retries. Java: DescribeFeaturesOptions.nodeId.
+    pub async fn describe_features_on(&self, broker: i32) -> Result<Features> {
+        if !self.client.metadata().brokers.contains_key(&broker) {
+            self.client.request_metadata(&[]);
+        }
+        self.features_from(Route::Broker(broker)).await
+    }
+
+    async fn features_from(&self, route: Route) -> Result<Features> {
         self.one(
-            Route::Any,
+            route,
             0..=5,
             |_, _| {
                 ApiVersionsRequest::default()

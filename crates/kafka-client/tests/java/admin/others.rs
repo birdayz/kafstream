@@ -1140,6 +1140,101 @@ async fn the_cluster_is_described_also_by_old_brokers() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTest.testDescribeFeaturesWithNodeSuccess
+/// Java: KafkaAdminClientTest.testDescribeFeaturesWithNodeFailure
+#[tokio::test(start_paused = true)]
+async fn features_from_selected_broker() {
+    use super::mock::Action;
+    use kafka_client::client::Lane;
+
+    for (target, responding) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
+        let mock = Mock::new();
+        let client = mock.client();
+        client.update_metadata(&[]).await.unwrap();
+        // Both brokers are ready. Neither connection probe can consume the script.
+        for id in [0, 1] {
+            client.conn(id, Lane::Control).await.unwrap();
+        }
+        let admin = Admin::new(client).with_timeout(Duration::from_secs(1));
+        mock.act::<ApiVersionsRequest>(move |broker, _, request| {
+            assert_eq!(broker, target);
+            assert_eq!(request.node_id, -1);
+            if broker != responding {
+                return Action::Silent;
+            }
+            let finalized = FinalizedFeatureKey::default()
+                .with_name(str_bytes("test_feature_1"))
+                .with_min_version_level(2)
+                .with_max_version_level(2);
+            let supported = SupportedFeatureKey::default()
+                .with_name(str_bytes("test_feature_1"))
+                .with_min_version(1)
+                .with_max_version(5);
+            Action::Reply(
+                kafka_protocol::messages::ApiVersionsResponse::default()
+                    .with_finalized_features(vec![finalized])
+                    .with_finalized_features_epoch(1)
+                    .with_supported_features(vec![supported]),
+            )
+        });
+        let result = admin.describe_features_on(target).await;
+        if target == responding {
+            let features = result.unwrap();
+            assert_eq!(features.finalized["test_feature_1"], (2, 2));
+            assert_eq!(features.supported["test_feature_1"], (1, 5));
+            assert_eq!(features.finalized_epoch, Some(1));
+        } else {
+            assert!(result.unwrap_err().is_timeout());
+        }
+        mock.done();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn feature_target_survives_disconnect() {
+    use super::mock::Action;
+    use kafka_client::client::Lane;
+
+    let mock = Mock::new();
+    let client = mock.client();
+    client.update_metadata(&[]).await.unwrap();
+    client.conn(1, Lane::Control).await.unwrap();
+    mock.act::<ApiVersionsRequest>(|broker, _, _| {
+        assert_eq!(broker, 1);
+        Action::Disconnect
+    });
+    // The replacement connection first probes, then asks explicitly.
+    let probe = mock.state().api_versions();
+    mock.on::<ApiVersionsRequest>(move |broker, _| {
+        assert_eq!(broker, 1);
+        probe.clone()
+    });
+    mock.on::<ApiVersionsRequest>(|broker, _| {
+        assert_eq!(broker, 1);
+        kafka_protocol::messages::ApiVersionsResponse::default().with_finalized_features_epoch(8)
+    });
+    let features = Admin::new(client).describe_features_on(1).await.unwrap();
+    assert_eq!(features.finalized_epoch, Some(8));
+    mock.done();
+}
+
+#[tokio::test(start_paused = true)]
+async fn feature_target_cold_start() {
+    let mock = Mock::new();
+    mock.state().transaction_v2 = true;
+    let admin = mock.admin().with_timeout(Duration::from_secs(2));
+    let features = admin.describe_features_on(1).await.unwrap();
+    assert_eq!(features.finalized["transaction.version"], (2, 2));
+    assert!(
+        admin
+            .describe_features_on(99)
+            .await
+            .unwrap_err()
+            .is_timeout()
+    );
+    mock.done();
+}
+
 #[tokio::test(start_paused = true)]
 async fn admin_feature_versions() {
     for max in [5, 4, 3, 2, 1, 0, 6] {
