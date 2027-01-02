@@ -288,6 +288,12 @@ rejects v0 at the API boundary, not just for prefixed patterns. Report Unsupport
 without sending a mutation to a v0-only broker.
 Checked by `others.rs::acl_mutations_reject_v0`.
 
+Admin `force_terminate_transaction` fences a single transactional ID on its
+transaction coordinator via InitProducerId with producer ID and epoch -1. Send the
+explicit call timeout as transaction timeout, or the request timeout if omitted.
+Discard the returned identity on success and propagate transactional ID authorization
+failure. Checked by `others.rs::terminate_fences_one_transactional_id`.
+
 Admin DescribeConfigs returns exactly the requested (resource type, name) keys.
 For topics (2), client metrics subscriptions (16) and groups (32), an empty list of
 entries is a success, not a missing result. Ignore unsolicited resources. A missing

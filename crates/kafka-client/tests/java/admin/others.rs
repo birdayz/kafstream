@@ -306,6 +306,66 @@ fn new_epoch(error: i16) -> InitProducerIdResponse {
         .with_producer_epoch(4)
 }
 
+/// Java: KafkaAdminClientTransactionTest.testForceTerminateTransaction,
+/// Java: KafkaAdminClientTransactionTest.testForceTerminateTransactionWithError,
+/// Java: KafkaAdminClientTransactionTest.testForceTerminateTransactionWithCustomTimeout
+#[tokio::test(start_paused = true)]
+async fn terminate_fences_one_transactional_id() {
+    use kafka_protocol::messages::FindCoordinatorRequest;
+
+    let denied = ResponseError::TransactionalIdAuthorizationFailed;
+    for (id, timeout, response) in [
+        (
+            "testForceTerminate",
+            None,
+            InitProducerIdResponse::default()
+                .with_producer_id(ProducerId(5678))
+                .with_producer_epoch(123),
+        ),
+        (
+            "testForceTerminateError",
+            None,
+            InitProducerIdResponse::default().with_error_code(code(denied)),
+        ),
+        (
+            "testForceTerminateTimeout",
+            Some(10_000),
+            InitProducerIdResponse::default()
+                .with_producer_id(ProducerId(9012))
+                .with_producer_epoch(456),
+        ),
+    ] {
+        let mock = Mock::new();
+        mock.state().coordinators.insert(id.to_string(), 2);
+        let admin =
+            Admin::new(mock.client_with(|config| config.request_timeout = Duration::from_secs(17)));
+        let expected = response.error_code;
+        mock.on::<InitProducerIdRequest>(move |broker, request| {
+            assert_eq!(broker, 2);
+            assert_eq!(
+                request.transactional_id,
+                Some(TransactionalId(str_bytes(id)))
+            );
+            assert_eq!((request.producer_id.0, request.producer_epoch), (-1, -1));
+            assert_eq!(request.transaction_timeout_ms, timeout.unwrap_or(17_000));
+            response.clone()
+        });
+        let admin = match timeout {
+            Some(ms) => admin.with_timeout(Duration::from_millis(ms as u64)),
+            None => admin,
+        };
+        let result = admin.force_terminate_transaction(id).await;
+        if expected == 0 {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().code(), Some(denied));
+        }
+        assert_eq!(mock.seen::<FindCoordinatorRequest>().len(), 1);
+        assert_eq!(mock.seen::<InitProducerIdRequest>(), [2]);
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testFenceProducers, KafkaAdminClientTest.testForceTerminateTransaction,
 /// Java: KafkaAdminClientTest.testForceTerminateTransactionWithError,
 /// Java: KafkaAdminClientTest.testForceTerminateTransactionWithCustomTimeout,
