@@ -31,5 +31,3 @@ AllBrokersStrategyTest.testHandleResponseWithInvalidLookupKeys | argument checks
 # Deprecated in 4.1: listing consumer groups is list_groups_with(ListGroupsOptions::consumer_groups())
 # Talking to controllers directly (KIP-919) is not supported
 KafkaAdminClientTest.testParse*DescribeClusterResponse* | bootstrap.controllers is not supported
-# There is no `retries` setting for calls: Java's default is without limit, and the time of a call is the limit
-KafkaAdminClientTest.testUnregisterBrokerTimeoutMaxRetry | there is no `retries` setting, only the time of a call

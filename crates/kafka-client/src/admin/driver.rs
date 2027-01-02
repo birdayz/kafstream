@@ -59,7 +59,7 @@ pub(crate) struct Reply<K, V> {
     pub done: Vec<(K, Result<V>)>,
     /// The broker does not lead or coordinate these, so it has to be looked up again.
     pub unmap: Vec<K>,
-    /// What a key failed with, if it is still not done when the time of the call is over.
+    /// The error to report for an unfinished key when the deadline or retry limit is reached.
     pub later: Vec<(K, Error)>,
     /// The others go out again right away, and this is not another attempt: the response was only a part.
     pub more: bool,
@@ -97,6 +97,16 @@ struct Pending {
     send_after: Instant,
     last: Option<Error>,
     later: Option<Error>,
+}
+
+impl Pending {
+    fn give_up(self) -> Error {
+        match (self.later, self.last) {
+            (Some(later), _) => later,
+            (None, Some(last)) => Error::GaveUp(std::sync::Arc::new(last)),
+            (None, None) => Error::Timeout("the admin call"),
+        }
+    }
 }
 
 /// The keys of one call, until each has a result.
@@ -199,7 +209,9 @@ impl<K: Ord + Clone, V> Driver<K, V> {
                 let used = self.dispatched.entry(scope.clone()).or_default();
                 if *used > u64::from(limit) {
                     for key in keys {
-                        self.finish(key, Err(Error::Timeout("admin retry limit")));
+                        if let Some(p) = self.pending.remove(&key) {
+                            self.results.insert(key, Err(p.give_up()));
+                        }
                     }
                     return None;
                 }
@@ -321,12 +333,7 @@ impl<K: Ord + Clone, V> Driver<K, V> {
             return;
         }
         for (key, p) in std::mem::take(&mut self.pending) {
-            let error = match (p.later, p.last) {
-                (Some(later), _) => later,
-                (None, Some(last)) => Error::GaveUp(std::sync::Arc::new(last)),
-                (None, None) => Error::Timeout("the admin call"),
-            };
-            self.results.insert(key, Err(error));
+            self.results.insert(key, Err(p.give_up()));
         }
     }
 
