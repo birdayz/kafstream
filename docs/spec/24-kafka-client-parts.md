@@ -305,6 +305,12 @@ value for each change. Match error codes and messages by resource, not reply ord
 a later successful call has its own results. Checked by
 `others.rs::incremental_config_errors_belong_to_their_resources`.
 
+Admin AlterUserScramCredentials rejects unknown mechanisms on deletions and
+upsertions locally. Return UnsupportedSaslMechanism for those users without sending
+their changes. Other users in the same call retain their own results. Rust exposes
+per-user results rather than Java's additional aggregate future. Checked by
+`others.rs::unknown_scram_mechanisms_do_not_reach_the_controller`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
