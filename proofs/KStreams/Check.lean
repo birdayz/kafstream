@@ -472,6 +472,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.departed_broker_routes' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.departed_broker_routes
 
+/-- info: 'KStreams.KafkaVersions.listed_offset_fields' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.listed_offset_fields
+
 /-- info: 'KStreams.KafkaVersions.volume_bytes_present' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.volume_bytes_present
 
