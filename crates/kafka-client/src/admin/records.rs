@@ -140,7 +140,10 @@ impl Api for ListOffsets {
                 (key, p.error_code, offset)
             })
         });
-        Ok(of_leaders("ListOffsets", keys, answers))
+        Ok(of_leaders("ListOffsets", keys, answers, |error| {
+            use kafka_protocol::error::ResponseError::*;
+            matches!(error.code(), Some(LeaderNotAvailable | NotLeaderOrFollower))
+        }))
     }
 
     fn unsupported(
@@ -172,6 +175,7 @@ fn of_leaders<V>(
     context: &'static str,
     keys: &[TopicPartition],
     answers: impl Iterator<Item = (TopicPartition, i16, V)>,
+    remap: impl Fn(&Error) -> bool,
 ) -> Reply<TopicPartition, V> {
     let mut reply = Reply::default();
     let mut open: BTreeSet<&TopicPartition> = keys.iter().collect();
@@ -181,7 +185,7 @@ fn of_leaders<V>(
         }
         match check(context, code, None) {
             Ok(()) => reply.done.push((key, Ok(value))),
-            Err(e) if e.is_stale_metadata() => reply.unmap.push(key),
+            Err(e) if remap(&e) => reply.unmap.push(key),
             Err(e) if e.is_retriable() => {}
             Err(e) => reply.done.push((key, Err(e))),
         }
@@ -254,7 +258,12 @@ impl Admin {
                         (key, p.error_code, p.low_watermark)
                     })
                 });
-                Ok(of_leaders("DeleteRecords", keys, answers))
+                Ok(of_leaders(
+                    "DeleteRecords",
+                    keys,
+                    answers,
+                    Error::is_stale_metadata,
+                ))
             },
         );
         let mut results = self.run(call, keys).await;
@@ -326,7 +335,7 @@ mod tests {
             (keys[0].clone(), code(ResponseError::NotLeaderOrFollower), 0),
             (keys[1].clone(), code(ResponseError::RequestTimedOut), 0),
         ];
-        let reply = of_leaders("test", &keys, answers.into_iter());
+        let reply = of_leaders("test", &keys, answers.into_iter(), Error::is_stale_metadata);
         assert_eq!(reply.unmap, [keys[0].clone()]);
         assert!(reply.done.is_empty());
     }

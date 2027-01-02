@@ -337,6 +337,14 @@ def appendDecision (needsVerification verified validAcks : Bool) : ProduceRefusa
 theorem verification_precedes_ack_validation (validAcks : Bool) :
     appendDecision true false validAcks = .verification := rfl
 
+-- Broker mapping after a retriable ListOffsets partition reply.
+def listedRetry (broker : Nat) (code : Int) : Option Nat :=
+  if code = 5 ∨ code = 6 then none else some broker
+
+theorem listed_retry_keeps_broker (broker : Nat) (code : Int) :
+    listedRetry broker code = some broker ↔ code ≠ 5 ∧ code ≠ 6 := by
+  simp [listedRetry, not_or]
+
 -- ListOffsets has one version for all partitions at this leader.
 def timestampFloor (t : Int) : Nat :=
   if t = -6 then 11 else if t = -5 then 9 else if t = -4 then 8 else if t = -3 then 7 else 1

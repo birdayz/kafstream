@@ -392,6 +392,11 @@ transaction.version. Do not opt into the unstable two-phase commit protocol (v6)
 Proven by `KafkaVersions.lean::init_producer_newest_stable`.
 Checked by `batch_init.rs::batch_init_uses_the_newest_stable_version`.
 
+For Admin ListOffsets partition replies only LEADER_NOT_AVAILABLE (5) and
+NOT_LEADER_OR_FOLLOWER (6) invalidate the leader mapping. Retry other retriable
+partition errors on the same broker, even for UNKNOWN_TOPIC_OR_PARTITION. This
+is narrower than DeleteRecords, which remaps on invalid metadata generally.
+
 For successful Admin ListOffsets results, preserve the signed offset and timestamp.
 As in Kafka 4.4.0 ListOffsetsHandler, the leader epoch is absent before v4 and when
 it equals −1. Report every other epoch verbatim, not as a validated epoch for routing.
