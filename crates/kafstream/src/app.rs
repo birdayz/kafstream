@@ -107,6 +107,8 @@ pub struct Config {
     /// How many bytes of memory the process may use. By default, as much as its container may, also if that changes while it
     /// runs. Without a container, whatever others leave free on the machine. Some of it always stays free, and state that
     /// does not fit is loaded when it is needed. So more memory makes it faster, and nothing else.
+    /// On macOS, the budget is an estimate based on the process footprint and free and inactive pages.
+    /// A positive setting caps this estimate, not the operating system allocator.
     pub memory: Option<u64>,
     /// Concurrent point reads per batch of keys. Also limits concurrent records per task, each of which can load its own
     /// batch (F-6). Both limits are at least one.
