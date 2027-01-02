@@ -466,6 +466,79 @@ async fn a_partition_can_fail_or_be_left_out() {
     mock.done();
 }
 
+fn lookup_errors(mock: &Mock, topic_error: i16, partition_error: i16) {
+    use kafka_protocol::messages::MetadataRequest;
+    let state = mock.clone();
+    mock.on::<MetadataRequest>(move |_, request| {
+        let mut reply = state.state().metadata(&request);
+        assert_eq!(reply.topics.len(), 1);
+        let topic = &mut reply.topics[0];
+        assert_eq!(topic.name, Some(super::topic("a")));
+        topic.error_code = topic_error;
+        for partition in &mut topic.partitions {
+            partition.error_code = partition_error;
+        }
+        reply
+    });
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsMetadataNonRetriableErrors
+#[tokio::test(start_paused = true)]
+async fn topic_lookup_failure_takes_precedence_over_partition_errors() {
+    let unknown = ResponseError::UnknownTopicOrPartition;
+    let denied = ResponseError::TopicAuthorizationFailed;
+    for (error, partition) in [
+        (denied, code(denied)),
+        (unknown, 0),
+        (unknown, code(unknown)),
+        (unknown, code(ResponseError::LeaderNotAvailable)),
+    ] {
+        let mock = with_leaders(&[0]);
+        let client = mock.client();
+        client.update_metadata(&[]).await.unwrap();
+        lookup_errors(&mock, code(error), partition);
+        let admin = kafka_client::admin::Admin::new(client);
+        let results = admin.list_offsets(latest(&[0])).await.unwrap();
+        assert_eq!(outcomes(&results)[&tp("a", 0)], Some(error));
+        assert!(mock.seen::<ListOffsetsRequest>().is_empty());
+        assert_eq!(mock.lookups(), 0); // No unscripted topic lookup.
+        mock.done();
+    }
+}
+
+/// Java: KafkaAdminClientTopicTest.testListOffsetsMetadataRetriableErrors
+#[tokio::test(start_paused = true)]
+async fn partition_unknown_after_a_leader_error_retries_the_lookup() {
+    let mock = with_leaders(&[0, 1]);
+    let client = mock.client();
+    client.update_metadata(&[]).await.unwrap();
+    lookup_errors(&mock, code(ResponseError::LeaderNotAvailable), 0);
+    lookup_errors(&mock, 0, code(ResponseError::UnknownTopicOrPartition));
+    for _ in 0..2 {
+        mock.on::<ListOffsetsRequest>(|broker, request| {
+            assert_eq!(asked(&request), [(broker, -1)]);
+            let mut reply = match broker {
+                0 => listed_topic("a", 345, -1, 543),
+                1 => listed_topic("a", 789, -1, 987),
+                _ => panic!("unexpected leader {broker}"),
+            };
+            reply.partitions[0].partition_index = broker;
+            ListOffsetsResponse::default().with_topics(vec![reply])
+        });
+    }
+    let admin = kafka_client::admin::Admin::new(client);
+    let results = admin.list_offsets(latest(&[0, 1])).await.unwrap();
+    for (p, offset, epoch) in [(0, 345, 543), (1, 789, 987)] {
+        let result = results[&tp("a", p)].as_ref().unwrap();
+        assert_eq!(
+            (result.offset, result.timestamp, result.leader_epoch),
+            (offset, -1, Some(epoch))
+        );
+    }
+    assert_eq!(mock.lookups(), 1); // The successful lookup after both scripts.
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testListOffsetsMetadataRetriableErrors,
 /// Java: KafkaAdminClientTest.testListOffsetsMetadataNonRetriableErrors
 #[tokio::test(start_paused = true)]
