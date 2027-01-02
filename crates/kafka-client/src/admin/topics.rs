@@ -430,7 +430,7 @@ impl Admin {
         ids: impl IntoIterator<Item = Uuid>,
         options: DeleteTopicsOptions,
     ) -> Result<Results<Uuid, ()>> {
-        let (ids, invalid) = split(ids, invalid_id);
+        let (ids, invalid) = split(ids, |id| invalid_id(id, "ID"));
         let call = Call::new(
             |_: &Uuid| Route::Controller,
             6..=6,
@@ -592,7 +592,7 @@ impl Admin {
         ids: impl IntoIterator<Item = Uuid>,
         options: DescribeTopicsOptions,
     ) -> Result<Results<Uuid, TopicDescription>> {
-        let (ids, invalid) = split(ids, invalid_id);
+        let (ids, invalid) = split(ids, |id| invalid_id(id, "id"));
         let operations = options.include_authorized_operations;
         let call = Call::new(
             |_: &Uuid| Route::Any,
@@ -617,7 +617,7 @@ impl Admin {
                         _ => Err(refused(
                             "Metadata",
                             ResponseError::UnknownTopicId,
-                            format!("there is no topic with the ID {id}"),
+                            format!("TopicId {} not found.", kafka_uuid(&id)),
                         )),
                     };
                     (id, result)
@@ -767,12 +767,21 @@ impl Admin {
     }
 }
 
-fn invalid_id(id: &Uuid) -> Option<Error> {
+fn kafka_uuid(id: &Uuid) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id.as_bytes())
+}
+
+// Java spells the label differently for DeleteTopics and DescribeTopics.
+fn invalid_id(id: &Uuid, label: &str) -> Option<Error> {
     id.is_nil().then(|| {
         refused(
             "admin",
             ResponseError::InvalidTopicException,
-            "a topic ID cannot be all zeros",
+            format!(
+                "The given topic {label} '{}' cannot be represented in a request.",
+                kafka_uuid(id)
+            ),
         )
     })
 }
