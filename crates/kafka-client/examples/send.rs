@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use cpu_time::ProcessTime;
 use kafka_client::client::Client;
 use kafka_client::send::{Producer, ProducerConfig, Record};
 use kafka_client::{ClientConfig, Error, Result};
@@ -87,7 +88,7 @@ async fn run(
     producer.partitions(&topic).await?;
     let topic: Arc<str> = topic.into();
     let failed = Arc::new(AtomicU64::new(0));
-    let (start, cpu) = (Instant::now(), cpu_time());
+    let (start, cpu) = (Instant::now(), ProcessTime::try_now()?);
     let mut running = Vec::new();
     for _ in 0..tasks {
         let (producer, topic, failed) = (producer.clone(), topic.clone(), failed.clone());
@@ -120,13 +121,13 @@ async fn run(
         r.await.map_err(Error::protocol)??;
     }
     producer.flush().await;
-    let (took, cpu) = (start.elapsed(), cpu_time() - cpu);
+    let (took, cpu) = (start.elapsed(), cpu_per_record(cpu, load.count * tasks)?);
     let n = (load.count * tasks) as f64;
     println!(
         "{:.3} M records/s, {:.1} MB/s, {:.0} ns of CPU for each record, {} failed",
         n / took.as_secs_f64() / 1e6,
         n * load.size as f64 / took.as_secs_f64() / 1e6,
-        cpu.as_nanos() as f64 / n,
+        cpu,
         failed.load(Relaxed),
     );
     producer.close(Duration::from_secs(30)).await;
@@ -164,11 +165,15 @@ async fn transactions(
     Ok(())
 }
 
-/// Of this process, in the program and in the system.
-fn cpu_time() -> Duration {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-    let after_name = stat.rsplit(')').next().unwrap_or_default();
-    let ticks = after_name.split_whitespace().skip(11).take(2);
-    let ticks: u64 = ticks.filter_map(|t| t.parse::<u64>().ok()).sum();
-    Duration::from_millis(ticks * 10)
+fn cpu_per_record(start: ProcessTime, records: u64) -> std::io::Result<f64> {
+    Ok(start.try_elapsed()?.as_nanos() as f64 / records as f64)
+}
+
+#[test]
+fn process_clock_counts_work() {
+    let start = ProcessTime::try_now().unwrap();
+    for i in 0..1_000_000 {
+        std::hint::black_box(i);
+    }
+    assert!(cpu_per_record(start, 1_000_000).unwrap() > 0.0);
 }
