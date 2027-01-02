@@ -1628,6 +1628,60 @@ async fn records_are_deleted_by_the_leaders() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientTopicTest.testDeleteRecordsMultipleSends
+#[tokio::test(start_paused = true)]
+async fn delete_records_login_failure() {
+    use kafka_client::{Login, admin::Admin, client::Lane};
+    use kafka_protocol::messages::{
+        SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
+        SaslHandshakeResponse,
+    };
+
+    let mock = Mock::new();
+    mock.state().topics.insert("a".into(), vec![0, 1]);
+    for (node, refuse) in [(0, false), (1, false), (1, true)] {
+        mock.on::<SaslHandshakeRequest>(move |broker, request| {
+            assert_eq!(broker, node);
+            assert_eq!(request.mechanism.as_str(), "PLAIN");
+            SaslHandshakeResponse::default().with_mechanisms(vec![str_bytes("PLAIN")])
+        });
+        mock.on::<SaslAuthenticateRequest>(move |broker, _| {
+            assert_eq!(broker, node);
+            let response = SaslAuthenticateResponse::default();
+            if refuse {
+                response
+                    .with_error_code(code(ResponseError::SaslAuthenticationFailed))
+                    .with_error_message(Some(str_bytes("leader refused login")))
+            } else {
+                response
+            }
+        });
+    }
+    let client = mock.client_with(|config| {
+        config.security.login = Some(Login::plain("test", "test"));
+    });
+    client.update_metadata(&[]).await.unwrap();
+    client.conn(1, Lane::Control).await.unwrap().close();
+    mock.on::<DeleteRecordsRequest>(|broker, request| {
+        assert_eq!(broker, 0);
+        assert_eq!(partitions_of(&request), [0]);
+        assert_eq!(request.topics[0].name, topic("a"));
+        assert_eq!(request.topics[0].partitions[0].offset, 10);
+        records_response(&[(0, 3, 0)])
+    });
+    let before = [(tp("a", 0), 10), (tp("a", 1), 10)];
+    let results = Admin::new(client).delete_records(before).await.unwrap();
+    assert_eq!(*results[&tp("a", 0)].as_ref().unwrap(), 3);
+    let error = results[&tp("a", 1)].as_ref().unwrap_err();
+    assert!(
+        matches!(error, Error::Login(m) if m.contains("leader refused login")),
+        "{error}"
+    );
+    assert_eq!(mock.seen::<SaslAuthenticateRequest>(), [0, 1, 1]);
+    assert_eq!(mock.seen::<DeleteRecordsRequest>(), [0]);
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDeleteRecordsMultipleSends
 /// Java: DeleteRecordsHandlerTest.testBuildRequestMultipleLeaders,
 #[tokio::test(start_paused = true)]
