@@ -263,6 +263,12 @@ Checked by `driver.rs::static_members_need_versions_that_carry_the_instance_id`,
 `consumer_groups.rs::consumer_groups_revoke_before_new_ownership`, `consumer.rs::the_broker_assigns_both_partitions`,
 `consumer.rs::an_old_broker_and_the_new_protocol` and `conformance.rs::fetch_sessions_keep_requests`.
 
+At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
+filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
+key order. Unknown resource types are rejected locally for creation (per binding) and
+description (whole request), with InvalidRequest instead of Java's builder exception.
+Checked by `others.rs::acl_request_bodies_v1` and `others.rs::unknown_acl_resource_type`.
+
 Admin `delete_acls` rejects the entire filter set locally if any resource type, pattern type,
 operation or permission is Unknown. Never send the remaining filters separately: that could
 perform a deletion Java's DeleteAcls builder rejects. Any is a wildcard, not Unknown. Rust
