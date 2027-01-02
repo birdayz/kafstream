@@ -86,7 +86,7 @@ proof.
 | Transaction completion | K-25 | EndTxn preserves the transaction protocol on every connection. | `KafkaVersions.lean` |
 | Batch offset enrollment | K-25 | A selected offset commit version enrolls the group or follows separate enrollment. | `KafkaVersions.lean` |
 | Batch producer initialization | K-25 | Choose the greatest common stable InitProducerId version or reject a disjoint range. | `KafkaVersions.lean` |
-| Transactional offsets | K-25 | Only a complete ID mapping enables v6. Waiting for metadata cannot move offsets to another transaction. | `KafkaVersions.lean` |
+| Transactional offsets | K-25 | Before v3 all membership fields must be absent. Only a complete ID mapping enables v6. Waiting for metadata cannot move offsets to another transaction. | `KafkaVersions.lean` |
 | ListOffsets | K-25 | Every timestamp in the request and its isolation level fit the negotiated version. | `KafkaVersions.lean` |
 | Admin feature queries | K-25 | Choose the newest common version through v5. Before v3 no features are visible. | `KafkaVersions.lean` |
 | Connection setup | K-14 | A refusal never makes a connection ready. Only UnsupportedVersion above v0 retries, within v0–5. A probe retry can proceed while ordinary writes wait for both throttle deadlines. | `KafkaVersions.lean` |
