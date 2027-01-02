@@ -361,8 +361,10 @@ Checked by `others.rs::features_from_selected_broker`, `others.rs::feature_targe
 ListPartitionReassignments sends null topics for the unfiltered call or the selected
 partitions grouped by topic. After NOT_CONTROLLER refresh the controller and retry;
 UNKNOWN_TOPIC_OR_PARTITION is a final call error. Return the ordered full, adding
-and removing replica lists for each partition.
-Checked by `topics.rs::list_reassignments_after_controller_move` and `topics.rs::reassignments_are_listed`.
+and removing replica lists for each partition without sorting them. A filtered call
+returns only the ongoing reassignments reported, not placeholders for idle partitions.
+Checked by `topics.rs::list_reassignments_after_controller_move`, `topics.rs::reassignment_replica_order`
+and `topics.rs::reassignments_are_listed`.
 
 AlterPartitionReassignments counts the partition entries across all returned topics,
 including extra entries, against the distinct valid keys sent. If the top level and
