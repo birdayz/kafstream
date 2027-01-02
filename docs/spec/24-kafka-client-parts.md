@@ -370,6 +370,20 @@ Checked by `topics.rs::topics_are_created_by_the_controller`, `topics.rs::a_new_
 `topics.rs::a_topic_that_the_response_leaves_out_fails` and
 `topics.rs::only_the_topics_that_wait_for_a_quota_are_sent_again`.
 
+For CreateTopics, DeleteTopics by name or ID and CreatePartitions, return
+`Error::ThrottlingQuotaExceeded` with the broker message and throttle time in ms.
+With quota retries disabled report the signed wire value unchanged. If the call
+expires during retries, keep the latest quota error per pending topic and subtract
+whole milliseconds since that reply was processed, not since the first attempt.
+As in Kafka 4.4.0's maybeCompleteQuotaExceededException, narrow elapsed time and
+subtract with signed 32-bit wraparound, then clamp the result to zero from below.
+Proven by `KafkaVersions.lean::quota_time_remaining` for a representable difference.
+Checked by `topics.rs::a_quota_can_be_an_error_right_away`,
+`topics.rs::a_quota_that_never_has_room_is_the_error_at_the_end`,
+`topics.rs::quota_time_from_latest_reply`, `topics.rs::quota_time_by_id`,
+`topics.rs::deleting_waits_for_quotas_as_creating_does`
+and `topics.rs::partitions_are_added_and_quotas_are_waited_for`.
+
 Admin `describe_features` uses the newest common ApiVersions version from v0 through v5,
 independently of the initial connection probe. A successful response before v3 has no feature
 maps or finalized epoch. From v3 send the client software name and version. As in Java 4.4.0's

@@ -517,6 +517,16 @@ theorem cordon_visible (lo hi v : Nat) (flag : Bool) (sent : logDirVersion lo hi
   split at sent <;> simp at sent
   cases flag <;> simp <;> omega
 
+def quotaRemaining (throttle elapsed : Int) : Int :=
+  max 0 (((throttle - elapsed + 2147483648) % 4294967296) - 2147483648)
+
+theorem quota_time_remaining (throttle elapsed : Int)
+    (lo : -2147483648 ≤ throttle - elapsed) (hi : throttle - elapsed < 2147483648) :
+    quotaRemaining throttle elapsed = if elapsed < throttle then throttle - elapsed else 0 := by
+  unfold quotaRemaining
+  rw [Int.emod_eq_of_lt (by omega) (by omega)]
+  split <;> omega
+
 def unregisterResult : List Int → Option Int
   | [] => none
   | code :: rest => if code = 7 then unregisterResult rest else some code

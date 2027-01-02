@@ -257,11 +257,22 @@ fn changed<K: Ord + Clone, V>(
             continue;
         }
         match result {
-            Err(e)
-                if retry_on_quota && e.code() == Some(ResponseError::ThrottlingQuotaExceeded) =>
-            {
-                reply.delay = Duration::from_millis(throttle_ms.max(0) as u64);
-                retried.push((key, e));
+            Err(Error::Broker {
+                error: ResponseError::ThrottlingQuotaExceeded,
+                message,
+                ..
+            }) => {
+                let error = Error::ThrottlingQuotaExceeded {
+                    context,
+                    message,
+                    throttle_time_ms: throttle_ms,
+                };
+                if retry_on_quota {
+                    reply.delay = Duration::from_millis(throttle_ms.max(0) as u64);
+                    retried.push((key, error));
+                } else {
+                    reply.done.push((key, Err(error)));
+                }
             }
             result => reply.done.push((key, result)),
         }
