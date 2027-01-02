@@ -1220,6 +1220,72 @@ async fn deleting_acls_says_which_there_were() {
     mock.done();
 }
 
+/// Java: KafkaAdminClientConfigTest.testEqualsOfClientQuotaFilterComponent
+#[test]
+fn quota_filter_components_distinguish_default_from_any() {
+    let user = |how| (String::from("user"), how);
+    let named = user(QuotaMatch::Name("user".into()));
+    let default = user(QuotaMatch::Default);
+    let any = user(QuotaMatch::Any);
+    assert_eq!(named, user(QuotaMatch::Name("user".into())));
+    assert_eq!(default, user(QuotaMatch::Default));
+    assert_eq!(any, user(QuotaMatch::Any));
+    assert_ne!(default, any);
+    assert_ne!(named, default);
+    assert_ne!(named, any);
+    assert_ne!(named, user(QuotaMatch::Name("other".into())));
+    assert_ne!(any, (String::from("client-id"), QuotaMatch::Any));
+}
+
+/// Java: KafkaAdminClientConfigTest.testDescribeClientQuotas
+#[tokio::test(start_paused = true)]
+async fn quota_results_keep_the_complete_entity() {
+    let mock = Mock::new();
+    mock.on::<DescribeClientQuotasRequest>(|_, request| {
+        assert!(!request.strict);
+        assert_eq!(request.components.len(), 1);
+        let component = &request.components[0];
+        assert_eq!(component.entity_type.as_str(), "user");
+        assert_eq!(component.match_type, 0);
+        assert_eq!(component._match.as_deref(), Some("value"));
+        let part = |kind, name| {
+            quotas::EntityData::default()
+                .with_entity_type(str_bytes(kind))
+                .with_entity_name(Some(str_bytes(name)))
+        };
+        let entry = |user, key, value| {
+            let rate = quotas::ValueData::default()
+                .with_key(str_bytes(key))
+                .with_value(value);
+            quotas::EntryData::default()
+                .with_entity(vec![part("user", user), part("client-id", "value")])
+                .with_values(vec![rate])
+        };
+        // As in Java's test, the broker returns users other than the filter name.
+        DescribeClientQuotasResponse::default().with_entries(Some(vec![
+            entry("user-1", "consumer_byte_rate", 10000.0),
+            entry("user-2", "producer_byte_rate", 20000.0),
+        ]))
+    });
+    let filter = QuotaFilter {
+        components: vec![("user".into(), QuotaMatch::Name("value".into()))],
+        strict: false,
+    };
+    let results = mock.admin().describe_client_quotas(filter).await.unwrap();
+    assert_eq!(results.len(), 2);
+    for (user, key, value) in [
+        ("user-1", "consumer_byte_rate", 10000.0),
+        ("user-2", "producer_byte_rate", 20000.0),
+    ] {
+        let entity = BTreeMap::from([
+            ("user".into(), Some(user.into())),
+            ("client-id".into(), Some("value".into())),
+        ]);
+        assert_eq!(results[&entity], BTreeMap::from([(key.into(), value)]));
+    }
+    mock.done();
+}
+
 /// Java: KafkaAdminClientTest.testDescribeClientQuotas
 #[tokio::test(start_paused = true)]
 async fn quotas_are_described() {
