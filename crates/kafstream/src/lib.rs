@@ -129,6 +129,7 @@ mod time;
 mod topic;
 mod topology;
 mod value;
+mod wait_on_miss;
 mod wal;
 mod window;
 mod world;
@@ -153,10 +154,11 @@ pub use sink::{
 pub use split::Split;
 pub use state::SinkStorage;
 pub use stream::{Context, IntoTopic, State, Stream, SyncContext};
-pub use table::Table;
+pub use table::{JoinTarget, Table};
 pub use topic::{Input, Keyed, OwnedTopic, Store, Topic};
 pub use topology::{OnError, Topology};
 pub use value::{Buffa, ReadMode, Value, ValueSchema};
+pub use wait_on_miss::WaitOnMiss;
 pub use window::{
     Calendar, Hopping, Session, Tumbling, Window, WindowTable, Windowed, WindowedStream,
 };
@@ -188,6 +190,7 @@ pub mod runtime {
     pub use crate::output::partition_for;
     pub use crate::telemetry::is_untraced;
     pub use crate::topology::StoreInfo;
+    pub use crate::wait_on_miss::{match_of, pending_of};
     pub use crate::window::{COUNTERS, NOTES, sessions_of};
     pub use crate::world::{Bug, Files, World};
     pub use kafka_client::records::Record as RawRecord;

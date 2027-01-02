@@ -19,6 +19,7 @@ use crate::windows::time_of;
 pub const TOPICS: [&str; 2] = ["names", "cities"];
 
 const LOOKED_UP: Topic<String, Both> = Topic::new("looked-up");
+const MATCHES: Topic<String, Both> = Topic::new("matches");
 const PROFILES: Topic<String, Both> = Topic::new("profiles");
 const AGAIN: Topic<String, Both> = Topic::new("profiles-again");
 const GROUPS: Topic<u64, Sums> = Topic::new("groups");
@@ -93,9 +94,17 @@ impl Joins {
 
     pub fn branch<'t>(&self, t: &'t Topology, s: Stream<'t, String, u64>) {
         let [names, cities] = TOPICS.map(|name| t.table(name, Topic::<String, u64>::new(name)));
+        // Record the actual committed interleaving: a lookup has a stream value and a
+        // table insertion has none. Deletions are visible as misses at subsequent lookups.
         s.clone()
             .left_join(&names, |v, name| Both(Some(v), name.copied()))
+            .merge(names.changes().map(|name| Both(None, Some(name))))
             .to(LOOKED_UP);
+        s.clone()
+            .join(names.wait_on_miss("pending"), |v, name| {
+                Both(Some(v), Some(*name))
+            })
+            .to(MATCHES);
         let both = |a: Option<&u64>, b: Option<&u64>| Both(a.copied(), b.copied());
         let profiles: Table<'_, _, _> = match self.tables {
             Kind::Inner => names.join(&cities, move |a, b| both(Some(a), Some(b))),
@@ -213,18 +222,56 @@ impl Joins {
             want.extend(all.collect::<Result<Vec<_>>>()?);
         }
         let mut got = Vec::new();
+        // Insertions and lookups share a position in the input history of each key.
         let mut at = BTreeMap::<String, usize>::new();
+        let mut waiting = BTreeMap::<String, Vec<u64>>::new();
+        let mut matches = Vec::new();
         for (key, joined) in read::<String, Both>(cluster, LOOKED_UP.name(), p)? {
             let Both(value, name) = joined.context("a join without a value")?;
             let history = names.get(&key).map_or(&[None][..], |h| h);
-            let at = at.entry(key.clone()).or_default();
-            let next = history[*at..].iter().position(|n| *n == name);
-            let next = next.with_context(|| {
-                format!("{key} was joined with {name:?}, which is not in {history:?} after {at}")
-            })?;
-            *at += next;
+            let i = at.entry(key.clone()).or_default();
+            let Some(v) = value else {
+                let n = name.context("a table insertion without a name")?;
+                *i += 1;
+                while history.get(*i) == Some(&None) {
+                    *i += 1;
+                }
+                let next = history.get(*i).copied().flatten();
+                ensure!(next == Some(n), "{key}: inserted {n}, expected {next:?}");
+                for v in waiting.remove(&key).unwrap_or_default() {
+                    matches.push((key.clone(), Some(Both(Some(v), name))));
+                }
+                continue;
+            };
+            // Deletions leave no trace. A miss can reveal one, but cannot skip an insertion.
+            if name.is_none() && history.get(*i + 1) == Some(&None) {
+                *i += 1;
+            }
+            ensure!(
+                history[*i] == name,
+                "{key}: looked up {name:?} at position {i} in {history:?}"
+            );
+            match name {
+                None => waiting.entry(key.clone()).or_default().push(v),
+                Some(_) => matches.push((key.clone(), Some(Both(value, name)))),
+            }
             got.push((key, value));
         }
+        for (key, history) in &names {
+            let i = at.get(key).copied().unwrap_or_default();
+            if let Some(n) = history[i + 1..].iter().flatten().next() {
+                anyhow::bail!("{key}: missing insertion of {n}");
+            }
+        }
+        let mut released = read::<String, Both>(cluster, MATCHES.name(), p)?;
+        // Stable sort: order is promised per key, not between keys.
+        for list in [&mut matches, &mut released] {
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        ensure!(
+            released == matches,
+            "released {released:?}, expected {matches:?}"
+        );
         got.sort();
         want.sort();
         ensure!(
@@ -352,4 +399,56 @@ fn read<K: Key, V: Value>(cluster: &Cluster, topic: &str, p: i32) -> Result<Vec<
         Ok((key, r.value.map(|v| V::read(V::bare(v))).transpose()?))
     })?;
     all.into_iter().collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_trace_must_include_every_insertion_in_order() {
+    let check = |trace: &[u64], after: usize, lookup: Option<u64>| {
+        let cluster = Cluster::start(crate::Sim::new(1));
+        for topic in [
+            INPUTS[0],
+            TOPICS[0],
+            TOPICS[1],
+            LOOKED_UP.name(),
+            MATCHES.name(),
+            PROFILES.name(),
+            AGAIN.name(),
+        ] {
+            cluster.create_topic(topic, 1);
+        }
+        let put = |topic, value: &[u8]| cluster.append(topic, 0, 1, Some(b"ann"), Some(value));
+        put(INPUTS[0], &1u64.to_be_bytes());
+        for name in [7u64, 7, 8] {
+            put(TOPICS[0], &name.to_be_bytes());
+        }
+        cluster.append(TOPICS[0], 0, 1, Some(b"ann"), None);
+
+        // The match and the trace agree, even when both missed the same update.
+        let emit = |topic, pair: Both| put(topic, &serde_json::to_vec(&pair).unwrap());
+        let (before, rest) = trace.split_at(after);
+        for &name in before {
+            emit(LOOKED_UP.name(), Both(None, Some(name)));
+        }
+        emit(LOOKED_UP.name(), Both(Some(1), lookup));
+        for &name in rest {
+            emit(LOOKED_UP.name(), Both(None, Some(name)));
+        }
+        if let Some(first) = lookup.or_else(|| rest.first().copied()) {
+            emit(MATCHES.name(), Both(Some(1), Some(first)));
+        }
+        Joins::random(&mut Rng::with_seed(1)).check_tables(&cluster, 1, false, 0)
+    };
+    let all = &[7, 7, 8];
+    check(all, 0, None).unwrap();
+    for wrong in [&[8][..], &[7, 8], &[8, 7, 7], &[7, 7], &[7, 7, 8, 8]] {
+        assert!(check(wrong, 0, None).is_err(), "accepted {wrong:?}");
+    }
+    // There is no deletion between the second 7 and the 8. Only after the 8 can
+    // a lookup see either the inserted value or a miss due to the untraced deletion.
+    check(all, 2, Some(7)).unwrap();
+    assert!(check(all, 2, None).is_err());
+    assert!(check(all, 2, Some(8)).is_err());
+    check(all, 3, Some(8)).unwrap();
+    check(all, 3, None).unwrap();
+    assert!(check(all, 3, Some(7)).is_err());
 }

@@ -12,10 +12,11 @@ use crate::{KeySchema, Result};
 
 /// A codec for a [`Topic`](crate::Topic) value. A bound of `Value` alone means `Value<()>`.
 ///
-/// Both Protobuf runtimes work for streams, topic tables, stream-table joins, processor inputs
+/// Both Protobuf runtimes work for streams, topic tables, plain stream-table joins, processor inputs
 /// and non-windowed `aggregate` and `reduce`. Processor state (including `process`), window
 /// state, `near`, `group_by` and external sinks still require the default `Value`, not
-/// `Value<Buffa>`. Reading an owned message does not change its codec.
+/// `Value<Buffa>`. [`wait_on_miss`](crate::Table::wait_on_miss) requires owned values with the
+/// default codec on both sides. Reading an owned message does not change its codec.
 ///
 /// - **Protobuf**: use Buffa messages with `MessageName` or Prost messages with `Name`
 ///   (`prost_build::Config::enable_type_names`). The codec marker is inferred at each boundary.
@@ -124,6 +125,10 @@ pub enum ValueSchema {
     Group(Box<ValueSchema>),
     /// The length of a group as `u32`, the group, and what the key has added to it.
     Member(KeySchema, Box<ValueSchema>),
+    /// An unsent stream record with its timestamp and headers.
+    Pending(Box<ValueSchema>),
+    /// A value and the exclusive end of the range it matched.
+    Matched(Box<ValueSchema>),
     /// Anything else, with a name.
     Other(String),
 }
@@ -138,6 +143,9 @@ impl ValueSchema {
                 a.same_format(b)
             }
             (Member(k, a), Member(l, b)) => k == l && a.same_format(b),
+            (Self::Pending(a), Self::Pending(b)) | (Self::Matched(a), Self::Matched(b)) => {
+                a.same_format(b)
+            }
             _ => self == other,
         }
     }
@@ -160,6 +168,8 @@ impl std::fmt::Display for ValueSchema {
             ValueSchema::Sessions(of) => write!(f, "sessions with {of}"),
             ValueSchema::Group(of) => write!(f, "group with {of}"),
             ValueSchema::Member(_, of) => write!(f, "member with {of}"),
+            ValueSchema::Pending(of) => write!(f, "pending {of}"),
+            ValueSchema::Matched(of) => write!(f, "matched {of}"),
         }
     }
 }

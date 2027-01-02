@@ -65,6 +65,11 @@ processor has applied both prices.
   the versioned table's primary key and watermarks on both inputs. The order must still be on time under
   that policy. Arrival at 12:05 alone does not tell us whether it is.
 
+**What if the order itself is missing?** In kafstream, `payments.join(&orders, reconcile)` drops
+unmatched payments. Use [`payments.join(orders.wait_on_miss("pending"), reconcile)`](spec/07-joins.md#wait-on-a-miss)
+to keep them until the first order arrives for their key. The wait has no expiry. This is not a
+historical lookup, and later updates do not revise a match.
+
 **A customer rename is a different problem.** Suppose orders are keyed by order ID and contain a customer
 ID. Repartitioning the order stream by customer enables a lookup, but a rename alone emits nothing. To
 update every open order under its original ID, the processor must remember which orders refer to each

@@ -381,12 +381,41 @@ impl<'t, K: Key, A: Send + 'static> Table<'t, K, A> {
     }
 }
 
+/// The table and missing-match policy for [`Stream::join`]. Pass `&table` to drop misses or
+/// [`table.wait_on_miss(name)`](Table::wait_on_miss) to keep them for the next matching update.
+pub trait JoinTarget<'t, K, V, T, R: crate::ReadMode<V> = ()> {
+    #[doc(hidden)]
+    #[track_caller]
+    fn join_stream<W: Send + 'static>(
+        self,
+        stream: Stream<'t, K, V, R>,
+        f: impl for<'a> Fn(R::Read<'a>, &T) -> W + Send + Sync + 'static,
+    ) -> Stream<'t, K, W>;
+}
+
+impl<'t, K: Key, V: Send + 'static, T: Send + 'static, R: crate::ReadMode<V>>
+    JoinTarget<'t, K, V, T, R> for &Table<'t, K, T>
+{
+    fn join_stream<W: Send + 'static>(
+        self,
+        stream: Stream<'t, K, V, R>,
+        f: impl for<'a> Fn(R::Read<'a>, &T) -> W + Send + Sync + 'static,
+    ) -> Stream<'t, K, W> {
+        stream.look_up(self, move |value, t| Some(f(value, t?)))
+    }
+}
+
 impl<'t, K: Key, V: Send + 'static, R: crate::ReadMode<V>> Stream<'t, K, V, R> {
-    /// Gives each record the value that the table has for its key. Records without one are dropped, see
-    /// [`left_join`](Self::left_join).
+    /// Gives each record the value that the table has for its key. By default, records without
+    /// a match are dropped. Use [`Table::wait_on_miss`] to keep them until a match arrives,
+    /// or [`left_join`](Self::left_join) to pass `None` immediately.
     ///
-    /// A change of the table alone sends nothing. Both are processed in the order of the timestamps, as far as the records
-    /// are there: if the change arrives after a record that is newer, the record has got the old value.
+    /// Both inputs are processed in timestamp order as far as the records are available.
+    /// A later change never revises a match.
+    ///
+    /// The generic [`JoinTarget`] no longer coerces arguments to `&Table`. If `prices` is
+    /// already a `&Table`, pass `prices` instead of `&prices`. For a `Box<Table>` or a
+    /// `&mut Table`, pass `&*prices`.
     ///
     /// ```
     /// # use kafstream::{Topic, Topology, testing::TestDriver};
@@ -411,12 +440,13 @@ impl<'t, K: Key, V: Send + 'static, R: crate::ReadMode<V>> Stream<'t, K, V, R> {
     /// let customers = t.table("customers", Topic::<u64, String>::new("customers"));
     /// t.stream(Topic::<String, u64>::new("orders")).join(&customers, |order, name| order).ignore();
     /// ```
+    #[track_caller]
     pub fn join<T: Send + 'static, W: Send + 'static>(
         self,
-        table: &Table<'t, K, T>,
+        table: impl JoinTarget<'t, K, V, T, R>,
         f: impl for<'a> Fn(R::Read<'a>, &T) -> W + Send + Sync + 'static,
     ) -> Stream<'t, K, W> {
-        self.look_up(table, move |value, t| Some(f(value, t?)))
+        table.join_stream(self, f)
     }
 
     /// Like [`join`](Self::join), but also with records whose key is not in the table.

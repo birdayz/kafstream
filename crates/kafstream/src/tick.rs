@@ -7,13 +7,12 @@ use anyhow::{Context, ensure};
 use bytes::BytesMut;
 use futures::future::BoxFuture;
 use kafka_client::partitioner::murmur2_kafka;
-use kafka_client::records::HeadersRef;
 
 use crate::gate::{Gate, Gates};
 use crate::graph::{Consumer, Cx, Item, both};
 use crate::output::partition_for;
 use crate::processor::{Access, SendWithKey};
-use crate::{Key, Processor, Result, Stores, TickContext, Timestamp, Topology};
+use crate::{Key, Processor, Record, Result, Stores, TickContext, Timestamp, Topology};
 
 #[cfg(test)]
 mod tests {
@@ -58,6 +57,8 @@ type Due = dyn Fn(&Gates, i64, i64) -> bool + Send + Sync;
 pub(crate) struct Tick {
     /// Whether there is something to do when the time of the task goes from the first to the second one.
     pub due: Arc<Due>,
+    /// A map whose writes schedule a turn between slices, independently of time.
+    pub on_write: Option<usize>,
     /// If it is `on_tick` of a processor: which one, also after a restart with another version of the application. The others
     /// know from their state what is left to do.
     pub id: Option<u32>,
@@ -90,7 +91,8 @@ pub(crate) struct Schedule {
     pub order: usize,
     id: u32,
     name: String,
-    every: i64,
+    every: Option<i64>,
+    wake: Option<usize>,
 }
 
 impl Schedule {
@@ -98,24 +100,38 @@ impl Schedule {
         t: &Topology,
         p: &P,
         stores: &[usize],
+        wake: Option<usize>,
         name: Option<&str>,
         at: &'static Location<'static>,
     ) -> Option<Self> {
-        let d = p.tick_every()?;
+        let period = p.tick_every();
+        if period.is_none() && wake.is_none() {
+            return None;
+        }
         let short = name.unwrap_or(std::any::type_name::<P>());
         // Stores keep their names, but types and places in the code do not.
         let store = stores.first().map(|s| t.store_name(*s));
         let id = murmur2_kafka(store.as_deref().unwrap_or(short).as_bytes());
         let name = format!("{short} at {at}");
-        let every = i64::try_from(d.as_millis()).unwrap_or(0);
-        if every == 0 || !d.subsec_nanos().is_multiple_of(1_000_000) {
-            t.problem(format!("tick_every of {name}: expected positive whole milliseconds fitting in i64, got {d:?}"));
-            return None;
-        }
+        let every = if let Some(d) = period {
+            if wake.is_some() {
+                t.problem(format!("{name} cannot have both tick_every and a wake map"));
+                return None;
+            }
+            let ms = i64::try_from(d.as_millis()).unwrap_or(0);
+            if ms == 0 || !d.subsec_nanos().is_multiple_of(1_000_000) {
+                t.problem(format!("tick_every of {name}: expected positive whole milliseconds fitting in i64, got {d:?}"));
+                return None;
+            }
+            Some(ms)
+        } else {
+            None
+        };
         Some(Self {
             id,
             name,
             every,
+            wake,
             order: t.tick_order(),
         })
     }
@@ -136,7 +152,8 @@ impl Schedule {
         let every = self.every;
         Tick {
             id: Some(self.id),
-            due: Arc::new(move |_, before, now| before / every < now / every),
+            on_write: self.wake,
+            due: Arc::new(move |_, before, now| every.is_some_and(|d| before / d < now / d)),
             gate: None,
             name: self.name,
             scope,
@@ -160,17 +177,18 @@ impl<P: Processor> Ticking<P> {
     async fn run(&self, cx: &mut Cx<'_>, partition: i32, partitions: i32) -> Result<Fired> {
         let time = Timestamp::from_millis(cx.time());
         let mut state = P::State::take_partition(&mut Access::new(cx, &self.stores, &[]));
+        let round = cx.round;
         let mut out = Sending {
             cx,
             scope: self.scope,
             next: &self.next,
-            time,
             task: (partition, partitions),
             sent: Some(Ok(false)),
         };
         let mut tick = TickContext {
             time,
             again: false,
+            round,
             out: &mut out,
         };
         let result = self.processor.on_tick(&mut state, &mut tick).await;
@@ -190,7 +208,6 @@ struct Sending<'a, 'c, V: 'a> {
     cx: &'a mut Cx<'c>,
     scope: usize,
     next: &'a Consumer<V>,
-    time: Timestamp,
     /// The partition, and how many there are.
     task: (i32, i32),
     /// Whether something was sent, or what was wrong with it. Then nothing else is sent.
@@ -199,14 +216,14 @@ struct Sending<'a, 'c, V: 'a> {
 }
 
 impl<'a, V: Send + 'a> Sending<'a, '_, V> {
-    async fn try_send<K: Key>(&mut self, key: K, value: V) -> Result<bool> {
-        let bytes = check(&key, self.task.0, self.task.1)?;
+    async fn try_send<K: Key>(&mut self, record: Record<K, V>) -> Result<bool> {
+        let bytes = check(record.key(), self.task.0, self.task.1)?;
         let item = Item {
             key: Some(&bytes),
-            value,
+            value: record.value,
             raw: None,
-            timestamp: self.time.as_millis(),
-            headers: HeadersRef::default(),
+            timestamp: record.timestamp.as_millis(),
+            headers: record.headers.as_ref(),
         };
         let next = |cx: &mut Cx<'_>| (self.next)(cx, item);
         let sent = self.cx.with_key(self.scope, Some(&bytes), next).await;
@@ -217,11 +234,11 @@ impl<'a, V: Send + 'a> Sending<'a, '_, V> {
 }
 
 impl<K: Key, V: Send> SendWithKey<K, V> for Sending<'_, '_, V> {
-    fn send(&mut self, key: K, value: V) -> BoxFuture<'_, ()> {
+    fn send(&mut self, record: Record<K, V>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if matches!(self.sent, Some(Ok(_))) {
                 self.sent = None;
-                self.sent = Some(self.try_send(key, value).await);
+                self.sent = Some(self.try_send(record).await);
             }
         })
     }

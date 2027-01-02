@@ -909,13 +909,13 @@ impl<'t, K: Key, V: Send + 'static, R: ReadMode<V>> Stream<'t, K, V, R> {
         R::Held: Send + 'static,
         for<'a> R::Read<'a>: Send,
     {
-        let stores = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
+        let (stores, wake) = Declare::stores::<K, P::State>(self.topology, &self.flow, name, at);
         let (topology, source) = (self.topology, self.flow.source());
         let scope = self.flow.scopes[0];
-        let schedule = crate::tick::Schedule::new(topology, &processor, &stores, name, at);
+        let schedule = crate::tick::Schedule::new(topology, &processor, &stores, wake, name, at);
         let processor = Arc::new(processor);
         let shares = topology.shares(&stores);
-        let keyed_map = topology.has_keyed_map(&stores);
+        let requires_canonical_key = wake.is_some() || topology.has_keyed_map(&stores);
         self.then(move |next| {
             if let Some(schedule) = schedule {
                 topology.tick(
@@ -928,7 +928,7 @@ impl<'t, K: Key, V: Send + 'static, R: ReadMode<V>> Stream<'t, K, V, R> {
                 processor,
                 stores,
                 shares,
-                keyed_map,
+                requires_canonical_key,
                 next,
             });
             Arc::new(move |cx, item| {
@@ -1012,7 +1012,7 @@ struct Processing<P: Processor> {
     stores: Vec<usize>,
     /// Some of its state belongs to no key.
     shares: bool,
-    keyed_map: bool,
+    requires_canonical_key: bool,
     next: Consumer<P::Out>,
 }
 
@@ -1020,7 +1020,7 @@ impl<P: Processor> Processing<P> {
     async fn run(&self, cx: &mut Cx<'_>, rest: Rest<'_>, value: P::In<'_>) -> Result<()> {
         rest.require_key()?;
         let record = rest.record::<P::Key, _>(value)?;
-        if self.keyed_map {
+        if self.requires_canonical_key {
             cx.check_key(rest.key.unwrap_or_default(), record.key())?;
         }
         if self.shares {

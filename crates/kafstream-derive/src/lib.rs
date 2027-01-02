@@ -169,6 +169,7 @@ pub fn stores(input: TokenStream) -> TokenStream {
 struct StoreAttributes {
     name: Option<LitStr>,
     per_partition: bool,
+    wake: bool,
     new: bool,
 }
 
@@ -181,11 +182,13 @@ impl StoreAttributes {
                     out.name = Some(meta.value()?.parse()?);
                 } else if on_field && meta.path.is_ident("per_partition") {
                     out.per_partition = true;
+                } else if on_field && meta.path.is_ident("wake") {
+                    out.wake = true;
                 } else if on_field && meta.path.is_ident("new") {
                     out.new = true;
                 } else {
                     return Err(meta.error(match on_field {
-                        true => "only `name = \"..\"`, `per_partition` and `new` are possible here",
+                        true => "only `name = \"..\"`, `per_partition`, `wake` and `new` are possible here",
                         false => "only `name = \"..\"` is possible here",
                     }));
                 }
@@ -221,6 +224,7 @@ fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let StoreAttributes {
             name,
             per_partition,
+            wake,
             new,
         } = StoreAttributes::parse(&f.attrs, true)?;
         if per_partition {
@@ -239,6 +243,7 @@ fn derive_stores(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     name: #name,
                     full_name: #full_name,
                     per_partition: #per_partition,
+                    wake: #wake,
                     new: #new,
                 },
             );

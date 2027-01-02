@@ -107,4 +107,49 @@ theorem one_call_each (steps : List Nat) (once : steps.Nodup) (due unfinished : 
   have sub : (round steps due unfinished).Sublist steps := List.filter_sublist
   exact ⟨sub, once.sublist sub, fun i hi => by simp [round, hi]⟩
 
+/-- A startup check has no previous counter. Once a turn has acknowledged its own writes,
+only a new write or a continuation can schedule another turn, independent of time (T-17). -/
+theorem wake_after_write (seen : Option Nat) (writes : Nat) (again : Bool) :
+    (seen ≠ some (seen.getD 0 + writes) ∨ again) ↔
+      seen = none ∨ 0 < writes ∨ again := by
+  cases seen <;> simp [Nat.pos_iff_ne_zero]
+
+/-- Checking restored work does not by itself clear retry mode. A change or finishing a
+previously saved continuation does advance the checkpoint. -/
+def progress (changed saved again : Bool) := changed || (saved && !again)
+
+theorem startup_probe (steps : List Nat) (wake : Nat → Bool) (i : Nat) (inside : i ∈ steps)
+    (watched : wake i) : i ∈ round steps wake (fun _ => false) ∧ progress false false false = false := by
+  simp [round, inside, watched, progress]
+
+/-- On a retry the first nonempty ready prefix is one record, regardless of the previous budget. -/
+def portion (retry : Bool) (budget ready : Nat) := min ready (if retry then 1 else budget)
+
+theorem retry_portion (budget ready : Nat) (work : ready > 0) :
+    portion true budget ready = 1 ∧ ready - portion true budget ready < ready := by
+  simp only [portion, ite_true]
+  omega
+
+/-- The full sweep of required ticks is indivisible. A failed sweep saves nothing.
+Otherwise each productive wake probe commits alone after the sweep (T-17). -/
+def retryCommits (sweep : Option Nat) (probes : List Nat) :=
+  match sweep with
+  | none => []
+  | some cost => ((cost :: probes).filter (· > 0)).map (fun n => [n])
+
+theorem separate_probes (sweep : Nat) (probes : List Nat) (limit : Nat)
+    (fits : ∀ n ∈ sweep :: probes, n ≤ limit) :
+    retryCommits none probes = [] ∧
+    (retryCommits (some sweep) probes).flatten = (sweep :: probes).filter (· > 0) ∧
+    ∀ tx ∈ retryCommits (some sweep) probes, tx.sum ≤ limit := by
+  refine ⟨rfl, ?_, ?_⟩
+  · simp only [retryCommits]
+    generalize (sweep :: probes).filter (· > 0) = costs
+    induction costs with
+    | nil => rfl
+    | cons n rest ih => simp [ih]
+  · intro tx h
+    obtain ⟨n, hn, rfl⟩ := List.mem_map.mp h
+    simpa using fits n (List.mem_filter.mp hn).1
+
 end KStreams.Ticks

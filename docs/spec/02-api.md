@@ -91,7 +91,7 @@ serialization order or unknown-field retention. Checked by `protobuf.rs::mixed_c
 Checked by `borrowed.rs::project_and_aggregate_views`, `borrowed.rs::owned_reader_moves_the_string`,
 `borrowed.rs::synchronous_process_keeps_only_the_total`, `borrowed.rs::suspended_processor_then_deferred_branch`,
 `borrowed.rs::borrowed_repartition_resumes_over_original_bytes`, `borrowed.rs::borrowed_join_and_owning_boundaries`,
-`borrowed.rs::dedupe_materializes_the_first_value` and
+`borrowed.rs::a_projection_can_wait_for_a_label`, `borrowed.rs::dedupe_materializes_the_first_value` and
 `borrowed.rs::invalid_utf8_in_an_unused_field_goes_to_dead_letters`.
 
 The default marker preserves `Value` implementations and bounds, including Prost. A stream also
@@ -102,7 +102,7 @@ for a source, including messages generated without view support. The choice neve
 schema. There is one DSL. An explicitly typed `Stream<'t, K, V>` denotes an owned stream; the
 fourth type parameter is inferred on sources. Explicit method type arguments may need extra `_`s.
 
-`filter`, `inspect`, `timestamp_by`, projections, stream-table joins, `aggregate` and synchronous
+`filter`, `inspect`, `timestamp_by`, projections, plain stream-table joins, `aggregate` and synchronous
 `process` can inspect borrowed fields. A projection or processor output must outlive the record;
 state owns its contents. `Processor::In<'a>` is the family of input types for any record lifetime.
 A queued processor retains the original payload, not a pointer into a temporary view. On resumption
@@ -119,6 +119,8 @@ It preserves the record metadata and raw bytes. `reduce`, `records`, `map_async`
 use `into_owned` to combine a view stream with an owned stream. `repartition` keeps the read mode
 on the new source. Tables keep owned state. Processor state (including `process`), window state,
 `near`, `group_by` and external sinks still require the default `Value`, not `Value<Buffa>`.
+[`wait_on_miss`](07-joins.md#wait-on-a-miss) (J-14) requires owned values with the default codec
+on both sides. Owning a Buffa message does not change its codec.
 Connector reflection is unchanged. The orders benchmark compares old and current Prost, owned
 Buffa and borrowed Buffa on the same input with the same owned output.
 

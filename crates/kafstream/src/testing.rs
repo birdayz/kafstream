@@ -350,10 +350,11 @@ impl Sub {
             self.tick(i);
             start = i + 1;
         }
+        self.unfinished.extend(self.processor.woken());
     }
 
     fn tick(&mut self, i: usize) {
-        let ticked = wait_for(self.processor.tick(i, 1, &mut self.output));
+        let ticked = wait_for(self.processor.tick(i, 1, usize::MAX, &mut self.output));
         let ticked = ticked.unwrap_or_else(|e| panic!("{e:#}"));
         match ticked.again {
             true => self.unfinished.insert(i),
@@ -364,6 +365,7 @@ impl Sub {
 
     /// Goes on with ticks that have more to do.
     fn finish_ticks(&mut self) {
+        self.unfinished.extend(self.processor.woken());
         if !self.unfinished.is_empty() {
             self.output.slice.time = self.clock.now;
             self.ticks(self.clock.now, true);
@@ -448,7 +450,7 @@ impl TestDriver {
                 .with_tails(&s.tails)
                 .with_spans(spans)
                 .with_outbox(processor.external_sinks().len());
-            Sub {
+            let mut sub = Sub {
                 processor,
                 clock: Clock::new(
                     0,
@@ -463,7 +465,12 @@ impl TestDriver {
                 output,
                 delivered: HashMap::new(),
                 unfinished: BTreeSet::new(),
+            };
+            if sub.processor.has_wake_map() {
+                sub.ticks(sub.clock.now, false);
+                sub.finish_ticks();
             }
+            sub
         });
         TestDriver {
             subs: subs.collect(),

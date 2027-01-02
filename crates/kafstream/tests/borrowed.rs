@@ -191,6 +191,24 @@ fn dedupe_materializes_the_first_value() {
 }
 
 #[test]
+fn a_projection_can_wait_for_a_label() {
+    const LABELS: Topic<String, String> = Topic::new("labels");
+    let t = Topology::new("projected");
+    let labels = t.table("labels", LABELS);
+    t.stream(EVENTS)
+        .map(|e| e.type_url.to_owned())
+        .join(labels.wait_on_miss("pending"), |name, label| {
+            format!("{label}:{name}")
+        })
+        .to(NAMES);
+    let mut app = TestDriver::new(t);
+    app.send(WRITER, "a", event("order", &[1]));
+    assert!(app.received(NAMES).is_empty());
+    app.send(LABELS, "a", "paid".to_owned());
+    assert_eq!(app.received(NAMES), [("a".into(), "paid:order".into())]);
+}
+
+#[test]
 fn borrowed_join_and_owning_boundaries() {
     use kafstream::{Tumbling, Windowed};
     use std::time::Duration;

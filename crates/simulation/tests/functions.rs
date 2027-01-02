@@ -549,6 +549,49 @@ async fn confirmed_batches_wait_even_on_failure() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_wake_map_requires_canonical_keys() {
+    #[derive(Stores)]
+    struct Jobs {
+        #[store(per_partition, wake)]
+        ready: Map<u64, bool>,
+    }
+    struct Queue;
+    impl Processor for Queue {
+        type Key = ();
+        type In<'a> = u64;
+        type Out = u64;
+        type State = Jobs;
+
+        async fn process(
+            &self,
+            jobs: &mut Jobs,
+            r: Record<(), Self::In<'_>>,
+            cx: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            jobs.ready.put(&r.value, true);
+            cx.send(r.value).await;
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    // Both keys decode as (), but only the empty key can be written back unchanged.
+    batch.push(1, Some(b"alias"), Some(&1u64.to_be_bytes()));
+    batch.push(1, Some(b""), Some(&2u64.to_be_bytes()));
+    setup.cluster.append_batch("in", 0, batch);
+    let t = Topology::new("app");
+    t.on_error(kafstream::OnError::Skip);
+    t.stream(Topic::<(), u64>::new("in"))
+        .process_with(Queue)
+        .to(Topic::new("out"));
+    let stats = setup.run_app(t, |w| w).await;
+    assert_eq!((stats.failed, stats.input, stats.restarts), (1, 2, 0));
+    let rows = setup.cluster.read("out", 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value.as_deref(), Some(&2u64.to_be_bytes()[..]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn dedupe_rejects_an_alias() {
     struct Delay(tokio::sync::Notify);
     impl Processor for Delay {
@@ -971,6 +1014,365 @@ async fn retry_commits_before_the_next_tick_portion() {
     assert!(stats.restarts > 0);
     assert_eq!(setup.cluster.progress("app", "in", 0).0.unwrap().0, 1);
     assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 2001);
+}
+
+fn waiting(t: &Topology) -> kafstream::Stream<'_, String, u64> {
+    let table = t.table("table", Topic::<String, u64>::new("lookup"));
+    t.stream(IN)
+        .join(table.wait_on_miss("pending"), |n, factor| n * factor)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_wake_preserves_the_retry_checkpoint() {
+    let setup = Setup::new();
+    setup.cluster.create_topic("lookup", 1);
+    let mut batch = kafka_client::records::BatchBuilder::default();
+    batch.push(1, Some(b"k"), Some(&1u64.to_be_bytes()));
+    batch.push(1, Some(b"k"), Some(b"not a u64"));
+    setup.cluster.append_batch("in", 0, batch);
+    let t = Topology::new("app");
+    waiting(&t).to(OUT);
+    let stats = setup.run_app(t, |w| w).await;
+    assert!(stats.restarts > 0);
+    // On retry the good record must commit alone, not the empty startup check.
+    assert_eq!(setup.cluster.progress("app", "in", 0).0.unwrap().0, 1);
+}
+
+fn queued(count: u64) -> Setup {
+    let setup = Setup::new();
+    setup.cluster.create_topic("lookup", 1);
+    for n in 0..count {
+        setup
+            .cluster
+            .append("in", 0, 1, Some(b"k"), Some(&n.to_be_bytes()));
+    }
+    setup
+        .cluster
+        .append("lookup", 0, 2, Some(b"k"), Some(&1u64.to_be_bytes()));
+    setup
+}
+
+fn short_transactions() -> Config {
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.idle_after = None;
+    config.checkpoint_interval = Duration::from_millis(200);
+    config.transaction_timeout = Duration::from_secs(1);
+    config
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_spends_a_memory_turn() {
+    let setup = queued(1002);
+    let first = Topology::new("app");
+    waiting(&first)
+        .map_async(1, (), async |(), n| {
+            if n > 0 {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            Ok(n)
+        })
+        .to(OUT);
+    setup.run_app(first, |w| w.with_round(1)).await;
+    assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 1);
+
+    let second = Topology::new("app");
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = times.clone();
+    waiting(&second)
+        .inspect(move |_| seen.lock().unwrap().push(tokio::time::Instant::now()))
+        .to(OUT);
+    let stats = setup
+        .run_app(second, |mut w| {
+            w.machine = Some(Arc::new(FullAtFirst(tokio::time::Instant::now())));
+            w
+        })
+        .await;
+    assert_eq!((stats.input, stats.restarts), (0, 0));
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 1001);
+    assert!(times[1000] - times[999] >= Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_committed_probe_counts_even_if_the_next_fails() {
+    for lose_reply in [false, true] {
+        count_probes(lose_reply).await;
+    }
+}
+
+async fn count_probes(lose_reply: bool) {
+    use kafka_protocol::messages::ApiKey;
+    use kafka_sim::faults::{Fault, Faults, Faulty, Happens, Rule, What, Which};
+    let setup = Setup::new();
+    setup.cluster.create_topic("lookup", 1);
+    for (time, key, n) in [(1, "k", 0u64), (2, "k", 1), (2500, "other", 2)] {
+        setup
+            .cluster
+            .append("in", 0, time, Some(key.as_bytes()), Some(&n.to_be_bytes()));
+    }
+    setup
+        .cluster
+        .append("lookup", 0, 2501, Some(b"k"), Some(&1u64.to_be_bytes()));
+    // Each owner aborts once when it opens. The next EndTxn commits the input
+    // for the first owner and the restored release for the retry.
+    let fault = Fault {
+        at: 0,
+        what: What::Request(Rule {
+            client: None,
+            api: Some(ApiKey::EndTxn as i16),
+            which: Which::Nth(4),
+            happens: Happens::Silent,
+        }),
+    };
+    let faults = Arc::new(Faults::new(1, &[fault], |_| {}, |_, _| {}));
+    let run = async || {
+        let t = Topology::new("app");
+        let table = t.table("table", Topic::<String, u64>::new("lookup"));
+        let size = Duration::from_secs(1);
+        t.stream(IN)
+            .join(table.wait_on_miss("a"), |n, _| n)
+            .window(kafstream::Tumbling::new(size))
+            .keep(size)
+            .count("counts")
+            .closed_after(Duration::ZERO)
+            .for_each(|_| {});
+        t.stream(IN)
+            .join(table.wait_on_miss("b"), |n, _| n)
+            .map_async(1, (), async |(), n| {
+                anyhow::ensure!(n == 0, "second probe fails");
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                Ok(n)
+            })
+            .to(OUT);
+        setup
+            .run_with(
+                t,
+                |w| {
+                    if !lose_reply {
+                        return w.with_round(1);
+                    }
+                    let wire = Faulty {
+                        inner: Arc::new(Wire {
+                            sim: setup.sim.clone(),
+                            host: Arc::new(Host::new("host".into())),
+                            cluster: setup.cluster.clone(),
+                        }),
+                        faults: faults.clone(),
+                        client: 0,
+                        buffer: 1 << 20,
+                        clock: 0,
+                    };
+                    World::simulated(Arc::new(wire), setup.sim.clock(), 1).with_round(1)
+                },
+                short_transactions(),
+            )
+            .await
+    };
+    let stats = run().await;
+    assert!(stats.restarts >= 2);
+    assert_eq!(setup.cluster.read("out", 0).unwrap().len(), 1);
+    assert_eq!(faults.happened.load(Relaxed), usize::from(lose_reply));
+    // One drop in the input slice, one in the successful startup probe on retry.
+    assert_eq!(stats.late, 2);
+    assert_eq!(run().await.late, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_shrinks_a_silent_release() {
+    let setup = queued(64);
+    let topology = |delay| {
+        let t = Topology::new("app");
+        waiting(&t)
+            .map_async(1, delay, async |delay, n| {
+                if n < 48 {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(n)
+            })
+            .to(OUT);
+        t
+    };
+    // At two seconds per record the first owner can only commit a prefix in its minute.
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.idle_after = None;
+    setup
+        .run_with(
+            topology(Duration::from_secs(2)),
+            |w| w.with_round(1),
+            config,
+        )
+        .await;
+    assert_eq!(setup.cluster.progress("app", "lookup", 0).0.unwrap().0, 1);
+    let prefix = setup.cluster.read("out", 0).unwrap().len() as u64;
+    // The next owner has no input. Early output opens a transaction long before the turn ends.
+    let stats = setup
+        .run_with(
+            topology(Duration::from_millis(100)),
+            |w| w.with_batch_bytes(1),
+            short_transactions(),
+        )
+        .await;
+    assert_eq!((stats.input, stats.restarts), (0, 1));
+    // The fast tail must not keep the one-send retry budget.
+    assert!(
+        stats.ticks < 64 - prefix,
+        "{} turns after {prefix} records",
+        stats.ticks
+    );
+    let rows = setup.cluster.read("out", 0).unwrap();
+    assert!(
+        rows.into_iter()
+            .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+            .eq(0..64)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_splits_two_silent_releases() {
+    let setup = queued(2);
+    setup.cluster.create_topic("other", 1);
+    let topology = |first| {
+        let t = Topology::new("app");
+        let table = t.table("table", Topic::<String, u64>::new("lookup"));
+        for (queue, topic) in [("a", "out"), ("b", "other")] {
+            let joined = t.stream(IN).join(table.wait_on_miss(queue), |n, _| n);
+            joined.clone().to(Topic::new(topic));
+            joined
+                .map_async(1, first, async |first, n| {
+                    // Leave one record ready in each queue for the next owner.
+                    if first && n == 1 {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                    Ok(())
+                })
+                .for_each(|_| {});
+        }
+        t
+    };
+    setup.run_app(topology(true), |w| w.with_round(1)).await;
+    for topic in ["out", "other"] {
+        assert_eq!(setup.cluster.read(topic, 0).unwrap().len(), 1);
+    }
+    // Each release fits in one transaction. With early output the two together do not.
+    let stats = setup
+        .run_with(
+            topology(false),
+            |w| w.with_batch_bytes(1),
+            short_transactions(),
+        )
+        .await;
+    assert_eq!((stats.input, stats.restarts), (0, 1));
+    for topic in ["out", "other"] {
+        let rows = setup.cluster.read(topic, 0).unwrap();
+        assert!(
+            rows.into_iter()
+                .map(|r| u64::from_be_bytes(r.value.unwrap().try_into().unwrap()))
+                .eq(0..2)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_commits_the_update_before_wakes() {
+    #[derive(Stores)]
+    struct Jobs {
+        #[store(per_partition, wake)]
+        ready: Map<String, u64>,
+    }
+    struct Queue;
+    impl Processor for Queue {
+        type Key = String;
+        type In<'a> = u64;
+        type Out = u64;
+        type State = Jobs;
+
+        async fn process(
+            &self,
+            jobs: &mut Jobs,
+            r: Record<String, Self::In<'_>>,
+            _: &mut Context<'_, u64>,
+        ) -> Result<()> {
+            jobs.ready.put(r.key(), r.value);
+            Ok(())
+        }
+
+        async fn on_tick(
+            &self,
+            jobs: &mut kafstream::PartitionOf<Jobs>,
+            cx: &mut kafstream::TickContext<'_, String, u64>,
+        ) -> Result<()> {
+            if let Some((key, value)) = jobs.ready.drain(..).next().await {
+                anyhow::ensure!(cx.time().as_millis() > 1, "missing pending end mark");
+                cx.send(key, value).await;
+            }
+            // Empty startup checks let the poll finish before input. Two sends together expire.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            Ok(())
+        }
+    }
+    let setup = Setup::new();
+    setup.cluster.create_topic("other", 1);
+    setup
+        .cluster
+        .append("in", 0, 1, Some(b"k"), Some(&1u64.to_be_bytes()));
+    let t = Topology::new("app");
+    t.stream(IN).process_as("a", Queue).to(OUT);
+    t.stream(IN).process_as("b", Queue).to(Topic::new("other"));
+    let mut config = short_transactions();
+    config.idle_after = Some(Duration::ZERO);
+    let stats = setup.run_with(t, |w| w.with_batch_bytes(1), config).await;
+    // Only the first timeout can roll the update back.
+    assert!(stats.restarts > 0);
+    assert_eq!(stats.input, 2);
+    assert_eq!(setup.cluster.progress("app", "in", 0).0.unwrap().0, 1);
+    for topic in ["out", "other"] {
+        assert_eq!(setup.cluster.read(topic, 0).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_releases_count_late_records() -> Result<()> {
+    let setup = Setup::new();
+    setup.cluster.create_topic("lookup", 1);
+    let one = 1u64.to_be_bytes();
+    for time in [1, 2, 1500] {
+        setup.cluster.append("in", 0, time, Some(b"k"), Some(&one));
+    }
+    // Advance both sources. Two windows have closed but only the first has expired.
+    setup
+        .cluster
+        .append("in", 0, 2500, Some(b"other"), Some(&one));
+    setup
+        .cluster
+        .append("lookup", 0, 2501, Some(b"k"), Some(&one));
+    let t = Topology::new("app");
+    let size = Duration::from_secs(1);
+    waiting(&t)
+        .window(kafstream::Tumbling::new(size))
+        .keep(size)
+        .count("counts")
+        .closed_after(Duration::ZERO)
+        .for_each(|_| {});
+    let mut config = Config::new(Cluster::address(), "unused");
+    config.idle_after = None;
+    let stats = setup.run_with(t, |w| w.with_round(1), config).await;
+    let (app, _) = kafstream::layout::Layout::new("app")
+        .load(&*setup.state)
+        .await?;
+    let states = kafstream::state::AppReader::new(setup.state, "app");
+    let task = states.task(&app.subs[0], 0).await?.unwrap();
+    let notes = task.store("counts.notes").unwrap().0;
+    for (counter, n) in kafstream::runtime::COUNTERS.into_iter().zip([2u64, 1]) {
+        assert_eq!(
+            task.get(notes, counter).await?.unwrap()[..],
+            n.to_be_bytes()
+        );
+    }
+    task.close().await?;
+    assert_eq!((stats.late, stats.corrections, stats.restarts), (2, 1, 0));
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

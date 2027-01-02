@@ -4,6 +4,7 @@ import KStreams.Time
 import KStreams.TaskTime
 import KStreams.Ticks
 import KStreams.Drain
+import KStreams.WaitOnMiss
 import KStreams.Join
 import KStreams.TableJoin
 import KStreams.Windows
@@ -131,6 +132,28 @@ namespace KStreams
 #guard_msgs in #print axioms Time.quiet_chain
 /-- info: 'KStreams.Time.quiet_offer' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Time.quiet_offer
+/-- info: 'KStreams.WaitOnMiss.first_match' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms WaitOnMiss.first_match
+/-- info: 'KStreams.WaitOnMiss.release_prefix' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms WaitOnMiss.release_prefix
+/-- info: 'KStreams.WaitOnMiss.no_starvation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms WaitOnMiss.no_starvation
+/-- info: 'KStreams.WaitOnMiss.checkpoint' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms WaitOnMiss.checkpoint
+/-- info: 'KStreams.WaitOnMiss.only_misses_wait' depends on axioms: [propext] -/
+#guard_msgs in #print axioms WaitOnMiss.only_misses_wait
+/-- info: 'KStreams.WaitOnMiss.rereading_loses_match' depends on axioms: [propext] -/
+#guard_msgs in #print axioms WaitOnMiss.rereading_loses_match
+/-- info: 'KStreams.WaitOnMiss.split_commit_duplicates' depends on axioms: [propext] -/
+#guard_msgs in #print axioms WaitOnMiss.split_commit_duplicates
+/-- info: 'KStreams.Ticks.wake_after_write' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Ticks.wake_after_write
+/-- info: 'KStreams.Ticks.startup_probe' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Ticks.startup_probe
+/-- info: 'KStreams.Ticks.retry_portion' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Ticks.retry_portion
+/-- info: 'KStreams.Ticks.separate_probes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Ticks.separate_probes
 /-- info: 'KStreams.Join.complete' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms Join.complete
 /-- info: 'KStreams.Join.mem_pairs' depends on axioms: [propext, Quot.sound] -/

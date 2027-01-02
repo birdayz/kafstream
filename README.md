@@ -223,10 +223,11 @@ Prost streams yield owned messages. Buffa streams use eager views, so a filter c
 string or byte field without copying it. Use `t.stream(EVENTS.owned())` for Buffa types built
 without views. Topic tables and non-windowed `aggregate` and `reduce` store owned values, not views.
 
-Buffa works for stream inputs, including custom processor inputs, stream-table joins and
+Buffa works for stream inputs, including custom processor inputs, plain stream-table joins and
 ordinary topic output. Processor **state** (`process`, `State` and `Map`), window state, `near`
 stream-stream joins, `group_by` and external sinks still require a default `Value` such as
-Prost, a primitive or a JSON type. Owning a Buffa message does not change that bound.
+Prost, a primitive or a JSON type. [`wait_on_miss`](docs/spec/07-joins.md#wait-on-a-miss) requires
+owned values with the default codec on both sides. Owning a Buffa message does not change its codec.
 
 See [borrowed reads and custom processors](docs/borrowed.md) for examples, including borrowing
 across an `await`. The [orders benchmark](BENCHMARKS.md#protobuf-input-readers)

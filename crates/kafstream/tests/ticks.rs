@@ -71,6 +71,185 @@ impl Processor for Flush {
     }
 }
 
+#[derive(Stores)]
+struct Jobs {
+    #[store(per_partition, wake)]
+    ready: Map<String, i64>,
+}
+
+struct Work;
+impl Processor for Work {
+    type State = Jobs;
+    type Key = String;
+    type In<'a> = i64;
+    type Out = i64;
+
+    async fn process(
+        &self,
+        jobs: &mut Jobs,
+        r: Record<String, Self::In<'_>>,
+        _: &mut Context<'_, i64>,
+    ) -> Result<()> {
+        jobs.ready.put(r.key(), r.value);
+        Ok(())
+    }
+
+    async fn on_tick(
+        &self,
+        jobs: &mut PartitionOf<Jobs>,
+        cx: &mut TickContext<'_, String, i64>,
+    ) -> Result<()> {
+        let mut jobs = jobs.ready.drain(..);
+        for _ in 0..cx.round() {
+            let Some((key, v)) = jobs.next().await else {
+                return Ok(());
+            };
+            cx.send_record(
+                Record::new(key, v)
+                    .at(Timestamp::from_millis(7))
+                    .header("source", "job"),
+            )
+            .await;
+        }
+        cx.again();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_map_can_wake_a_processor_without_time() {
+    let t = Topology::new("app");
+    t.stream(IN).process_as("jobs", Work).to(OUT);
+    let mut d = TestDriver::new(t).idle_after(None).round(1);
+    for value in [4, 5] {
+        d.send_record(IN, Record::new("a", value).at(Timestamp::from_millis(0)));
+        assert_eq!(
+            d.received_records(OUT),
+            [Record::new("a", value)
+                .at(Timestamp::from_millis(7))
+                .header("source", "job")]
+        );
+    }
+}
+
+#[test]
+fn startup_precedes_input_and_drains_wake() {
+    struct Observe;
+    impl Processor for Observe {
+        type State = Jobs;
+        type Key = String;
+        type In<'a> = i64;
+        type Out = i64;
+
+        async fn process(
+            &self,
+            jobs: &mut Jobs,
+            r: Record<String, Self::In<'_>>,
+            _: &mut Context<'_, i64>,
+        ) -> Result<()> {
+            match r.value {
+                0 => {
+                    jobs.ready.drain(..).next().await.unwrap();
+                }
+                -1 => {
+                    jobs.ready.drain(..).next_back().await.unwrap();
+                }
+                -2 => jobs.ready.remove(r.key()),
+                -3 => {}
+                _ => jobs.ready.put(r.key(), r.value),
+            }
+            Ok(())
+        }
+
+        async fn on_tick(
+            &self,
+            jobs: &mut PartitionOf<Jobs>,
+            cx: &mut TickContext<'_, String, i64>,
+        ) -> Result<()> {
+            let value = jobs
+                .ready
+                .get(&"a".into())
+                .await
+                .copied()
+                .unwrap_or_default();
+            // A write in on_tick must not wake this processor again.
+            jobs.ready.remove(&"b".into());
+            cx.send_record(Record::new("a", value)).await;
+            Ok(())
+        }
+    }
+    let t = Topology::new("app");
+    t.stream(IN)
+        .process_as("jobs", Observe)
+        .records()
+        .map(|r| {
+            assert_eq!(r.timestamp, Timestamp::UNSET);
+            r.value
+        })
+        .to(OUT);
+    let mut d = TestDriver::new(t).idle_after(None);
+    for value in [4, 0, 5, -1, 6, -3, -2] {
+        d.send(IN, "a", value);
+    }
+    let values: Vec<_> = d.received(OUT).into_iter().map(|(_, v)| v).collect();
+    assert_eq!(values, [0, 4, 0, 5, 0, 6, 0]);
+}
+
+#[test]
+fn invalid_wake_maps_are_rejected() {
+    #[derive(Stores)]
+    struct Keyed {
+        #[store(wake)]
+        by_key: Map<String, i64>,
+    }
+    #[derive(Stores)]
+    struct Single {
+        #[store(per_partition, wake)]
+        value: State<i64>,
+    }
+    #[derive(Stores)]
+    struct Two {
+        #[store(per_partition, wake)]
+        a: Map<String, i64>,
+        #[store(per_partition, wake)]
+        b: Map<String, i64>,
+    }
+    struct Schedule<S>(std::marker::PhantomData<fn() -> S>, Option<Duration>);
+    impl<S: Stores> Processor for Schedule<S> {
+        type State = S;
+        type Key = String;
+        type In<'a> = i64;
+        type Out = i64;
+        fn tick_every(&self) -> Option<Duration> {
+            self.1
+        }
+        async fn process(
+            &self,
+            _: &mut S,
+            _: Record<String, Self::In<'_>>,
+            _: &mut Context<'_, i64>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+    fn rejected<S: Stores>(every: Option<Duration>, why: &str) {
+        let t = Topology::new("app");
+        t.stream(IN)
+            .process_as("jobs", Schedule::<S>(std::marker::PhantomData, every))
+            .to(OUT);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TestDriver::new(t);
+        }))
+        .unwrap_err();
+        let error = panic.downcast_ref::<String>().unwrap();
+        assert!(error.contains(why), "{error}");
+    }
+    rejected::<Keyed>(None, "wake needs a per_partition Map");
+    rejected::<Single>(None, "wake needs a per_partition Map");
+    rejected::<Two>(None, "only one wake map");
+    rejected::<Jobs>(Some(TEN), "both tick_every and a wake map");
+}
+
 const TEN: Duration = Duration::from_millis(10);
 
 #[test]

@@ -84,7 +84,9 @@ Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result
 **W-6** (done) A record for a window that is older than that is **too late**. If none of its windows accepts it,
 it is dropped and counted. The count is visible in `StatsSnapshot::late` for an instance, and in `kafstream show`
 for all tasks since the beginning. If the topology has dead letters, the record goes there, with the reason
-`late` and the name of the store in `kstreams.store`.
+`late` and the name of the store in `kstreams.store`. An output of a tick (including a delayed match,
+J-15) has no original input record for dead letters. If it arrives too late at a window or interval
+join it is counted but not sent to dead letters.
 
 Checked by `windows.rs::late_records_correct_the_table_but_not_the_closed_result`,
 `windows.rs::late_records_are_counted`.

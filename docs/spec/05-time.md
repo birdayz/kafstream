@@ -218,6 +218,45 @@ Proven for one round by `Ticks.lean::one_call_each`.
 Checked by `ticks.rs::a_tick_can_be_done_in_portions`, `ticks.rs::a_tick_in_portions_goes_on_after_a_crash`,
 `ticks.rs::advancing_time_cannot_starve_an_unfinished_tick` and `sim.rs::output_is_correct_after_any_faults`.
 
+**T-17** (done) A processor can mark one shared `Map` with `#[store(per_partition, wake)]`.
+Check the map with one `on_tick` before admitting input on startup, even without a saved
+continuation. A startup check with no effects is not checkpoint progress (T-5, A-51). Call again
+between slices after `process` puts, removes or drains entries in either direction. Several writes
+can share one call. This needs no more input or time advance. The
+map holds the work, not the wakeup. After a crash check it again, including if the previous owner
+committed the work before its first turn. A call may find nothing to do.
+
+Writes by `on_tick` to its own map do not wake it again. Use `cx.again()` for remaining work (T-16).
+Reject a second wake map, a non-shared map, a single value or a periodic schedule on the same processor.
+`cx.round()` gives the send budget for a wake turn (E-7). Limit work to that budget and use
+`cx.again()` for the rest. `cx.send_record(record)` follows
+the same partition check as `send` but forwards the supplied timestamp and headers unchanged. The
+processor must use canonical keys for state (A-6). All keyed inputs to this task must follow M-8,
+even with a single source (M-10). All other tick and failure rules of T-14 apply.
+
+Before any startup wake or checkpoint, run all due ticks at the restored time. This checks window,
+session and interval definitions and restores the bounds on sent time (W-11, W-15, J-10).
+On local retry start wake turns at one send. Keep that limit through the first checkpoint (A-51)
+and all startup checks. Save any progress from the due ticks together, then checkpoint each productive
+startup wake separately. Count late records and corrections before starting the checkpoint, just as
+for input slices. Instance statistics count attempts even if a commit fails or its reply is lost. Finish
+all startup checks before taking new input, even if an earlier check already committed. If the first
+retry slice reaches a pending time mark, run due ticks but save the input and newly ready work before
+running wake processors.
+Size later turns like slices from the elapsed time of a full turn, including downstream calls,
+up to the configured round. One send and its downstream work must fit in a transaction.
+
+Proven by `Ticks.lean::wake_after_write`, `Ticks.lean::one_call_each`, `Ticks.lean::startup_probe`,
+`Ticks.lean::retry_portion` and `Ticks.lean::separate_probes`.
+Checked by `ticks.rs::a_map_can_wake_a_processor_without_time`, `ticks.rs::invalid_wake_maps_are_rejected`,
+`ticks.rs::a_silent_match_resumes_at_the_committed_prefix`, `ticks.rs::a_silent_match_resumes_without_a_saved_tick`,
+`ticks.rs::a_release_wakes_the_next_join_without_more_input`, `ticks.rs::startup_precedes_input_and_drains_wake`,
+`functions.rs::a_wake_map_requires_canonical_keys`,
+`functions.rs::an_empty_wake_preserves_the_retry_checkpoint`, `functions.rs::retry_shrinks_a_silent_release`,
+`functions.rs::retry_splits_two_silent_releases`, `functions.rs::silent_releases_count_late_records`,
+`functions.rs::a_committed_probe_counts_even_if_the_next_fails`,
+`functions.rs::retry_commits_the_update_before_wakes` and `ticks.rs::changed_window_preserves_the_queue`.
+
 **T-14** (done) A tick is a call to a `Processor` for the whole partition, for example to send the current
 ranking every ten seconds. It follows task time, not a timer on the instance. These two methods are optional:
 
@@ -231,7 +270,7 @@ async fn on_tick(
 ) -> Result<()> { Ok(()) }
 ```
 
-Read `tick_every` once when building the topology. `None` turns ticks off. For `Some(d)`, require a positive
+Read `tick_every` once when building the topology. `None` turns periodic ticks off. For `Some(d)`, require a positive
 whole number of milliseconds that fits in `i64`. Reject anything else at start-up, naming the processor and its
 place. One schedule per processor step per task, even if its output branches. There is no tick on a closure.
 
@@ -312,7 +351,7 @@ that caused it. A checkpoint already in flight still contains the earlier snapsh
 sends anything, even without input, take a **normal** checkpoint at the next opportunity (T-5), also on a clean
 stop. A tick that does neither permits a time-only commit. Do not force one transaction per tick.
 
-The committed task time is the cursor. Restore it with the state and offsets (T-1), without ticking on restore.
+The committed task time is the cursor. Restore it with the state and offsets (T-1), without replaying a crossing.
 A committed crossing cannot fire again. An uncommitted call can run again; the next advance may be a different
 jump, so only the calls along the committed history count. A new or changed schedule also starts from the
 restored time, without catching up on the past.

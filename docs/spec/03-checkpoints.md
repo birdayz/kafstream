@@ -19,6 +19,8 @@ committed checkpoints are applied, and nobody reads the others.
 Checked by `state.rs::recovers_from_a_crash_at_any_point`, `Task.lean::takeover`, `Wal.lean::takeover`.
 
 **C-2** (done) The transactional output has the results of each input record once, in order.
+This covers what is committed. How long it remains readable depends on topic retention (V-A14).
+With old event timestamps a segment can expire just after it is written (J-15).
 Checked by `crash.rs::at_every_step_of_a_checkpoint`, `crash.rs::at_random`, `Task.lean::exactly_once`.
 
 **C-3** (done) The actual keys of the database never have changes that are not committed.
