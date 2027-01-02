@@ -535,6 +535,40 @@ async fn each_request_has_a_number_of_its_own() {
     assert_eq!(ids.len(), net.with(|s| s.seen.len()));
 }
 
+/// Java: KafkaAdminClientTest.testAdminConstructorFailsWithConfigExceptionOnUnresolvableBootstrapWhenTimeoutZero
+#[tokio::test(start_paused = true)]
+async fn admin_needs_a_resolvable_bootstrap_before_it_returns() {
+    use kafka_client::admin::Admin;
+    use kafka_client::settings::Settings;
+
+    let net = Net::new();
+    net.with(|s| s.names.insert("unresolvable.invalid".into(), vec![]));
+    for timeout in ["", "bootstrap.resolve.timeout.ms=0"] {
+        let mut settings = Settings::parse(&format!(
+            "bootstrap.servers=unresolvable.invalid:9092\n{timeout}"
+        ))
+        .unwrap();
+        let mut config = ClientConfig::from_admin_settings(&mut settings).unwrap();
+        settings.finish().unwrap();
+        config.network = net.clone();
+        assert!(
+            matches!(Admin::from_config(config).await, Err(Error::Config(message))
+            if message.contains("No resolvable bootstrap urls given in bootstrap.servers"))
+        );
+    }
+    assert_eq!(net.with(|s| s.lookups), 2);
+    assert!(net.addresses().is_empty());
+
+    let config = ClientConfig {
+        network: net.clone(),
+        ..ClientConfig::new("unresolvable.invalid:9092,b0:9092")
+    };
+    let admin = Admin::from_config(config).await.unwrap();
+    assert_eq!(net.with(|s| s.lookups), 4);
+    admin.list_topics().await.unwrap();
+    assert_eq!(net.addresses(), ["b0"]);
+}
+
 /// Java: NetworkClientTest.testDnsLookupFailure, SelectorTest.testNoRouteToHost
 #[tokio::test(start_paused = true)]
 async fn a_host_without_an_address() {

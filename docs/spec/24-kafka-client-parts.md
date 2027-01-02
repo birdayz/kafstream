@@ -36,6 +36,15 @@ request timeout when necessary. Shared `ClientConfig::from_settings` and direct 
 construction do not retain which fields were explicit: `Admin::new` on such a client
 still uses the larger timeout. Per-call overrides can be shorter.
 
+`Admin::from_config` creates a dedicated client with Java 4.4.0's default
+`bootstrap.resolve.timeout.ms=0`. Await DNS through the configured network before
+creating the client, without a retry loop. Keep only resolvable bootstrap entries in
+order, retaining their hostnames for connection-time resolution and TLS. If none
+resolve, return a configuration error. A malformed address still fails the whole
+configuration. Unlike Java the constructor is async so it need not block the caller's
+thread. `Admin::new` wraps an existing client and does not change its lazy DNS behavior.
+Positive bootstrap resolution budgets are not yet supported.
+
 **K-23** (building) **`Producer::send` is one `async` function that returns when there is room, with a future for the
 result.**
 

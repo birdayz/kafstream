@@ -79,6 +79,32 @@ pub struct Admin {
 }
 
 impl Admin {
+    /// Create a dedicated client inside a Tokio runtime. As with Java's default
+    /// `bootstrap.resolve.timeout.ms=0`, wait for bootstrap DNS before returning.
+    /// Use [`crate::ClientConfig::from_admin_settings`] to read Admin properties.
+    pub async fn from_config(mut config: crate::ClientConfig) -> Result<Self> {
+        let brokers = config.brokers()?;
+        let mut resolved = Vec::new();
+        for (server, (host, _)) in config.bootstrap_servers.into_iter().zip(brokers) {
+            if config
+                .network
+                .resolve(&host)
+                .await
+                .is_ok_and(|ips| !ips.is_empty())
+            {
+                resolved.push(server);
+            }
+        }
+        if resolved.is_empty() {
+            return Err(Error::Config(
+                "No resolvable bootstrap urls given in bootstrap.servers".into(),
+            ));
+        }
+        config.bootstrap_servers = resolved;
+        Client::new(config).map(Self::new)
+    }
+
+    /// Share a client without resolving its bootstrap addresses here.
     pub fn new(client: Client) -> Self {
         Admin {
             client,
