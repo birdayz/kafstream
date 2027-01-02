@@ -556,17 +556,32 @@ async fn admin_needs_a_resolvable_bootstrap_before_it_returns() {
             if message.contains("No resolvable bootstrap urls given in bootstrap.servers"))
         );
     }
+    let mut positive = Settings::parse("bootstrap.resolve.timeout.ms=1").unwrap();
+    assert!(matches!(
+        ClientConfig::from_admin_settings(&mut positive),
+        Err(Error::Config(_))
+    ));
     assert_eq!(net.with(|s| s.lookups), 2);
     assert!(net.addresses().is_empty());
 
+    net.with(|s| s.names.insert("b0".into(), vec!["old".into()]));
     let config = ClientConfig {
         network: net.clone(),
         ..ClientConfig::new("unresolvable.invalid:9092,b0:9092")
     };
     let admin = Admin::from_config(config).await.unwrap();
     assert_eq!(net.with(|s| s.lookups), 4);
-    admin.list_topics().await.unwrap();
-    assert_eq!(net.addresses(), ["b0"]);
+    // The failed name now works. If retained it would rescue the call.
+    net.with(|s| {
+        s.names.remove("unresolvable.invalid");
+        s.names.insert("b0".into(), vec!["new".into()]);
+        s.refuses.insert("new".into());
+    });
+    let error = admin.with_timeout(SEC).list_topics().await.unwrap_err();
+    assert!(error.is_timeout(), "{error}");
+    let attempts = net.addresses();
+    assert!(!attempts.is_empty());
+    assert!(attempts.iter().all(|ip| ip == "new"), "{attempts:?}");
 }
 
 /// Java: NetworkClientTest.testDnsLookupFailure, SelectorTest.testNoRouteToHost
