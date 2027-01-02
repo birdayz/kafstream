@@ -296,6 +296,15 @@ routes and to leaders and coordinators already resolved to broker IDs. Refreshin
 does not change those IDs or reset the call deadline.
 Checked by `others.rs::log_dirs_on_new_broker` and `others.rs::feature_target_new_broker`.
 
+On broker connections, Admin `unregister_controller(id)` sends UnregisterController v0
+through any broker with the original controller ID on each attempt. Without v0 it fails
+locally. As in Java 4.4.0, only REQUEST_TIMED_OUT among response codes permits a retry;
+success and all other responses are final, including NOT_CONTROLLER. The ordinary Admin
+deadline bounds retries and silence; there is no configurable Java retry count here.
+This removes a registration, not a quorum voter.
+Proven by `KafkaVersions.lean::unregister_first_final` for response sequences.
+Checked by `others.rs::unregister_controller_responses` and `others.rs::unregister_controller_limits`.
+
 Admin `describe_features_on(broker)` corresponds to Java 4.4.0's DescribeFeaturesOptions.nodeId
 on broker connections. Use the fixed broker route
 for every explicit request, including retries, within the ordinary Admin deadline. Other brokers

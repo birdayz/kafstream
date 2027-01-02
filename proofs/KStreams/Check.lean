@@ -469,6 +469,9 @@ namespace KStreams
 
 /-- info: 'KStreams.KafkaVersions.v3_hides_zero_minimum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.v3_hides_zero_minimum
+/-- info: 'KStreams.KafkaVersions.unregister_first_final' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.unregister_first_final
+
 /-- info: 'KStreams.KafkaVersions.feature_target_stays_fixed' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms KafkaVersions.feature_target_stays_fixed
 

@@ -448,4 +448,14 @@ theorem legacy_offsets_require_unknown_member (version : Nat) (generation : Int)
   have old : ¬ version ≥ 3 := by omega
   cases member <;> cases instanceId <;> simp [canEncodeMember, old]
 
+def unregisterResult : List Int → Option Int
+  | [] => none
+  | code :: rest => if code = 7 then unregisterResult rest else some code
+
+theorem unregister_first_final (timeouts : Nat) (code : Int) (rest : List Int) (final : code ≠ 7) :
+    unregisterResult (List.replicate timeouts 7 ++ code :: rest) = some code := by
+  induction timeouts with
+  | zero => simp [unregisterResult, final]
+  | succ n ih => simp [List.replicate_succ, unregisterResult, ih]
+
 end KStreams.KafkaVersions
