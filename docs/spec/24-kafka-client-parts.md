@@ -343,7 +343,9 @@ its cause. Count attempts at dispatch as for the partition budget below. Use the
 same give-up rule at either budget or deadline: prefer a deferred final error,
 then a timeout carrying the last recorded failure, then a plain timeout if the
 driver has no cause. Without this option unregistration remains deadline-only.
-Proven by `KafkaVersions.lean::unregister_first_final` and `KafkaVersions.lean::unregister_retry_limit`.
+A success or final error on the last allowed attempt still decides the call.
+Proven by `KafkaVersions.lean::unregister_first_final`, `KafkaVersions.lean::unregister_bounded_final` and `KafkaVersions.lean::unregister_retry_limit`.
+Checked by `others.rs::unregister_last_attempt`.
 Checked by `others.rs::unregister_retry_limits`.
 Checked by `others.rs::unregister_controller_responses` and `others.rs::unregister_controller_limits`.
 

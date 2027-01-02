@@ -490,6 +490,9 @@ namespace KStreams
 /-- info: 'KStreams.KafkaVersions.unregister_first_final' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.unregister_first_final
 
+/-- info: 'KStreams.KafkaVersions.unregister_bounded_final' depends on axioms: [propext] -/
+#guard_msgs in #print axioms KafkaVersions.unregister_bounded_final
+
 /-- info: 'KStreams.KafkaVersions.unregister_retry_limit' depends on axioms: [propext] -/
 #guard_msgs in #print axioms KafkaVersions.unregister_retry_limit
 

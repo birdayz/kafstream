@@ -1964,6 +1964,39 @@ async fn the_quorum_of_the_controllers_is_described() {
     mock.done();
 }
 
+#[tokio::test(start_paused = true)]
+async fn unregister_last_attempt() {
+    for terminal in [None, Some(ResponseError::UnknownServerError)] {
+        let mock = Mock::new();
+        let admin = mock.admin().with_unregister_retries(2);
+        let timeout = code(ResponseError::RequestTimedOut);
+        for reply in [timeout, timeout, terminal.map_or(0, code)] {
+            mock.on::<UnregisterBrokerRequest>(move |_, request| {
+                assert_eq!(request.broker_id.0, 1);
+                UnregisterBrokerResponse::default().with_error_code(reply)
+            });
+            mock.on::<UnregisterControllerRequest>(move |_, request| {
+                assert_eq!(request.controller_id, 1);
+                UnregisterControllerResponse::default().with_error_code(reply)
+            });
+        }
+        let broker = admin.unregister_broker(1).await;
+        let controller = admin.unregister_controller(1).await;
+        for result in [broker, controller] {
+            if let Some(expected) = terminal {
+                let error = result.unwrap_err();
+                assert!(!error.is_timeout());
+                assert_eq!(error.code(), Some(expected));
+            } else {
+                result.unwrap();
+            }
+        }
+        assert_eq!(mock.seen::<UnregisterBrokerRequest>().len(), 3);
+        assert_eq!(mock.seen::<UnregisterControllerRequest>().len(), 3);
+        mock.done();
+    }
+}
+
 /// Java: KafkaAdminClientTest.testUnregisterControllerTimeoutMaxRetry
 /// Java: KafkaAdminClientTest.testUnregisterBrokerTimeoutMaxRetry
 #[tokio::test(start_paused = true)]
