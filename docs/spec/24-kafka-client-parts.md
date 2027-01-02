@@ -311,6 +311,10 @@ their changes. Other users in the same call retain their own results. Rust expos
 per-user results rather than Java's additional aggregate future. Checked by
 `others.rs::unknown_scram_mechanisms_do_not_reach_the_controller`.
 
+When a user deletes one SCRAM mechanism and adds another, send both changes
+alongside other users' changes but return only one result per user. Checked by
+`others.rs::scram_changes_share_a_result_by_user`.
+
 At v1, Admin ACL requests preserve literal and prefixed bindings and the Any pattern in
 filters. Compare the decoded requests with Java 4.4.0 serialized bodies in Rust's sorted
 key order. Unknown resource types are rejected locally for creation (per binding) and
