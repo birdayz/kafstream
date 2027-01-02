@@ -106,6 +106,69 @@ mod tests {
     use super::*;
     use crate::client::{str_bytes, topic_name};
 
+    /// Java: ProduceRequestTest.testBuildWithCurrentMessageFormat
+    /// Java: ProduceRequestTest.testBuildWithCurrentMessageFormatWithoutTopicId
+    /// Java: ProduceRequestTest.testBuilderOldestAndLatestAllowed
+    #[test]
+    fn java_produce_builders() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        use crate::compression::KafkaCompression;
+        use crate::records::{BatchBuilder, Stamp};
+
+        // Kafka 4.4.0 ProduceRequest.Builder.build(version).serialize(), without headers.
+        // Each row has three distinct bodies: v3–8, v9–12 and v13. Fix the SimpleRecord
+        // timestamp at 10 ms as in the two current-format cases.
+        let expected = [
+            [
+                "//8AAQAAE4gAAAABAAAAAAABAAAACQAAAEUAAAAAAAAAAAAAADn/////AtXtfnsAAAAAAAAAAAAAAAAACgAAAAAAAAAK//////////////////8AAAABDgAAAAECYQA=",
+                "AAABAAATiAIBAgAAAAlGAAAAAAAAAAAAAAA5/////wLV7X57AAAAAAAAAAAAAAAAAAoAAAAAAAAACv//////////////////AAAAAQ4AAAABAmEAAAAA",
+                "AAABAAATiAIfcSabe9bsAoo7g1NE9oJaAgAAAAlGAAAAAAAAAAAAAAA5/////wLV7X57AAAAAAAAAAAAAAAAAAoAAAAAAAAACv//////////////////AAAAAQ4AAAABAmEAAAAA",
+            ],
+            [
+                "//8AAQAAE4gAAAABAAV0b3BpYwAAAAEAAAAJAAAARQAAAAAAAAAAAAAAOf////8C1e1+ewAAAAAAAAAAAAAAAAAKAAAAAAAAAAr//////////////////wAAAAEOAAAAAQJhAA==",
+                "AAABAAATiAIGdG9waWMCAAAACUYAAAAAAAAAAAAAADn/////AtXtfnsAAAAAAAAAAAAAAAAACgAAAAAAAAAK//////////////////8AAAABDgAAAAECYQAAAAA=",
+                "AAABAAATiAIAAAAAAAAAAAAAAAAAAAAAAgAAAAlGAAAAAAAAAAAAAAA5/////wLV7X57AAAAAAAAAAAAAAAAAAoAAAAAAAAACv//////////////////AAAAAQ4AAAABAmEAAAAA",
+            ],
+            [
+                "/////wAAAAoAAAABAAAAAAABAAAAAQAAAEwAAAAAAAAAAAAAAED/////An0Eqr4AAAAAAAAAAAAAAAAACgAAAAAAAAAK//////////////////8AAAABHAAAAAZrZXkKdmFsdWUA",
+                "AP//AAAACgIBAgAAAAFNAAAAAAAAAAAAAABA/////wJ9BKq+AAAAAAAAAAAAAAAAAAoAAAAAAAAACv//////////////////AAAAARwAAAAGa2V5CnZhbHVlAAAAAA==",
+                "AP//AAAACgIfcSabe9bsAoo7g1NE9oJaAgAAAAFNAAAAAAAAAAAAAABA/////wJ9BKq+AAAAAAAAAAAAAAAAAAoAAAAAAAAACv//////////////////AAAAARwAAAAGa2V5CnZhbHVlAAAAAA==",
+            ],
+        ];
+        let id = Uuid::from_u128(0x1f71269b_7bd6_ec02_8a3b_835344f6825a);
+        let cases = [
+            ("", id, 9, 1, 5000, None, b"a".as_slice()),
+            ("topic", Uuid::nil(), 9, 1, 5000, None, b"a"),
+            ("", id, 1, -1, 10, Some(b"key".as_slice()), b"value"),
+        ];
+        assert_eq!(ProduceRequest::VERSIONS.min, 3);
+        assert_eq!(ProduceRequest::VERSIONS.max, 13);
+        for ((name, id, partition, acks, ms, key, value), bodies) in cases.into_iter().zip(expected)
+        {
+            let mut records = BatchBuilder::default();
+            records.push(10, key, Some(value));
+            let batch = records.finish(KafkaCompression::None, Stamp::NONE).unwrap();
+            for version in 3..=13 {
+                let mut body = ProduceBody::new(version, None, acks, Duration::from_millis(ms), 1);
+                body.topic(name, id, 1);
+                body.batch(partition, batch.clone());
+                body.end_topic();
+                let wire = match version {
+                    3..=8 => bodies[0],
+                    9..=12 => bodies[1],
+                    _ => bodies[2],
+                };
+                assert_eq!(
+                    body.finish().concat(),
+                    STANDARD.decode(wire).unwrap(),
+                    "v{version}, partition {partition}, id {id}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn it_is_what_kafka_protocol_writes() {
         let topics = [

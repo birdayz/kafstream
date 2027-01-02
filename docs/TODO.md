@@ -84,6 +84,8 @@ belongs to the client, the simulated broker or the generated application.
   uses v4 or earlier for V1 and v6 with topic IDs or v5 with names for V2. Its `InitProducerId`
   uses stable versions up to v5. Both producers use EndTxn through v4 for V1 and require v5
   for V2, including after a coordinator change.
+  Batch Produce negotiates v13 with distinct IDs outside V1. Its custom encoder has Java
+  4.4.0 body controls across v3–13 for three uncompressed, nontransactional cases.
   Explicit Admin feature queries negotiate v0–5. Setup can retry through v5 but still starts
   with v4. Switching to v5 first adds a round trip on the simulated 4.1.1 broker. In that run
   client seed 94 failed with `Produce: InvalidProducerEpoch` after a delayed request aborted
